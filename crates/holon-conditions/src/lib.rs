@@ -11,6 +11,7 @@ pub mod condition_detail;
 pub mod condition_follower;
 pub mod condition_profile;
 pub mod condition_source;
+pub mod file_sync_notice;
 
 pub use condition_bus::Condition;
 pub use condition_bus::ConditionBus;
@@ -38,3 +39,7 @@ pub use condition_profile::ConditionSeverity;
 pub use condition_profile::OpId;
 pub use condition_profile::RemedySlot;
 pub use condition_profile::SettingsSection;
+pub use file_sync_notice::FileSyncChoice;
+pub use file_sync_notice::FileSyncKind;
+pub use file_sync_notice::FileSyncNotice;
+pub use file_sync_notice::FileSyncQuestion;

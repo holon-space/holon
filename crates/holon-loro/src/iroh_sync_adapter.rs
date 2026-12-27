@@ -260,6 +260,20 @@ mod adapter {
     /// The pre-existing `Err` recovery path (below) still covers any other case
     /// where `updates` refuses. `label` tags the log line.
     fn export_delta_or_full_snapshot(
+        doc: &Arc<LoroDoc>,
+        peer_vv: &loro::VersionVector,
+        label: &str,
+    ) -> Result<Vec<u8>> {
+        // The bytes are taken under the lock and sent after it.
+        planted_faults::fault!(
+            "holon-loro::sync-export-without-lock",
+            crate::LoroDocument::from_existing(doc.clone(), label)
+                .with_read(|d| export_for_peer(d, peer_vv, label)),
+            export_for_peer(doc, peer_vv, label)
+        )
+    }
+
+    fn export_for_peer(
         doc: &LoroDoc,
         peer_vv: &loro::VersionVector,
         label: &str,

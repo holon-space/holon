@@ -5,7 +5,8 @@
 to §1, §3, §5, §7), the layered engine and the interleaving firing rule (§8
 NET-layers.a, §9 NET-level.a); holon-work #171, experiment #315,
 undo-over-a-held-row #191; the live process-class place (§9.4
-NET-proc-live.a); holon-work #1707.
+NET-proc-live.a); holon-work #1707. Amended 2026-12-26 — the file-sync net
+(§9.5 NET-watch.a, REV11-xfile.a); see [ADR 0038](0038-file-sync-core.md).
 **Date:** 2026-08-24
 **Deciders:** Martin (design discussion "PN execution architecture", 2026-08-24)
 **Relates to:**
@@ -788,85 +789,72 @@ on other devices.
 
 #### 9.5 Watched sources (NET-watch.a, REV11-lockless.a, REV11-xfile.a, ARC-subjects.a)
 
-**NET-watch.a.**
+**NET-watch.a.** The net of the file sync is
+`crates/holon-file-sync/src/net/` ([ADR 0038](0038-file-sync-core.md)). One
+net per vault; a subject is a file, a page, a document of the store, a slot or
+the vault.
 
-- **`Behind` is derived.** For a projection it is computed from the
-  projection's persisted base against the current state, and the record of a
-  write updates the base. An echo then ingests as theirs == base (no delta). A
-  watcher event that arrives before the record merges as ours == theirs (no
-  change). No rule skips an ingest because the bytes equal what Holon wrote;
-  the controller keeps those bytes (`last_projection`) only as the text of
-  the base.
-- **The watcher is a lossy hint.** Correctness never depends on one event. Its
-  feed emits only `DiskChanged{generation}`: the next value of a per-document
-  counter that the shell holds in memory and never persists, so each report is a
-  new level and makes a running or failed read stale. Other sources of `DiskChanged`:
-  every write the content compare-and-set rejects (it proves the disk moved),
-  boot, and a slow stat sweep (mtime + size).
-- **`ReadDisk` reads the file once** and puts `OnDisk{hash}`. A read with
-  an unchanged hash changes nothing. The hash is a stable content hash, the one
-  the merge-base row stores.
-- **Whole-content removal is refused.** An ingest whose merge would remove ALL
-  content of a file (the file ingests to zero blocks, whitespace-only included)
-  never auto-applies. The file token goes to `Refused`, disclosed. This covers
-  truncate-then-write editors and accidental deletes. `Refused.seen` is the hash
-  of the bound `OnDisk` text the decision was made on.
-- **`Refused` is a sink.** It is left only by different file content
-  (`OnDisk.hash != Refused.seen`, then Resume), by manual `AcceptRemoval`, or by
-  manual `RewriteFromStore`. No catch-up is enabled from it.
-  - `AcceptRemoval` accepts what the file says: the base merge with the removal
-    applied. Blocks the file never held stay.
-  - `RewriteFromStore` is a file write like any other: it advances the
-    persisted base.
-  - A row edit in Holon after the refusal is newer intent than the file's
-    emptiness. The store content goes back to the file through the
-    compare-and-set write, and a failed `AcceptRemoval` is disclosed.
+- **Work is derived.** A file owes a take-in when `OnDisk` (what the last look
+  saw) differs from the base in its `Record`. A page owes a write when
+  `PageNow` (the number of its last change in the store) is past the number in
+  the `Record` of its `Home`. No place says "behind", and the end of a write
+  moves the `Record`, so Holon's own write owes nothing. No rule skips a text
+  because Holon wrote it.
+- **The watcher is a lossy hint.** Correctness never depends on one event. An
+  event puts `FileHint` and says nothing about the text. A listing puts the
+  same hint for each file whose stamp it does not know: at the start, after a
+  report of lost events, and again and again at the time in `NextScan`. A folder that
+  cannot be watched is listed more often.
+- **`Look` reads the file once** and puts `OnDisk`. A look that finds the
+  text of the base makes no take-in due. The hash is a stable content hash,
+  the one that the record keeps. A look that failed puts `LookAgain` with the time of the
+  next try.
+- **Whole-content removal is refused.** A file that loses all its text, or all
+  its lines, is not applied. Its `Record` keeps the refusal with the text and
+  the page number that it was decided on, and a notice shows it. This covers
+  editors that truncate and then write, and accidental deletes.
+- **A refusal is part of the record, not a place.** It is decided again when the
+  file shows another text or the page changes in the store, and it ends by an
+  answer of the user.
+  - "Accept the removal" (`Choice::AcceptRemoval`) accepts what the file says:
+    its lines go from the page.
+  - "Write the file again" (`Choice::RewriteFromStore`) makes the file from the
+    store. It is a file write like any other.
+  - An answer carries what the user saw. When one of the two sides changed
+    since, the answer does nothing and the question stands again.
 - **The store holds every block the user can make**, empty and whitespace-only
-  blocks included. A file format either represents a block, or its write-back
+  blocks included. A file format either represents a block, or its write
   omits it with a disclosed per-block condition (for example "not in a.cook: an
-  empty step cannot be written"). The base merge keeps an omitted block (base
-  and file both lack it), so an omission never comes back as a deletion.
-- **`Base` and `Writing` are process class (Q4.a).** The net has no `Writing`
-  place: the marker `CatchUpWrite.Running` is that state. Durability is the merge-base
-  sidecar and the file row, not the marking. Boot emits `DiskChanged` for every
-  tracked file, so a write the crash cut off is a file that is Behind again: the
-  next catch-up ingests or writes it. No `StateProbe` exists for it.
-- **Disk at the base, store ahead: the store wins (WB-restore.a).** Known
-  limit: the crash window between a write and the stamp of its hash. A user
-  restore of the exact pre-edit bytes inside that window equals the base, so
-  the boot overwrites it with the store's edit. Pinned by
-  `a_restore_inside_the_crash_window_between_write_and_stamp_keeps_the_stores_edit`
-  and bugfunnel entry
-  `2026-10-14-a-restore-inside-the-write-stamp-crash-window-is-overwritten`.
-- **The production subnet (WB-net.a).** One net per vault, subject = document
-  (`crates/holon-filesystem/src/writeback_net.rs`). Places: `DiskChanged`,
-  `OnDisk{hash}`, `Base{hash, authority}`, `Authority{hash}` (the hash
-  of the store's render of the document), `Refused{seen, authority}`,
-  `Held{seen}` (a share mount file that Holon neither ingests nor writes),
-  `SlugRefused` (a file refused because another file declares one of its block
-  slugs), `SlugInputChanged` (an input of that check changed). `Behind` is derived; `InSync` is its
-  absence. `ReadDisk`, `Resume`, `ResumeHeld` and `RecheckSlug` are auto. The catch-up is two auto,
-  effectful transitions: `CatchUpIngest` ingests a file that left the base, and
-  `CatchUpWrite` makes one compare-and-set write of a store that left the base
-  over a file at its base. Each has its own retry timer and count bound, so a
-  write the disk refuses never holds back the ingest of new file content.
-  `Refused`, `Held`, `SlugRefused` and `DiskChanged` inhibit both.
-  `DiscardFileEdit`, `KeepFileCopy` and `PublishHere` leave `Held` by hand. `AcceptRemoval` and
-  `RewriteFromStore` are manual with `()` input and answer
-  `ACCEPTED(occurrence)` (ops `writeback.accept_removal`, `writeback.rewrite_from_store`).
-  The hash is `BaseSidecars::hash`.
-- **Authority is written on every store change (Q3.a).** The compare-and-set
-  and the row write of a record are not atomic: a store edit that lands in that
-  window is applied over changed inputs and caught up by the next `CatchUpWrite`.
-  The record's own row write is not foreign: its render hashes to the recorded
-  `Base.authority`, so it enables nothing.
-- **A write the disk refuses raises the file token's `tries` and `next_try`
-  (Q6.a)**, disclosed as a stalled write-back. No poisoned place exists;
-  the catch-up's guard bounds the tries and holds while `next_try` is ahead, and a
-  new file content starts from zero tries. The subnet in
-  `crates/holon-filesystem/src/writeback_net.rs` still carries this as the
-  executor's `retry(backoff, attempts)` attribute and a mark, which §9.1
-  retires; moving it onto the token is the subnet's migration.
+  empty step cannot be written"). The comparison of the three texts keeps an
+  omitted block (base and file both lack it), so an omission never comes back
+  as a deletion.
+- **All places are process class (Q4.a).** Durability is the record of each
+  file, not the marking. A start builds the marking from the records and lists
+  the vault.
+- **Disk at the base, store ahead: the store wins (WB-restore.a).** While a
+  write is open, the old text on the disk has two causes: the write did not
+  land, or the user put the text back. The slot of the write decides: when it
+  holds the text that came off, the write landed and the old text is an edit of
+  the user.
+- **The production net (WB-net.a).** The transitions are `Look`, `Again`,
+  `Settled`, `Scan`, `SlowScan`, `ProveScan`, `Started`, `TakeIn`, `WriteOut`,
+  `PageLost`, `TakeSlot`, `LookSlot`, `RemoveSlot`, `SaveStore`, `SaveRecords`,
+  `GiveAnswer`, `Follow` and `RecordEnds`, all auto. Queued work waits in a
+  line and takes a token of a pool before it starts: `OneChange` holds one
+  token, so one job at a time changes the vault or the store. An answer of the
+  user is a token in `Answer`; no transition is manual.
+- **The store's number is written on every store change (Q3.a).** Each change
+  raises `StoreNow` of its document and `PageNow` of the pages that it changed.
+  A page that changes while its file is written is past the number in the
+  `Record` when the write ends, so its next `WriteOut` is due.
+- **A record never gets ahead of the store.** `SaveRecords` waits until
+  `StoreSaved` reaches the change that the record follows from. A crash before
+  it repeats a take-in and loses none.
+- **A failure is a token with a time (Q6.a).** Each effect settles as done and
+  its end writes the row that says when the next try is due; the executor never
+  retries. No poisoned place exists. An effect that passes its time limit marks
+  `Hangs` for its file, and other files go on. A write that the disk refuses
+  until the user changes something is a refusal in the `Record` with a notice.
 
 **REV11-lockless.a.** One process per vault. A process that does not get the
 vault writer lock refuses to start, and the error names the holder (the test
@@ -876,9 +864,12 @@ store, applied to the processes on a vault. Reason: each
 session saves its whole Loro document, so the last one to save would drop the
 edits of the other.
 
-**REV11-xfile.a.** Org ingest is batched per watcher burst (one transaction). An
-id that leaves one file and appears in another within a batch is a move. An id
-in two files outside a batch is a conflict place.
+**REV11-xfile.a.** Each file is taken in alone; no batch of a watcher burst
+exists. A take-in reads the other files that name one of its lines before it
+decides. An id that leaves one file and appears in another is a move. An id in
+two files is a copy: the line stays on its page, and the pasted line waits in
+the `Record` of its file. After a time limit it becomes a line of its own with
+a new id.
 
 **ARC-subjects.a.** One subject per transition. Sort keys are minted at the
 ingest boundary. A remaining key collision is a derived place
@@ -971,9 +962,10 @@ its outputs merge rather than replace a token (NET-fire.a).
 **322/E3.b.** A row a transition is *meant* to rewrite without comparing is
 declared, not inferred: capacity gets a third kind, `Register` — a
 single-token place whose fact put replaces the held token. `Single` is the
-default and keeps the loud refusal. The write-back net declares `OnDisk` and
-`Base` registers, so a leg that rewrites one of them without reading it
-replaces rather than refuses (`crates/holon-filesystem/src/writeback_net.rs`).
+default and keeps the loud refusal. The file-sync net declares its state
+places registers, such as `OnDisk` and `Record`, so a job that rewrites one of
+them without reading it replaces rather than refuses
+(`crates/holon-file-sync/src/net/def.rs`).
 A place that holds a live resource — a store handle, a lock, a connection — is
 never a register: dropping such a token leaks it (REV2-cand.c).
 
@@ -991,8 +983,9 @@ therefore decides before any fact is put. Three rows carry no comparison and
 follow 322/E3.b instead: one the firing did not read, one it consumed and so
 holds, and one it only inhibited — an inhibitor saw no token, so none can be
 lost, and withholding such a fact would drop a live resource the firing just
-opened (REV2-cand.c). This is what makes `ReadDisk`'s read arc on `OnDisk` and
-the manual remedies' arc on `Base` load-bearing: a file the user deletes while a disk read is in flight
+opened (REV2-cand.c). This is what makes a read arc on a place that
+the same transition writes load-bearing: a file the user deletes while a disk
+read is in flight
 stays deleted (322/F3).
 
 **REV2-cand.c.** An output that carries a live resource is a fact (§9.2) and is
@@ -1048,7 +1041,7 @@ after it.
    lost compare-and-set and builds its marking from it; (c) accept the
    disclosed "lost race" as the whole answer. Not ruled.
 9. **A document whose blocks are all unwritable by its format** survives an
-   emptied file plus `AcceptRemoval` (§9.5). Options: (a) accept as ruled — each
+   emptied file whose removal the user accepts (§9.5). Options: (a) accept as ruled — each
    block carries its own `NotWritten` condition; (b) add a document-level
    condition "this file cannot hold any of its blocks". Not ruled.
 10. **Three questions of revision 2** (§9.6). (a) Is a provider request token
@@ -1069,18 +1062,10 @@ after it.
     the place definition; (b) the unused `Class::Device`, which this executor
     refuses at load today. Until it is ruled, the rule is a review rule, not a
     load check.
-13. **Is `DiskChanged` a register?** (§9.6, 322/E3.b.) `CatchUpIngest` and
-    `CatchUpWrite` inhibit the place they write, so their fact never meets a
-    token; the manual transitions
-    (`AcceptRemoval`, `RewriteFromStore`) do not, so a disk change that arrives
-    before the user resolves the refusal makes their firing refuse loudly.
-    Options: (a) declare `DiskChanged` a register — a second change notice says
-    nothing the first does not; (b) inhibit `DiskChanged` on the manual
-    transitions, which defers the resolution until the notice is drained.
-    **Ruled (DISKREG1477.a, 2026-12-03):** `DiskChanged` is a register that
-    holds the newest disk generation (`crates/holon-filesystem/src/writeback_net.rs`);
-    a newer notice replaces the held one, so the manual transitions no longer
-    refuse on a waiting notice.
+13. **DISKREG1477.a is removed.** It ruled how a disk notice and a manual
+    transition of the write-back net share a place. The file-sync net has no
+    such place and no manual transition: `FileHint` is a register, and an
+    answer of the user is a token in `Answer`.
 
 ## Consequences
 

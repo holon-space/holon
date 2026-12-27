@@ -409,20 +409,10 @@ fn drive_external_split_then_chord(
          text while the split's tail block survived. Blocks: {after_chord:?}; org lines: {disk:?}",
         after_chord.len()
     );
-    // DISCLOSED GAP — the disk half of the finding is NOT asserted here.
-    // Write-back never runs for these rows in this harness: the grafted pair
-    // makes the journal document's held membership disagree with the
-    // authority's, and `FileSyncController` correctly SKIPS the render rather
-    // than project a half-folded document ("write-back SKIPPED: the holder's
-    // membership does not match the authority's" in every run). So `disk` is
-    // always empty and any assertion over it would pass vacuously. The store
-    // assertions above are the real gate; the dogfood established that org
-    // write-back projects the store faithfully, so a duplicated store row is
-    // what reaches disk.
-    assert!(
-        disk.is_empty(),
-        "write-back now reaches these rows — replace this disclosed gap with a real disk \
-         assertion (exactly one line carrying the tail). Lines: {disk:?}"
+    assert_eq!(
+        disk,
+        [format!("* {TAIL}")],
+        "#94: the vault must hold the tail in exactly one line, the split's tail block"
     );
 
     drop(driver);

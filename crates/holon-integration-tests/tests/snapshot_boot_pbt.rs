@@ -310,11 +310,11 @@ fn change_org_line(snapshot: &StoreSnapshot) {
 }
 
 async fn files_under_fs(
-    fs: &holon_filesystem::InMemoryFileSystem,
+    fs: &holon_integration_tests::vault_files::VaultFiles,
     root: &std::path::Path,
 ) -> Vec<std::path::PathBuf> {
-    let formats = holon_orgmode::file_sync_controller::org_only_format_registry();
-    holon_orgmode::file_watcher::scan_directory(fs, root, &formats)
+    let formats = holon_orgmode::org_only_format_registry();
+    holon_orgmode::scan_directory(fs, root, &formats)
         .await
         .expect("scan the vault copy")
         .files
@@ -336,9 +336,7 @@ fn change_navigation_row(snapshot: &StoreSnapshot) {
 }
 
 /// A template store changed in its Loro doc, one vault line or one
-/// navigation row fails the restore. A changed Loro doc or row fails the `Obs`
-/// check, which names the field; a changed vault file is ingested again at the
-/// restore, which the ingest check refuses before the `Obs` check runs.
+/// navigation row fails the `Obs` check of the restore, which names the field.
 #[test]
 fn a_changed_template_store_fails_the_obs_check() {
     let state = first_restorable_sidecar_state();
@@ -348,7 +346,7 @@ fn a_changed_template_store_fails_the_obs_check() {
             "Loro",
             ["item(s) differ", "\nloro_tree["],
         ),
-        (change_org_line, "vault", ["the restore ingested", ""]),
+        (change_org_line, "vault", ["item(s) differ", "\nblock_row["]),
         (
             change_navigation_row,
             "navigation",

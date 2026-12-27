@@ -25,6 +25,7 @@ async-trait.workspace = true
 base64 = { version = "0.22", optional = true }
 blake3.workspace = true
 chrono.workspace = true
+planted-faults.workspace = true
 crc32fast = "1"
 # Owner-identity key (ADR 0028 D1/OQ4). Same ed25519-dalek line as iroh's, so
 # this direct dep adds no lock churn. Available unconditionally — the owner key must sign

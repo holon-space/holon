@@ -1,14 +1,13 @@
-//! The `home_by` ancestor walk must read each ancestor at most once.
+//! The ancestor walk of [`BlockHomeAuthority`] must read each ancestor at most
+//! once.
 //!
 //! `BlockHomeAuthority::resolve_doc` walks a block's parent chain upward
 //! looking for the nearest `Page`. Under Turso those reads land on `block_raw`,
 //! which contains the **self-parented** `sentinel:no_parent` FK-anchor row
 //! (`holon-turso/src/schema_modules.rs`). A chain that reaches the tree root
 //! therefore stops advancing — `cur = block.parent_id` returns the sentinel to
-//! itself — and the walk re-reads that one row until the depth bound, once per
-//! delta, with identical bindings. `locate_batch` already terminates at the
-//! root (it maps the sentinel parent to `None`); the per-delta `locate` path is
-//! the one that spins.
+//! itself — so a walk that does not know the sentinel re-reads that one row
+//! until the depth bound.
 //!
 //! These tests fix the read COUNT and, separately, the resolved value — the
 //! fix must remove reads without moving a single answer.
@@ -23,8 +22,6 @@ use async_trait::async_trait;
 use holon_api::block::Block;
 use holon_api::entity_uri::EntityUri;
 use holon_api::live_data::home_by::HomeAuthority;
-use holon_core::block_ordering::BlockOrdering;
-use holon_core::traits::Result as OrderingResult;
 use holon_filesystem::BlockReader;
 use holon_filesystem::MemoSeam;
 use holon_orgmode::home_authority::BlockHomeAuthority;
@@ -90,62 +87,14 @@ impl BlockReader for RecordingReader {
         unimplemented!("not exercised by the ancestor walk")
     }
 
-    async fn doc_block_topology(
-        &self,
-        _: &EntityUri,
-    ) -> anyhow::Result<Vec<(EntityUri, EntityUri)>> {
-        unimplemented!("not exercised by the ancestor walk")
-    }
-
     async fn get_block_authoritative(&self, id: &EntityUri) -> anyhow::Result<Option<Block>> {
         self.reads.lock().unwrap().push(id.as_str().to_string());
         Ok(self.blocks.get(id).cloned())
     }
-
-    async fn iter_documents_with_blocks(&self) -> anyhow::Result<Vec<(EntityUri, Vec<Block>)>> {
-        unimplemented!("not exercised by the ancestor walk")
-    }
-}
-
-/// `locate` consults ordering only through `prev_sibling`, which these tests
-/// never call — they drive `locate`, whose cost is entirely reader-side.
-struct UnusedOrdering;
-
-#[async_trait]
-impl BlockOrdering for UnusedOrdering {
-    async fn place(
-        &self,
-        _: &EntityUri,
-        _: &EntityUri,
-        _: Option<&EntityUri>,
-    ) -> OrderingResult<()> {
-        unimplemented!("not exercised")
-    }
-    async fn prev_sibling(&self, _: &EntityUri) -> OrderingResult<Option<EntityUri>> {
-        unimplemented!("not exercised")
-    }
-    async fn next_sibling(&self, _: &EntityUri) -> OrderingResult<Option<EntityUri>> {
-        unimplemented!("not exercised")
-    }
-    async fn first_child(&self, _: &EntityUri) -> OrderingResult<Option<EntityUri>> {
-        unimplemented!("not exercised")
-    }
-    async fn last_child(&self, _: &EntityUri) -> OrderingResult<Option<EntityUri>> {
-        unimplemented!("not exercised")
-    }
-    async fn children(&self, _: &EntityUri) -> OrderingResult<Vec<EntityUri>> {
-        unimplemented!("not exercised")
-    }
-    async fn update_in_tree(&self, _: holon_api::StorageEntity) -> OrderingResult<()> {
-        unimplemented!("not exercised")
-    }
-    async fn delete_in_tree(&self, _: holon_api::StorageEntity) -> OrderingResult<()> {
-        unimplemented!("not exercised")
-    }
 }
 
 fn authority(reader: Arc<RecordingReader>) -> BlockHomeAuthority {
-    BlockHomeAuthority::new(reader, Arc::new(UnusedOrdering))
+    BlockHomeAuthority::new(reader)
 }
 
 /// THE DEFECT. A block with no `Page` ancestor walks to the root sentinel,

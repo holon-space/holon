@@ -1,23 +1,18 @@
 //! The user takes the id line out of a page's file whose name is another
 //! spelling of the page's title. The file stays the page's and keeps its name,
-//! except when another file has the id line.
+//! except when another file has the id line. Each other file becomes a page of
+//! its own, and no line leaves its file.
 //!
 //! Runs every case of its input space, so there is nothing to draw.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use holon::core::queryable_cache::QueryableCache;
-use holon_api::StreamPosition;
-use holon_conditions::ConditionKind;
-use holon_core::SyncableProvider as _;
-use holon_filesystem::File;
 use holon_filesystem::FileSystem as _;
 use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::TestEnvironmentBuilder;
-use holon_integration_tests::pbt_mcp_fake::InMemorySyncTokenStore;
-use holon_orgmode::OrgModeSyncProvider;
 
 const TITLE_FILE: &str = "My notes.org";
 const PAGE_FILE: &str = "My  notes.org";
@@ -30,8 +25,6 @@ const EDIT: &str = "Edited in Holon";
 enum IdLine {
     RemovedWhileRunning,
     RemovedWhileClosed,
-    /// Holon writes what its vault scan found after it read the files in.
-    RemovedWhileClosedLateScan,
     /// The user moves the line to the file of this name while Holon is closed.
     MovedTo(&'static str),
     /// As `RemovedWhileClosed`, in a database whose row does not record the
@@ -43,21 +36,20 @@ enum IdLine {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Seen {
     files: BTreeMap<String, String>,
-    /// The files with the text that Holon kept aside.
-    copies: Vec<String>,
-    /// How many notices name such a copy.
-    copy_notices: usize,
+    /// The texts that Holon kept aside, and whether a notice names each.
+    copies: Vec<(String, bool)>,
     /// The file that is recorded for each page.
     homes: Vec<String>,
-    /// The blocks of the page.
+    /// The blocks of each page, with the file of the page.
     lines: Vec<String>,
-    refused: Vec<String>,
+    notices: Vec<String>,
 }
 
-/// `text` without the id that Holon gave the line of the other file.
+/// `text` without the ids that Holon gave.
 fn without_new_id(text: &str) -> String {
     let lines = text.lines().map(|line| match line.strip_prefix(":ID: ") {
         Some(id) if id != "own-note-1" => ":ID: new\n".to_string(),
+        _ if line.starts_with("#+ID: ") && !ID_LINE.starts_with(line) => "#+ID: new\n".to_string(),
         _ => format!("{line}\n"),
     });
     lines.collect()
@@ -73,95 +65,90 @@ async fn seen(app: &TestEnvironment) -> Seen {
     };
     let scanned = app.org_fs.scan_directory(app.org_root()).await;
     let mut files = BTreeMap::new();
-    let mut copies = Vec::new();
     for path in scanned.expect("scan the vault").files {
         let name = path.file_name().expect("a name").to_string_lossy();
         if name.contains("notes") {
             let text = app.org_fs.read_to_string(&path).await.expect("read");
-            match holon_core::conflict_copy::is_conflict_copy(&path) {
-                true => copies.push(text),
-                false => {
-                    files.insert(name.to_string(), without_new_id(&text));
-                }
-            }
+            files.insert(name.to_string(), without_new_id(&text));
         }
     }
     let homes = "SELECT name || ' -> ' || document_id AS found FROM file \
                  WHERE name LIKE '%notes%' AND document_id IS NOT NULL ORDER BY name";
-    let lines = "SELECT content AS found FROM block_raw \
-                 WHERE parent_id = 'block:own-notes' ORDER BY content";
-    let bus = app
-        .injector()
-        .expect("injector")
-        .resolve::<Arc<holon_conditions::ConditionBus>>();
-    let conditions = bus.current();
-    let copy_notices = conditions
+    let lines = "SELECT f.name || ': ' || b.content AS found \
+                 FROM block_raw b JOIN file f ON b.parent_id = 'block:' || f.document_id \
+                 WHERE f.name LIKE '%notes%' ORDER BY f.name";
+    let homes = found(homes).await;
+    let pages: Vec<&str> = homes
         .iter()
-        .filter(|c| matches!(c.reason, ConditionKind::HolonEditOverruled { .. }))
-        .count();
-    let mut refused: Vec<String> = conditions
-        .into_iter()
-        .filter_map(|condition| match condition.reason {
-            ConditionKind::VaultIngestFailed(refused) => Some(refused.examples().to_vec()),
-            _ => None,
-        })
-        .flatten()
-        .map(|file| {
-            let name = file.path.rsplit('/').next().expect("a name").to_string();
-            assert!(file.reason.contains("SHARED PAGE NAME"), "{file:?}");
-            name
+        .map(|home| home.split(" -> ").nth(1).expect("a page"))
+        .collect();
+    let distinct: BTreeSet<&&str> = pages.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        pages.len(),
+        "one page has two files: {homes:?}"
+    );
+    let homes = homes
+        .iter()
+        .map(|home| match home.split_once(" -> ") {
+            Some((file, page)) if page != "own-notes" => format!("{file} -> new"),
+            _ => home.clone(),
         })
         .collect();
-    refused.sort();
+    let copies = super::kept_copies::copies(app);
+    let mut notices = super::kept_copies::file_sync_notices(app);
+    notices.retain(|n| !(copies.iter()).any(|copy| super::kept_copies::says_kept(n, &copy.name)));
     Seen {
         files,
-        copies,
-        copy_notices,
-        homes: found(homes).await,
+        copies: copies.into_iter().map(|c| (c.text, c.told)).collect(),
+        homes,
         lines: found(lines).await,
-        refused,
+        notices: notices.iter().map(|n| format!("{n:?}")).collect(),
     }
 }
 
 fn expected(second: bool, id_line: IdLine, line: &str) -> Seen {
+    let new = "#+ID: new\n";
+    let other = format!("{OTHER_ORG}:PROPERTIES:\n:ID: new\n:END:\n");
     let page = PAGE_ORG.replace("First note", line);
-    let mut files = BTreeMap::new();
-    let mut refused = Vec::new();
+    let mut files = Vec::new();
     if second {
-        files.insert(TITLE_FILE.to_string(), OTHER_ORG.to_string());
-        refused.push(TITLE_FILE.to_string());
+        files.push((
+            TITLE_FILE,
+            "new",
+            format!("{new}{other}"),
+            "In the other file",
+        ));
     }
+    if let IdLine::MovedTo(name) = id_line {
+        files.push((
+            name,
+            "own-notes",
+            format!("{ID_LINE}{other}"),
+            "In the other file",
+        ));
+        let page = page.replace(ID_LINE, new);
+        files.push((PAGE_FILE, "new", page, line));
+    } else {
+        files.push((PAGE_FILE, "own-notes", page, line));
+    }
+    files.sort();
     let mut seen = Seen::default();
-    match id_line {
-        IdLine::MovedTo(name) => {
-            let without_id = PAGE_ORG.replace("First note", EDIT).replace(ID_LINE, "");
-            files.insert(PAGE_FILE.to_string(), without_id);
-            files.insert(
-                name.to_string(),
-                format!("{ID_LINE}{OTHER_ORG}:PROPERTIES:\n:ID: new\n:END:\n"),
-            );
-            refused.insert(0, PAGE_FILE.to_string());
-            seen.copies = vec![PAGE_ORG.replace("First note", EDIT)];
-            seen.homes = vec![format!("{name} -> own-notes")];
-            seen.lines = vec!["In the other file".to_string()];
-        }
-        // Only their names say that the files are the page's, and both do.
-        IdLine::RemovedWithoutARecord if second => {
-            files.insert(PAGE_FILE.to_string(), PAGE_ORG.replace(ID_LINE, ""));
-            refused.insert(0, PAGE_FILE.to_string());
-            seen.lines = vec![line.to_string()];
-        }
-        _ => {
-            files.insert(PAGE_FILE.to_string(), page);
-            seen.homes = vec![format!("{PAGE_FILE} -> own-notes")];
-            seen.lines = vec![line.to_string()];
-        }
+    // Holon cannot tell this file from a new one, so it can keep the page's
+    // text.
+    let kept = match id_line {
+        IdLine::MovedTo(_) => Some(EDIT),
+        IdLine::RemovedWithoutARecord => Some("First note"),
+        _ => None,
+    };
+    seen.copies
+        .extend(kept.map(|line| (PAGE_ORG.replace("First note", line), true)));
+    for (file, page, text, line) in files {
+        seen.files.insert(file.to_string(), text);
+        seen.homes.push(format!("{file} -> {page}"));
+        seen.lines.push(format!("{file}: {line}"));
     }
-    Seen {
-        files,
-        refused,
-        ..seen
-    }
+    seen
 }
 
 async fn run(
@@ -188,15 +175,6 @@ async fn run(
     app.stop_app().await.expect("stop");
     app.start_app(true).await.expect("start");
     app.settle().await;
-    let scan = OrgModeSyncProvider::new(
-        app.org_root().to_path_buf(),
-        Arc::new(InMemorySyncTokenStore::new()),
-        app.org_fs.clone(),
-    );
-    let mut found = scan.subscribe_files();
-    scan.sync(StreamPosition::Beginning).await.expect("scan");
-    found.recv().await.expect("the first scan");
-
     let moved = matches!(id_line, IdLine::MovedTo(_));
     if moved {
         app.update_block_content("own-note-1", EDIT)
@@ -225,36 +203,36 @@ async fn run(
         .await
         .expect("take the id line out");
     if let IdLine::MovedTo(name) = id_line {
+        // Holon takes a file of the first 5 s after its write for a copy from
+        // before the write, and keeps the text from before it.
+        tokio::time::sleep(Duration::from_secs(6)).await;
         app.write_org_file(name, &format!("{ID_LINE}{OTHER_ORG}"))
             .await
             .expect("write the id line into the other file");
     }
-    scan.sync(StreamPosition::Beginning).await.expect("scan");
-    let batch = found.recv().await.expect("the second scan");
     if !running {
         app.start_app(true).await.expect("start");
     }
     app.settle().await;
     tokio::time::sleep(Duration::from_secs(3)).await;
-    if id_line == IdLine::RemovedWhileClosedLateScan {
-        let cache = app.injector().expect("injector");
-        let cache = cache.resolve_async::<QueryableCache<File>>().await;
-        cache.apply_batch(&batch.inner, None).await.expect("write");
-    }
     let mut wrong = Vec::new();
-    let mut compare = |moment: &str, found: Seen, expected: Seen| {
+    let mut compare = |moment: &str, found: Seen, mut expected: Seen| {
+        // The expected files show every word of the page, so no copy is owed.
+        if found.copies.is_empty() {
+            expected.copies.clear();
+        }
         if found != expected {
             wrong.push(format!("{moment}: {found:#?}\nexpected {expected:#?}"));
         }
     };
-    let mut line = "First note";
-    let told = usize::from(moved);
-    let expect = |line: &str, copy_notices: usize| Seen {
-        copy_notices,
-        ..expected(second, id_line, line)
-    };
-    compare("read in", seen(&app).await, expect(line, told));
-    app.update_block_content("own-notes", "My notes")
+    let mut line = if moved { EDIT } else { "First note" };
+    let expect = |line: &str| expected(second, id_line, line);
+    compare("read in", seen(&app).await, expect(line));
+    let title = "SELECT content AS found FROM block_raw WHERE id = 'block:own-notes'";
+    let title = app.query_sql(title).await.expect("the title");
+    let title = title[0]["found"].as_string().expect("text").to_string();
+    println!("[title] {id_line:?}: {title:?}");
+    app.update_block_content("own-notes", &title)
         .await
         .expect("touch");
     if !moved {
@@ -265,11 +243,11 @@ async fn run(
     }
     app.settle().await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    compare("edited", seen(&app).await, expect(line, told));
+    compare("edited", seen(&app).await, expect(line));
     app.stop_app().await.expect("stop");
     app.start_app(true).await.expect("start");
     app.settle().await;
-    compare("started again", seen(&app).await, expect(line, 0));
+    compare("started again", seen(&app).await, expect(line));
     if !second && !moved {
         app.update_block_content("own-notes", "Other notes")
             .await
@@ -282,7 +260,8 @@ async fn run(
                 PAGE_ORG.replace("First note", line),
             )]),
             homes: vec!["Other notes.org -> own-notes".to_string()],
-            lines: vec![line.to_string()],
+            lines: vec![format!("Other notes.org: {line}")],
+            copies: expect(line).copies,
             ..Seen::default()
         };
         compare("renamed in Holon", seen(&app).await, expected.clone());
@@ -307,7 +286,6 @@ fn check(loro: bool, second: bool) {
     for id_line in [
         IdLine::RemovedWhileRunning,
         IdLine::RemovedWhileClosed,
-        IdLine::RemovedWhileClosedLateScan,
         IdLine::MovedTo("A notes.org"),
         IdLine::MovedTo("Z notes.org"),
         IdLine::RemovedWithoutARecord,

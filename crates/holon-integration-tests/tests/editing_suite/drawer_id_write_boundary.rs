@@ -12,9 +12,11 @@ use std::time::Duration;
 use holon_api::EntityName;
 use holon_api::OpOrigin;
 use holon_api::Value;
+use holon_conditions::FileSyncKind;
 use holon_filesystem::FileSystem;
 use holon_integration_tests::TestEnvironment;
-use holon_integration_tests::test_tracing;
+
+use crate::boot_suite::kept_copies::file_sync_notices;
 
 const NOTES_ORG: &str = "\
 #+TITLE: Notes
@@ -169,15 +171,10 @@ fn a_multi_line_id_in_the_file_drawer_carrier_is_refused() {
 
 /// A write that reaches the store past the engine (here: a sync-origin write
 /// straight into the dispatcher) cannot be refused there. The render then
-/// fails on the id by name, and the write-back leaves the file as it was.
+/// fails, the write-back leaves the file as it was, and a notice names the id.
 #[test]
 fn a_bad_carrier_id_past_the_engine_refuses_the_write_back() {
-    let collector = test_tracing::SpanCollector::global();
-    let scope = test_tracing::begin_test_scope();
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.worker_threads(2).enable_all();
-    test_tracing::attach_scope_to_runtime(&mut builder, scope);
-    let rt = Arc::new(builder.build().expect("build runtime"));
+    let rt = runtime();
     rt.clone().block_on(async move {
         let t = booted(rt.clone()).await;
         let before = org_file_after_settle(&t).await;
@@ -200,13 +197,18 @@ fn a_bad_carrier_id_past_the_engine_refuses_the_write_back() {
             .await
             .expect("the dispatcher stores the write");
         let file = org_file_after_settle(&t).await;
-        let errors = collector.captured_problems();
         assert_eq!(file, before, "the write-back reached notes.org");
+        let notices = file_sync_notices(&t);
         assert!(
-            errors
-                .iter()
-                .any(|e| e.message.contains(&format!("{BAD_ID:?}"))),
-            "the refused render was not reported by the id; errors: {errors:#?}"
+            notices.iter().any(|notice| {
+                let body = &notice.detail.body;
+                notice.kind == FileSyncKind::Refused
+                    && notice.detail.headline.contains("notes.org")
+                    && body
+                        .iter()
+                        .any(|line| line.contains(&format!("{BAD_ID:?}")))
+            }),
+            "no notice names notes.org and the id that it cannot hold: {notices:#?}"
         );
     });
 }

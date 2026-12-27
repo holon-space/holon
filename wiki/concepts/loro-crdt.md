@@ -65,7 +65,7 @@ The Turso cache is **derived** from Loro, not the reverse. For owned data: Loro 
 
 ## Document Aliases
 
-`register_alias(uuid, path)` maps UUID-based doc URIs to file paths. Used by `OrgSyncController` to look up which file corresponds to a document UUID.
+`register_alias(uuid, path)` maps UUID-based doc URIs to file paths. It tells which file belongs to a document UUID.
 
 `resolve_alias_to_path(doc_id)` returns the canonical file path for a UUID.
 

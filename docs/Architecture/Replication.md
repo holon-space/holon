@@ -142,37 +142,22 @@ resurrection/scramble bug class. This answers, in one move:
   writes we cannot funnel (files edited out of band), `diff(base, theirs)` *is*
   the intent extraction; §4 converts it into explicit intent ops.
 
-> **Current state:** for files the base is formalized behind the `BaseStore`
-> trait seam (`crates/holon-filesystem/src/sync_base_store.rs`), and the org diff
-> reads its "before" through it. `FileSyncController` reads the store
-> (`block_reader.get_blocks`) as the "mine" side, and as the diff base only for a
-> file without a usable merge base. `LoroProjection::project` does not use
-> `BaseStore`: it diffs against its in-memory `live` snapshot, and in a full walk
-> (cold boot, recovery) against the SQL rows. **Diff against the base, never
-> against Turso** — Turso is the consolidated *current* state, the wrong ancestor.
+> **Current state:** for files, the base is part of the record that file sync keeps
+> of each file ([Sync.md, File sync](Sync.md#file-sync)): `theirs` is the file,
+> `mine` is the store. `LoroProjection::project` diffs against its in-memory `live`
+> snapshot, and in a full walk (cold boot, recovery) against the SQL rows. **Diff
+> against the base, never against Turso** — Turso is the consolidated *current*
+> state, the wrong ancestor.
 
 ### The base store is a KV interface, Loro is one impl
 
-Target shape — per `(component, entity)`: get/put the base snapshot. The landed
-version (`crates/holon-filesystem/src/sync_base_store.rs`) is narrower: the trait
-is `BaseStore` (sync, not async), keyed by `BaseKey { peer, file }` rather than a
-`ComponentId` type (which doesn't exist yet), and it stores whole-document
-snapshots (`HashMap<block-id, SnapshotBlock>`) rather than per-entity bases —
-`SyncBaseStore` is the concrete in-memory impl, with one snapshot per key. The
-merge base that survives a restart is the file's text as Holon last read or wrote
-it, kept by `BaseSidecars` in `<vault>/.holon/bases/`:
-
-```rust
-pub trait BaseStore: Send + Sync {
-    fn get_base(&self, key: &BaseKey) -> Arc<HashMap<String, SnapshotBlock>>;
-    fn put_base(&self, key: &BaseKey, snapshot: HashMap<String, SnapshotBlock>);
-    fn is_base_seeded(&self, key: &BaseKey) -> bool;
-}
-```
+Target shape — per `(component, entity)`: get/put the base snapshot. For files the
+`RecordPort` trait (`crates/holon-file-sync`) has this shape per file: the record is
+a SQL row, and the base text is a file in `<vault>/.holon/bases/`.
 
 Implementations, "best available for the job":
 
-- **Shadow copy** in `.holon/` — simplest; start here.
+- **Shadow copy** in `.holon/` — the simplest; files use it.
 - **git / jj** — adds history, content-addressing (dedup), and a *line-based*
   text 3-way merge for the no-Loro fallback. **jj fits better than git**: its
   working copy is always an auto-snapshot, so "current disk" is diffable with no
@@ -238,7 +223,7 @@ storing in Loro.
   is the store (this is what gives real-time collaboration); a *transient*
   `LoroText` (or git/LWW) when it is not.
 - The **per-component bases** do **not** live in the `LoroText` — they live in
-  `SyncBaseStore`. The `LoroText` is the convergent *result*; the bases are the
+  the base store of the component. The `LoroText` is the convergent *result*; the bases are the
   *inputs* used to derive each non-CRDT component's intent. Different layers, no
   conflict.
 - So a `TextMergeProvider` returns the *same* target per `(uri, field)` (shared,
@@ -328,7 +313,7 @@ DAG) instead of summarizing it (a vector). Same questions, different encoding.
 **Our choice: star-sync ⇒ scalar bases, no version vectors.** Because every
 component syncs against the single logical consolidator, causal history is
 *linear* (the consolidator's sequence of states), so "the base" collapses to one
-content-addressed pointer per component — exactly `SyncBaseStore`. Version
+content-addressed pointer per component. Version
 vectors are the price of *arbitrary-topology* P2P, which we do not need yet
 (YAGNI until two devices edit the same document offline through *different*
 backends).
@@ -427,7 +412,7 @@ row stays `PendingSync`, and undo does not read them. There is deliberately
             └────┬───────────┬──────────┬───────────┬────────┬───────────┘
                  │ diff(base,theirs) → intent (after_sibling, no keys)    │  per-component
                  ▼           ▼          ▼           ▼        ▼            │  base in
-            ╔═══════════════════════════════════════════════════╗        │  SyncBaseStore
+            ╔═══════════════════════════════════════════════════╗        │  the base store
             ║  CONSOLIDATOR  (most capable merger present)        ║◄───────┘  (shadow/git/Loro)
             ║  - one authoritative 3-way merge per change         ║
             ║  - owns order per sibling-set → mints fractional idx║
@@ -469,8 +454,7 @@ row stays `PendingSync`, and undo does not read them. There is deliberately
 
 - Exact shape of the upstream `ChangeSet`/intent type and its provenance fields.
 - Per-parent vs. global `SignalVec` for the downstream projection.
-- First `SyncBaseStore` impl: shadow-copy vs. jj (lean shadow-copy first, behind
-  the trait, upgrade where history/merge earns its keep).
+- jj as the base store of the files, where history or the line merge earns its keep.
 - ~~A parent whose children originate in two different source components (who
   owns that sibling-set's order).~~ **Decided (2026-07):** the parent's home
   component owns the sibling-set's order — see §5.
@@ -484,17 +468,14 @@ of invariants **2** and **4** (a second writer inserts NULL `sort_key` rows; the
 fi projection is non-total). The fix is topology-independent — it holds under
 every variant of this model — so it doubles as the foundation's first step:
 
-1. Formalize `last_projection` → `SyncBaseStore`; diff against the base, not the
-   cache.
+1. Give each component a persisted base; diff against the base, not the cache.
 2. Make order single-owner with a **total, verbatim** fi projection.
 3. Make the consolidated feed the **sole** writer of Turso.
 
 See [Sync.md](Sync.md) for the current implementation surface this evolves.
 
-> **Implementation status.** Steps 1–2 have **landed**:
-> the `BaseStore` trait + `SyncBaseStore` impl exist
-> (`crates/holon-filesystem/src/sync_base_store.rs`, see §3 for how the landed
-> shape differs from the sketch) and the org diff uses them; `LoroProjection::project`
+> **Implementation status.** Steps 1–2 have **landed**: file sync diffs against the
+> base in the record of the file; `LoroProjection::project`
 > diffs against its `live` snapshot; children read the Loro tree for single-owner order
 > (`loro_block_operations.rs::children_ordered`). Step 3 is partial: the
 > `sole_block_writer` archlint gate exists, but it sanctions two mode-dependent

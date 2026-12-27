@@ -34,7 +34,7 @@ fn candidates(state: &ReferenceState) -> Vec<EntityUri> {
         .files
         .documents
         .keys()
-        .filter(|doc| !state.files.write_churn.contains(*doc))
+        .filter(|doc| !state.files.has_write_fault(doc))
         .cloned()
         .collect()
 }
@@ -77,9 +77,6 @@ impl TransitionRef<ReferenceState> for ArmWriteFailure {
     }
 
     fn apply_to_ref(&self, state: &mut ReferenceState) {
-        // A refused write leaves the file behind its store, which is exactly
-        // what `write_churn` means to the oracle — the end state is the one
-        // without the fault, reached once the fault ends.
         state.hold_write_backs(&self.doc);
     }
 }

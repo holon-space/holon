@@ -1,13 +1,7 @@
-use holon_api::BatchMetadata;
-use holon_api::Change;
 use holon_api::EntityUri;
-use holon_api::WithMetadata;
 use holon_macros::Entity;
 use serde::Deserialize;
 use serde::Serialize;
-
-/// Changes wrapped with metadata for atomic sync token updates
-pub type ChangesWithMetadata<T> = WithMetadata<Vec<Change<T>>, BatchMetadata>;
 
 /// File - represents a file in the filesystem that maps to a logical Document
 #[derive(Debug, Clone, Serialize, Deserialize, Entity)]

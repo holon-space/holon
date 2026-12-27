@@ -9,12 +9,10 @@
 //! case — `.sync-conflict` copies ingested as duplicate-ID documents.
 //!
 //! We can't stop a syncer, but we can detect its fingerprint: the conflict
-//! artifacts it drops into the vault. Startup treats any as a hard error; the
-//! watcher skips ingesting an artifact that appears at runtime (disclosed via a
-//! `tracing::error!`).
+//! artifacts it drops into the vault. The file sync does not read such a file
+//! in and tells the user about it.
 
 use std::path::Path;
-use std::path::PathBuf;
 
 /// Does this path look like a byte-syncer conflict artifact? Matches the three
 /// common syncers' naming schemes:
@@ -29,34 +27,6 @@ pub fn is_sync_conflict_artifact(path: &Path) -> bool {
     name.contains(".sync-conflict-")
         || name.contains("conflicted copy")
         || name.ends_with(".icloud")
-}
-
-/// All conflict artifacts among `files`, preserving input order.
-pub fn find_sync_conflict_artifacts(files: &[PathBuf]) -> Vec<PathBuf> {
-    files
-        .iter()
-        .filter(|p| is_sync_conflict_artifact(p))
-        .cloned()
-        .collect()
-}
-
-/// The hard-error message for a startup scan that found conflict artifacts.
-pub fn conflict_artifacts_error(root: &Path, offenders: &[PathBuf]) -> anyhow::Error {
-    let list = offenders
-        .iter()
-        .map(|p| format!("  - {}", p.display()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    anyhow::anyhow!(
-        "Model.md invariant 11 (one consolidator per file replica) violated: the vault at {root} \
-         contains byte-level file-syncer conflict artifacts, which means it is under a byte \
-         syncer (Syncthing / iCloud / Dropbox). That is out of contract — cross-device \
-         convergence must travel through Loro/P2P, never a byte syncer, or foreign file writes \
-         are re-ingested as duplicate-ID documents with wrong attribution and oscillating order. \
-         Move the vault off the synced directory (or exclude it from the syncer) and remove these \
-         artifacts:\n{list}",
-        root = root.display(),
-    )
 }
 
 #[cfg(test)]
@@ -78,46 +48,5 @@ mod tests {
     fn ignores_normal_files() {
         assert!(!is_sync_conflict_artifact(Path::new("/v/notes.org")));
         assert!(!is_sync_conflict_artifact(Path::new("/v/journals/2026.md")));
-    }
-
-    #[test]
-    fn find_filters_to_offenders() {
-        let files = vec![
-            PathBuf::from("/v/a.org"),
-            PathBuf::from("/v/a.sync-conflict-x.org"),
-            PathBuf::from("/v/b.org"),
-        ];
-        let found = find_sync_conflict_artifacts(&files);
-        assert_eq!(found, vec![PathBuf::from("/v/a.sync-conflict-x.org")]);
-    }
-
-    // Faithful reproduction of the `FileSyncController::initialize` startup
-    // scan: walk a real vault via the `FileSystem` port, then run the tripwire.
-    #[tokio::test]
-    async fn startup_scan_errors_on_conflict_clean_vault_passes() {
-        use crate::fs_port::FileSystem;
-        use crate::fs_port::RealFileSystem;
-
-        let dir = tempfile::tempdir().unwrap();
-        let fs = RealFileSystem;
-        fs.write(&dir.path().join("notes.org"), b"* Hi")
-            .await
-            .unwrap();
-
-        // Clean vault → no offenders.
-        let scanned = fs.scan_directory(dir.path()).await.unwrap();
-        assert!(find_sync_conflict_artifacts(&scanned.files).is_empty());
-
-        // Drop a Syncthing conflict artifact → startup must fail loud.
-        fs.write(&dir.path().join("foo.sync-conflict-20260701.org"), b"* Dup")
-            .await
-            .unwrap();
-        let scanned = fs.scan_directory(dir.path()).await.unwrap();
-        let offenders = find_sync_conflict_artifacts(&scanned.files);
-        assert_eq!(offenders.len(), 1);
-        let err = conflict_artifacts_error(dir.path(), &offenders);
-        let msg = format!("{err:#}");
-        assert!(msg.contains("invariant 11"), "msg: {msg}");
-        assert!(msg.contains("sync-conflict"), "msg: {msg}");
     }
 }

@@ -146,6 +146,45 @@ enum DdlCompletion {
     ViewCreate { view_name: String },
 }
 
+/// The body of one transaction of the actor.
+enum TxWork {
+    Fixed(Vec<(String, Vec<turso::Value>)>),
+    Decided {
+        reads: Vec<(String, Vec<turso::Value>)>,
+        decide: TxDecide,
+        max_rounds: usize,
+    },
+}
+
+/// The answer of a [`TxDecide`] to the rows of one round of reads.
+#[derive(Debug, Clone)]
+pub enum TxNext {
+    Nothing,
+    Write(Vec<(String, Vec<turso::Value>)>),
+    /// Run these reads too, in the same transaction, and call again with the
+    /// rows of these reads only.
+    Read(Vec<(String, Vec<turso::Value>)>),
+}
+
+/// Gets the rows of each read of a round, in order, while the transaction is
+/// open. It runs on the actor, so every other command of the store waits for
+/// it: it must not wait for anything.
+pub type TxDecide = Box<dyn FnMut(Vec<Vec<StorageEntity>>) -> TxNext + Send>;
+
+/// The rounds of reads that one [`DbHandle::transaction_decided`] can have.
+pub const TX_READ_ROUNDS: usize = 4;
+
+/// A read that writes would keep its write whenever the transaction commits.
+fn assert_select(sql: &str, i: usize) {
+    assert!(
+        sql.trim_start()
+            .get(..6)
+            .is_some_and(|word| word.eq_ignore_ascii_case("SELECT")),
+        "read {i} is not a SELECT: {}",
+        redact_sql_for_logs(sql)
+    );
+}
+
 /// Commands that can be sent to the database actor
 pub enum DbCommand {
     /// Execute a query (SELECT) with named parameters and return results
@@ -217,6 +256,15 @@ pub enum DbCommand {
     Transaction {
         statements: Vec<(String, Vec<turso::Value>)>,
         response: oneshot::Sender<Result<u64>>,
+    },
+
+    /// BEGIN, `reads`, `decide`, its statements, COMMIT; see
+    /// [`DbHandle::transaction_decided`].
+    TransactionDecided {
+        reads: Vec<(String, Vec<turso::Value>)>,
+        decide: TxDecide,
+        max_rounds: usize,
+        response: oneshot::Sender<Result<Option<u64>>>,
     },
 
     /// Subscribe to CDC events for a specific relation
@@ -300,8 +348,63 @@ pub enum DbCommand {
         response: oneshot::Sender<Result<ViewRebuild>>,
     },
 
+    /// See [`DbHandle::fail_next_ends`].
+    #[cfg(any(test, feature = "unguarded-writes"))]
+    FailNextEnds {
+        commits: u32,
+        rollbacks: u32,
+        response: oneshot::Sender<()>,
+    },
+
     /// Graceful shutdown
     Shutdown { response: oneshot::Sender<()> },
+}
+
+impl DbCommand {
+    /// Answers with `cause` in place of running. Gives the command back when
+    /// its answer cannot carry an error.
+    fn refuse(self, cause: &str) -> Option<Self> {
+        fn no<T>(response: oneshot::Sender<Result<T>>, cause: &str) {
+            let _ = response.send(Err(StorageError::DatabaseError(cause.to_string())));
+        }
+        match self {
+            Self::Query { response, .. } | Self::QueryPositional { response, .. } => {
+                no(response, cause)
+            }
+            Self::Execute { response, .. }
+            | Self::ExecuteUnscreened { response, .. }
+            | Self::Transaction { response, .. } => no(response, cause),
+            Self::ExecuteDdlUnscreened { response, .. }
+            | Self::ExecuteDdl { response, .. }
+            | Self::ExecuteDdlWithDeps { response, .. }
+            | Self::StopListening { response, .. }
+            | Self::TransitionToReady { response }
+            | Self::RegisterForeignTable { response, .. }
+            | Self::EnsurePinnedView { response, .. } => no(response, cause),
+            Self::TransactionDecided { response, .. } => no(response, cause),
+            Self::SubscribeCdc { response, .. } => no(response, cause),
+            Self::ListenFromSnapshot { response, .. } => no(response, cause),
+            Self::AcquireViewLease { response, .. } => no(response, cause),
+            Self::ResetWatchViews { response } => no(response, cause),
+            Self::RebuildWatchView { response, .. } => no(response, cause),
+            Self::MarkAvailable { .. }
+            | Self::ReleaseViewLease { .. }
+            | Self::ResourceExists { .. }
+            | Self::GetPhase { .. }
+            | Self::Shutdown { .. } => return Some(self),
+            #[cfg(any(test, feature = "unguarded-writes"))]
+            Self::FailNextEnds { .. } => return Some(self),
+        }
+        None
+    }
+}
+
+/// COMMITs and ROLLBACKs of the actor that give an error in place of running.
+#[cfg(any(test, feature = "unguarded-writes"))]
+#[derive(Default)]
+struct FailEnds {
+    commits: u32,
+    rollbacks: u32,
 }
 
 /// State the actor owns for the whole of its life, mutated only while a
@@ -321,6 +424,13 @@ struct ActorState {
     /// the DDL itself, so a column question never has to consult a list.
     schema_catalog: Arc<SchemaCatalog>,
     watch: Arc<ActorWatch>,
+    /// A failed transaction is still open. A statement run now would be told
+    /// as done and go with its ROLLBACK.
+    transaction_left_open: bool,
+    /// Commands without an answer that came while a transaction was left open.
+    held: VecDeque<DbCommand>,
+    #[cfg(any(test, feature = "unguarded-writes"))]
+    fail_ends: FailEnds,
 }
 
 impl ActorState {
@@ -340,6 +450,10 @@ impl ActorState {
             matview_stats,
             schema_catalog,
             watch,
+            transaction_left_open: false,
+            held: VecDeque::new(),
+            #[cfg(any(test, feature = "unguarded-writes"))]
+            fail_ends: FailEnds::default(),
         }
     }
 
@@ -1101,6 +1215,24 @@ impl DbHandle {
             })?
     }
 
+    /// The next `commits` COMMITs and `rollbacks` ROLLBACKs of the actor's own
+    /// transactions give an error and do not run. For tests only.
+    #[cfg(any(test, feature = "unguarded-writes"))]
+    pub async fn fail_next_ends(&self, commits: u32, rollbacks: u32) -> Result<()> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.tx
+            .send(DbCommand::FailNextEnds {
+                commits,
+                rollbacks,
+                response: response_tx,
+            })
+            .await
+            .map_err(|_| StorageError::ActorGone)?;
+        response_rx.await.map_err(|_| StorageError::OutcomeUnknown {
+            request: "FailNextEnds".to_string(),
+        })
+    }
+
     /// Execute DDL (CREATE TABLE, CREATE VIEW, etc.)
     #[tracing::instrument(skip(self), fields(sql = %redact_sql_for_logs(sql)))]
     pub async fn execute_ddl(&self, sql: &str) -> Result<()> {
@@ -1210,6 +1342,124 @@ impl DbHandle {
             .map_err(|_| StorageError::OutcomeUnknown {
                 request: "Transaction".to_string(),
             })?
+    }
+
+    /// Runs BEGIN, the `reads`, `decide` (with more rounds of reads when it
+    /// asks for them, at most [`TX_READ_ROUNDS`] in all) and the statements it
+    /// gives, then COMMIT, as one command of the actor, so no other write of
+    /// this store comes between a read and the writes decided on it. Gives the
+    /// rows changed; `None`: `decide` gave no statements, and nothing was
+    /// written.
+    pub async fn transaction_decided(
+        &self,
+        reads: Vec<(String, Vec<turso::Value>)>,
+        decide: TxDecide,
+    ) -> Result<Option<u64>> {
+        self.transaction_decided_in_rounds(reads, decide, TX_READ_ROUNDS)
+            .await
+    }
+
+    pub(crate) async fn transaction_decided_in_rounds(
+        &self,
+        reads: Vec<(String, Vec<turso::Value>)>,
+        decide: TxDecide,
+        max_rounds: usize,
+    ) -> Result<Option<u64>> {
+        for (i, (sql, _)) in reads.iter().enumerate() {
+            assert_select(sql, i);
+        }
+        if planted_faults::fault!("holon-turso::decided-reads-before-begin", false, true) {
+            return self.decided_before_begin(reads, decide).await;
+        }
+        if planted_faults::fault!("holon-turso::decided-later-reads-outside", false, true) {
+            return self.decided_round_by_round(reads, decide).await;
+        }
+        let written = self.send_decided(reads, decide, max_rounds).await?;
+        if written.is_some()
+            && planted_faults::fault!("holon-turso::answer-before-the-commit", false, true)
+        {
+            self.cdc_seq.next();
+        }
+        Ok(written)
+    }
+
+    async fn send_decided(
+        &self,
+        reads: Vec<(String, Vec<turso::Value>)>,
+        decide: TxDecide,
+        max_rounds: usize,
+    ) -> Result<Option<u64>> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.tx
+            .send(DbCommand::TransactionDecided {
+                reads,
+                decide,
+                max_rounds,
+                response: response_tx,
+            })
+            .await
+            .map_err(|_| StorageError::ActorGone)?;
+
+        response_rx
+            .await
+            .map_err(|_| StorageError::OutcomeUnknown {
+                request: "TransactionDecided".to_string(),
+            })?
+    }
+
+    /// Planted fault: every read is a command of its own.
+    async fn decided_before_begin(
+        &self,
+        mut reads: Vec<(String, Vec<turso::Value>)>,
+        mut decide: TxDecide,
+    ) -> Result<Option<u64>> {
+        for round in 1.. {
+            let mut rows = Vec::with_capacity(reads.len());
+            for (i, (sql, params)) in reads.into_iter().enumerate() {
+                rows.push(self.query_positional(&sql, params).await.map_err(|e| {
+                    StorageError::QueryError(format!("round {round}: read {i} did not run: {e}"))
+                })?);
+            }
+            match decide(rows) {
+                TxNext::Write(statements) => {
+                    return self.transaction_changes(statements).await.map(Some);
+                }
+                TxNext::Nothing => return Ok(None),
+                TxNext::Read(more) => reads = more,
+            }
+        }
+        unreachable!("the rounds have no end")
+    }
+
+    /// Planted fault: every round is a transaction of its own.
+    async fn decided_round_by_round(
+        &self,
+        mut reads: Vec<(String, Vec<turso::Value>)>,
+        decide: TxDecide,
+    ) -> Result<Option<u64>> {
+        let decide = Arc::new(std::sync::Mutex::new(decide));
+        loop {
+            let (more_tx, more_rx) = std::sync::mpsc::channel();
+            let decide = decide.clone();
+            let end = self
+                .send_decided(
+                    reads,
+                    Box::new(move |rows| {
+                        let next = (decide.lock().expect("planted fault"))(rows);
+                        if let TxNext::Read(more) = next {
+                            more_tx.send(more).expect("planted fault");
+                            return TxNext::Nothing;
+                        }
+                        next
+                    }),
+                    TX_READ_ROUNDS,
+                )
+                .await?;
+            match more_rx.try_recv() {
+                Ok(more) => reads = more,
+                Err(_) => return Ok(end),
+            }
+        }
     }
 
     /// Subscribe to CDC events for a specific relation
@@ -1331,6 +1581,11 @@ impl DbHandle {
                 request: "Shutdown".to_string(),
             })?;
         Ok(())
+    }
+
+    /// Until the actor is gone. A stream of changes does not end with it.
+    pub async fn closed(&self) {
+        self.tx.closed().await
     }
 
     /// Execute DDL with explicit dependency tracking.
@@ -1767,7 +2022,7 @@ fn positional_turso_params(params: &[Value]) -> std::result::Result<Vec<turso::V
 /// A placeholder with no bound value is an error, never a pass-through: SQLite
 /// happily accepts the unbound name and evaluates it as NULL, so the statement
 /// succeeds and quietly matches nothing.
-fn bind_parameters(
+pub(crate) fn bind_parameters(
     sql: &str,
     params: &HashMap<String, Value>,
 ) -> Result<(String, Vec<turso::Value>)> {
@@ -3017,7 +3272,7 @@ impl TursoBackend {
             let processed: std::result::Result<_, Box<dyn std::any::Any + Send>> =
                 AssertUnwindSafe(async {
                     let _watching = watch.watching(&envelope);
-                    Self::process_actor_command(
+                    Self::process_on_clean_connection(
                         envelope.cmd,
                         &conn,
                         &core_conn,
@@ -3045,20 +3300,11 @@ impl TursoBackend {
                          continues.",
                         panic_message(&*panic_info)
                     );
-                    // If a panic left a transaction open, roll it back to
-                    // prevent the connection from being stuck (which silences
-                    // CDC callbacks).
-                    if !conn.is_autocommit().unwrap_or(true) {
-                        tracing::error!(
-                            "[TursoBackend::Actor] Connection stuck in transaction after panic, \
-                             rolling back"
-                        );
-                        if let Err(e) = conn.execute("ROLLBACK", ()).await {
-                            tracing::error!(
-                                "[TursoBackend::Actor] Failed to rollback after panic: {}",
-                                e
-                            );
-                        }
+                    // An open transaction also silences the CDC callbacks.
+                    if !matches!(conn.is_autocommit(), Ok(true)) {
+                        // Logged there; a transaction that stays open stops
+                        // the later commands.
+                        let _ = Self::leave_transaction(&conn, &mut state, "ROLLBACK").await;
                     }
                 }
             }
@@ -3071,6 +3317,38 @@ impl TursoBackend {
         if let Some(response) = shutdown {
             let _ = response.send(());
         }
+    }
+
+    /// Processes `cmd` when no failed transaction is open. Else tries to end
+    /// that transaction first; while this fails, `cmd` gets the error.
+    async fn process_on_clean_connection(
+        cmd: DbCommand,
+        conn: &turso::Connection,
+        core_conn: &Arc<turso_core::Connection>,
+        state: &mut ActorState,
+        cdc_broadcast: &broadcast::Sender<BatchWithMetadata<RowChange>>,
+    ) -> Option<oneshot::Sender<()>> {
+        let mut cmd = cmd;
+        if planted_faults::fault!(
+            "holon-turso::commands-in-a-left-open-transaction",
+            state.transaction_left_open,
+            false
+        ) && let Err(e) = Self::leave_transaction(conn, state, "ROLLBACK").await
+        {
+            cmd = cmd.refuse(&format!("not run: {e}"))?;
+            if matches!(
+                cmd,
+                DbCommand::MarkAvailable { .. } | DbCommand::ReleaseViewLease { .. }
+            ) {
+                state.held.push_back(cmd);
+                return None;
+            }
+        } else {
+            while let Some(held) = state.held.pop_front() {
+                Self::process_actor_command(held, conn, core_conn, state, cdc_broadcast).await;
+            }
+        }
+        Self::process_actor_command(cmd, conn, core_conn, state, cdc_broadcast).await
     }
 
     /// Process a single actor command. A shutdown returns its answer channel:
@@ -3145,7 +3423,7 @@ impl TursoBackend {
                 // base-view rebuild cascade, advice synthesis, the MCP sidecar.
                 // The actor's own reaps note theirs where they drop.
                 let result = match Self::screen_conflict_replace_ddl(&sql) {
-                    Ok(()) => match Self::note_view_drop(conn, state, &sql).await {
+                    Ok(()) => match Self::note_view_drop(conn, &state.matview_stats, &sql).await {
                         Ok(()) => Self::handle_ddl(conn, state, &sql).await,
                         Err(e) => Err(e),
                     },
@@ -3207,11 +3485,26 @@ impl TursoBackend {
                     }
                 }
                 let result = match screened {
-                    Ok(()) => {
-                        Self::handle_transaction(conn, &state.schema_catalog, statements).await
-                    }
+                    Ok(()) => Self::handle_transaction(conn, state, TxWork::Fixed(statements))
+                        .await
+                        .map(|end| end.expect("a transaction without `decide` always writes")),
                     Err(e) => Err(e),
                 };
+                let _ = response.send(result);
+            }
+
+            DbCommand::TransactionDecided {
+                reads,
+                decide,
+                max_rounds,
+                response,
+            } => {
+                let work = TxWork::Decided {
+                    reads,
+                    decide,
+                    max_rounds,
+                };
+                let result = Self::handle_transaction(conn, state, work).await;
                 let _ = response.send(result);
             }
 
@@ -3361,6 +3654,16 @@ impl TursoBackend {
                 )
                 .await;
                 let _ = response.send(result);
+            }
+
+            #[cfg(any(test, feature = "unguarded-writes"))]
+            DbCommand::FailNextEnds {
+                commits,
+                rollbacks,
+                response,
+            } => {
+                state.fail_ends = FailEnds { commits, rollbacks };
+                let _ = response.send(());
             }
 
             DbCommand::Shutdown { response } => {
@@ -3727,7 +4030,9 @@ impl TursoBackend {
             .collect()
     }
 
-    async fn handle_ddl(conn: &turso::Connection, state: &ActorState, sql: &str) -> Result<()> {
+    /// `&mut` although it only reads: `ActorState` is not `Sync`, so a shared
+    /// one over an await makes the actor not `Send`.
+    async fn handle_ddl(conn: &turso::Connection, state: &mut ActorState, sql: &str) -> Result<()> {
         trace_sql("actor_ddl", sql);
         // Latency stage (matview/read-path maintenance): a `CREATE MATERIALIZED
         // VIEW watch_view_*` cold-materializes here on page navigation and can
@@ -3771,70 +4076,121 @@ impl TursoBackend {
         Ok(())
     }
 
+    /// Runs `end`, the COMMIT or ROLLBACK of a transaction of the actor.
+    async fn end_transaction(
+        conn: &turso::Connection,
+        #[cfg_attr(not(any(test, feature = "unguarded-writes")), allow(unused_variables))]
+        state: &mut ActorState,
+        end: &'static str,
+    ) -> Result<()> {
+        #[cfg(any(test, feature = "unguarded-writes"))]
+        {
+            let left = if end == "COMMIT" {
+                &mut state.fail_ends.commits
+            } else {
+                &mut state.fail_ends.rollbacks
+            };
+            if *left > 0 {
+                *left -= 1;
+                return Err(StorageError::DatabaseError(format!("planned: {end}")));
+            }
+        }
+        conn.execute(end, ())
+            .await
+            .map(|_| ())
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))
+    }
+
+    /// Ends the open transaction with `end`. When it stays open, or its state
+    /// is not known, no later command runs before a new try has ended it.
+    async fn leave_transaction(
+        conn: &turso::Connection,
+        state: &mut ActorState,
+        end: &'static str,
+    ) -> Result<()> {
+        let ended = Self::end_transaction(conn, state, end).await;
+        let autocommit = conn.is_autocommit();
+        state.transaction_left_open = !matches!(autocommit, Ok(true));
+        if !state.transaction_left_open {
+            if let Err(e) = ended {
+                tracing::warn!("[TursoBackend::Actor] {end}: {e}; no transaction is open");
+            }
+            return Ok(());
+        }
+        let error = StorageError::DatabaseError(format!(
+            "a failed transaction is still open, {end} gave {ended:?}, autocommit is \
+             {autocommit:?}"
+        ));
+        tracing::error!("[TursoBackend::Actor] {error}");
+        Err(error)
+    }
+
     /// Handle a transaction command
     async fn handle_transaction(
         conn: &turso::Connection,
-        catalog: &SchemaCatalog,
-        statements: Vec<(String, Vec<turso::Value>)>,
-    ) -> Result<u64> {
-        tracing::trace!(
-            "[TursoBackend] actor_tx_begin: BEGIN TRANSACTION ({} stmts)",
-            statements.len()
-        );
-        // Begin transaction — if the connection is stuck in a stale transaction
-        // (e.g., from a previous commit failure or panic), rollback and retry.
+        state: &mut ActorState,
+        work: TxWork,
+    ) -> Result<Option<u64>> {
+        tracing::trace!("[TursoBackend] actor_tx_begin: BEGIN TRANSACTION");
         if let Err(e) = conn.execute("BEGIN TRANSACTION", ()).await {
-            if !conn.is_autocommit().unwrap_or(true) {
-                tracing::warn!(
-                    "[TursoBackend::Actor] BEGIN failed with stale transaction, rolling back and \
-                     retrying: {}",
-                    e
-                );
-                if let Err(rollback_err) = conn.execute("ROLLBACK", ()).await {
-                    tracing::warn!(
-                        "[TursoBackend::Actor] ROLLBACK after stale BEGIN failed: {}",
-                        rollback_err
-                    );
-                }
-                conn.execute("BEGIN TRANSACTION", ()).await.map_err(|e| {
-                    StorageError::DatabaseError(format!(
-                        "Failed to begin transaction after rollback: {}",
-                        e
-                    ))
-                })?;
-            } else {
+            if matches!(conn.is_autocommit(), Ok(true)) {
                 return Err(StorageError::DatabaseError(format!(
                     "Failed to begin transaction: {}",
                     e
                 )));
             }
+            tracing::warn!(
+                "[TursoBackend::Actor] BEGIN failed with stale transaction, rolling back and \
+                 retrying: {}",
+                e
+            );
+            // The planted fault commits late, it loses nothing.
+            let end_stale = planted_faults::fault!(
+                "holon-turso::answer-before-the-commit",
+                "ROLLBACK",
+                "COMMIT"
+            );
+            Self::leave_transaction(conn, state, end_stale).await?;
+            conn.execute("BEGIN TRANSACTION", ()).await.map_err(|e| {
+                StorageError::DatabaseError(format!(
+                    "Failed to begin transaction after rollback: {}",
+                    e
+                ))
+            })?;
         }
 
-        // Execute each statement, rolling back on any error
-        let result: Result<u64> =
-            Self::execute_statements_in_transaction(conn, catalog, statements).await;
-
-        if result.is_err() {
-            // Rollback on error
-            if let Err(rollback_err) = conn.execute("ROLLBACK", ()).await {
-                tracing::error!(
-                    "[TursoBackend::Actor] Failed to rollback transaction: {}",
-                    rollback_err
-                );
+        let result = match work {
+            TxWork::Fixed(statements) => {
+                Self::execute_statements_in_transaction(conn, &state.schema_catalog, statements)
+                    .await
+                    .map(Some)
             }
+            TxWork::Decided {
+                reads,
+                decide,
+                max_rounds,
+            } => {
+                Self::read_decide_write(conn, &state.schema_catalog, reads, decide, max_rounds)
+                    .await
+            }
+        };
+
+        if !matches!(result, Ok(Some(_))) {
+            // The caller gets the first error; a transaction that stays open
+            // is logged there and stops the later commands.
+            let _ = Self::leave_transaction(conn, state, "ROLLBACK").await;
+            return result;
+        }
+
+        if planted_faults::fault!("holon-turso::answer-before-the-commit", false, true) {
             return result;
         }
 
         // Commit transaction
         tracing::trace!("[TursoBackend] actor_tx_commit: COMMIT");
-        if let Err(e) = conn.execute("COMMIT", ()).await {
+        if let Err(e) = Self::end_transaction(conn, state, "COMMIT").await {
             tracing::error!("[TursoBackend::Actor] Commit failed, rolling back: {}", e);
-            if let Err(rollback_err) = conn.execute("ROLLBACK", ()).await {
-                tracing::error!(
-                    "[TursoBackend::Actor] Rollback after failed commit also failed: {}",
-                    rollback_err
-                );
-            }
+            let _ = Self::leave_transaction(conn, state, "ROLLBACK").await;
             return Err(StorageError::DatabaseError(format!(
                 "Failed to commit transaction: {}",
                 e
@@ -3842,6 +4198,53 @@ impl TursoBackend {
         }
 
         result
+    }
+
+    /// The reads, then `decide`, round by round, then its statements; all are
+    /// screened like the statements of a `Transaction`.
+    async fn read_decide_write(
+        conn: &turso::Connection,
+        catalog: &SchemaCatalog,
+        mut reads: Vec<(String, Vec<turso::Value>)>,
+        mut decide: TxDecide,
+        max_rounds: usize,
+    ) -> Result<Option<u64>> {
+        let mut round = 1;
+        let statements = loop {
+            for (i, (sql, _)) in reads.iter().enumerate() {
+                assert_select(sql, i);
+                Self::screen_replace_statement(conn, sql, None).await?;
+            }
+            let mut rows = Vec::with_capacity(reads.len());
+            for (i, (sql, params)) in reads.into_iter().enumerate() {
+                rows.push(
+                    Self::handle_query_positional(conn, catalog, &sql, params)
+                        .await
+                        .map_err(|e| {
+                            StorageError::QueryError(format!(
+                                "round {round}: read {i} did not run: {e}"
+                            ))
+                        })?,
+                );
+            }
+            match decide(rows) {
+                TxNext::Nothing => return Ok(None),
+                TxNext::Write(statements) => break statements,
+                TxNext::Read(_) if round == max_rounds => {
+                    return Err(StorageError::QueryError(format!(
+                        "a decided transaction asked for more than {max_rounds} rounds of reads"
+                    )));
+                }
+                TxNext::Read(more) => reads = more,
+            }
+            round += 1;
+        };
+        for (i, (sql, _)) in statements.iter().enumerate() {
+            Self::screen_replace_statement(conn, sql, Some(i)).await?;
+        }
+        Self::execute_statements_in_transaction(conn, catalog, statements)
+            .await
+            .map(Some)
     }
 
     /// Execute statements within a transaction (helper for proper error
@@ -3852,14 +4255,14 @@ impl TursoBackend {
         statements: Vec<(String, Vec<turso::Value>)>,
     ) -> Result<u64> {
         let mut changed = 0u64;
-        for (sql, params) in statements {
+        for (i, (sql, params)) in statements.into_iter().enumerate() {
             trace_sql_positional("transaction_stmt", &sql, &params);
             let mut stmt = conn.prepare(&sql).await.map_err(|e| {
-                StorageError::DatabaseError(format!("Failed to prepare statement: {}", e))
+                StorageError::DatabaseError(format!("Failed to prepare statement {i}: {e}"))
             })?;
 
             changed += stmt.execute(params).await.map_err(|e| {
-                StorageError::DatabaseError(format!("Failed to execute statement: {}", e))
+                StorageError::DatabaseError(format!("Failed to execute statement {i}: {e}"))
             })?;
 
             Self::note_statement(conn, catalog, &sql).await;
@@ -4277,7 +4680,11 @@ impl TursoBackend {
 
     /// Note the view `sql` drops, with every view depending on it, before the
     /// drop runs. A no-op for any statement that is not a `DROP VIEW`.
-    async fn note_view_drop(conn: &turso::Connection, state: &ActorState, sql: &str) -> Result<()> {
+    async fn note_view_drop(
+        conn: &turso::Connection,
+        matview_stats: &MatviewStats,
+        sql: &str,
+    ) -> Result<()> {
         let Some(name) = dropped_view_name(sql) else {
             return Ok(());
         };
@@ -4289,7 +4696,7 @@ impl TursoBackend {
                 ))
             })?;
         closure.push(name.to_string());
-        state.matview_stats.note_dropped(closure);
+        matview_stats.note_dropped(closure);
         Ok(())
     }
 
@@ -4376,7 +4783,7 @@ impl TursoBackend {
         };
 
         let drop_sql = format!("DROP VIEW IF EXISTS {name}");
-        Self::note_view_drop(conn, state, &drop_sql)
+        Self::note_view_drop(conn, &state.matview_stats, &drop_sql)
             .await
             .map_err(|e| fail("noting its drop", &e))?;
         Self::handle_ddl(conn, state, &drop_sql)
@@ -4494,7 +4901,7 @@ impl TursoBackend {
                 continue;
             };
             let drop_sql = format!("DROP VIEW IF EXISTS {name}");
-            Self::note_view_drop(conn, state, &drop_sql).await?;
+            Self::note_view_drop(conn, &state.matview_stats, &drop_sql).await?;
             Self::handle_ddl(conn, state, &drop_sql).await?;
             crate::matview_manager::cleanup_orphaned_dbsp_state_on_conn(conn, name)
                 .await

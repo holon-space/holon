@@ -11,7 +11,7 @@
 //! - **Rendering**: `OrgRenderer` serializes `Block` entities back to org text.
 //!
 //! No disk I/O, no file watching, no DI wiring. Depends only on `holon-api`
-//! types and pure format libraries (`orgize`, `sha2`, `hex`, `chrono`, `uuid`).
+//! types and pure format libraries (`orgize`, `chrono`, `uuid`).
 //!
 //! The disk I/O and sync layer lives in `holon-orgmode`, which re-exports //
 //! ALLOW(compatibility): see holon-orgmode crate header everything from this
@@ -72,7 +72,9 @@ pub use models::ParsedSectionContent;
 pub use models::RenderFidelity;
 pub use models::SourceBlock;
 pub use models::ToOrg;
+pub use models::UnreadableCarrier;
 pub use models::find_document_id;
+pub use models::forget_minted_id;
 pub use models::get_block_file_path;
 pub use models::org_props;
 pub use models::render_block_content;
@@ -83,9 +85,12 @@ pub use org_renderer::drawer_key_order;
 pub use page_keywords::FileKeyword;
 pub use page_keywords::declares_page_keyword;
 pub use parser::HeadlineRefused;
+pub use parser::OrgLine;
+pub use parser::OrgLines;
 pub use parser::ParseResult;
 pub use parser::parse_org_file;
 pub use parser::parse_org_file_with;
+pub use parser::parse_org_lines;
 pub use task_keyword::ProjectionRefusal;
 pub use task_keyword::Promotion;
 pub use task_keyword::QUESTION_KEYWORD;

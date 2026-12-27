@@ -78,6 +78,8 @@ pub(crate) struct DocLock {
     closed: Arc<AtomicBool>,
     #[cfg(any(test, feature = "test-helpers"))]
     after_read: HookSlot,
+    #[cfg(any(test, feature = "test-helpers"))]
+    before_park: HookSlot,
 }
 
 /// What every lock over one doc shares.
@@ -90,6 +92,8 @@ struct Entry {
     stable_ids: StableIds,
     #[cfg(any(test, feature = "test-helpers"))]
     after_read: HookSlot,
+    #[cfg(any(test, feature = "test-helpers"))]
+    before_park: HookSlot,
 }
 
 fn registry() -> std::sync::MutexGuard<'static, HashMap<DocKey, Entry>> {
@@ -140,6 +144,8 @@ impl DocLock {
             stable_ids: StableIds::default(),
             #[cfg(any(test, feature = "test-helpers"))]
             after_read: HookSlot::default(),
+            #[cfg(any(test, feature = "test-helpers"))]
+            before_park: HookSlot::default(),
         });
         Self {
             key,
@@ -148,6 +154,8 @@ impl DocLock {
             closed: entry.closed.clone(),
             #[cfg(any(test, feature = "test-helpers"))]
             after_read: entry.after_read.clone(),
+            #[cfg(any(test, feature = "test-helpers"))]
+            before_park: entry.before_park.clone(),
         }
     }
 
@@ -156,6 +164,21 @@ impl DocLock {
     #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) fn set_after_read_hook(&self, hook: Option<AfterReadHook>) {
         *self.after_read.lock() = hook;
+    }
+
+    /// Install (or clear) the hook a thread runs when another one holds this
+    /// doc and it is about to wait, to read or to write.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub(crate) fn set_before_park_hook(&self, hook: Option<AfterReadHook>) {
+        *self.before_park.lock() = hook;
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn run_before_park_hook(&self) {
+        let hook = self.before_park.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// How many threads are parked waiting to write this doc.
@@ -321,6 +344,8 @@ impl DocLock {
             Some(guard) => guard,
             None => {
                 self.waiting.fetch_add(1, Ordering::SeqCst);
+                #[cfg(any(test, feature = "test-helpers"))]
+                self.run_before_park_hook();
                 let parked = self.lock.try_write_for(LOCK_WAIT_BUDGET);
                 self.waiting.fetch_sub(1, Ordering::SeqCst);
                 let Some(guard) = parked else {
@@ -366,12 +391,20 @@ impl DocLock {
         #[cfg(test)]
         check_order(doc_id, self.key);
         let result = {
-            let Some(_guard) = self.lock.try_read_recursive_for(LOCK_WAIT_BUDGET) else {
-                bail!(
-                    "doc '{doc_id}': timed out after {LOCK_WAIT_BUDGET:?} waiting for the doc \
-                     read lock. A writer is holding it — a long write batch, or a doc-lock \
-                     callback that re-enters the doc."
-                );
+            let _guard = match self.lock.try_read_recursive() {
+                Some(guard) => guard,
+                None => {
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    self.run_before_park_hook();
+                    let Some(guard) = self.lock.try_read_recursive_for(LOCK_WAIT_BUDGET) else {
+                        bail!(
+                            "doc '{doc_id}': timed out after {LOCK_WAIT_BUDGET:?} waiting for the \
+                             doc read lock. A writer is holding it — a long write batch, or a \
+                             doc-lock callback that re-enters the doc."
+                        );
+                    };
+                    guard
+                }
             };
             enter(self.key, false);
             let _depth = DepthGuard {

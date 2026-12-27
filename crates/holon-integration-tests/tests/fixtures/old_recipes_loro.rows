@@ -1,0 +1,21 @@
+0 {"_change_origin": String("{\"Local\":{\"operation_id\":null,\"trace_id\":null}}"), "content": String("Carbonara"), "id": String("block:2c5094bb-fff3-91f7-3d18-58ae78220de7"), "parent_id": String("sentinel:no_parent")}
+0 {"_change_origin": String("{\"Local\":{\"operation_id\":null,\"trace_id\":null}}"), "content": String("Noodles"), "id": String("block:71b5ab51-5af9-ede2-818a-2fc6a7bb5546"), "parent_id": String("sentinel:no_parent")}
+0 {"_change_origin": String("{\"Local\":{\"operation_id\":null,\"trace_id\":null}}"), "content": String("Pasta"), "id": String("block:ec18e015-3da8-f9a4-623b-2983f01a3044"), "parent_id": String("sentinel:no_parent")}
+0 {"_change_origin": String("{\"Local\":{\"operation_id\":null,\"trace_id\":null}}"), "content": String("Recipe links"), "id": String("block:622fbec0-a7bc-a55e-ee1e-4c7e79769d77"), "parent_id": String("sentinel:no_parent")}
+0 {"_change_origin": String("{\"Local\":{\"operation_id\":null,\"trace_id\":null}}"), "content": String("Sauce"), "id": String("block:f70b3931-9469-a077-b07f-ab216197e80d"), "parent_id": String("block:ec18e015-3da8-f9a4-623b-2983f01a3044")}
+1 {"_change_origin": String("{\"Local\":{\"operation_id\":null,\"trace_id\":null}}"), "content": String("Boil the spaghetti in water."), "id": String("block:Pasta.cook::b::0")}
+1 {"_change_origin": String("{\"Local\":{\"operation_id\":null,\"trace_id\":null}}"), "content": String("Cook Carbonara later"), "id": String("block:e021bdf0-1b47-4119-8d96-9239fce5a9b2")}
+1 {"_change_origin": String("{\"Local\":{\"operation_id\":null,\"trace_id\":null}}"), "content": String("Cook Pasta today"), "id": String("block:d06527f6-bf1d-494c-af27-d764a08b7351")}
+1 {"_change_origin": String("{\"Local\":{\"operation_id\":null,\"trace_id\":null}}"), "content": String("Fry the bacon."), "id": String("block:Carbonara.cook::b::0")}
+1 {"_change_origin": String("{\"Local\":{\"operation_id\":null,\"trace_id\":null}}"), "content": String("Serve it."), "id": String("block:Pasta.cook::b::1")}
+2 {"kind": String("entity"), "resolved_id": String("id:own-notes"), "source_block_id": String("block:own-long-12"), "target": String("id:own-notes")}
+2 {"kind": String("entity"), "resolved_id": String("id:own-notes"), "source_block_id": String("block:own-long-2"), "target": String("id:own-notes")}
+2 {"kind": String("entity"), "resolved_id": String("id:own-notes"), "source_block_id": String("block:own-long-22"), "target": String("id:own-notes")}
+2 {"kind": String("entity"), "resolved_id": String("id:own-notes"), "source_block_id": String("block:own-long-32"), "target": String("id:own-notes")}
+2 {"kind": String("page"), "resolved_id": String("block:2c5094bb-fff3-91f7-3d18-58ae78220de7"), "source_block_id": String("block:e021bdf0-1b47-4119-8d96-9239fce5a9b2"), "target": String("Carbonara")}
+2 {"kind": String("page"), "resolved_id": String("block:ec18e015-3da8-f9a4-623b-2983f01a3044"), "source_block_id": String("block:d06527f6-bf1d-494c-af27-d764a08b7351"), "target": String("Pasta")}
+3 {"id": String("recipe:Carbonara.cook"), "source_path": String("Carbonara.cook"), "title": String("Carbonara")}
+3 {"id": String("recipe:Pasta.cook"), "source_path": String("Pasta.cook"), "title": String("Pasta")}
+4 {"id": String("ingredient-use:Carbonara.cook::iu::bacon-0"), "raw_name": String("bacon")}
+4 {"id": String("ingredient-use:Pasta.cook::iu::spaghetti-0"), "raw_name": String("spaghetti")}
+4 {"id": String("ingredient-use:Pasta.cook::iu::water-0"), "raw_name": String("water")}

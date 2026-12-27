@@ -36,7 +36,6 @@ use holon_api::block::Block;
 use holon_api::live_data::home_by::HomeAuthority;
 use holon_app::move_guard::MoveGuard;
 use holon_capability::EntityKind;
-use holon_core::block_ordering::BlockOrdering;
 use holon_filesystem::sync_ports::BlockReader;
 use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::TestEnvironmentBuilder;
@@ -255,8 +254,7 @@ fn destination_capability_clause_cost() {
         // Measured facts about the SHAPE, printed beside the cost because a
         // cheap shape that cannot be written is not a result.
         let reader = injector.resolve_async::<dyn BlockReader>().await;
-        let ordering = injector.resolve_async::<dyn BlockOrdering>().await;
-        let authority = BlockHomeAuthority::new(reader.clone(), ordering.clone());
+        let authority = BlockHomeAuthority::new(reader.clone());
         authority.reset_locate_reads();
         let mut memo = HomeBurstMemo::default();
         let placement = authority
@@ -319,24 +317,16 @@ fn destination_capability_clause_cost() {
         // timed loop, exactly as a live mirror would already be resident.
         let snapshot: HashMap<String, Block> = {
             let mut rows = HashMap::new();
-            for (doc, doc_blocks) in reader
-                .iter_documents_with_blocks()
+            for id in world
+                .query_sql("SELECT id FROM block_raw")
                 .await
-                .expect("snapshot every document")
+                .expect("each block id")
             {
-                for block in doc_blocks {
-                    rows.insert(block.id.to_string(), block);
-                }
-                // The page block itself is the document KEY, not one of its
-                // blocks, and it is exactly where the walk terminates — a
-                // snapshot without it would end every walk in a miss.
-                if let Some(page) = reader
-                    .get_block_authoritative(&doc)
-                    .await
-                    .expect("the document's own row")
-                {
-                    rows.insert(page.id.to_string(), page);
-                }
+                let id =
+                    EntityUri::parse(id["id"].as_string().expect("an id")).expect("a block id");
+                let row = reader.get_block_authoritative(&id).await.expect("its row");
+                let block = row.expect("the block is in the store");
+                rows.insert(block.id.to_string(), block);
             }
             rows
         };

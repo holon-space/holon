@@ -236,3 +236,158 @@ where
         InvariantResult::Ok
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use holon_api::Block;
+    use holon_api::EntityUri;
+    use holon_pbt_core::capabilities::Audience;
+    use holon_pbt_core::capabilities::PageShare;
+    use holon_pbt_core::capabilities::PeerWrite;
+
+    use super::*;
+
+    fn page() -> EntityUri {
+        EntityUri::block("page")
+    }
+
+    fn child() -> EntityUri {
+        EntityUri::block("child")
+    }
+
+    /// One page with one line, shared and held by both sides.
+    struct Model;
+
+    impl RefSharedView for Model {
+        fn page_shares(&self) -> BTreeMap<EntityUri, PageShare> {
+            let share = PageShare {
+                receiver_parent: EntityUri::no_parent(),
+                owner_parent: EntityUri::no_parent(),
+                moved: false,
+                left: false,
+                ended: None,
+            };
+            BTreeMap::from([(page(), share)])
+        }
+        fn page_share_subtree(&self, _: &EntityUri) -> BTreeSet<EntityUri> {
+            BTreeSet::from([page(), child()])
+        }
+        fn is_shared(&self) -> bool {
+            unreachable!()
+        }
+        fn receiver_principal(&self) -> String {
+            unreachable!()
+        }
+        fn owner_to_receiver_rounds(&self) -> u64 {
+            unreachable!()
+        }
+        fn shared_audience(&self) -> Audience {
+            unreachable!()
+        }
+        fn blocks_delivered_to_receiver(&self) -> BTreeSet<EntityUri> {
+            unreachable!()
+        }
+        fn peer_writes_delivered(&self) -> BTreeMap<EntityUri, PeerWrite> {
+            unreachable!()
+        }
+        fn peer_writes_pending(&self) -> BTreeMap<EntityUri, PeerWrite> {
+            unreachable!()
+        }
+        fn shareable_pages(&self) -> Vec<EntityUri> {
+            unreachable!()
+        }
+        fn receiver_pages(&self) -> Vec<EntityUri> {
+            unreachable!()
+        }
+    }
+
+    struct Rows {
+        owner: Vec<Block>,
+        receiver: Vec<Block>,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl SutBackend for Rows {
+        async fn block_raw_snapshot(&self) -> Vec<Block> {
+            self.owner.clone()
+        }
+        async fn live_block_snapshot(&self) -> Vec<Block> {
+            unreachable!()
+        }
+        async fn live_focus_root_rows(&self) -> Vec<(String, String)> {
+            unreachable!()
+        }
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl SutReceiverBackend for Rows {
+        async fn receiver_block_raw_snapshot(&self) -> Vec<Block> {
+            self.receiver.clone()
+        }
+        async fn receiver_block_ids(&self) -> BTreeSet<EntityUri> {
+            unreachable!()
+        }
+        async fn receiver_org_block_ids(&self) -> BTreeSet<EntityUri> {
+            unreachable!()
+        }
+        async fn owner_block_ids(&self) -> BTreeSet<EntityUri> {
+            unreachable!()
+        }
+        async fn owner_block_ids_at_last_round(&self) -> BTreeSet<EntityUri> {
+            unreachable!()
+        }
+        async fn receiver_boot_block_ids(&self) -> BTreeSet<EntityUri> {
+            unreachable!()
+        }
+        async fn owner_org_block_ids(&self) -> BTreeSet<EntityUri> {
+            unreachable!()
+        }
+        async fn crdt_converged(&self) -> Option<bool> {
+            unreachable!()
+        }
+        async fn receiver_row_sort_key(&self, _: &EntityUri) -> Option<String> {
+            unreachable!()
+        }
+        async fn receiver_placement_sort_key(&self, _: &EntityUri) -> Option<String> {
+            unreachable!()
+        }
+        async fn receiver_authority_parent(&self, _: &EntityUri) -> Option<EntityUri> {
+            unreachable!()
+        }
+    }
+
+    /// The rows of one side; bit `n` of `lost` takes the share id from row `n`.
+    fn side(lost: u8) -> Vec<Block> {
+        [(page(), EntityUri::no_parent()), (child(), page())]
+            .into_iter()
+            .enumerate()
+            .map(|(n, (id, parent))| {
+                let mut row = Block::new_text(id, parent, "text");
+                if lost & (1 << n) == 0 {
+                    row.set_property(SHARED_TREE_ID_PROPERTY, "tree");
+                }
+                row
+            })
+            .collect()
+    }
+
+    /// No file shows the id of a share, so this judge alone finds a row that
+    /// lost it. All 16 sets of lost rows, not a property test.
+    #[tokio::test]
+    async fn a_row_that_lost_its_share_is_found_on_each_side() {
+        for lost in 0..16u8 {
+            let rows = Rows {
+                owner: side(lost & 3),
+                receiver: side(lost >> 2),
+            };
+            let verdict = InvShareMountCarriesPageIdentity.check(&Model, &rows).await;
+            assert_eq!(
+                matches!(verdict, InvariantResult::Ok),
+                lost == 0,
+                "lost {lost:04b}: {verdict:?}"
+            );
+        }
+    }
+}

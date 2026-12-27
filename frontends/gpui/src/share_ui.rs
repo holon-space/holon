@@ -47,11 +47,14 @@ use holon_conditions::Condition;
 use holon_conditions::ConditionChange;
 use holon_conditions::ConditionKey;
 use holon_conditions::ConditionKind;
+use holon_conditions::FileSyncChoice;
+use holon_conditions::FileSyncQuestion;
 use holon_conditions::IngestRefusals;
 use holon_conditions::condition_follower::ConditionFollower;
 use holon_conditions::condition_profile::ConditionPlacement;
 use holon_conditions::condition_profile::ConditionProfile;
 use holon_conditions::condition_profile::ConditionSeverity;
+use holon_conditions::condition_profile::OpId;
 use holon_frontend::FrontendSession;
 use holon_frontend::dispatch_journal::DispatchJournal;
 use holon_frontend::reactive::BuilderServices;
@@ -195,6 +198,8 @@ pub struct DegradedToast {
     /// not fixed ([`ConditionKind::VaultIngestFailed`]). `None` for every
     /// other kind, whose headline is its profile's constant.
     pub refusals: Option<IngestRefusals>,
+    /// What the user can answer to a notice of the file sync.
+    pub question: Option<FileSyncQuestion>,
     /// Set for toasts sourced from the degraded bus, where every degradation is
     /// a sticky condition — upserted on re-raise, removed on clear. `None` for
     /// UI-local toasts (undo/command/preference failures, info) that have no
@@ -513,12 +518,17 @@ impl ShareUiState {
             ConditionKind::VaultIngestFailed(refusals) => Some(refusals.clone()),
             _ => None,
         };
+        let question = match event.reason {
+            ConditionKind::FileSync(notice) => notice.question,
+            _ => None,
+        };
         self.push_toast(DegradedToast {
             kind: ToastKind::Condition(profile),
             subject: event.subject,
             detail: ToastDetail::with_body(detail.headline, detail.body),
             condition: Some(condition),
             refusals,
+            question,
         });
     }
 
@@ -755,6 +765,7 @@ pub fn spawn_op_failure_toast_bridge(
                             detail: detail.into(),
                             condition: None,
                             refusals: None,
+                            question: None,
                         });
                         cx.emit(NotifyShareUi);
                         cx.notify();
@@ -841,6 +852,7 @@ fn pending_events_lost_toast(n: u64) -> DegradedToast {
         .into(),
         condition: None,
         refusals: None,
+        question: None,
     }
 }
 
@@ -857,6 +869,7 @@ fn pending_event_toast(event: &PendingWriteEvent) -> DegradedToast {
             .into(),
             condition: None,
             refusals: None,
+            question: None,
         },
         PendingWriteEventKind::OutcomeUnknown => DegradedToast {
             kind: ToastKind::Local(LocalToastKind::ConnectorWriteOutcomeUnknown),
@@ -868,6 +881,7 @@ fn pending_event_toast(event: &PendingWriteEvent) -> DegradedToast {
             .into(),
             condition: None,
             refusals: None,
+            question: None,
         },
     }
 }
@@ -933,6 +947,7 @@ pub fn dispatch_approve(
                             detail: format!("approve failed: {e}").into(),
                             condition: None,
                             refusals: None,
+                            question: None,
                         });
                     }
                     // Success is silent here; the panel re-reads store state
@@ -1184,6 +1199,7 @@ fn dispatch_undo_redo(
                             detail: d.detail.into(),
                             condition: None,
                             refusals: None,
+                            question: None,
                         });
                         cx.emit(NotifyShareUi);
                         cx.notify();
@@ -1275,6 +1291,7 @@ pub fn render_overlays(
     viewport_height: f32,
 ) -> Vec<AnyElement> {
     let mut overlays: Vec<AnyElement> = Vec::new();
+    let watermark = engine.ui_watermark().clone();
 
     // Pending connector-write approval panel (leases/read-write ruling, inc
     // 4c). Built first, from clones, so the modal branches below can still
@@ -1345,10 +1362,28 @@ pub fn render_overlays(
     // Last, so nothing paints over the previous-run toast: the window
     // acknowledges its records once it lies inside the viewport.
     if !state.toasts.is_empty() {
+        let answer_state = share_state.clone();
+        let answer =
+            move |choice: FileSyncChoice, subject: String, saw: String, _: &mut gpui::App| {
+                dispatch_remedy(
+                    choice.op(),
+                    std::collections::HashMap::from([
+                        ("subject".to_string(), Value::String(subject)),
+                        ("saw".to_string(), Value::String(saw)),
+                    ]),
+                    session.clone(),
+                    rt_handle.clone(),
+                    watermark.clone(),
+                    answer_state.clone(),
+                    window_handle,
+                    &async_cx,
+                );
+            };
         overlays.push(render_toast_stack(
             &state.toasts,
             share_state,
             state.previous_runs_shown_on.is_some(),
+            answer,
             bounds.clone(),
             theme,
             viewport_width,
@@ -1517,6 +1552,7 @@ pub(crate) fn copy_button(
                         detail: "Copied to clipboard".into(),
                         condition: None,
                         refusals: None,
+                        question: None,
                     },
                     cx,
                 );
@@ -1646,7 +1682,7 @@ pub fn render_device_key_bar(
         }
     };
     let remedy_state = share_state.clone();
-    let remedy = move |op: &'static str| {
+    let remedy = move |op: OpId| {
         let (session, rt_handle, watermark, share_state, async_cx) = (
             session.clone(),
             rt_handle.clone(),
@@ -1655,8 +1691,9 @@ pub fn render_device_key_bar(
             async_cx.clone(),
         );
         move |_: &mut gpui::App| {
-            dispatch_device_remedy(
+            dispatch_remedy(
                 op,
+                std::collections::HashMap::new(),
                 session.clone(),
                 rt_handle.clone(),
                 watermark.clone(),
@@ -1672,7 +1709,7 @@ pub fn render_device_key_bar(
             DEVICE_KEY_RETRY_LABEL,
             0x22c55eff,
             bounds.clone(),
-            remedy("load_device_key"),
+            remedy(OpId::LoadDeviceKey),
         )],
         (DeviceKeyProblem::Corrupt, false) => vec![device_key_button(
             DEVICE_KEY_ACTION,
@@ -1687,7 +1724,7 @@ pub fn render_device_key_bar(
                 DEVICE_KEY_CONFIRM_LABEL,
                 0xef4444ff,
                 bounds.clone(),
-                remedy("create_device_key"),
+                remedy(OpId::CreateDeviceKey),
             ),
             device_key_button(
                 DEVICE_KEY_CANCEL,
@@ -1772,8 +1809,9 @@ pub fn dispatch_retry_reimport(
     window_handle: AnyWindowHandle,
     async_cx: &AsyncApp,
 ) {
-    dispatch_device_remedy(
-        "pair_retry_reimport",
+    dispatch_remedy(
+        OpId::PairRetryReimport,
+        std::collections::HashMap::new(),
         session,
         rt_handle,
         watermark,
@@ -1783,10 +1821,15 @@ pub fn dispatch_retry_reimport(
     );
 }
 
-/// Runs the parameterless `device` op `op` as the user's gesture. Success
-/// lifts its banner through the bus; a refusal adds a toast saying why.
-fn dispatch_device_remedy(
-    op: &'static str,
+/// Runs `op` as the user's gesture. Success lifts its condition through the
+/// bus; a refusal adds a toast saying why.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the handles that a click needs, and the operation"
+)]
+fn dispatch_remedy(
+    op: OpId,
+    params: std::collections::HashMap<String, Value>,
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,
     watermark: Arc<holon_frontend::render_epoch::UiWatermark>,
@@ -1795,12 +1838,8 @@ fn dispatch_device_remedy(
     async_cx: &AsyncApp,
 ) {
     let (tx, rx) = futures::channel::oneshot::channel::<Result<(), String>>();
-    let run = session.execute_operation(
-        &EntityName::new("device"),
-        op,
-        std::collections::HashMap::new(),
-    );
-    let owed = watermark.register_check(format!("{op} result"), || true);
+    let run = session.execute_operation(&EntityName::new(op.entity()), op.op(), params);
+    let owed = watermark.register_check(format!("{} result", op.op()), || true);
     rt_handle.spawn(async move {
         let result = run.await;
         let _ = tx.send(result.map(|_| ()).map_err(|e| format!("{e:#}")));
@@ -1813,16 +1852,17 @@ fn dispatch_device_remedy(
             let detail = match outcome {
                 Ok(Ok(())) => return,
                 Ok(Err(e)) => e,
-                Err(_cancelled) => format!("{op} task dropped before responding"),
+                Err(_cancelled) => format!("{} task dropped before responding", op.op()),
             };
             let _ = cx.update_window(window_handle, |_, _window, cx| {
                 share_state.update(cx, |s, cx| {
                     s.push_toast(DegradedToast {
                         kind: ToastKind::Local(LocalToastKind::CommandFailed),
-                        subject: "device".into(),
+                        subject: op.entity().into(),
                         detail: detail.into(),
                         condition: None,
                         refusals: None,
+                        question: None,
                     });
                     cx.emit(NotifyShareUi);
                     cx.notify();
@@ -2093,6 +2133,7 @@ fn render_share_modal(
                                             detail: "Ticket copied to clipboard".into(),
                                             condition: None,
                                             refusals: None,
+                                            question: None,
                                         });
                                         cx.emit(NotifyShareUi);
                                         cx.notify();
@@ -2496,6 +2537,11 @@ pub fn open_settings_id(section: holon_conditions::SettingsSection) -> String {
     format!("toast-open-settings-{section:?}")
 }
 
+/// Element id of the control that gives `choice` to the notice about `subject`.
+pub fn answer_id(choice: FileSyncChoice, subject: &str) -> String {
+    format!("toast-answer-{choice:?}-{subject}")
+}
+
 /// The widths a toast box wants when the window lets it have them.
 const TOAST_MIN_W: f32 = 280.0;
 const TOAST_MAX_W: f32 = 420.0;
@@ -2555,7 +2601,8 @@ fn toast_height(toast: &DegradedToast, text_width: f32) -> f32 {
     } else {
         height
     };
-    text + settings_remedies(toast).len() as f32 * TOAST_LINE_H
+    let remedies = settings_remedies(toast).len() + answers(toast).len();
+    text + remedies as f32 * TOAST_LINE_H
 }
 
 /// The Settings sections a toast's condition offers to open.
@@ -2571,6 +2618,17 @@ fn settings_remedies(toast: &DegradedToast) -> Vec<holon_conditions::SettingsSec
             .collect(),
         ToastKind::Local(_) => Vec::new(),
     }
+}
+
+/// The answers that a toast shows as links. The ✕ of the toast is
+/// [`FileSyncChoice::Close`].
+fn answers(toast: &DegradedToast) -> Vec<FileSyncChoice> {
+    let mut choices = toast
+        .question
+        .as_ref()
+        .map_or_else(Vec::new, |question| question.choices.clone());
+    choices.retain(|choice| *choice != FileSyncChoice::Close);
+    choices
 }
 
 /// How many of `toasts`, from the first, the stack paints in this viewport.
@@ -2599,10 +2657,24 @@ fn painted_toasts(toasts: &[DegradedToast], viewport_width: f32, viewport_height
     visible
 }
 
+/// Gives `choice` with what `toast` shows.
+fn press(
+    toast: &DegradedToast,
+    choice: FileSyncChoice,
+    answer: &(impl Fn(FileSyncChoice, String, String, &mut gpui::App) + Clone + 'static),
+) -> impl Fn(&mut gpui::App) + 'static {
+    let question = toast.question.as_ref().expect("a choice has a question");
+    let (subject, saw) = (toast.subject.clone(), question.saw.clone());
+    let answer = answer.clone();
+    move |cx| answer(choice, subject.clone(), saw.clone(), cx)
+}
+
+#[expect(clippy::too_many_arguments, reason = "what one frame shows, and where")]
 fn render_toast_stack(
     toasts: &[DegradedToast],
     share_state: Entity<ShareUiState>,
     acknowledge: bool,
+    answer: impl Fn(FileSyncChoice, String, String, &mut gpui::App) + Clone + 'static,
     bounds: crate::geometry::BoundsRegistry,
     theme: OverlayTheme,
     viewport_width: f32,
@@ -2636,9 +2708,9 @@ fn render_toast_stack(
     // is indistinguishable from a stack with nothing hidden.
     if hidden > 0 {
         let overflow = if visible == 0 {
-            format!("{hidden} connection refusals — open Settings › Integrations to see them")
+            format!("{hidden} notices — make the window larger to see them")
         } else {
-            format!("and {hidden} more not shown — open Settings › Integrations for the full list")
+            format!("and {hidden} more — close or answer a notice to see the next")
         };
         messages.push(overflow.clone());
         stack = stack.child(
@@ -2672,7 +2744,48 @@ fn render_toast_stack(
         // A toast with verbatim lines is a disclosure the user may need to
         // paste elsewhere (a path, a query, an error).
         let copy_text = (lines.len() > 1).then(|| lines.join("\n"));
-        let close_state = share_state.clone();
+        let close_box = || {
+            div()
+                .id(SharedString::from(format!("toast-close-{idx}")))
+                .cursor_pointer()
+                .pl_2()
+                .child("✕")
+        };
+        let close = match &toast.question {
+            None => {
+                let close_state = share_state.clone();
+                Some(
+                    close_box()
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            close_state.update(cx, |s, cx| {
+                                s.dismiss_toast(idx);
+                                cx.emit(NotifyShareUi);
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element(),
+                )
+            }
+            Some(question) if question.choices.contains(&FileSyncChoice::Close) => {
+                let press = press(toast, FileSyncChoice::Close, &answer);
+                Some(
+                    crate::geometry::tracked(
+                        answer_id(FileSyncChoice::Close, &toast.subject),
+                        close_box()
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| press(cx))
+                            .into_any_element(),
+                        &bounds,
+                        "toast_remedy",
+                        None,
+                        true,
+                        None,
+                    )
+                    .into_any_element(),
+                )
+            }
+            // Its toast is the only place that offers the answer.
+            Some(_) => None,
+        };
         let previous_run = is_previous_run(toast);
         let mut headline = Some(gpui::StyledText::new(lines[0].clone()));
         let probe = previous_run.then(|| {
@@ -2761,6 +2874,24 @@ fn render_toast_stack(
                                 Some(std::sync::Arc::from(label)),
                             )
                         }))
+                        .children(answers(toast).into_iter().map(|choice| {
+                            let press = press(toast, choice, &answer);
+                            crate::geometry::tracked(
+                                answer_id(choice, &toast.subject),
+                                div()
+                                    .id(SharedString::from(format!("toast-{idx}-{choice:?}")))
+                                    .cursor_pointer()
+                                    .underline()
+                                    .child(choice.label())
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| press(cx))
+                                    .into_any_element(),
+                                &bounds,
+                                "toast_remedy",
+                                None,
+                                true,
+                                Some(std::sync::Arc::from(choice.label())),
+                            )
+                        }))
                         .children(copy_text.map(|text| {
                             div().flex().child(copy_button(
                                 format!("toast-{idx}-copy"),
@@ -2769,20 +2900,7 @@ fn render_toast_stack(
                             ))
                         })),
                 )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("toast-close-{idx}")))
-                        .cursor_pointer()
-                        .pl_2()
-                        .child("✕")
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            close_state.update(cx, |s, cx| {
-                                s.dismiss_toast(idx);
-                                cx.emit(NotifyShareUi);
-                                cx.notify();
-                            });
-                        }),
-                ),
+                .children(close),
         );
     }
 
@@ -2920,6 +3038,7 @@ mod tests {
     use futures::channel::oneshot;
     use holon_conditions::Condition;
     use holon_conditions::ConditionKind;
+    use holon_frontend::geometry::GeometryProvider;
 
     use super::*;
 
@@ -2938,6 +3057,7 @@ mod tests {
             detail: detail.to_string().into(),
             condition: None,
             refusals: None,
+            question: None,
         }
     }
 
@@ -2959,6 +3079,91 @@ mod tests {
                 kind: ConditionKind::INTEGRATION_NOT_ENABLED,
             }),
             refusals: None,
+            question: None,
+        }
+    }
+
+    /// The toast stack alone, with a list of the answers that it gave.
+    struct ToastWindow {
+        state: Entity<ShareUiState>,
+        bounds: crate::geometry::BoundsRegistry,
+        given: Arc<std::sync::Mutex<Vec<(FileSyncChoice, String, String)>>>,
+    }
+
+    impl gpui::Render for ToastWindow {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            self.bounds
+                .begin_pass(holon_frontend::render_epoch::EngineSeq::default());
+            let given = self.given.clone();
+            let theme = OverlayTheme {
+                bg: gpui::white(),
+                border: gpui::black(),
+                fg: gpui::black(),
+                muted_fg: gpui::black(),
+            };
+            div().size_full().relative().child(render_toast_stack(
+                &self.state.read(cx).toasts,
+                self.state.clone(),
+                false,
+                move |choice, subject, saw, _: &mut gpui::App| {
+                    given.lock().unwrap().push((choice, subject, saw))
+                },
+                self.bounds.clone(),
+                theme,
+                1200.0,
+                800.0,
+            ))
+        }
+    }
+
+    /// The toast of a file sync notice shows a control for each answer that the
+    /// notice offers and for no other, and a click gives this answer with the
+    /// text that the toast shows. Exhaustive over what the file sync can offer,
+    /// so not a PBT.
+    #[gpui::test]
+    fn a_click_on_a_file_sync_toast_gives_the_answer_that_it_offers(cx: &mut gpui::TestAppContext) {
+        let all = FileSyncChoice::ALL;
+        for choices in [&all[..0], &all[..1], &all[1..2], &all[..2], &all[2..]] {
+            let state = cx.new(|_| {
+                let mut state = ShareUiState::new();
+                state.apply_degraded(Condition {
+                    subject: "notes/a.org".into(),
+                    reason: ConditionKind::FileSync(holon_conditions::FileSyncNotice {
+                        kind: holon_conditions::FileSyncKind::Refused,
+                        detail: holon_conditions::condition_detail::ConditionDetail::with_body(
+                            "notes/a.org was emptied.".to_string(),
+                            vec!["a second line".to_string()],
+                        ),
+                        question: (!choices.is_empty()).then(|| FileSyncQuestion {
+                            choices: choices.to_vec(),
+                            saw: "aa/bb".to_string(),
+                        }),
+                    }),
+                });
+                state
+            });
+            let bounds = crate::geometry::BoundsRegistry::new();
+            let given = Arc::default();
+            let (_, vcx) = cx.add_window_view(|_, _| ToastWindow {
+                state,
+                bounds: bounds.clone(),
+                given: Arc::clone(&given),
+            });
+            vcx.run_until_parked();
+            bounds.flush();
+            for choice in all {
+                let shown = bounds.element_info(&answer_id(choice, "notes/a.org"));
+                assert_eq!(shown.is_some(), choices.contains(&choice), "{choice:?}");
+                let Some(shown) = shown else { continue };
+                let (x, y) = shown.center();
+                vcx.simulate_click(gpui::point(px(x), px(y)), Default::default());
+                let want = (choice, "notes/a.org".to_string(), "aa/bb".to_string());
+                assert_eq!(std::mem::take(&mut *given.lock().unwrap()), [want]);
+            }
         }
     }
 
@@ -3194,6 +3399,7 @@ mod tests {
                 .into(),
             condition: None,
             refusals: None,
+            question: None,
         });
         assert_eq!(s.toasts.len(), 1);
         assert_eq!(
@@ -3244,6 +3450,7 @@ mod tests {
             detail: d.detail.into(),
             condition: None,
             refusals: None,
+            question: None,
         });
         assert_eq!(s.toasts.len(), 1);
         assert_eq!(

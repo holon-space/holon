@@ -13,6 +13,8 @@ use holon_org_format::OrgBlockExt;
 use holon_org_format::OrgRenderer;
 use holon_org_format::parse_org_file;
 
+use crate::inline_marks_proptest::paragraph_with_marks;
+
 const FILE: &str = "/vault/p.org";
 const PAGE: &str = "#+ID: p\n* Topic\n:PROPERTIES:\n:ID: topic\n:END:\n";
 
@@ -165,20 +167,31 @@ fn a_title_the_headline_reads_differently_is_a_loss() {
         (PAGE, ":::"),
         (PAGE, "Foo :::"),
         (declared, "NEXT x"),
-        (PAGE, "trailing space "),
-        (PAGE, "  leading spaces"),
-        (PAGE, "\ttab first"),
         (PAGE, "Shopping\r\n* milk"),
         (PAGE, "Shopping\n* milk\r"),
-        (PAGE, "Shopping\n\ntrailing blank line"),
-        (PAGE, "Shopping\nlast line\n"),
         (PAGE, "Shopping\n[[file:photo.png]]"),
     ];
     let mut silent = Vec::new();
     for (page, title) in rows {
         let (text, losses, back) = round_trip(page, kid(title));
-        if losses.len() != 1 {
-            let read = back.iter().find(|b| b.id.id() == "kid");
+        let read = back.iter().find(|b| b.id.id() == "kid");
+        let fields: Vec<&str> = [
+            ("task_state", read.is_some_and(|b| b.task_state().is_some())),
+            ("priority", read.is_some_and(|b| b.priority().is_some())),
+            ("tags", read.is_some_and(|b| !b.tags().to_vec().is_empty())),
+            ("content", true),
+        ]
+        .into_iter()
+        .filter_map(|(field, differs)| differs.then_some(field))
+        .collect();
+        let named: Vec<bool> = fields
+            .iter()
+            .map(|field| {
+                let of_field = format!("block block:kid: {field} ");
+                losses.iter().any(|l| l.starts_with(&of_field))
+            })
+            .collect();
+        if losses.len() != fields.len() || named.contains(&false) {
             silent.push(format!(
                 "{title:?} reads back as {:?}, losses {losses:?}\n{text}",
                 read.map(|b| (
@@ -438,11 +451,6 @@ body",
 body",
             bold(10),
         ),
-        (
-            "bold
-body",
-            bold(5),
-        ),
     ];
     let mut wrong = Vec::new();
     for (content, marks) in cases {
@@ -652,7 +660,14 @@ fn a_header_value_the_file_cannot_hold_is_a_loss() {
     ));
     document.set_file_title(Some("two\nlines".to_string()));
     let (text, losses) = render(&document, &blocks);
-    assert_eq!(losses.len(), 1, "{text}");
+    let title = format!(
+        r#" {} "two\nlines" reads back from the file as "two""#,
+        holon_org_format::models::org_props::TITLE
+    );
+    assert!(
+        losses.iter().any(|l| l.contains(&title)),
+        "{losses:?}\n{text}"
+    );
 }
 
 /// A keyword line written in Emacs in a block's text is not block text: it is
@@ -1336,4 +1351,211 @@ proptest::proptest! {
         }
         check_one_loss_per_corrupt_carrier(&page, &corruption, strip_org_properties)?;
     }
+}
+
+/// The title without the spaces and tabs at its ends, and the lines of the body
+/// from the first that has another character to the last.
+fn without_blanks_at_the_ends(text: &str) -> Vec<&str> {
+    let is_blank = |line: &&str| line.chars().all(|c| c == ' ' || c == '\t');
+    let mut lines: std::collections::VecDeque<&str> = text.split('\n').collect();
+    let title = lines.pop_front().expect("a split gives a line");
+    while lines.front().is_some_and(is_blank) {
+        lines.pop_front();
+    }
+    while lines.back().is_some_and(is_blank) {
+        lines.pop_back();
+    }
+    let title = title
+        .trim_start_matches([' ', '\t'])
+        .trim_end_matches([' ', '\t']);
+    std::iter::once(title).chain(lines).collect()
+}
+
+fn typed_text() -> impl proptest::strategy::Strategy<Value = String> {
+    use proptest::prelude::*;
+    let blank = || proptest::string::string_regex("[ \t]{0,2}").expect("regex");
+    let word = prop_oneof![
+        8 => proptest::string::string_regex("[a-z]{1,4}").expect("regex"),
+        1 => Just("TODO".to_string()),
+        1 => Just(":t:".to_string()),
+        1 => Just("* star".to_string()),
+        1 => Just("\r".to_string()),
+        1 => Just("\u{a0}".to_string()),
+    ];
+    let words = proptest::collection::vec((word, blank()), 0..4).prop_map(|words| {
+        words
+            .into_iter()
+            .map(|(w, b)| w + b.as_str())
+            .collect::<String>()
+    });
+    let line = (blank(), words).prop_map(|(blank, words)| blank + words.as_str());
+    proptest::collection::vec(line, 1..6).prop_map(|lines| lines.join("\n"))
+}
+
+/// The content of `kid` in the file (`None`: the file has no such line),
+/// whether the render told a loss of it, and the text of the file with the text
+/// that Holon writes once it took that in.
+fn written(content: &str) -> (Option<String>, bool, [String; 2]) {
+    let (text, losses, back) = round_trip(PAGE, kid(content));
+    let read = back.into_iter().find(|b| b.id.id() == "kid");
+    let read = read.map(|b| b.content);
+    let field = if read.is_some() { "content " } else { "" };
+    let loss = format!("block block:kid: {field}");
+    let told = losses.iter().any(|l| l.starts_with(&loss));
+    let (page, blocks) = parse(&text);
+    let (again, _) = render(&page, &blocks);
+    (read, told, [text, again])
+}
+
+fn only_blanks_at_the_ends_are_no_loss(content: &str) -> Result<(), String> {
+    let (read, told, [text, again]) = written(content);
+    let differs = (read.as_deref().map(without_blanks_at_the_ends))
+        != Some(without_blanks_at_the_ends(content));
+    if told != differs || !told && text != again {
+        return Err(format!(
+            "{content:?} reads back as {read:?}, told {told}\n{text}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_text_is_a_loss_when_more_than_the_blanks_at_its_ends_goes() {
+    use proptest::test_runner::Config;
+    use proptest::test_runner::TestCaseError;
+    use proptest::test_runner::TestRunner;
+    let fixed = [
+        "word ",
+        "word\t",
+        "  word",
+        "\tword",
+        " ",
+        "\n",
+        "word\n",
+        "word\n\n",
+        "word\n\nnext",
+        "word \nnext\n \n",
+        "word\nnext ",
+        "word\n  next",
+        "TODO word ",
+        "word :t: ",
+        "word\r\nnext",
+        "word\nnext\r",
+        "word\n\r\nnext",
+        "word\nnext\n\u{a0}",
+        "\r:t:",
+    ];
+    let wrong: Vec<String> = (fixed.iter())
+        .filter_map(|content| only_blanks_at_the_ends_are_no_loss(content).err())
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
+    let seen = std::cell::Cell::new([0, 0, 0]);
+    TestRunner::new(Config::with_cases(2_000))
+        .run(&typed_text(), |content| {
+            only_blanks_at_the_ends_are_no_loss(&content).map_err(TestCaseError::fail)?;
+            let (read, told, _) = written(&content);
+            let mut counts = seen.get();
+            counts[if told {
+                0
+            } else if read.as_ref() == Some(&content) {
+                1
+            } else {
+                2
+            }] += 1;
+            seen.set(counts);
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    let [told, exact, blanks] = seen.get();
+    assert!(
+        told > 100 && exact > 100 && blanks > 100,
+        "{:?}",
+        seen.get()
+    );
+}
+
+/// A person pauses after a blank inside bold text: org reads no marker beside a
+/// blank, so the file has the mark on the words.
+fn a_marked_text_keeps_its_marks(
+    (lead, trail): (&str, &str),
+    (text, marks): (&str, &[MarkSpan]),
+    wider: &[(bool, bool)],
+) -> Result<(), String> {
+    let content = format!("{lead}{text}{trail}");
+    let chars: Vec<char> = content.chars().collect();
+    let blanks =
+        |chars: &mut dyn Iterator<Item = &char>| chars.take_while(|c| c.is_whitespace()).count();
+    let at = lead.chars().count();
+    let wide = marks.iter().zip(wider).map(|(mark, (before, after))| {
+        let (start, end) = (mark.start + at, mark.end + at);
+        let before = usize::from(*before) * blanks(&mut chars[..start].iter().rev());
+        let after = usize::from(*after) * blanks(&mut chars[end..].iter());
+        MarkSpan::new(start - before, end + after, mark.mark.clone())
+    });
+    let (file, losses, back) = round_trip(PAGE, marked_kid(&content, wide.collect()));
+    let read = back.iter().find(|b| b.id.id() == "kid").expect("the line");
+    let read_marks = read.marks.clone().unwrap_or_default();
+    if !losses.is_empty() || read.content != text || read_marks != marks {
+        return Err(format!(
+            "{content:?} with {marks:?} widened by {wider:?} reads back as {:?} with \
+             {read_marks:?}, told {losses:?}\n{file}",
+            read.content
+        ));
+    }
+    let (page, blocks) = parse(&file);
+    let (again, _) = render(&page, &blocks);
+    (again == file)
+        .then_some(())
+        .ok_or_else(|| format!("{file}\nis written again as\n{again}"))
+}
+
+#[test]
+fn a_mark_that_ends_in_a_blank_is_written_on_its_words() {
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
+    let bold = [MarkSpan::new(0, 4, InlineMark::Bold)];
+    let fixed = [("", " "), ("", "\t"), ("", "\n"), (" ", ""), (" ", " ")];
+    let mut wrong: Vec<String> = (fixed.into_iter())
+        .filter_map(|ends| {
+            a_marked_text_keeps_its_marks(ends, ("milk", &bold[..]), &[(true, true)]).err()
+        })
+        .collect();
+    let first = a_marked_text_keeps_its_marks(("", ""), ("milk oat", &bold[..]), &[(true, true)]);
+    wrong.extend(first.err());
+    let title = a_marked_text_keeps_its_marks(("", ""), ("milk\noat", &bold[..]), &[(true, true)]);
+    wrong.extend(title.err());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
+    let lead = prop::sample::select(vec!["", " ", "\t"]);
+    let trail = prop::sample::select(vec!["", " ", "  ", "\t", "\n"]);
+    let wider = prop::collection::vec(any::<(bool, bool)>(), 6);
+    let drawn = ((lead, trail), paragraph_with_marks(), wider);
+    TestRunner::default()
+        .run(&drawn, |(ends, (text, marks), wider)| {
+            a_marked_text_keeps_its_marks(ends, (text.as_str(), marks.as_slice()), &wider)
+                .map_err(TestCaseError::fail)
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Each combination, so nothing is drawn: a file that nobody edits is not
+/// written with its markers at other places.
+#[test]
+fn a_script_that_ends_in_a_blank_stays_as_written() {
+    let mut wrong = Vec::new();
+    for marker in ["", "*", "+"] {
+        for (open, close) in [("x_{", "}"), ("x^{", "}")] {
+            for lead in ["", " ", "\t"] {
+                for trail in ["", " ", "\t"] {
+                    let line = format!("{marker}{open}{lead}milk{trail}{close}{marker} oat");
+                    let file = format!("{PAGE}** {line}\n:PROPERTIES:\n:ID: kid\n:END:\n");
+                    let (page, blocks) = parse(&file);
+                    let (again, losses) = render(&page, &blocks);
+                    if again != file || !losses.is_empty() {
+                        wrong.push(format!("{file}\nis written as\n{again}\ntold {losses:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
 }

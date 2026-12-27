@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use holon_api::LossKind;
 use holon_api::RenderLoss;
 use holon_api::block::Block;
 use holon_api::entity_uri::EntityUri;
@@ -15,6 +16,8 @@ use orgize::SyntaxKind;
 use orgize::SyntaxNode;
 
 use crate::models::OrgDocumentExt;
+use crate::models::disclose;
+use crate::models::org_props;
 
 macro_rules! file_keywords {
     ($($variant:ident => $key:literal,)*) => {
@@ -276,13 +279,20 @@ pub(crate) fn edits(
     losses: &mut Vec<RenderLoss>,
 ) -> Edits {
     let mut edits = Edits::default();
-    let mut remove = |edits: &mut Edits, at: &LineAt, raw: &str, why: &str| {
-        let detail = format!("the line {:?} {why}; it is removed", raw.trim());
-        tracing::warn!(page = %page.id, "org render: {detail}");
-        losses.push(RenderLoss {
-            block: page.id.clone(),
-            detail,
-        });
+    let mut remove = |edits: &mut Edits, at: &LineAt, raw: &str, kind: LossKind| {
+        let (block, field) = match at {
+            LineAt::Header(_) => (&page.id, org_props::HEADER_LINES),
+            LineAt::Block(id, _) => (id, org_props::KEYWORD_LINES),
+        };
+        disclose(
+            losses,
+            RenderLoss {
+                block: block.clone(),
+                field: field.to_string(),
+                value: raw.to_string(),
+                kind,
+            },
+        );
         edits.lines.insert(at.clone(), None);
     };
 
@@ -309,13 +319,13 @@ pub(crate) fn edits(
                         &mut edits,
                         at,
                         raw,
-                        &format!("held part of the old title; the page is now titled {title:?}"),
+                        LossKind::OldTitleLineRemoved(title.clone()),
                     );
                 }
             }
             (None, _) => {
                 for (at, raw) in &title_lines {
-                    remove(&mut edits, at, raw, "held the title the page no longer has");
+                    remove(&mut edits, at, raw, LossKind::TitleLineRemoved);
                 }
             }
             (Some(title), None) => edits.header_additions.push(format!("#+TITLE: {title}\n")),
@@ -361,12 +371,7 @@ pub(crate) fn edits(
                 continue;
             }
             if kept.is_empty() {
-                remove(
-                    &mut edits,
-                    at,
-                    raw,
-                    "declared no task keyword the page still has",
-                );
+                remove(&mut edits, at, raw, LossKind::TaskKeywordLineRemoved);
                 continue;
             }
             edits.lines.insert(

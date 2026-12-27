@@ -147,6 +147,7 @@ pub fn cmd_fingerprint(cmd: &DbCommand) -> (&'static str, Option<&str>) {
         DbCommand::MarkAvailable { .. } => ("MarkAvailable", None),
         DbCommand::ResourceExists { .. } => ("ResourceExists", None),
         DbCommand::Transaction { .. } => ("Transaction", None),
+        DbCommand::TransactionDecided { .. } => ("TransactionDecided", None),
         DbCommand::SubscribeCdc { .. } => ("SubscribeCdc", None),
         DbCommand::StopListening { .. } => ("StopListening", None),
         DbCommand::ListenFromSnapshot { snapshot_sql, .. } => {
@@ -164,6 +165,8 @@ pub fn cmd_fingerprint(cmd: &DbCommand) -> (&'static str, Option<&str>) {
         }
         DbCommand::ResetWatchViews { .. } => ("ResetWatchViews", None),
         DbCommand::RebuildWatchView { .. } => ("RebuildWatchView", None),
+        #[cfg(any(test, feature = "unguarded-writes"))]
+        DbCommand::FailNextEnds { .. } => ("FailNextEnds", None),
         DbCommand::Shutdown { .. } => ("Shutdown", None),
     }
 }

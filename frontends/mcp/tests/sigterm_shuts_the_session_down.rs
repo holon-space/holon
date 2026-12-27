@@ -278,7 +278,7 @@ fn a_refused_write_back_is_in_the_log() {
         "a shutdown that left an edit out of its org file must exit non-zero; log:\n{text}"
     );
     assert!(
-        text.contains("refused the org write-back") && text.contains("locked.org"),
+        text.contains("the text of Holon is not in locked/locked.org"),
         "the log must name the document the shutdown did not write; log:\n{text}"
     );
     assert!(

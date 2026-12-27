@@ -1,3 +1,4 @@
+mod a_decided_transaction_reads_and_writes_in_one_piece;
 mod actor_end;
 mod actor_shutdown;
 mod agg_subquery_matview_spike;
@@ -32,6 +33,7 @@ mod matview_point_read_index;
 mod matview_version_skew_boot;
 mod missing_deps_error_stays_typed;
 mod navigation_schema_errors;
+mod no_told_write_goes_with_a_failed_rollback;
 mod non_finite_float_read;
 mod previous_engine_database_boots;
 mod property_kinds_migration;

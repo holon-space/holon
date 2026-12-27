@@ -22,6 +22,7 @@ use holon_api::EntityName;
 use holon_api::OpOrigin;
 use holon_api::Value;
 use holon_core::storage::types::StorageEntity;
+use holon_frontend::config::CrdtPreferences;
 use holon_frontend::config::HolonConfig;
 use holon_frontend::config::HooksConfig;
 use holon_frontend::config::SessionConfig;
@@ -44,17 +45,16 @@ struct Booted {
 
 /// One state dir (DB + config) per session, as each build keeps its own DB.
 async fn boot(vault: &Path, state: &Path) -> Booted {
-    boot_with(vault, state, HooksConfig::default()).await
+    boot_with(vault, state, HolonConfig::default()).await
 }
 
-async fn boot_with(vault: &Path, state: &Path, hooks: HooksConfig) -> Booted {
+async fn boot_with(vault: &Path, state: &Path, config: HolonConfig) -> Booted {
     let holon_config = HolonConfig {
-        hooks,
         db_path: Some(state.join("holon.db")),
         vault: VaultConfig {
             root: Some(vault.to_path_buf()),
         },
-        ..Default::default()
+        ..config
     };
     let (session, engine, injector) = crate::isolated_boot::new_from_config_with_di(
         holon_config,
@@ -110,7 +110,7 @@ fn page_file(vault: &Path) -> String {
 }
 
 /// Not a property test: the drawn counts, lengths and pauses are in
-/// `post_write_command_tests` of holon-filesystem. This is the way from the
+/// `file_sync::post_write_command::tests`. This is the way from the
 /// setting to the quit.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
@@ -124,10 +124,13 @@ async fn a_shutdown_waits_for_the_command_after_the_last_write() {
         state = state.path().display(),
         log = log.display()
     );
-    let hooks = HooksConfig {
-        post_org_write: Some(command),
+    let config = HolonConfig {
+        hooks: HooksConfig {
+            post_org_write: Some(command),
+        },
+        ..Default::default()
     };
-    let session = boot_with(vault.path(), state.path(), hooks).await;
+    let session = boot_with(vault.path(), state.path(), config).await;
     create_block(&session.engine, "written-last").await;
     holon_app::shutdown_session(&session.injector)
         .await
@@ -179,6 +182,148 @@ async fn an_edit_made_just_before_shutdown_survives_a_hand_over_to_a_fresh_db() 
     );
 }
 
+const TWO_LINES: &str = "\
+* Hand-over page
+:PROPERTIES:
+:ID: hand-over-page
+:END:
+** The line that goes
+:PROPERTIES:
+:ID: line-that-goes
+:END:
+** The line that stays
+:PROPERTIES:
+:ID: line-that-stays
+:END:
+";
+
+/// The ids of the two lines that the database holds.
+async fn stored_lines(engine: &holon::api::BackendEngine) -> Vec<String> {
+    let sql = "SELECT id FROM block_raw WHERE id LIKE 'block:line-that-%' ORDER BY id";
+    let rows = engine.db_handle().query(sql, HashMap::new()).await;
+    let rows = rows.expect("read the lines");
+    rows.iter()
+        .map(|row| {
+            let id = row.get("id").and_then(|id| id.as_string());
+            id.expect("a line has an id").to_string()
+        })
+        .collect()
+}
+
+async fn wait_for_line(engine: &holon::api::BackendEngine, id: &str) {
+    for _ in 0..200 {
+        if stored_lines(engine).await.iter().any(|line| line == id) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("`{id}` is not in the database after 10 s");
+}
+
+/// Each org file of the vault, the ones that Holon set aside included.
+fn org_files(folder: &Path) -> Vec<(std::path::PathBuf, String)> {
+    let entries = std::fs::read_dir(folder).expect("read the folder");
+    entries
+        .map(|entry| entry.expect("an entry").path())
+        .flat_map(|path| {
+            if path.is_dir() {
+                org_files(&path)
+            } else if path.extension().is_some_and(|e| e == "org") {
+                let text = std::fs::read_to_string(&path).expect("read an org file");
+                vec![(path, text)]
+            } else {
+                vec![]
+            }
+        })
+        .collect()
+}
+
+fn assert_only_the_other_line(vault: &Path, when: &str) {
+    let page = page_file(vault);
+    assert!(
+        page.contains("The line that stays") && page.contains(":ID: line-that-stays"),
+        "{when}: the page file lost the line that nobody deleted:\n{page}"
+    );
+    for (path, text) in org_files(vault) {
+        assert!(
+            !text.contains("line that goes") && !text.contains("line-that-goes"),
+            "{when}: the deleted line is in {}:\n{text}",
+            path.display()
+        );
+    }
+}
+
+/// Deletes one of two lines in Holon and quits at once, then starts again with
+/// the same database or with a fresh one.
+async fn delete_a_line_and_quit(loro: bool, fresh_db: bool) {
+    let form = format!("loro={loro} fresh_db={fresh_db}");
+    let config = || HolonConfig {
+        crdt: CrdtPreferences {
+            enabled: Some(loro),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let vault = tempfile::tempdir().expect("create the vault dir");
+    std::fs::write(vault.path().join("page.org"), TWO_LINES).expect("write the vault page");
+    let state_a = tempfile::tempdir().expect("state dir A");
+    let state_b = tempfile::tempdir().expect("state dir B");
+
+    let a = boot_with(vault.path(), state_a.path(), config()).await;
+    wait_for_line(&a.engine, "block:line-that-goes").await;
+    wait_for_line(&a.engine, "block:line-that-stays").await;
+    let id = Value::String("block:line-that-goes".to_string());
+    a.engine
+        .execute_operation(
+            &EntityName::new("block"),
+            "delete",
+            HashMap::from([("id".into(), id)]),
+            OpOrigin::User,
+        )
+        .await
+        .expect("delete the line");
+    // No settle between the edit and the shutdown, as above.
+    holon_app::shutdown_session(&a.injector)
+        .await
+        .expect("the first session shuts down");
+    assert_only_the_other_line(vault.path(), &format!("{form}, after the quit"));
+    drop(a);
+
+    let state = if fresh_db { &state_b } else { &state_a };
+    let b = boot_with(vault.path(), state.path(), config()).await;
+    wait_for_line(&b.engine, "block:line-that-stays").await;
+    assert_eq!(
+        stored_lines(&b.engine).await,
+        ["block:line-that-stays"],
+        "{form}: the database after the next start"
+    );
+    holon_app::shutdown_session(&b.injector)
+        .await
+        .expect("the next session shuts down");
+    assert_only_the_other_line(vault.path(), &format!("{form}, after the next start"));
+    if loro {
+        assert!(
+            snapshot_holds(vault.path(), "line-that-stays").await
+                && !snapshot_holds(vault.path(), "line-that-goes").await,
+            "{form}: Loro holds not exactly the line that stays"
+        );
+    }
+}
+
+/// Not a property test: with Loro or without, the same database or a fresh
+/// one, these are all the forms.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_deleted_just_before_shutdown_stays_deleted_with_loro() {
+    delete_a_line_and_quit(true, false).await;
+    delete_a_line_and_quit(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_deleted_just_before_shutdown_stays_deleted_without_loro() {
+    delete_a_line_and_quit(false, false).await;
+    delete_a_line_and_quit(false, true).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_write_back_fails_the_shutdown_by_name() {
     use std::os::unix::fs::PermissionsExt;
@@ -228,9 +373,9 @@ async fn a_refused_write_back_fails_the_shutdown_by_name() {
     );
 }
 
-/// Not a property test: the drawn exit codes are in `post_write_command_tests`
-/// of holon-filesystem. This is the way from a failed command to the notices
-/// of a running Holon.
+/// Not a property test: the drawn exit codes are in
+/// `file_sync::post_write_command::tests`. This is the way from a failed
+/// command to the notices of a running Holon.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_command_reaches_the_notices_and_a_good_run_ends_it() {
@@ -242,10 +387,13 @@ async fn a_failed_command_reaches_the_notices_and_a_good_run_ends_it() {
         "[ -e '{}' ] || {{ echo no such luck >&2; exit 7; }}",
         good.display()
     );
-    let hooks = HooksConfig {
-        post_org_write: Some(command),
+    let config = HolonConfig {
+        hooks: HooksConfig {
+            post_org_write: Some(command),
+        },
+        ..Default::default()
     };
-    let session = boot_with(vault.path(), state.path(), hooks).await;
+    let session = boot_with(vault.path(), state.path(), config).await;
     let bus = session
         .injector
         .resolve::<Arc<holon_conditions::ConditionBus>>();

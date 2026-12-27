@@ -131,6 +131,10 @@ fn is_composed_minted_synthetic_id(id: &EntityUri) -> bool {
         // reconcile pairs 1:1 with it. Composed-local (not the global split-only
         // `is_synthetic_ref_id`) for the same reason `ref-doc-` is.
         || id.as_str().starts_with("block::create-")
+        // The lines of a pasted copy: Holon writes a new id for each.
+        || id.as_str().starts_with("block::paste-")
+        // An image line holds no id in the file, so Holon gives it one.
+        || id.as_str().contains("::img::")
         // `CreateBlockUnderFocus`'s born-equal arm mints `block:gen-N` directly on
         // both oracle and SUT (identity, no uuid). Treated like `ref-doc-` born-equal
         // doc pages so the born-equal self-map loop retains it in the reconcile map
@@ -1353,13 +1357,22 @@ impl<S: ComposedSlice> ComposedSut<S> {
         // minted a synthetic for them, so counting them here would make
         // `real_new` outrun `synthetic` and panic on a block the model is not
         // responsible for. Their own side-scoped oracle judges them.
-        let real_new: Vec<EntityUri> = after
+        let mut real_new: Vec<EntityUri> = after
             .difference(&before)
             .filter(|id| !is_peer_scheme_id(id))
             .filter(|id| !sut.foreign_ids.contains(*id))
             .filter(|id| !ref_state.domain.block_state.blocks.contains_key(*id))
             .cloned()
             .collect();
+        // A pasted copy brings many new lines in one tick. The model numbers
+        // them in the order of the file.
+        if let Some(saves) = sut
+            .caps
+            .get::<dyn holon_pbt_core::capabilities::SutEditorSaves>()
+        {
+            let pasted = sut.rt.block_on(saves.ids_of_pasted_lines());
+            real_new.sort_by_key(|id| pasted.iter().position(|line| line == id));
+        }
         let vanished: Vec<&EntityUri> = before.difference(&after).collect();
         let (parked, parked_other, newly_failed) = sut
             .caps
@@ -1880,7 +1893,7 @@ impl<S: ComposedSlice> ComposedSut<S> {
         // ends here and the oracles judge that file once more.
         let disarms: Vec<S::Transition> = ref_state
             .files
-            .churning_docs()
+            .faulted_docs()
             .map(|doc| S::disarm_write_churn(doc.clone()))
             .collect();
         let (sut, ref_state) =

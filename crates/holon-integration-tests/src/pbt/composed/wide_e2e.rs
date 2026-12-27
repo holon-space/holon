@@ -127,10 +127,10 @@ pub struct WideHandle {
     /// (`None` for a Loro-only draw).
     engine: Option<Arc<BackendEngine>>,
     /// The booted frontend component — the lazy accessor for the Loro sync
-    /// handle / doc-store (Loro quiescence) and the `OrgSyncIdleSignal`
-    /// (org re-render drain). `None` for a non-frontend (Loro-only) draw.
-    /// Queried at settle time, not at boot, because the sync controller
-    /// resolves on a spawned `post_ready_work` task.
+    /// handle / doc-store (Loro quiescence) and the file sync. `None` for a
+    /// non-frontend (Loro-only) draw. Queried at settle time, not at boot,
+    /// because the sync controller resolves on a spawned `post_ready_work`
+    /// task.
     frontend: Option<Arc<HeadlessFrontendComponent>>,
 }
 
@@ -194,8 +194,8 @@ impl WideHandle {
 ///    `block_raw` matview the block invariants query is CDC-fed).
 /// 2. **Loro** — the projection is settled (`is_settled`) at the heads of both
 ///    projected docs (a peer/merge write projects async).
-/// 3. **org** — the file-sync controller's `OrgSyncIdleSignal` goes quiescent
-///    (the org re-render `inv-blocks-match-ref/org` reads has drained).
+/// 3. **file sync** — it is at rest (the org re-render
+///    `inv-blocks-match-ref/org` reads has drained).
 ///
 /// A CDC-only signal (the reverted lever 2) under-settled — Loro/org lagged and
 /// the block/org invariants diverged; this covers all three. Signal-level core
@@ -306,7 +306,7 @@ async fn converge_projections(handle: &WideHandle, budget: Duration) {
 }
 
 /// The settle's signals of `handle`. The frontend accessors are queried at
-/// settle time, not at boot: the sync controller / idle signal resolve on a
+/// settle time, not at boot: the sync controller resolves on a
 /// spawned `post_ready_work` task.
 fn signals_of(handle: &WideHandle) -> crate::pbt::convergence::Signals<'_> {
     match &handle.frontend {
@@ -314,16 +314,16 @@ fn signals_of(handle: &WideHandle) -> crate::pbt::convergence::Signals<'_> {
             engine: handle.engine.as_ref(),
             sync: comp.loro_sync_handle(),
             shares: None,
-            org_idle: comp.org_idle_signal(),
             org_files: Some(comp.org_files()),
+            file_sync: comp.file_sync(),
             block_feed: comp.block_feed(),
         },
         None => crate::pbt::convergence::Signals {
             engine: handle.engine.as_ref(),
             sync: None,
             shares: None,
-            org_idle: None,
             org_files: None,
+            file_sync: None,
             block_feed: None,
         },
     }
@@ -359,14 +359,10 @@ pub fn engine_owed(
 }
 
 fn stages_owed(handle: WideHandle) -> crate::pbt::invariants::fixed_point::OwedProbe {
-    let poll_requested_for = std::rc::Rc::new(std::cell::Cell::new(0));
     std::rc::Rc::new(move || {
-        let (handle, poll_requested_for) = (handle.clone(), poll_requested_for.clone());
+        let handle = handle.clone();
         Box::pin(async move {
-            let mut requested_for = poll_requested_for.get();
-            let owing =
-                crate::pbt::convergence::owed_now(&signals_of(&handle), &mut requested_for).await;
-            poll_requested_for.set(requested_for);
+            let owing = crate::pbt::convergence::owed_now(&signals_of(&handle)).await;
             owing.iter().map(ToString::to_string).collect()
         })
     })
@@ -1610,13 +1606,9 @@ pub(crate) async fn finish_wide_boot(
     // that does not wait for the scan loses the journal rule to the
     // `Journals.org` delete pass.
     if let Some(frontend) = &handle.frontend {
-        let org_ready = frontend
-            .injector()
-            .resolve::<holon_orgmode::FileWatcherReadySignal>();
-        tokio::time::timeout(Duration::from_secs(30), org_ready.wait_ready())
-            .await
-            .expect("[boot seed] the org boot did not end within 30s")
-            .expect("[boot seed] the org boot failed");
+        frontend
+            .converge(Duration::from_secs(30), "boot seed")
+            .await;
         let present = sut_ids(&caps).await;
         let lost: Vec<EntityUri> = crate::pbt::journals_asset::blocks()
             .into_iter()
@@ -2252,7 +2244,6 @@ pub fn cap_ids_for_wiring(wiring: &Wiring) -> Vec<CapId> {
             SutFocus,
             SutQueryResults,
             SutSearch,
-            SutFullSync,
             SutRebuildViews,
             SutHistory,
             SutTypedEntity,
@@ -3476,17 +3467,9 @@ mod tests {
         }
     }
 
-    /// **Feed-driven write-back reachability** — the direct negation of the
-    /// holder design's §9.5 finding, which observed a keystone draw with ZERO
-    /// `[OrgMode]` / `FileSyncController` activity because `storage={Loro,
-    /// Org}` carries no `BlockFeed`.
-    ///
-    /// `org.on_block_feed` is entered ONLY from the `OrgRerender` drain, and
-    /// that drain's producer is spawned only inside `if let Some(feed) =
-    /// block_feed` (`holon-orgmode/src/di.rs`). So a non-zero count is
-    /// proof that a Turso-inclusive draw registers the `BlockFeed`, spawns
-    /// the write-back resolver, and actually delivers through it — the
-    /// layer Inc 2 makes the ONLY write-back path.
+    /// Under a draw with Turso the file sync writes a page out: only the file
+    /// sync opens the span `file_sync.write_out`, so without one the keystone
+    /// tests no write-back.
     #[test]
     fn turso_draw_reaches_the_feed_driven_writeback_path() {
         // Touch the collector BEFORE the SUT boots so the subscriber is
@@ -3507,33 +3490,30 @@ mod tests {
         let ref_state = wide_e2e_ref_for(&wiring);
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         builder.enable_all();
-        // `org.on_block_feed` fires on a runtime worker, and spans are charged
-        // to the scope owning the emitting thread — without this binding the
-        // span this test asserts on belongs to nobody.
+        // `file_sync.write_out` fires on a runtime worker, and spans are
+        // charged to the scope owning the emitting thread — without this
+        // binding the span this test asserts on belongs to nobody.
         crate::test_tracing::attach_scope_to_runtime(&mut builder, scope);
         let rt = builder.build().expect("build multi-thread runtime");
         rt.block_on(async {
             let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));
             let (_caps, _handle, _scaffold) = boot_and_seed_wide(&resolver, &ref_state).await;
-            // The resolver task drains asynchronously; poll rather than sleep a
-            // fixed amount so a fast machine doesn't pay for a slow one's
+            // The file sync writes on a task of its own; poll rather than sleep
+            // a fixed amount so a fast machine doesn't pay for a slow one's
             // margin.
             for _ in 0..100 {
-                if collector.count_spans("org.on_block_feed") > 0 {
+                if collector.count_spans("file_sync.write_out") > 0 {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         });
-        let seen = collector.count_spans("org.on_block_feed");
-        eprintln!("[writeback-reachability] org.on_block_feed spans: {seen}");
+        let seen = collector.count_spans("file_sync.write_out");
+        eprintln!("[writeback-reachability] file_sync.write_out spans: {seen}");
         assert!(
             seen > 0,
-            "a Turso-inclusive draw must reach the feed-driven org write-back path, but \
-             `org.on_block_feed` never ran — either no `BlockFeed` was registered (no \
-             EventInfraModule / block matview watch) or the resolver task never delivered. This \
-             is the §9.5 ENVIRONMENT gap: with no feed, the group_by/home_by resolver and the \
-             FileSyncController delta drain are inert and the keystone tests write-back NOWHERE"
+            "a draw with Turso must reach the write-back of the file sync, but no \
+             `file_sync.write_out` ran"
         );
     }
 

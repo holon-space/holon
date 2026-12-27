@@ -158,7 +158,6 @@ pub mod external_write_while_focused;
 mod fail_next_dispatch;
 mod finish_cut_paste;
 pub mod focus_editable_text;
-mod full_sync;
 mod git_init;
 mod hold_dispatch;
 pub mod indent;
@@ -290,7 +289,6 @@ pub use external_write_while_focused::ExternalWriteWhileFocused;
 pub use fail_next_dispatch::FailNextDispatch;
 pub use finish_cut_paste::FinishCutPaste;
 pub use focus_editable_text::FocusEditableText;
-pub use full_sync::FullSync;
 pub use git_init::GitInit;
 pub use hold_dispatch::HoldDispatch;
 // The peer-sync transitions (`AddPeer`, `PeerEdit`, `PeerCharEdit`,
@@ -425,7 +423,6 @@ crate::declare_e2e_transitions! {
         DispatchUnschemedBlockId(DispatchUnschemedBlockId),
         DragDropBlock(DragDropBlock),
         EmitMcpData(EmitMcpData),
-        FullSync(FullSync),
         RebuildViews(RebuildViews),
         EpochFlipRejected(EpochFlipRejected),
         RebootWithBacklogHeld(RebootWithBacklogHeld),
@@ -785,7 +782,6 @@ mod required_caps_guard {
         // ViewControl / McpEmit / HistoryWrite
         one!(SwitchView, c::SutViewControl);
         one!(EmitMcpData, c::SutMcpEmit);
-        one!(FullSync, c::SutFullSync);
         one!(RebuildViews, c::SutRebuildViews);
         one!(Search, c::SutSearch);
         one!(JumpToSearchHit, c::SutSearch);

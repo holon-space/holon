@@ -2,7 +2,6 @@
 # land gate. Format and checks: crates/holon-integration-tests/tests/keystone_tour.rs
 {"engages":["inv-editor-text/mirror","inv-sql-budget"],"transition":{"SplitBlock":{"block_id":"block:c1","position":2}}}
 {"engages":["inv-editor-text/mirror","inv-sql-budget"],"transition":{"DenseProjectionEdit":{"parent_id":"block:structural-page","edit":{"CreateChild":{"place":{"Before":5},"content":"sxjddu","tags":["ops","review"],"properties":{}}}}}}
-{"engages":["inv-editor-text/mirror","inv-sql-budget"],"transition":{"FullSync":null}}
 {"engages":["inv-editor-text/mirror","inv-sql-budget"],"transition":{"EmitMcpData":null}}
 {"engages":["inv-editor-text/mirror","inv-shape-gate-refuses-illegal-writes","inv-shape-sim-matches-authority","inv-sql-budget"],"transition":{"EditDecisionSubtree":{"root":"block:kd-1","edit":{"AddOption":{"id":"kd-first-0-e","key":"e","label":"Option e"}}}}}
 {"engages":["inv-editor-text/mirror","inv-shape-gate-refuses-illegal-writes","inv-shape-sim-matches-authority","inv-sql-budget"],"transition":{"MoveBlockBetweenFiles":{"block_id":"block:archive-80","source_doc":"block:archive","target_doc":"block:decision-page","order":"SourceFirst"}}}

@@ -1,30 +1,23 @@
-//! Pin for arm (b) of the journals phantom: an aggregator file holds a STALE
-//! copy of a block its day page owns, and the owner's file still holds it.
+//! A block stands in two files, or it moves from one file to the other, while
+//! one of them is empty, missing, not readable or restored, or while Holon is
+//! closed. The deletes of copied lines are in `a_deleted_line_stays_away`.
 //!
-//! Shape:
-//!   * `DayPage.org` (`#+ID: area-daypage`, a Page) OWNS the child block
-//!     `bulk-0-0` ("Q1W  q9").
-//!   * `Overview.org` (`#+ID: overview`, a Page) ALSO carries `bulk-0-0` flat
-//!     on disk, a copy left by a past mis-route / crash / external edit.
-//!
-//! D229.b: the ingest cannot tell this copy from the first half of a move, so
-//! it deletes neither. The day page stays authoritative, both files keep
-//! their bytes, a `block-in-two-files` condition names the block, and the org
-//! fixed-point is stable. Deleting the copy by hand clears the condition.
+//! Not drawn: each case has its own fault of the vault or its own notice.
 //!
 //! @pbt kind harness
-//! @pbt covers cross-doc-membership(ingest) — a second on-disk copy of an
-//! owned block is disclosed, never adopted away from its owner and never
-//! removed from disk (journals phantom arm b)
+//! @pbt covers cross-doc-membership(faults) — a copied or moved block beside a
+//! file that is empty, missing, not readable, restored or of a sync tool
 //! @pbt overlaps general_e2e_composed_pbt — kept: the keystone's
-//! `PasteBlockCopy` reaches the two-copies state only through a cut & paste;
-//! these pin a stale copy, an owner file that reads empty or goes missing, a
-//! third file, and a copied subtree
+//! `PasteBlockCopy` reaches the two-copies state only through a cut & paste
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use holon_integration_tests::TestEnvironment;
+
+use crate::boot_suite::kept_copies::copies;
+use crate::boot_suite::kept_copies::file_sync_notices;
+use crate::boot_suite::kept_copies::names_all;
 
 fn runtime() -> Arc<tokio::runtime::Runtime> {
     Arc::new(
@@ -36,8 +29,10 @@ fn runtime() -> Arc<tokio::runtime::Runtime> {
     )
 }
 
-/// Hang deadline of the waits on crash points and conditions.
+/// Hang deadline of the waits on files and conditions.
 const HANG: Duration = Duration::from_secs(20);
+/// A copy waits 30 s for the cut of its line before a line gets a new id.
+const NEW_ID: Duration = Duration::from_secs(60);
 const STALE_ID: &str = "block:bulk-0-0";
 const DAY_PAGE: &str = "block:area-daypage";
 
@@ -85,155 +80,6 @@ async fn count_rows(env: &TestEnvironment, id: &str) -> usize {
         .len()
 }
 
-fn two_files_conditions(env: &TestEnvironment) -> Vec<String> {
-    env.injector()
-        .expect("test environment must expose its injector")
-        .resolve::<Arc<holon_conditions::ConditionBus>>()
-        .current()
-        .into_iter()
-        .filter(|c| {
-            c.reason.condition_kind() == holon_conditions::ConditionKind::BLOCK_IN_TWO_FILES
-        })
-        .map(|c| c.subject)
-        .collect()
-}
-
-#[test]
-fn stale_cross_doc_copy_is_disclosed_and_kept() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = TestEnvironment::new(rt).expect("TestEnvironment::new");
-        // Desktop dogfood shape: SqlOnly (Loro off).
-        env.set_enable_loro(false);
-
-        env.write_org_file("DayPage.org", DAY_PAGE_ORG)
-            .await
-            .expect("write DayPage.org");
-
-        env.start_app(true).await.expect("start_app");
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            if count_rows(&env, STALE_ID).await >= 1 {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "bulk-0-0 never landed from DayPage.org"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert_eq!(
-            parent_of(&env, STALE_ID).await.as_deref(),
-            Some(DAY_PAGE),
-            "precondition: bulk-0-0 must be owned by the day-page before the phantom appears"
-        );
-        env.settle().await;
-
-        env.write_org_file("Overview.org", OVERVIEW_ORG)
-            .await
-            .expect("write Overview.org");
-        let seq = env.org_fs.last_change_seq();
-        env.wait_for_org_change_processed(seq, Duration::from_secs(20))
-            .await;
-        env.settle().await;
-
-        let overview_disk = read_file(&env, "Overview.org").await;
-        let day_disk = read_file(&env, "DayPage.org").await;
-
-        assert_eq!(
-            count_rows(&env, STALE_ID).await,
-            1,
-            "bulk-0-0 must exist exactly once. day={day_disk}\noverview={overview_disk}"
-        );
-        assert_eq!(
-            parent_of(&env, STALE_ID).await.as_deref(),
-            Some(DAY_PAGE),
-            "bulk-0-0 was ADOPTED away from its owner while DayPage.org still holds it. \
-             overview.org=\n{overview_disk}"
-        );
-        assert!(
-            overview_disk.contains("bulk-0-0") && day_disk.contains("bulk-0-0"),
-            "both copies must stay on disk.\nday={day_disk}\noverview={overview_disk}"
-        );
-        assert_eq!(
-            two_files_conditions(&env),
-            vec![STALE_ID.to_string()],
-            "the copy in Overview.org must be disclosed as a block in two files"
-        );
-
-        env.settle().await;
-        assert_eq!(
-            read_file(&env, "Overview.org").await,
-            overview_disk,
-            "Overview.org kept changing after settle — org fixed-point oscillates"
-        );
-        assert_eq!(
-            read_file(&env, "DayPage.org").await,
-            day_disk,
-            "DayPage.org kept changing after settle — org fixed-point oscillates"
-        );
-
-        // The user deletes the stale copy by hand.
-        env.write_org_file("Overview.org", "#+TITLE: Overview\n#+ID: overview\n")
-            .await
-            .expect("rewrite Overview.org without the copy");
-        let seq = env.org_fs.last_change_seq();
-        env.wait_for_org_change_processed(seq, Duration::from_secs(20))
-            .await;
-        assert_eq!(
-            parent_of(&env, STALE_ID).await.as_deref(),
-            Some(DAY_PAGE),
-            "deleting the copy must leave the owner's block in place"
-        );
-        assert!(
-            two_files_conditions(&env).is_empty(),
-            "the condition must clear once the copy is gone: {:?}",
-            two_files_conditions(&env)
-        );
-
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// `(subject, owner file name, copy file names)` of every block-in-two-files
-/// condition in effect.
-fn copies_disclosed(env: &TestEnvironment) -> Vec<(String, String, Vec<String>)> {
-    two_files_disclosure(
-        env.injector()
-            .expect("test environment must expose its injector")
-            .resolve::<Arc<holon_conditions::ConditionBus>>()
-            .current(),
-    )
-}
-
-fn file_name(path: &str) -> String {
-    std::path::Path::new(path)
-        .file_name()
-        .unwrap_or_else(|| panic!("{path} has no file name"))
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn two_files_disclosure(
-    conditions: impl IntoIterator<Item = holon_conditions::Condition>,
-) -> Vec<(String, String, Vec<String>)> {
-    conditions
-        .into_iter()
-        .filter_map(|c| match c.reason {
-            holon_conditions::ConditionKind::BlockInTwoFiles {
-                owner_file,
-                copy_files,
-            } => Some((
-                c.subject,
-                file_name(&owner_file),
-                copy_files.iter().map(|f| file_name(f)).collect(),
-            )),
-            _ => None,
-        })
-        .collect()
-}
-
 async fn wait_for_row(env: &TestEnvironment, id: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while count_rows(env, id).await < 1 {
@@ -267,19 +113,12 @@ async fn started_with_day_page(
     env
 }
 
-fn owned_by_day_page(copy_files: &[&str]) -> Vec<(String, String, Vec<String>)> {
-    vec![(
-        STALE_ID.to_string(),
-        "DayPage.org".to_string(),
-        copy_files.iter().map(|f| f.to_string()).collect(),
-    )]
-}
-
-/// A truncate-then-write save of the owner's file shows it at 0 bytes. An
-/// ingest of another file holding a copy in that window must not read the
-/// empty file as the owner releasing the block.
+/// The day page's file is empty for a moment while a copy of its line is saved
+/// in another file: the line moves to the copy's page with its id. When the day
+/// page is back, both files keep their line, and the day page's line gets a new
+/// id.
 #[test]
-fn an_owner_file_that_reads_empty_keeps_the_block() {
+fn a_copy_saved_while_its_owner_file_is_empty_takes_the_line() {
     let rt = runtime();
     rt.clone().block_on(async move {
         let mut env = started_with_day_page(rt, DAY_PAGE_ORG).await;
@@ -290,96 +129,23 @@ fn an_owner_file_that_reads_empty_keeps_the_block() {
             Some(DAY_PAGE),
             "premise: an empty owner file is a save in flight and keeps its blocks"
         );
-
         save_and_settle(&env, "Overview.org", OVERVIEW_ORG).await;
         assert_eq!(
             parent_of(&env, STALE_ID).await.as_deref(),
-            Some(DAY_PAGE),
-            "the block was handed to Overview.org because its owner's file read empty for one \
-             ingest"
-        );
-        assert_eq!(
-            copies_disclosed(&env),
-            owned_by_day_page(&["Overview.org"]),
-            "the copy in Overview.org must be disclosed with the day page as the owner"
+            Some("block:overview")
         );
 
         save_and_settle(&env, "DayPage.org", DAY_PAGE_ORG).await;
+        until_file(&env, "DayPage.org", NEW_ID, |day| {
+            day.contains("* Q1W  q9\n") && !day.contains(":ID: bulk-0-0\n")
+        })
+        .await;
+        assert_eq!(read_file(&env, "Overview.org").await, OVERVIEW_ORG);
         assert_eq!(
             parent_of(&env, STALE_ID).await.as_deref(),
-            Some(DAY_PAGE),
-            "the restored day page must still own its block"
+            Some("block:overview")
         );
-        assert_eq!(
-            copies_disclosed(&env),
-            owned_by_day_page(&["Overview.org"]),
-            "the day page is the owner and Overview.org holds the copy, never the reverse"
-        );
-        assert!(
-            read_file(&env, "Overview.org").await.contains("bulk-0-0")
-                && read_file(&env, "DayPage.org").await.contains("bulk-0-0"),
-            "both copies must stay on disk"
-        );
-
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// The owner's file is gone when another file's copy is ingested (a rename's
-/// remove-then-create window, a sync tool replacing it). A missing file is not
-/// evidence of a release, so the copy is disclosed. When the removal itself is
-/// processed, the page's blocks are deleted and the copy is what remains.
-#[test]
-fn a_missing_owner_file_does_not_hand_the_block_away() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_ORG).await;
-        let bus = env
-            .injector()
-            .expect("test environment must expose its injector")
-            .resolve::<Arc<holon_conditions::ConditionBus>>();
-        let mut changes = bus.subscribe().changes;
-
-        env.write_org_file("Overview.org", OVERVIEW_ORG)
-            .await
-            .expect("write Overview.org");
-        env.org_fs
-            .remove_file(&env.org_root().join("DayPage.org"))
-            .expect("remove DayPage.org");
-        let seq = env.org_fs.last_change_seq();
-        env.wait_for_org_change_processed(seq, Duration::from_secs(20))
-            .await;
-        env.settle().await;
-
-        let mut raised = Vec::new();
-        while let Ok(change) = changes.try_recv() {
-            raised.extend(change.raised());
-        }
-        assert_eq!(
-            two_files_disclosure(raised),
-            owned_by_day_page(&["Overview.org"]),
-            "Overview.org's copy was adopted without a disclosure because the owner's file was \
-             missing when Overview.org was ingested"
-        );
-        assert_eq!(
-            count_rows(&env, STALE_ID).await,
-            1,
-            "the block must survive the owner file's removal"
-        );
-        assert_eq!(
-            parent_of(&env, STALE_ID).await.as_deref(),
-            Some("block:overview"),
-            "once the owner's page is gone, the copy in Overview.org holds the block"
-        );
-        assert!(
-            read_file(&env, "Overview.org").await.contains("bulk-0-0"),
-            "the copy must stay on disk"
-        );
-        assert!(
-            copies_disclosed(&env).is_empty(),
-            "the block is in one file again: {:?}",
-            copies_disclosed(&env)
-        );
+        assert_eq!(rows_titled(&env, "Q1W  q9").await, 2);
 
         env.stop_app().await.expect("stop_app");
     });
@@ -398,68 +164,6 @@ const OVERVIEW_WITH_OWN_BLOCK: &str = "\
 :END:
 ";
 
-const THIRD_ORG: &str = "\
-#+TITLE: Third
-#+ID: thirdpage
-* Q1W  q9
-:PROPERTIES:
-:ID: bulk-0-0
-:END:
-* Third own line
-:PROPERTIES:
-:ID: third-own
-:END:
-";
-
-/// Three files hold one block. Every copy stays on disk through store edits,
-/// and the disclosure names every file.
-#[test]
-fn three_files_holding_one_block_keep_every_copy() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_ORG).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_OWN_BLOCK).await;
-        save_and_settle(&env, "Third.org", THIRD_ORG).await;
-
-        env.update_block_content(STALE_ID, "Q1W  q9 edited in Holon")
-            .await
-            .expect("edit the block in the store");
-        env.update_block_content("block:overview-own", "Overview edited in Holon")
-            .await
-            .expect("edit a block Overview.org owns");
-        eventually_on_disk(&env, "Overview.org", "Overview edited in Holon").await;
-        env.settle().await;
-
-        for name in ["DayPage.org", "Overview.org", "Third.org"] {
-            let disk = read_file(&env, name).await;
-            assert!(
-                disk.contains("bulk-0-0"),
-                "the copy of bulk-0-0 was deleted from {name} on disk:\n{disk}"
-            );
-        }
-        assert_eq!(
-            copies_disclosed(&env),
-            owned_by_day_page(&["Overview.org", "Third.org"]),
-            "the disclosure must name the owner file and both files with a copy"
-        );
-
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-const DAY_PAGE_WITH_CHILD: &str = "\
-#+TITLE: DayPage
-#+ID: area-daypage
-* Q1W  q9
-:PROPERTIES:
-:ID: bulk-0-0
-:END:
-** child line
-:PROPERTIES:
-:ID: bulk-0-0-kid
-:END:
-";
-
 const OVERVIEW_WITH_CHILD: &str = "\
 #+TITLE: Overview
 #+ID: overview
@@ -472,39 +176,6 @@ const OVERVIEW_WITH_CHILD: &str = "\
 :ID: bulk-0-0-kid
 :END:
 ";
-
-/// A copied heading with children is one disclosure, named by the heading.
-#[test]
-fn a_copied_subtree_is_disclosed_once() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_CHILD).await;
-        wait_for_row(&env, "block:bulk-0-0-kid").await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-
-        assert_eq!(
-            copies_disclosed(&env),
-            owned_by_day_page(&["Overview.org"]),
-            "one condition for the copied heading, none for its children"
-        );
-        assert_eq!(
-            parent_of(&env, "block:bulk-0-0-kid").await.as_deref(),
-            Some(STALE_ID),
-            "the child stays in its owner's subtree"
-        );
-        assert!(
-            read_file(&env, "Overview.org")
-                .await
-                .contains("bulk-0-0-kid")
-                && read_file(&env, "DayPage.org")
-                    .await
-                    .contains("bulk-0-0-kid"),
-            "both copies of the child must stay on disk"
-        );
-
-        env.stop_app().await.expect("stop_app");
-    });
-}
 
 const DAY_PAGE_RELEASED: &str = "\
 #+TITLE: DayPage
@@ -584,110 +255,6 @@ async fn eventually_on_disk(env: &TestEnvironment, name: &str, needle: &str) -> 
     }
 }
 
-/// VPROBE 6 of the round-2 verification: while a copy stands, the user edits
-/// the copied block in Holon, and the edit reaches the owner's file. When the
-/// owner's file then lets the block go, the file with the untouched copy
-/// adopts it, and the edit survives the adoption.
-#[test]
-fn a_holon_edit_to_the_copied_block_survives_its_adoption() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KEEPER).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_OWN_BLOCK).await;
-        assert_eq!(
-            copies_disclosed(&env),
-            owned_by_day_page(&["Overview.org"]),
-            "premise: the copy is disclosed"
-        );
-
-        env.update_block_content(STALE_ID, "EDITED IN HOLON")
-            .await
-            .expect("edit the copied block in Holon");
-        eventually_on_disk(&env, "DayPage.org", "EDITED IN HOLON").await;
-
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_RELEASED).await;
-        assert_eq!(
-            parent_of(&env, STALE_ID).await.as_deref(),
-            Some("block:overview"),
-            "the owner's file let the block go, so Overview.org adopts it"
-        );
-        assert_eq!(
-            column_of(&env, STALE_ID, "content").await,
-            "EDITED IN HOLON",
-            "the adoption overwrote the Holon edit with the copy's older text"
-        );
-        eventually_on_disk(&env, "Overview.org", "EDITED IN HOLON").await;
-        assert!(
-            copy_conditions(&env).is_empty(),
-            "the block is in one file: {:?}",
-            copy_conditions(&env)
-        );
-
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-const THIRD_HOLDS_NEW: &str = "\
-#+TITLE: Third
-#+ID: thirdpage
-* new in overview
-:PROPERTIES:
-:ID: new-in-overview
-:END:
-";
-
-/// VPROBE 7 of the round-2 verification: a file that holds a copy still gets
-/// Holon's edits, so a block Holon creates under its page reaches its disk.
-/// A third file that carries that block's id holds a copy of it; Overview's
-/// file never let it go.
-#[test]
-fn a_file_that_holds_a_copy_still_gets_holons_edits() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_ORG).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_OWN_BLOCK).await;
-
-        env.create_block("block:new-in-overview", "block:overview", "new in overview")
-            .await
-            .expect("create a block under Overview's page");
-        env.update_block_content("block:overview-own", "Overview edited in Holon")
-            .await
-            .expect("edit a block Overview.org owns");
-        eventually_on_disk(&env, "Overview.org", "new-in-overview").await;
-        let overview = eventually_on_disk(&env, "Overview.org", "Overview edited in Holon").await;
-        assert!(
-            overview.contains(":ID: bulk-0-0"),
-            "the write-back dropped the copy:\n{overview}"
-        );
-
-        save_and_settle(&env, "Third.org", THIRD_HOLDS_NEW).await;
-        assert_eq!(
-            parent_of(&env, "block:new-in-overview").await.as_deref(),
-            Some("block:overview"),
-            "Overview.org never let the block go, so Third.org holds a copy of it"
-        );
-        let mut disclosed = copies_disclosed(&env);
-        disclosed.sort();
-        assert_eq!(
-            disclosed,
-            vec![
-                (
-                    STALE_ID.to_string(),
-                    "DayPage.org".to_string(),
-                    vec!["Overview.org".to_string()]
-                ),
-                (
-                    "block:new-in-overview".to_string(),
-                    "Overview.org".to_string(),
-                    vec!["Third.org".to_string()]
-                ),
-            ],
-        );
-
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
 const OVERVIEW_WITH_TODO_COPY: &str = "\
 #+TITLE: Overview
 #+ID: overview
@@ -701,12 +268,11 @@ const OVERVIEW_WITH_TODO_COPY: &str = "\
 :END:
 ";
 
-/// The copy and Holon's version were both edited apart, so the release is
-/// refused and the block goes back to its owner's file. The user's next
-/// deletion from the owner's file is the choice: the copy is adopted as it is,
-/// with no second refusal.
+/// The person changes the copy in its file and the first block in Holon, and
+/// then cuts the first one: the block goes to the copy, and both task states
+/// are still there, one on the page and the other in one told kept copy.
 #[test]
-fn a_conflict_ends_with_the_users_next_deletion() {
+fn both_changes_of_a_copied_block_are_kept_when_the_first_one_is_cut() {
     let rt = runtime();
     rt.clone().block_on(async move {
         let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KEEPER).await;
@@ -726,88 +292,23 @@ fn a_conflict_ends_with_the_users_next_deletion() {
         eventually_on_disk(&env, "DayPage.org", "DONE Q1W").await;
 
         save_and_settle(&env, "DayPage.org", DAY_PAGE_RELEASED).await;
+        assert_eq!(read_file(&env, "DayPage.org").await, DAY_PAGE_RELEASED);
         assert_eq!(
             parent_of(&env, STALE_ID).await.as_deref(),
-            Some(DAY_PAGE),
-            "the release must be refused: both sides set the task state apart"
+            Some("block:overview")
         );
-        eventually_on_disk(&env, "DayPage.org", "DONE Q1W").await;
-        assert!(read_file(&env, "Overview.org").await.contains("TODO Q1W"));
-        assert_eq!(
-            copy_conditions(&env),
-            vec![(
-                STALE_ID.to_string(),
-                holon_conditions::ConditionKind::BLOCK_EDITED_IN_TWO_FILES
-            )],
-        );
-
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_RELEASED).await;
-        assert_eq!(
-            parent_of(&env, STALE_ID).await.as_deref(),
-            Some("block:overview"),
-            "deleting the block from the owner's file again chooses the copy"
-        );
-        assert_eq!(
-            column_of(&env, STALE_ID, "json_extract(properties, '$.task_state')").await,
-            "TODO"
-        );
+        let overview = read_file(&env, "Overview.org").await;
+        assert_eq!(overview.matches("Q1W").count(), 1, "{overview}");
+        let kept = copies(&env);
+        let other = if overview.contains("* DONE Q1W") {
+            "TODO Q1W"
+        } else {
+            assert!(overview.contains("* TODO Q1W"), "{overview}");
+            "DONE Q1W"
+        };
         assert!(
-            !read_file(&env, "DayPage.org").await.contains("bulk-0-0"),
-            "the block must not come back to the owner's file a second time"
-        );
-        assert!(
-            copy_conditions(&env).is_empty(),
-            "{:?}",
-            copy_conditions(&env)
-        );
-
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// A block deleted in Holon while a copy stands: no copy is deleted from
-/// disk, the file with the copy brings the block back as its own, and the
-/// user is told.
-#[test]
-fn a_block_deleted_in_holon_lives_on_in_its_copy() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KEEPER).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_OWN_BLOCK).await;
-
-        env.delete_block(STALE_ID)
-            .await
-            .expect("delete the copied block in Holon");
-        env.settle().await;
-
-        assert_eq!(
-            parent_of(&env, STALE_ID).await.as_deref(),
-            Some("block:overview"),
-            "the copy in Overview.org must bring the block back as Overview's"
-        );
-        assert!(
-            read_file(&env, "Overview.org")
-                .await
-                .contains(":ID: bulk-0-0")
-        );
-        assert!(!read_file(&env, "DayPage.org").await.contains("bulk-0-0"));
-        assert_eq!(
-            copy_conditions(&env),
-            vec![(
-                STALE_ID.to_string(),
-                holon_conditions::ConditionKind::DELETED_BLOCK_KEPT_IN_FILE
-            )],
-        );
-
-        env.delete_block(STALE_ID)
-            .await
-            .expect("delete it again, now from Overview");
-        env.settle().await;
-        assert_eq!(count_rows(&env, STALE_ID).await, 0);
-        assert!(
-            copy_conditions(&env).is_empty(),
-            "{:?}",
-            copy_conditions(&env)
+            matches!(&kept[..], [one] if one.told && one.text.contains(other)),
+            "{other} is not in one told copy: {kept:?}, Overview.org:\n{overview}"
         );
 
         env.stop_app().await.expect("stop_app");
@@ -915,132 +416,11 @@ const OVERVIEW_COPY_WITHOUT_KID: &str = "\
 
 const KID: &str = "block:bulk-0-0-kid";
 
-/// VPROBE K of the round-3 verification: a child of a copied heading that the
-/// user deleted in Holon stays deleted when the copy is adopted, and the copy's
-/// file loses it.
+/// The person puts a line from outside the copied heading below it, in Holon
+/// and in the copy, at different places, and then cuts the heading: the
+/// heading goes to the copy with each line once.
 #[test]
-fn a_child_deleted_in_holon_stays_deleted_when_its_copy_is_adopted() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-        wait_for_row(&env, KID).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-        env.delete_block(KID)
-            .await
-            .expect("delete the child in Holon");
-        env.settle().await;
-        assert_eq!(
-            count_rows(&env, KID).await,
-            0,
-            "premise: the child is deleted"
-        );
-
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_RELEASED).await;
-        assert_eq!(
-            parent_of(&env, STALE_ID).await.as_deref(),
-            Some("block:overview"),
-            "premise: Overview.org adopts the heading"
-        );
-        assert_eq!(
-            count_rows(&env, KID).await,
-            0,
-            "the adoption brought back the child the user deleted in Holon"
-        );
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while read_file(&env, "Overview.org")
-            .await
-            .contains("bulk-0-0-kid")
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "Overview.org still holds the deleted child:\n{}",
-                read_file(&env, "Overview.org").await
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(
-            copy_conditions(&env).is_empty(),
-            "{:?}",
-            copy_conditions(&env)
-        );
-
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// A child the copy no longer holds, and Holon did not change, is deleted
-/// when the copy is adopted.
-#[test]
-fn a_child_the_copy_dropped_is_deleted_when_the_copy_is_adopted() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-        wait_for_row(&env, KID).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_COPY_WITHOUT_KID).await;
-
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_RELEASED).await;
-        assert_eq!(
-            parent_of(&env, STALE_ID).await.as_deref(),
-            Some("block:overview")
-        );
-        assert_eq!(
-            count_rows(&env, KID).await,
-            0,
-            "the child the copy dropped survived the adoption"
-        );
-        assert!(
-            copy_conditions(&env).is_empty(),
-            "{:?}",
-            copy_conditions(&env)
-        );
-
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// A child edited in Holon while the copy dropped it: the adoption is
-/// refused, both stay, and the user is told.
-#[test]
-fn a_child_edited_in_holon_and_dropped_from_the_copy_refuses_the_adoption() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-        wait_for_row(&env, KID).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_COPY_WITHOUT_KID).await;
-        env.update_block_content(KID, "child edited in Holon")
-            .await
-            .expect("edit the child in Holon");
-        eventually_on_disk(&env, "DayPage.org", "child edited in Holon").await;
-
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_RELEASED).await;
-        assert_eq!(
-            parent_of(&env, STALE_ID).await.as_deref(),
-            Some(DAY_PAGE),
-            "the adoption must be refused"
-        );
-        assert_eq!(
-            column_of(&env, KID, "content").await,
-            "child edited in Holon"
-        );
-        assert_eq!(
-            copy_conditions(&env),
-            vec![(
-                STALE_ID.to_string(),
-                holon_conditions::ConditionKind::BLOCK_EDITED_IN_TWO_FILES
-            )],
-        );
-
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// The user puts a line from outside the copied heading below it, in Holon
-/// and in the copy, at different places: the adoption is refused, both files
-/// keep their order, and the user is told.
-#[test]
-fn a_line_moved_apart_into_a_copied_heading_refuses_the_adoption() {
+fn a_line_moved_apart_into_a_copied_heading_stands_once_after_the_cut() {
     let rt = runtime();
     rt.clone().block_on(async move {
         let line = |stars: &str| format!("{stars} mover\n:PROPERTIES:\n:ID: mover\n:END:\n");
@@ -1063,88 +443,16 @@ fn a_line_moved_apart_into_a_copied_heading_refuses_the_adoption() {
         save_and_settle(&env, "Overview.org", &copy).await;
 
         save_and_settle(&env, "DayPage.org", DAY_PAGE_RELEASED).await;
+        assert_eq!(read_file(&env, "DayPage.org").await, DAY_PAGE_RELEASED);
         assert_eq!(
             parent_of(&env, STALE_ID).await.as_deref(),
-            Some(DAY_PAGE),
-            "the adoption must be refused"
+            Some("block:overview")
         );
-        assert_eq!(
-            copy_conditions(&env),
-            vec![(
-                STALE_ID.to_string(),
-                holon_conditions::ConditionKind::BLOCK_EDITED_IN_TWO_FILES
-            )],
-        );
-        let in_holon = eventually_on_disk(&env, "DayPage.org", "** mover").await;
-        assert!(
-            in_holon.find("** child") < in_holon.find("** mover"),
-            "Holon's order is gone:\n{in_holon}"
-        );
-        assert_eq!(read_file(&env, "Overview.org").await, copy);
-
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// VPROBE O of the round-3 verification: the user deletes a child line from
-/// the owner's own file while a copy of its heading stands. Holon writes it
-/// back, because a block another file holds is never deleted, and says so.
-#[test]
-fn a_deletion_undone_because_of_a_copy_is_disclosed() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-        wait_for_row(&env, KID).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_KID_REMOVED).await;
-        assert_eq!(
-            count_rows(&env, KID).await,
-            1,
-            "the child stays: a copy holds it"
-        );
-        eventually_on_disk(&env, "DayPage.org", "bulk-0-0-kid").await;
-        let undone: Vec<(String, String, Vec<String>)> = env
-            .injector()
-            .expect("injector")
-            .resolve::<Arc<holon_conditions::ConditionBus>>()
-            .current()
-            .into_iter()
-            .filter_map(|c| match c.reason {
-                holon_conditions::ConditionKind::DeletionUndoneBlockInOtherFile {
-                    file,
-                    copy_files,
-                } => Some((
-                    c.subject,
-                    file_name(&file),
-                    copy_files.iter().map(|f| file_name(f)).collect(),
-                )),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            undone,
-            vec![(
-                KID.to_string(),
-                "DayPage.org".to_string(),
-                vec!["Overview.org".to_string()]
-            )],
-            "the write-back undid the user's deletion silently"
-        );
-
-        // The user deletes the copy: no copy holds the child, so its deletion
-        // stands.
-        save_and_settle(&env, "Overview.org", "#+TITLE: Overview\n#+ID: overview\n").await;
-        assert!(
-            copy_conditions(&env).is_empty(),
-            "{:?}",
-            copy_conditions(&env)
-        );
-        assert_eq!(
-            count_rows(&env, KID).await,
-            0,
-            "the deletion does not stand"
-        );
+        let overview = read_file(&env, "Overview.org").await;
+        for (id, title) in [(KID, "** child line\n"), ("block:mover", "** mover\n")] {
+            assert_eq!(overview.matches(title).count(), 1, "{title}:\n{overview}");
+            assert_eq!(parent_of(&env, id).await.as_deref(), Some(STALE_ID));
+        }
 
         env.stop_app().await.expect("stop_app");
     });
@@ -1226,13 +534,6 @@ fn a_journal_day_page_whose_heading_is_copied_into_journals_is_still_ingested() 
 
         let copy = JOURNAL_DAY_ORG.trim_start_matches("#+ID: day-0116\n");
         save_and_settle(&env, "Journals.org", &format!("{JOURNALS_ORG}{copy}")).await;
-        assert_eq!(
-            copy_conditions(&env),
-            vec![(
-                STALE_ID.to_string(),
-                holon_conditions::ConditionKind::BLOCK_IN_TWO_FILES
-            )],
-        );
 
         save_and_settle(
             &env,
@@ -1242,367 +543,71 @@ fn a_journal_day_page_whose_heading_is_copied_into_journals_is_still_ingested() 
         .await;
         assert_eq!(ingest_refusals(&env), Vec::<String>::new());
         assert_eq!(column_of(&env, KID, "content").await, "child edited");
+        let journals = read_file(&env, "Journals.org").await;
+        assert_eq!(journals.matches("** child line\n").count(), 1, "{journals}");
 
         env.stop_app().await.expect("stop_app");
     });
 }
 
-/// VPROBE V9 of the round-4 verification: the user ends an undone deletion
-/// the way the warning says, by deleting the child from the copy too. The
-/// warning clears and the deletion from the owner's file stands.
-#[test]
-fn deleting_the_child_from_the_copy_too_lets_its_deletion_stand() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-        wait_for_row(&env, KID).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_KID_REMOVED).await;
-        assert_eq!(
-            copy_conditions(&env),
-            vec![
-                (
-                    STALE_ID.to_string(),
-                    holon_conditions::ConditionKind::BLOCK_IN_TWO_FILES
-                ),
-                (
-                    KID.to_string(),
-                    holon_conditions::ConditionKind::DELETION_UNDONE_BLOCK_IN_OTHER_FILE
-                ),
-            ],
-            "premise: the deletion is undone and disclosed"
-        );
+async fn rows_titled(env: &TestEnvironment, title: &str) -> usize {
+    env.query_sql(&format!(
+        "SELECT id FROM block_raw WHERE content = '{title}'"
+    ))
+    .await
+    .expect("query block_raw content")
+    .len()
+}
 
-        save_and_settle(&env, "Overview.org", OVERVIEW_COPY_WITHOUT_KID).await;
-        assert_eq!(
-            copy_conditions(&env),
-            vec![(
-                STALE_ID.to_string(),
-                holon_conditions::ConditionKind::BLOCK_IN_TWO_FILES
-            )],
-            "the undone deletion is still disclosed after the copy lost the child"
-        );
-        assert_eq!(
-            count_rows(&env, KID).await,
-            0,
-            "the deletion does not stand"
-        );
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while read_file(&env, "DayPage.org")
-            .await
-            .contains("bulk-0-0-kid")
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "DayPage.org still holds the deleted child:\n{}",
-                read_file(&env, "DayPage.org").await
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
+async fn until_file(
+    env: &TestEnvironment,
+    name: &str,
+    limit: Duration,
+    is_right: impl Fn(&str) -> bool,
+) {
+    let what = format!("{name} as expected");
+    holon_integration_tests::polling::wait_until(&what, limit, || async {
+        let text = read_file(env, name).await;
+        if is_right(&text) {
+            holon_integration_tests::polling::Probe::Reached(())
+        } else {
+            holon_integration_tests::polling::Probe::NotYet(text)
         }
-
-        env.stop_app().await.expect("stop_app");
-    });
+    })
+    .await
+    .unwrap_or_else(|hung| panic!("{hung}"));
 }
 
-const THIRD_WITH_CHILD: &str = "\
-#+TITLE: Third
-#+ID: thirdpage
-* Q1W  q9
-:PROPERTIES:
-:ID: bulk-0-0
-:END:
-** child line
-:PROPERTIES:
-:ID: bulk-0-0-kid
-:END:
-* Third own line
-:PROPERTIES:
-:ID: third-own
-:END:
-";
-
-const THIRD_WITHOUT_COPY: &str = "\
-#+TITLE: Third
-#+ID: thirdpage
-* Third own line
-:PROPERTIES:
-:ID: third-own
-:END:
-";
-
-const OVERVIEW_NO_COPY: &str = "#+TITLE: Overview\n#+ID: overview\n";
-
-async fn assert_the_deletion_stands(env: &TestEnvironment, test: &str) {
-    assert_eq!(count_rows(env, KID).await, 0, "the deletion does not stand");
-    assert!(
-        !copy_conditions(env).iter().any(|(_, kind)| *kind
-            == holon_conditions::ConditionKind::DELETION_UNDONE_BLOCK_IN_OTHER_FILE),
-        "the undone-deletion warning is still raised: {:?}",
-        copy_conditions(env)
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while read_file(env, "DayPage.org").await.contains("bulk-0-0-kid") {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "DayPage.org still holds the child the user deleted in {test}:\n{}",
-            read_file(env, "DayPage.org").await
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-async fn undone_with_two_copies(rt: Arc<tokio::runtime::Runtime>) -> TestEnvironment {
-    let env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-    wait_for_row(&env, KID).await;
-    save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-    save_and_settle(&env, "Third.org", THIRD_WITH_CHILD).await;
-    save_and_settle(&env, "DayPage.org", DAY_PAGE_KID_REMOVED).await;
-    assert!(
-        copy_conditions(&env).contains(&(
-            KID.to_string(),
-            holon_conditions::ConditionKind::DELETION_UNDONE_BLOCK_IN_OTHER_FILE
-        )),
-        "premise: the undone deletion is disclosed"
-    );
-    env
-}
-
-/// VPROBE VP1 of the round-5 verification: a copy file that drops the whole
-/// copied heading no longer holds the child either.
-#[test]
-fn an_undone_deletion_stands_when_the_other_copy_drops_the_whole_heading() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = undone_with_two_copies(rt).await;
-        save_and_settle(&env, "Third.org", THIRD_WITHOUT_COPY).await;
-        assert_eq!(
-            count_rows(&env, KID).await,
-            1,
-            "Overview.org still holds the child"
-        );
-        save_and_settle(&env, "Overview.org", OVERVIEW_COPY_WITHOUT_KID).await;
-        assert_the_deletion_stands(
-            &env,
-            "an_undone_deletion_stands_when_the_other_copy_drops_the_whole_heading",
-        )
-        .await;
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// VPROBE VP2: a copy file deleted from disk holds nothing.
-#[test]
-fn an_undone_deletion_stands_when_the_other_copy_file_is_deleted() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = undone_with_two_copies(rt).await;
-        let third = env.org_root().join("Third.org");
-        env.org_fs.remove_file(&third).expect("remove Third.org");
-        let seq = env.org_fs.last_change_seq();
-        env.wait_for_org_change_processed(seq, Duration::from_secs(20))
-            .await;
-        env.settle().await;
-        assert_eq!(
-            count_rows(&env, KID).await,
-            1,
-            "Overview.org still holds the child"
-        );
-        save_and_settle(&env, "Overview.org", OVERVIEW_COPY_WITHOUT_KID).await;
-        assert_the_deletion_stands(
-            &env,
-            "an_undone_deletion_stands_when_the_other_copy_file_is_deleted",
-        )
-        .await;
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// VPROBE VP3: the user deletes the whole copied heading from the last copy
-/// file, as the two-files banner says; the child's deletion stands.
-#[test]
-fn an_undone_deletion_stands_when_the_last_copy_is_deleted() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-        wait_for_row(&env, KID).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_KID_REMOVED).await;
-        assert_eq!(
-            copy_conditions(&env),
-            vec![
-                (
-                    STALE_ID.to_string(),
-                    holon_conditions::ConditionKind::BLOCK_IN_TWO_FILES
-                ),
-                (
-                    KID.to_string(),
-                    holon_conditions::ConditionKind::DELETION_UNDONE_BLOCK_IN_OTHER_FILE
-                ),
-            ],
-        );
-        save_and_settle(&env, "Overview.org", OVERVIEW_NO_COPY).await;
-        assert_the_deletion_stands(
-            &env,
-            "an_undone_deletion_stands_when_the_last_copy_is_deleted",
-        )
-        .await;
-        assert!(
-            copy_conditions(&env).is_empty(),
-            "{:?}",
-            copy_conditions(&env)
-        );
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// No copy holds the child, so nothing puts it back.
-#[test]
-fn a_child_no_copy_holds_is_deleted_at_once() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-        wait_for_row(&env, KID).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_COPY_WITHOUT_KID).await;
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_KID_REMOVED).await;
-        assert_the_deletion_stands(&env, "a_child_no_copy_holds_is_deleted_at_once").await;
-        assert_eq!(
-            copy_conditions(&env),
-            vec![(
-                STALE_ID.to_string(),
-                holon_conditions::ConditionKind::BLOCK_IN_TWO_FILES
-            )],
-        );
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// The copy is adopted while a child's deletion is undone: the owner's side
-/// deleted the child, the copy did not change it, so it stays deleted.
-#[test]
-fn an_undone_deletion_stands_when_the_copy_is_adopted() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-        wait_for_row(&env, KID).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_KID_REMOVED).await;
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_RELEASED).await;
-        assert_eq!(
-            parent_of(&env, STALE_ID).await.as_deref(),
-            Some("block:overview"),
-            "premise: Overview.org adopts the heading"
-        );
-        assert_eq!(
-            count_rows(&env, KID).await,
-            0,
-            "the deletion does not stand"
-        );
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while read_file(&env, "Overview.org")
-            .await
-            .contains("bulk-0-0-kid")
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "Overview.org still holds the deleted child:\n{}",
-                read_file(&env, "Overview.org").await
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(
-            copy_conditions(&env).is_empty(),
-            "{:?}",
-            copy_conditions(&env)
-        );
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// The user deletes the child from its own file, Holon puts it back, and Holon
-/// is closed.
-async fn undone_then_closed(rt: Arc<tokio::runtime::Runtime>) -> TestEnvironment {
+/// The user deletes the child from the day page while another file holds a copy
+/// of it, Holon is closed, and at the next start it cannot read that file.
+async fn child_cut_and_copy_refused(rt: Arc<tokio::runtime::Runtime>) -> TestEnvironment {
     let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
     wait_for_row(&env, KID).await;
     save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
     save_and_settle(&env, "DayPage.org", DAY_PAGE_KID_REMOVED).await;
-    assert!(
-        copy_conditions(&env).contains(&(
-            KID.to_string(),
-            holon_conditions::ConditionKind::DELETION_UNDONE_BLOCK_IN_OTHER_FILE
-        )),
-        "premise: the undone deletion is disclosed"
-    );
     env.stop_app().await.expect("stop_app");
+    env.write_org_file("Overview.org", OVERVIEW_WITH_CHILD_REFUSED)
+        .await
+        .expect("give Overview.org a page id Holon refuses");
+    env.start_app(true).await.expect("restart");
+    wait_for_row(&env, "block:day-keeps").await;
+    let notices = file_sync_notices(&env);
+    assert!(names_all(&notices, &["Overview.org"]), "{notices:?}");
+    assert_eq!(
+        read_file(&env, "Overview.org").await,
+        OVERVIEW_WITH_CHILD_REFUSED,
+        "Holon wrote into a file it cannot read"
+    );
+    assert_not_in_day_page(&env).await;
     env
 }
 
-/// The record is vault state, beside the Loro snapshot: the database is
-/// rebuilt from the files and would lose it.
-#[test]
-fn an_undone_deletion_is_kept_beside_the_loro_snapshot() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let env = undone_then_closed(rt).await;
-        assert!(
-            read_file(&env, ".loro/undone-deletions.json")
-                .await
-                .contains("bulk-0-0-kid"),
-            "the undone deletion is not kept beside the Loro snapshot"
-        );
-    });
-}
-
-/// The copy loses the child while Holon is closed: at boot the deletion from
-/// the owner's file stands.
-#[test]
-fn an_undone_deletion_stands_when_the_copy_lets_go_while_closed() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = undone_then_closed(rt).await;
-        env.write_org_file("Overview.org", OVERVIEW_COPY_WITHOUT_KID)
-            .await
-            .expect("remove the child from the copy");
-        env.start_app(true).await.expect("restart");
-        wait_for_row(&env, "block:day-keeps").await;
-        env.settle().await;
-        assert_the_deletion_stands(
-            &env,
-            "an_undone_deletion_stands_when_the_copy_lets_go_while_closed",
-        )
-        .await;
-        assert_eq!(
-            copy_conditions(&env),
-            vec![(
-                STALE_ID.to_string(),
-                holon_conditions::ConditionKind::BLOCK_IN_TWO_FILES
-            )],
-        );
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// Holon restarts while the deletion is undone: the disclosure comes back,
-/// and the copy losing the child afterwards still lets the deletion stand.
-#[test]
-fn an_undone_deletion_survives_a_restart() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = undone_then_closed(rt).await;
-        env.start_app(true).await.expect("restart");
-        wait_for_row(&env, "block:day-keeps").await;
-        env.settle().await;
-        assert!(
-            copy_conditions(&env).contains(&(
-                KID.to_string(),
-                holon_conditions::ConditionKind::DELETION_UNDONE_BLOCK_IN_OTHER_FILE
-            )),
-            "the restart forgot the undone deletion: {:?}",
-            copy_conditions(&env)
-        );
-        save_and_settle(&env, "Overview.org", OVERVIEW_COPY_WITHOUT_KID).await;
-        assert_the_deletion_stands(&env, "an_undone_deletion_survives_a_restart").await;
-        env.stop_app().await.expect("stop_app");
-    });
+async fn assert_not_in_day_page(env: &TestEnvironment) {
+    let day = read_file(env, "DayPage.org").await;
+    assert!(
+        day.contains("* Day keeps this\n") && !day.contains("child line"),
+        "{day}"
+    );
 }
 
 fn condition_subjects(env: &TestEnvironment, kind: &str) -> Vec<String> {
@@ -1614,86 +619,6 @@ fn condition_subjects(env: &TestEnvironment, kind: &str) -> Vec<String> {
         .filter(|c| c.reason.condition_kind() == kind)
         .map(|c| c.subject)
         .collect()
-}
-
-/// Boot over an undone deletion whose record reads as `bytes`: the record is
-/// disclosed and moved aside, the vault still syncs, and nothing is lost.
-fn an_unreadable_undone_deletions_record(bytes: &'static str) {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = undone_then_closed(rt).await;
-        env.write_org_file(".loro/undone-deletions.json", bytes)
-            .await
-            .expect("damage the record");
-        env.start_app(true).await.expect("restart");
-        wait_for_row(&env, "block:day-keeps").await;
-        env.settle().await;
-
-        let unreadable = condition_subjects(
-            &env,
-            holon_conditions::ConditionKind::VAULT_STATE_UNREADABLE,
-        );
-        assert_eq!(
-            unreadable.len(),
-            1,
-            "the unreadable record is not disclosed: {unreadable:?}"
-        );
-        assert!(unreadable[0].ends_with(".loro/undone-deletions.json"));
-        assert!(
-            read_file(&env, ".loro/undone-deletions.json")
-                .await
-                .is_empty(),
-            "the unreadable record is still in place"
-        );
-        assert!(
-            condition_subjects(
-                &env,
-                holon_conditions::ConditionKind::VAULT_SYNC_NOT_STARTED
-            )
-            .is_empty(),
-            "an unreadable record must not stop the sync"
-        );
-        assert_eq!(count_rows(&env, KID).await, 1, "the put-back child is gone");
-
-        save_and_settle(
-            &env,
-            "Later.org",
-            "#+TITLE: Later\n#+ID: later\n* After\n:PROPERTIES:\n:ID: after-1\n:END:\n",
-        )
-        .await;
-        assert_eq!(
-            count_rows(&env, "block:after-1").await,
-            1,
-            "the vault stopped syncing"
-        );
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-#[test]
-fn an_unparseable_undone_deletions_record_is_set_aside_and_disclosed() {
-    an_unreadable_undone_deletions_record("{ this is not the json we wrote");
-}
-
-#[test]
-fn an_empty_undone_deletions_record_is_set_aside_and_disclosed() {
-    an_unreadable_undone_deletions_record("");
-}
-
-/// Stop a session whose file-sync controller died or never ran. What it had
-/// queued is never written, and the shutdown names it; whether anything was
-/// queued depends on where the controller died, so both outcomes are accepted.
-async fn crash_point_reached() {
-    holon_integration_tests::polling::wait_until("the armed crash point fired", HANG, || async {
-        match holon_filesystem::crash_injection::armed() {
-            None => holon_integration_tests::polling::Probe::Reached(()),
-            Some(point) => {
-                holon_integration_tests::polling::Probe::NotYet(format!("{point} still armed"))
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|hung| panic!("{hung}"));
 }
 
 async fn condition_raised(env: &TestEnvironment, kind: &str) {
@@ -1712,117 +637,38 @@ async fn condition_raised(env: &TestEnvironment, kind: &str) {
     .unwrap_or_else(|hung| panic!("{hung}"));
 }
 
-async fn stop_after_the_controller_died(env: &mut TestEnvironment) {
-    if let Err(e) = env.stop_app().await {
-        assert!(
-            format!("{e:#}").contains("the org write-back did not settle"),
-            "stop_app after the controller died: {e:#}"
-        );
-    }
-}
-
-/// A controller that fails before it watches the vault says so: the user
-/// sees that nothing syncs and why, instead of a healthy-looking window.
+/// A conflict file that a sync tool left beside a page is told and not read,
+/// and the vault syncs.
 #[test]
-fn a_file_sync_controller_that_cannot_start_is_disclosed() {
+fn a_conflict_file_of_a_sync_tool_is_told_and_the_vault_syncs() {
     let rt = runtime();
     rt.clone().block_on(async move {
+        const CONFLICT: &str = "DayPage.sync-conflict-20260101-000000-ABCDEFG.org";
         let mut env = TestEnvironment::new(rt).expect("TestEnvironment::new");
         env.set_enable_loro(false);
-        env.write_org_file("DayPage.org", DAY_PAGE_WITH_KID_AND_KEEPER)
-            .await
-            .expect("write DayPage.org");
-        env.write_org_file(
-            "DayPage.sync-conflict-20260101-000000-ABCDEFG.org",
-            DAY_PAGE_WITH_KID_AND_KEEPER,
-        )
-        .await
-        .expect("write a sync-conflict artifact");
-        env.start_app(true).await.expect("start_app");
-        condition_raised(
-            &env,
-            holon_conditions::ConditionKind::VAULT_SYNC_NOT_STARTED,
-        )
-        .await;
-        let not_started = condition_subjects(
-            &env,
-            holon_conditions::ConditionKind::VAULT_SYNC_NOT_STARTED,
-        );
-        assert_eq!(
-            not_started.len(),
-            1,
-            "the file sync never started and nothing says so"
-        );
-        stop_after_the_controller_died(&mut env).await;
-    });
-}
-
-/// The app dies at `crash_point` while it undoes the user's deletion of the
-/// child: the record of the undone deletion reached the vault first, so the
-/// next boot still knows the deletion is pending, and it stands once the copy
-/// lets go of the child.
-fn an_undone_deletion_survives_a_crash_at(
-    test: &'static str,
-    crash_point: &'static str,
-    put_back_before_crash: bool,
-) {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-        wait_for_row(&env, KID).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-        holon_filesystem::crash_injection::arm(crash_point);
-        // The controller dies in this ingest, so it never reports it processed.
-        env.write_org_file("DayPage.org", DAY_PAGE_KID_REMOVED)
-            .await
-            .expect("delete the child from DayPage.org");
-        crash_point_reached().await;
-        assert_eq!(
-            read_file(&env, "DayPage.org")
+        for name in ["DayPage.org", CONFLICT] {
+            env.write_org_file(name, DAY_PAGE_WITH_KID_AND_KEEPER)
                 .await
-                .contains("bulk-0-0-kid"),
-            put_back_before_crash,
-            "premise: the crash at {crash_point} is on the wrong side of the put-back"
-        );
-        stop_after_the_controller_died(&mut env).await;
+                .unwrap_or_else(|e| panic!("write {name}: {e:#}"));
+        }
+        env.start_app(true).await.expect("start_app");
+        wait_for_row(&env, KID).await;
 
-        env.start_app(true).await.expect("restart");
-        wait_for_row(&env, "block:day-keeps").await;
-        eventually_on_disk(&env, "DayPage.org", "bulk-0-0-kid").await;
-        env.settle().await;
-        assert!(
-            copy_conditions(&env).contains(&(
-                KID.to_string(),
-                holon_conditions::ConditionKind::DELETION_UNDONE_BLOCK_IN_OTHER_FILE
-            )),
-            "the crash lost the undone deletion: {:?}",
-            copy_conditions(&env)
+        env.update_block_content(KID, "child edited in Holon")
+            .await
+            .expect("edit the child in Holon");
+        eventually_on_disk(&env, "DayPage.org", "child edited in Holon").await;
+        save_and_settle(&env, "DayPage.org", DAY_PAGE_KID_REMOVED).await;
+        assert_eq!(count_rows(&env, KID).await, 0);
+        assert_eq!(
+            read_file(&env, CONFLICT).await,
+            DAY_PAGE_WITH_KID_AND_KEEPER
         );
-        save_and_settle(&env, "Overview.org", OVERVIEW_COPY_WITHOUT_KID).await;
-        assert_the_deletion_stands(&env, test).await;
+        let notices = file_sync_notices(&env);
+        assert!(names_all(&notices, &[CONFLICT]), "{notices:?}");
+
         env.stop_app().await.expect("stop_app");
     });
-}
-
-/// The put-back line is in the file, and the record written before it.
-#[test]
-fn an_undone_deletion_survives_a_crash_after_the_put_back() {
-    an_undone_deletion_survives_a_crash_at(
-        "an_undone_deletion_survives_a_crash_after_the_put_back",
-        "after_ingest_write_back",
-        true,
-    );
-}
-
-/// Only the record reached the vault: the child is gone from its own file and
-/// still in the store. The next boot puts it back again.
-#[test]
-fn an_undone_deletion_survives_a_crash_before_the_put_back() {
-    an_undone_deletion_survives_a_crash_at(
-        "an_undone_deletion_survives_a_crash_before_the_put_back",
-        "after_undone_deletions_persisted",
-        false,
-    );
 }
 
 /// A vault the app cannot watch says so, and still syncs: the vault is
@@ -1837,19 +683,13 @@ fn a_vault_that_cannot_be_watched_is_disclosed() {
         env.write_org_file("DayPage.org", DAY_PAGE_WITH_KID_AND_KEEPER)
             .await
             .expect("write DayPage.org");
-        holon_filesystem::crash_injection::arm("arm_watcher");
+        holon_filesystem::crash_injection::arm_and_hold("arm_watcher");
         env.start_app(true).await.expect("start_app");
-        condition_raised(
-            &env,
-            holon_conditions::ConditionKind::VAULT_SYNC_NOT_STARTED,
-        )
-        .await;
-        let not_started = condition_subjects(
-            &env,
-            holon_conditions::ConditionKind::VAULT_SYNC_NOT_STARTED,
-        );
+        condition_raised(&env, holon_conditions::FileSyncKind::NotWatched.name()).await;
+        let not_watched =
+            condition_subjects(&env, holon_conditions::FileSyncKind::NotWatched.name());
         assert_eq!(
-            not_started.len(),
+            not_watched.len(),
             1,
             "the vault is not watched and nothing says so"
         );
@@ -1873,158 +713,6 @@ fn a_vault_that_cannot_be_watched_is_disclosed() {
     });
 }
 
-/// What ends the undone deletion of the child.
-#[derive(Clone, Copy, Debug)]
-enum Ending {
-    /// The user cuts the whole heading from its own file; the copy adopts it.
-    CopyAdopted,
-    /// The user deletes the child from the copy too.
-    CopyLetsGo,
-    /// The user deletes the file that holds the copy.
-    CopyFileDeleted,
-    /// The user deletes the child in Holon.
-    DeletedInHolon,
-}
-
-async fn end_the_undone_deletion(env: &TestEnvironment, ending: Ending) {
-    match ending {
-        Ending::CopyAdopted => {
-            env.write_org_file("DayPage.org", DAY_PAGE_RELEASED)
-                .await
-                .expect("cut the heading from DayPage.org");
-        }
-        Ending::CopyLetsGo => {
-            env.write_org_file("Overview.org", OVERVIEW_COPY_WITHOUT_KID)
-                .await
-                .expect("delete the child from Overview.org");
-        }
-        Ending::CopyFileDeleted => env
-            .org_fs
-            .remove_file(&env.org_root().join("Overview.org"))
-            .expect("delete Overview.org"),
-        Ending::DeletedInHolon => env
-            .delete_block(KID)
-            .await
-            .expect("delete the child in Holon"),
-    }
-}
-
-/// The app dies at `crash_point` while `ending` ends the undone deletion of
-/// the child: after the restart the user's deletion stands, and nothing about
-/// it is left disclosed.
-fn a_standing_deletion_survives_a_crash_at(
-    test: &'static str,
-    ending: Ending,
-    crash_point: &'static str,
-) {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-        wait_for_row(&env, KID).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_KID_REMOVED).await;
-        assert!(
-            copy_conditions(&env).contains(&(
-                KID.to_string(),
-                holon_conditions::ConditionKind::DELETION_UNDONE_BLOCK_IN_OTHER_FILE
-            )),
-            "premise: the undone deletion is disclosed"
-        );
-        holon_filesystem::crash_injection::arm(crash_point);
-        end_the_undone_deletion(&env, ending).await;
-        crash_point_reached().await;
-        assert_eq!(
-            holon_filesystem::crash_injection::armed(),
-            None,
-            "premise: {ending:?} never reached {crash_point}"
-        );
-        stop_after_the_controller_died(&mut env).await;
-
-        env.start_app(true).await.expect("restart");
-        wait_for_row(&env, "block:day-keeps").await;
-        env.settle().await;
-        assert_the_deletion_stands(&env, test).await;
-        if matches!(ending, Ending::CopyAdopted) {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while read_file(&env, "Overview.org")
-                .await
-                .contains("bulk-0-0-kid")
-            {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "Overview.org still holds the deleted child:\n{}",
-                    read_file(&env, "Overview.org").await
-                );
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-#[test]
-fn an_adopted_copy_keeps_the_deletion_after_a_crash_before_its_store_change() {
-    a_standing_deletion_survives_a_crash_at(
-        "an_adopted_copy_keeps_the_deletion_after_a_crash_before_its_store_change",
-        Ending::CopyAdopted,
-        "after_undone_deletions_persisted",
-    );
-}
-
-#[test]
-fn an_adopted_copy_keeps_the_deletion_after_a_crash_after_its_write_back() {
-    a_standing_deletion_survives_a_crash_at(
-        "an_adopted_copy_keeps_the_deletion_after_a_crash_after_its_write_back",
-        Ending::CopyAdopted,
-        "after_ingest_write_back",
-    );
-}
-
-#[test]
-fn an_adopted_copy_keeps_the_deletion_after_a_crash_before_the_record_is_written() {
-    a_standing_deletion_survives_a_crash_at(
-        "an_adopted_copy_keeps_the_deletion_after_a_crash_before_the_record_is_written",
-        Ending::CopyAdopted,
-        "before_undone_deletions_written",
-    );
-}
-
-#[test]
-fn a_copy_letting_go_keeps_the_deletion_after_a_crash_before_its_store_change() {
-    a_standing_deletion_survives_a_crash_at(
-        "a_copy_letting_go_keeps_the_deletion_after_a_crash_before_its_store_change",
-        Ending::CopyLetsGo,
-        "after_undone_deletions_persisted",
-    );
-}
-
-#[test]
-fn a_copy_letting_go_keeps_the_deletion_after_a_crash_before_the_record_is_written() {
-    a_standing_deletion_survives_a_crash_at(
-        "a_copy_letting_go_keeps_the_deletion_after_a_crash_before_the_record_is_written",
-        Ending::CopyLetsGo,
-        "before_undone_deletions_written",
-    );
-}
-
-#[test]
-fn a_deleted_copy_file_keeps_the_deletion_after_a_crash_before_the_record_is_written() {
-    a_standing_deletion_survives_a_crash_at(
-        "a_deleted_copy_file_keeps_the_deletion_after_a_crash_before_the_record_is_written",
-        Ending::CopyFileDeleted,
-        "before_undone_deletions_written",
-    );
-}
-
-#[test]
-fn a_holon_deletion_keeps_the_deletion_after_a_crash_before_the_record_is_written() {
-    a_standing_deletion_survives_a_crash_at(
-        "a_holon_deletion_keeps_the_deletion_after_a_crash_before_the_record_is_written",
-        Ending::DeletedInHolon,
-        "before_undone_deletions_written",
-    );
-}
-
 const OVERVIEW_WITH_CHILD_REFUSED: &str = "\
 #+TITLE: Overview
 #+ID: doc:overview
@@ -2038,354 +726,155 @@ const OVERVIEW_WITH_CHILD_REFUSED: &str = "\
 :END:
 ";
 
-/// The copy file is refused at boot while it still holds the child: whether
-/// it holds it is unknown, so the deletion stays undone and disclosed, naming
-/// the file.
+/// The deletion holds while the file with the copy cannot be read. When it can
+/// be read again the copy lives on there, until the user deletes it there too.
 #[test]
-fn an_undone_deletion_stays_while_its_copy_file_cannot_be_read() {
+fn a_deletion_holds_while_the_file_of_the_copy_cannot_be_read() {
     let rt = runtime();
     rt.clone().block_on(async move {
-        let mut env = undone_then_closed(rt).await;
-        env.write_org_file("Overview.org", OVERVIEW_WITH_CHILD_REFUSED)
-            .await
-            .expect("give Overview.org a page id Holon refuses");
-        env.start_app(true).await.expect("restart");
-        wait_for_row(&env, "block:day-keeps").await;
-        env.settle().await;
-        assert_eq!(
-            ingest_refusals(&env).len(),
-            1,
-            "premise: Overview.org is refused"
-        );
-        assert_eq!(
-            count_rows(&env, KID).await,
-            1,
-            "the deletion stood over a copy Holon could not read"
-        );
-        assert!(
-            read_file(&env, "DayPage.org")
-                .await
-                .contains("bulk-0-0-kid"),
-            "the put-back line left DayPage.org"
-        );
-        let undone: Vec<_> = env
-            .injector()
-            .expect("injector")
-            .resolve::<Arc<holon_conditions::ConditionBus>>()
-            .current()
-            .into_iter()
-            .filter_map(|c| match c.reason {
-                holon_conditions::ConditionKind::DeletionUndoneBlockInOtherFile {
-                    copy_files,
-                    ..
-                } => Some((c.subject, copy_files)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(undone.len(), 1, "the undone deletion is not disclosed");
-        assert_eq!(undone[0].0, KID);
-        assert!(
-            undone[0].1.len() == 1 && undone[0].1[0].ends_with("Overview.org"),
-            "the disclosure does not name the unread copy file: {undone:?}"
-        );
+        let mut env = child_cut_and_copy_refused(rt).await;
 
         save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-        assert_eq!(
-            count_rows(&env, KID).await,
-            1,
-            "the repaired copy lost the child"
-        );
-        save_and_settle(&env, "Overview.org", OVERVIEW_COPY_WITHOUT_KID).await;
-        assert_the_deletion_stands(
-            &env,
-            "an_undone_deletion_stays_while_its_copy_file_cannot_be_read",
-        )
-        .await;
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// One record of the undone deletions names a file outside the vault: that
-/// record is refused and disclosed, the other records stand, and the vault
-/// syncs.
-#[test]
-fn an_undone_deletion_record_outside_the_vault_is_refused_alone() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = undone_then_closed(rt).await;
-        let valid = read_file(&env, ".loro/undone-deletions.json").await;
-        let mut records: Vec<serde_json::Value> =
-            serde_json::from_str(&valid).expect("premise: the record parses");
-        assert_eq!(records.len(), 1, "premise: one undone deletion");
-        records.push(serde_json::json!({
-            "block": "block:elsewhere",
-            "root": "block:elsewhere-root",
-            "file": "/nowhere-outside-the-vault/Else.org",
-            "copy_files": ["Overview.org"],
-            "put_back": "0",
-        }));
-        env.write_org_file(
-            ".loro/undone-deletions.json",
-            &serde_json::to_string_pretty(&records).expect("serialize"),
-        )
-        .await
-        .expect("write the record");
-        env.start_app(true).await.expect("restart");
-        wait_for_row(&env, "block:day-keeps").await;
-        env.settle().await;
-
-        let unreadable = condition_subjects(
-            &env,
-            holon_conditions::ConditionKind::VAULT_STATE_UNREADABLE,
-        );
-        assert_eq!(
-            unreadable.len(),
-            1,
-            "the refused record is not disclosed: {unreadable:?}"
-        );
         assert!(
-            copy_conditions(&env).contains(&(
-                KID.to_string(),
-                holon_conditions::ConditionKind::DELETION_UNDONE_BLOCK_IN_OTHER_FILE
-            )),
-            "the valid record was dropped with the refused one: {:?}",
-            copy_conditions(&env)
-        );
-        save_and_settle(
-            &env,
-            "Later.org",
-            "#+TITLE: Later\n#+ID: later\n* After\n:PROPERTIES:\n:ID: after-1\n:END:\n",
-        )
-        .await;
-        assert_eq!(
-            count_rows(&env, "block:after-1").await,
-            1,
-            "the vault stopped syncing"
-        );
-        assert!(
-            ingest_refusals(&env).is_empty(),
-            "a file is blamed for the refused record: {:?}",
-            ingest_refusals(&env)
-        );
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// A step of the vault's start fails after the sync started: the user is
-/// told what did not run.
-#[test]
-fn a_failed_start_step_of_the_vault_is_disclosed() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = undone_then_closed(rt).await;
-        holon_filesystem::crash_injection::arm("settle_undone_deletions");
-        env.start_app(true).await.expect("restart");
-        wait_for_row(&env, "block:day-keeps").await;
-        crash_point_reached().await;
-        condition_raised(
-            &env,
-            holon_conditions::ConditionKind::VAULT_START_INCOMPLETE,
-        )
-        .await;
-        assert_eq!(
-            holon_filesystem::crash_injection::armed(),
-            None,
-            "premise: the boot never settled the undone deletions"
-        );
-        let incomplete = condition_subjects(
-            &env,
-            holon_conditions::ConditionKind::VAULT_START_INCOMPLETE,
-        );
-        assert_eq!(
-            incomplete.len(),
-            1,
-            "the failed start step is not disclosed"
-        );
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-const DAY_PAGE_KID_RETYPED: &str = "\
-#+TITLE: DayPage
-#+ID: area-daypage
-* Q1W  q9
-:PROPERTIES:
-:ID: bulk-0-0
-:END:
-** child line I typed again on purpose
-:PROPERTIES:
-:ID: bulk-0-0-kid
-:END:
-* Day keeps this
-:PROPERTIES:
-:ID: day-keeps
-:END:
-";
-
-async fn assert_the_deletion_ended_by_edit(env: &TestEnvironment, text: &str) {
-    assert_eq!(
-        count_rows(env, KID).await,
-        1,
-        "the edited block was deleted"
-    );
-    assert_eq!(column_of(env, KID, "content").await, text);
-    assert!(
-        read_file(env, "DayPage.org").await.contains(text),
-        "DayPage.org lost the edited block:\n{}",
-        read_file(env, "DayPage.org").await
-    );
-    assert_eq!(
-        condition_subjects(env, holon_conditions::ConditionKind::DELETION_ENDED_BY_EDIT),
-        vec![KID.to_string()],
-        "the end of the deletion is not disclosed"
-    );
-    assert!(
-        !copy_conditions(env).iter().any(|(_, kind)| *kind
-            == holon_conditions::ConditionKind::DELETION_UNDONE_BLOCK_IN_OTHER_FILE),
-        "the undone-deletion warning is still raised: {:?}",
-        copy_conditions(env)
-    );
-}
-
-/// While Holon is closed, the copy lets go of the child and the user types
-/// the child back into its own file, same id, new text: the new text stays.
-#[test]
-fn a_child_typed_back_with_new_text_while_closed_keeps_the_new_text() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = undone_then_closed(rt).await;
-        env.write_org_file("Overview.org", OVERVIEW_COPY_WITHOUT_KID)
-            .await
-            .expect("the copy lets go");
-        env.write_org_file("DayPage.org", DAY_PAGE_KID_RETYPED)
-            .await
-            .expect("the user types the child back with new text");
-        env.start_app(true).await.expect("restart");
-        wait_for_row(&env, "block:day-keeps").await;
-        env.settle().await;
-        assert_the_deletion_ended_by_edit(&env, "child line I typed again on purpose").await;
-        assert!(
-            !read_file(&env, ".loro/undone-deletions.json")
+            read_file(&env, "Overview.org")
                 .await
-                .contains("bulk-0-0-kid"),
-            "the record of the ended deletion stays in the vault"
+                .contains("** child line\n")
         );
-        env.stop_app().await.expect("stop_app");
-    });
-}
+        assert_eq!(rows_titled(&env, "child line").await, 1);
+        assert_not_in_day_page(&env).await;
 
-/// The user edits the put-back child in Holon: the deletion no longer stands,
-/// so the copy letting go keeps the edit.
-#[test]
-fn a_put_back_child_edited_in_holon_stays_when_the_copy_lets_go() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-        wait_for_row(&env, KID).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_KID_REMOVED).await;
-        env.update_block_content(KID, "child edited in Holon")
-            .await
-            .expect("edit the put-back child in Holon");
-        eventually_on_disk(&env, "DayPage.org", "child edited in Holon").await;
         save_and_settle(&env, "Overview.org", OVERVIEW_COPY_WITHOUT_KID).await;
-        assert_the_deletion_ended_by_edit(&env, "child edited in Holon").await;
+        until_file(&env, "Overview.org", HANG, |text| {
+            text.contains("* Q1W  q9\n") && !text.contains("child line")
+        })
+        .await;
+        assert_eq!(rows_titled(&env, "child line").await, 0);
+        assert_not_in_day_page(&env).await;
         env.stop_app().await.expect("stop_app");
     });
 }
 
-/// The copy file the boot could not read is deleted by the user: the deletion
-/// stands at once, and nothing names the vanished file.
+/// The user deletes the file with the copy while Holon cannot read it: its page
+/// goes, and its text is in a kept copy that a notice names.
 #[test]
-fn an_unread_copy_file_the_user_deletes_lets_the_deletion_stand() {
+fn an_unread_file_the_user_deletes_is_kept_and_told() {
     let rt = runtime();
     rt.clone().block_on(async move {
-        let mut env = undone_then_closed(rt).await;
-        env.write_org_file("Overview.org", OVERVIEW_WITH_CHILD_REFUSED)
-            .await
-            .expect("give Overview.org a page id Holon refuses");
-        env.start_app(true).await.expect("restart");
-        wait_for_row(&env, "block:day-keeps").await;
-        env.settle().await;
-        assert_eq!(
-            count_rows(&env, KID).await,
-            1,
-            "premise: the deletion stays undone"
-        );
+        let mut env = child_cut_and_copy_refused(rt).await;
         env.org_fs
             .remove_file(&env.org_root().join("Overview.org"))
             .expect("delete Overview.org");
+        holon_integration_tests::polling::wait_until("a told copy", HANG, || async {
+            let kept = copies(&env);
+            if kept
+                .iter()
+                .any(|copy| copy.told && copy.text.contains("child line"))
+            {
+                holon_integration_tests::polling::Probe::Reached(())
+            } else {
+                holon_integration_tests::polling::Probe::NotYet(format!("{kept:?}"))
+            }
+        })
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
         env.settle().await;
-        assert_the_deletion_stands(
-            &env,
-            "an_unread_copy_file_the_user_deletes_lets_the_deletion_stand",
-        )
-        .await;
+        assert_eq!(rows_titled(&env, "child line").await, 0);
+        assert_eq!(count_rows(&env, "block:overview").await, 0);
+        assert!(!env.org_root().join("Overview.org").exists());
+        assert_not_in_day_page(&env).await;
         env.stop_app().await.expect("stop_app");
     });
 }
 
-/// The walk over the vault's files fails at boot: the start is disclosed as
-/// incomplete.
-#[test]
-fn a_vault_walk_that_fails_at_boot_is_disclosed() {
+async fn all_rows(env: &TestEnvironment) -> Vec<String> {
+    let rows = env
+        .query_sql("SELECT id, parent_id, content FROM block_raw ORDER BY id")
+        .await
+        .expect("query block_raw");
+    rows.iter()
+        .map(|row| {
+            let [id, parent, content] = ["id", "parent_id", "content"].map(|c| row.get(c));
+            format!("{id:?} {parent:?} {content:?}")
+        })
+        .collect()
+}
+
+/// The whole vault cannot be opened at a start: Holon refuses to start and says
+/// why. At the next start, with the vault open, no page and no line is gone.
+fn a_closed_vault_refuses_the_start(loro: bool) {
+    fn set_mode(folder: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode))
+            .expect("set the mode of the vault");
+    }
+
+    const FILES: [&str; 2] = ["DayPage.org", "Notes.org"];
     let rt = runtime();
     rt.clone().block_on(async move {
-        let mut env = undone_then_closed(rt).await;
-        holon_filesystem::crash_injection::arm("scan_vault_files");
-        env.start_app(true).await.expect("restart");
-        wait_for_row(&env, "block:day-keeps").await;
-        crash_point_reached().await;
-        condition_raised(
-            &env,
-            holon_conditions::ConditionKind::VAULT_START_INCOMPLETE,
-        )
-        .await;
-        assert_eq!(
-            holon_filesystem::crash_injection::armed(),
-            None,
-            "premise: the boot never walked the vault"
-        );
-        let incomplete: Vec<String> = env
-            .injector()
-            .expect("injector")
-            .resolve::<Arc<holon_conditions::ConditionBus>>()
-            .current()
+        let mut env = TestEnvironment::new(rt).expect("TestEnvironment::new");
+        env.set_enable_loro(loro);
+        for (name, text) in FILES
             .into_iter()
-            .filter_map(|c| match c.reason {
-                holon_conditions::ConditionKind::VaultStartIncomplete { step, .. } => Some(step),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            incomplete,
-            vec!["reading the vault's files".to_string()],
-            "the failed walk is not disclosed"
+            .zip([DAY_PAGE_WITH_KID_AND_KEEPER, NOTES_ORG])
+        {
+            env.write_org_file(name, text).await.expect("write a page");
+        }
+        env.start_app(true).await.expect("start_app");
+        for id in [KID, "block:day-keeps", "block:notes-1"] {
+            wait_for_row(&env, id).await;
+        }
+        let rows_before = all_rows(&env).await;
+        env.stop_app().await.expect("stop_app");
+        let mut files_before = Vec::new();
+        for name in FILES {
+            files_before.push(read_file(&env, name).await);
+        }
+
+        let vault = env.org_root().to_path_buf();
+        set_mode(&vault, 0o000);
+        let is_closed = std::fs::read_dir(&vault).is_err();
+        let started = env.start_app(true).await;
+        set_mode(&vault, 0o755);
+        assert!(is_closed, "premise: the mode does nothing");
+        let reason = format!(
+            "{:#}",
+            started.expect_err("Holon started without its vault")
         );
+        assert!(
+            reason.contains("refusing to start")
+                && reason.contains("Permission denied")
+                && reason.contains(&*vault.to_string_lossy()),
+            "{reason}"
+        );
+
+        env.start_app(true)
+            .await
+            .expect("start with the vault open");
+        for id in [KID, "block:day-keeps", "block:notes-1"] {
+            wait_for_row(&env, id).await;
+        }
+        let rows_after = all_rows(&env).await;
+        let gone: Vec<_> = rows_before
+            .iter()
+            .filter(|row| !rows_after.contains(row))
+            .collect();
+        assert!(gone.is_empty(), "gone or changed: {gone:#?}");
+        for (name, before) in FILES.into_iter().zip(files_before) {
+            assert_eq!(read_file(&env, name).await, before, "{name}");
+        }
         env.stop_app().await.expect("stop_app");
     });
 }
 
-const DAY_PAGE_KID_WITH_GRANDCHILD: &str = "\
-#+TITLE: DayPage
-#+ID: area-daypage
-* Q1W  q9
-:PROPERTIES:
-:ID: bulk-0-0
-:END:
-** child line
-:PROPERTIES:
-:ID: bulk-0-0-kid
-:END:
-*** grandchild the user wrote
-:PROPERTIES:
-:ID: kid-gc
-:END:
-* Day keeps this
-:PROPERTIES:
-:ID: day-keeps
-:END:
-";
+#[test]
+fn a_closed_vault_refuses_the_start_sqlonly() {
+    a_closed_vault_refuses_the_start(false);
+}
+
+#[test]
+fn a_closed_vault_refuses_the_start_loro() {
+    a_closed_vault_refuses_the_start(true);
+}
 
 const NOTES_ORG: &str = "\
 #+TITLE: Notes
@@ -2395,229 +884,6 @@ const NOTES_ORG: &str = "\
 :ID: notes-1
 :END:
 ";
-
-const GRANDCHILD: &str = "block:kid-gc";
-
-async fn put_back_kid(env: &TestEnvironment) {
-    wait_for_row(env, KID).await;
-    save_and_settle(env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-    save_and_settle(env, "DayPage.org", DAY_PAGE_KID_REMOVED).await;
-    eventually_on_disk(env, "DayPage.org", "bulk-0-0-kid").await;
-    assert!(
-        copy_conditions(env).contains(&(
-            KID.to_string(),
-            holon_conditions::ConditionKind::DELETION_UNDONE_BLOCK_IN_OTHER_FILE
-        )),
-        "premise: the undone deletion is disclosed: {:?}",
-        copy_conditions(env)
-    );
-}
-
-async fn assert_kid_and_grandchild_kept(env: &TestEnvironment) {
-    assert_eq!(
-        (
-            count_rows(env, KID).await,
-            count_rows(env, GRANDCHILD).await
-        ),
-        (1, 1),
-        "the standing deletion took the block the user wrote under the put-back child"
-    );
-    let day_page = read_file(env, "DayPage.org").await;
-    assert!(
-        day_page.contains("bulk-0-0-kid") && day_page.contains("kid-gc"),
-        "DayPage.org lost the child or the grandchild:\n{day_page}"
-    );
-    assert_eq!(
-        condition_subjects(env, holon_conditions::ConditionKind::DELETION_ENDED_BY_EDIT),
-        vec![KID.to_string()],
-        "the end of the deletion is not disclosed"
-    );
-}
-
-/// The user writes a grandchild under the put-back child in its own file;
-/// the copy then lets go of the child: both stay.
-#[test]
-fn a_grandchild_written_under_the_put_back_child_stays_when_the_copy_lets_go() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-        put_back_kid(&env).await;
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_KID_WITH_GRANDCHILD).await;
-        wait_for_row(&env, GRANDCHILD).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_COPY_WITHOUT_KID).await;
-        assert_kid_and_grandchild_kept(&env).await;
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// The user creates a grandchild under the put-back child in Holon; the copy
-/// then lets go of the child: both stay.
-#[test]
-fn a_grandchild_created_in_holon_under_the_put_back_child_stays_when_the_copy_lets_go() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-        put_back_kid(&env).await;
-        env.create_block("kid-gc", "bulk-0-0-kid", "grandchild the user wrote")
-            .await
-            .expect("create the grandchild in Holon");
-        eventually_on_disk(&env, "DayPage.org", "grandchild the user wrote").await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_COPY_WITHOUT_KID).await;
-        assert_kid_and_grandchild_kept(&env).await;
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// The user moves the put-back child in Holon to another page; the copy then
-/// lets go of it: it stays on that page.
-#[test]
-fn a_put_back_child_moved_in_holon_to_another_page_stays_when_the_copy_lets_go() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KID_AND_KEEPER).await;
-        save_and_settle(&env, "Notes.org", NOTES_ORG).await;
-        wait_for_row(&env, "block:notes-1").await;
-        put_back_kid(&env).await;
-        let mut params = std::collections::HashMap::new();
-        params.insert("id".to_string(), holon_api::Value::String(KID.to_string()));
-        params.insert(
-            "parent_id".to_string(),
-            holon_api::Value::String("block:notes-1".to_string()),
-        );
-        env.execute_operation("block", "move_block", params)
-            .await
-            .expect("move the child in Holon to Notes");
-        eventually_on_disk(&env, "Notes.org", "bulk-0-0-kid").await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_COPY_WITHOUT_KID).await;
-        assert_eq!(
-            count_rows(&env, KID).await,
-            1,
-            "the moved child was deleted"
-        );
-        assert_eq!(parent_of(&env, KID).await.as_deref(), Some("block:notes-1"));
-        let notes = read_file(&env, "Notes.org").await;
-        assert!(
-            notes.contains("bulk-0-0-kid"),
-            "Notes.org lost the child:\n{notes}"
-        );
-        assert_eq!(
-            condition_subjects(
-                &env,
-                holon_conditions::ConditionKind::DELETION_ENDED_BY_EDIT
-            ),
-            vec![KID.to_string()],
-            "the end of the deletion is not disclosed"
-        );
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// The copy holds the child but not its grandchild. The user deletes the
-/// child with its grandchild from its own file: the grandchild goes, the
-/// child is put back unedited, and its deletion stands once the copy lets go.
-#[test]
-fn a_put_back_child_whose_grandchild_no_copy_holds_still_lets_its_deletion_stand() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_KID_WITH_GRANDCHILD).await;
-        wait_for_row(&env, GRANDCHILD).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_CHILD).await;
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_KID_REMOVED).await;
-        eventually_on_disk(&env, "DayPage.org", "bulk-0-0-kid").await;
-        assert_eq!(
-            count_rows(&env, GRANDCHILD).await,
-            0,
-            "premise: the grandchild no copy holds is deleted"
-        );
-        assert_eq!(
-            condition_subjects(
-                &env,
-                holon_conditions::ConditionKind::DELETION_ENDED_BY_EDIT
-            ),
-            Vec::<String>::new(),
-            "the put-back child is said to be edited, though nobody edited it"
-        );
-        assert!(
-            copy_conditions(&env).contains(&(
-                KID.to_string(),
-                holon_conditions::ConditionKind::DELETION_UNDONE_BLOCK_IN_OTHER_FILE
-            )),
-            "the undone deletion is not disclosed: {:?}",
-            copy_conditions(&env)
-        );
-        save_and_settle(&env, "Overview.org", OVERVIEW_COPY_WITHOUT_KID).await;
-        assert_the_deletion_stands(
-            &env,
-            "a_put_back_child_whose_grandchild_no_copy_holds_still_lets_its_deletion_stand",
-        )
-        .await;
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-const OVERVIEW_WITH_KID_AND_GRANDCHILD: &str = "\
-#+TITLE: Overview
-#+ID: overview
-* Q1W  q9
-:PROPERTIES:
-:ID: bulk-0-0
-:END:
-** child line
-:PROPERTIES:
-:ID: bulk-0-0-kid
-:END:
-*** grandchild the user wrote
-:PROPERTIES:
-:ID: kid-gc
-:END:
-";
-
-/// The child and its grandchild are both put back. The user edits the
-/// grandchild in Holon: its deletion ends, and so does the child's, which now
-/// holds a block that stays.
-#[test]
-fn an_edit_of_a_put_back_grandchild_ends_the_put_back_child_too() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_KID_WITH_GRANDCHILD).await;
-        wait_for_row(&env, GRANDCHILD).await;
-        save_and_settle(&env, "Overview.org", OVERVIEW_WITH_KID_AND_GRANDCHILD).await;
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_KID_REMOVED).await;
-        eventually_on_disk(&env, "DayPage.org", "kid-gc").await;
-        assert_eq!(
-            copy_conditions(&env)
-                .into_iter()
-                .filter(|(_, kind)| *kind
-                    == holon_conditions::ConditionKind::DELETION_UNDONE_BLOCK_IN_OTHER_FILE)
-                .map(|(subject, _)| subject)
-                .collect::<Vec<_>>(),
-            vec![KID.to_string(), GRANDCHILD.to_string()],
-            "premise: both deletions are undone"
-        );
-        env.update_block_content(GRANDCHILD, "grandchild edited in Holon")
-            .await
-            .expect("edit the put-back grandchild in Holon");
-        eventually_on_disk(&env, "DayPage.org", "grandchild edited in Holon").await;
-        env.settle().await;
-        let mut ended = condition_subjects(
-            &env,
-            holon_conditions::ConditionKind::DELETION_ENDED_BY_EDIT,
-        );
-        ended.sort();
-        assert_eq!(
-            ended,
-            vec![KID.to_string(), GRANDCHILD.to_string()],
-            "the child's deletion still stands over the grandchild that stays"
-        );
-        assert!(
-            !copy_conditions(&env).iter().any(|(_, kind)| *kind
-                == holon_conditions::ConditionKind::DELETION_UNDONE_BLOCK_IN_OTHER_FILE),
-            "an undone-deletion warning is still raised: {:?}",
-            copy_conditions(&env)
-        );
-        env.stop_app().await.expect("stop_app");
-    });
-}
 
 /// Holon writes an edit to Notes.org and closes; the user restores the bytes
 /// Holon read before the edit; the next boot reads the restore.
@@ -2655,106 +921,43 @@ fn a_restore_of_earlier_bytes_while_closed_is_read_at_boot() {
     });
 }
 
-/// Holon dies between the write of an edit to Notes.org and the stamp of what
-/// it wrote; the user restores the bytes Holon read before the edit. The disk
-/// then equals the recorded base, which is also what a write that never landed
-/// leaves, so the boot keeps the store's edit and writes it again.
+/// Holon is killed just after it wrote an edit to Notes.org, and the user
+/// restores the earlier bytes. Whether the kill came before Holon had recorded
+/// its write is left to chance: the restore stands, or it is in a kept copy
+/// that a notice names.
 #[test]
-fn a_restore_inside_the_crash_window_between_write_and_stamp_keeps_the_stores_edit() {
+fn a_restore_after_a_kill_stands_or_is_kept_and_told() {
     let rt = runtime();
     rt.clone().block_on(async move {
         let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KEEPER).await;
         save_and_settle(&env, "Notes.org", NOTES_ORG).await;
         wait_for_row(&env, "block:notes-1").await;
         let read_before_the_edit = read_file(&env, "Notes.org").await;
-        holon_filesystem::crash_injection::arm("after_write_back");
         env.update_block_content("block:notes-1", "Note edited in Holon")
             .await
             .expect("edit notes-1 in Holon");
         eventually_on_disk(&env, "Notes.org", "Note edited in Holon").await;
-        crash_point_reached().await;
-        assert_eq!(
-            holon_filesystem::crash_injection::armed(),
-            None,
-            "premise: the controller did not die after the write"
-        );
-        stop_after_the_controller_died(&mut env).await;
+        env.kill_app().await.expect("kill_app");
         env.write_org_file("Notes.org", &read_before_the_edit)
             .await
             .expect("restore the earlier bytes while closed");
         env.start_app(true).await.expect("restart");
         wait_for_row(&env, "block:day-keeps").await;
-        env.settle().await;
-        assert_eq!(
-            column_of(&env, "block:notes-1", "content").await,
-            "Note edited in Holon",
-            "the boot reverted the store's edit"
-        );
-        eventually_on_disk(&env, "Notes.org", "Note edited in Holon").await;
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// `(kind, reason)` of every condition on the vault file `name`.
-fn conditions_on_file(env: &TestEnvironment, name: &str) -> Vec<(&'static str, String)> {
-    env.injector()
-        .expect("test environment must expose its injector")
-        .resolve::<Arc<holon_conditions::ConditionBus>>()
-        .current()
-        .into_iter()
-        .filter(|c| c.subject.ends_with(&format!("/{name}")))
-        .map(|c| (c.reason.condition_kind(), format!("{:?}", c.reason)))
-        .collect()
-}
-
-async fn drop_the_file_table(env: &TestEnvironment) {
-    use holon::di::DbHandleProvider;
-    env.injector()
-        .expect("injector")
-        .resolve::<dyn DbHandleProvider>()
-        .handle()
-        .execute_values("DROP TABLE file", vec![])
-        .await
-        .expect("drop the file table");
-}
-
-/// The `file` table refuses writes, then Holon edits a Notes.org block.
-/// Holon cannot record which bytes it would write, so it leaves the file as
-/// it is and says so on the file, naming the file table.
-#[test]
-fn a_write_back_the_file_table_cannot_record_is_not_written_and_says_why() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KEEPER).await;
-        save_and_settle(&env, "Notes.org", NOTES_ORG).await;
-        wait_for_row(&env, "block:notes-1").await;
-        let before = read_file(&env, "Notes.org").await;
-        drop_the_file_table(&env).await;
-        env.update_block_content("block:notes-1", "Edited after the drop")
-            .await
-            .expect("edit notes-1 in Holon");
-        condition_raised(&env, holon_conditions::ConditionKind::WRITEBACK_DEGRADED).await;
-        assert_eq!(
-            read_file(&env, "Notes.org").await,
-            before,
-            "the edit reached disk with no record of the bytes written"
-        );
-        let conditions = conditions_on_file(&env, "Notes.org");
-        assert!(
-            conditions.iter().any(|(kind, reason)| {
-                *kind == holon_conditions::ConditionKind::WRITEBACK_DEGRADED
-                    && reason.contains("file row")
-            }),
-            "the unwritten edit is not disclosed with its cause: {conditions:?}"
-        );
-        let refused = ingest_refusals(&env);
-        assert!(
-            !refused.iter().any(|path| path.ends_with("/Notes.org")),
-            "the store-side failure is disclosed as a failed ingest: {refused:?}"
-        );
-        if let Err(e) = env.stop_app().await {
-            assert!(format!("{e:#}").contains("Notes.org"), "stop_app: {e:#}");
+        let title = column_of(&env, "block:notes-1", "content").await;
+        until_file(&env, "Notes.org", HANG, |text| {
+            text.contains(&format!("* {title}\n"))
+        })
+        .await;
+        if title != "Note one" {
+            assert_eq!(title, "Note edited in Holon");
+            let kept = copies(&env);
+            assert!(
+                kept.iter()
+                    .any(|copy| copy.told && copy.text.contains("* Note one\n")),
+                "the restored text is in no told copy: {kept:?}"
+            );
         }
+        env.stop_app().await.expect("stop_app");
     });
 }
 
@@ -2804,111 +1007,6 @@ fn a_restore_of_pre_paste_bytes_while_closed_is_read_at_boot() {
             read_file(&env, "Notes.org").await,
             before_the_paste,
             "the boot wrote over the restore"
-        );
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-async fn file_row_hash(env: &TestEnvironment, name: &str) -> String {
-    let id = holon_api::EntityUri::file(name);
-    let rows = env
-        .query_sql(&format!(
-            "SELECT content_hash AS v FROM file WHERE id = '{}'",
-            id.as_str()
-        ))
-        .await
-        .unwrap_or_else(|e| panic!("query the file row of {name}: {e:#}"));
-    match rows.first().and_then(|r| r.get("v").cloned()) {
-        Some(holon_api::Value::String(s)) => s,
-        other => panic!("the file row of {name} holds no hash: {other:?}"),
-    }
-}
-
-/// Holon writes an edit to Notes.org: the file row holds no hash while the
-/// write is unrecorded, and the hash once the sync is idle.
-#[test]
-fn the_hash_of_a_write_back_is_recorded_when_the_sync_is_idle() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KEEPER).await;
-        save_and_settle(&env, "Notes.org", NOTES_ORG).await;
-        wait_for_row(&env, "block:notes-1").await;
-        env.update_block_content("block:notes-1", "Note edited in Holon")
-            .await
-            .expect("edit notes-1 in Holon");
-        eventually_on_disk(&env, "Notes.org", "Note edited in Holon").await;
-        assert_eq!(
-            file_row_hash(&env, "Notes.org").await,
-            "",
-            "the file row holds a hash before the write is recorded"
-        );
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while file_row_hash(&env, "Notes.org").await.is_empty() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the idle sync did not record the hash of the bytes written"
-            );
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        env.stop_app().await.expect("stop_app");
-    });
-}
-
-/// `subject` and reason of every written-files-unrecorded condition.
-fn unrecorded_writes(env: &TestEnvironment) -> Vec<String> {
-    env.injector()
-        .expect("injector")
-        .resolve::<Arc<holon_conditions::ConditionBus>>()
-        .current()
-        .into_iter()
-        .filter(|c| {
-            c.reason.condition_kind() == holon_conditions::ConditionKind::WRITTEN_FILES_UNRECORDED
-        })
-        .map(|c| format!("{} {:?}", c.subject, c.reason))
-        .collect()
-}
-
-/// Holon wrote an edit to Notes.org, then the `file` table refuses writes.
-/// The idle sync cannot record the bytes written and says so on the vault,
-/// naming Notes.org.
-#[test]
-fn written_bytes_the_file_table_cannot_record_are_disclosed() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = started_with_day_page(rt, DAY_PAGE_WITH_KEEPER).await;
-        save_and_settle(&env, "Notes.org", NOTES_ORG).await;
-        wait_for_row(&env, "block:notes-1").await;
-        // The sync can record a write before the table is gone; then nothing is
-        // left to disclose.
-        let mut unrecorded = false;
-        for edit in 1..=5 {
-            let text = format!("Note edited in Holon, edit {edit}");
-            env.update_block_content("block:notes-1", &text)
-                .await
-                .expect("edit notes-1 in Holon");
-            eventually_on_disk(&env, "Notes.org", &text).await;
-            unrecorded = file_row_hash(&env, "Notes.org").await.is_empty();
-            if unrecorded {
-                break;
-            }
-        }
-        assert!(
-            unrecorded,
-            "the sync recorded each of 5 writes before the file row was read"
-        );
-        drop_the_file_table(&env).await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while unrecorded_writes(&env).is_empty() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the unrecorded write is not disclosed"
-            );
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        let shown = unrecorded_writes(&env);
-        assert!(
-            shown.iter().any(|c| c.contains("Notes.org")),
-            "the disclosure does not name Notes.org: {shown:?}"
         );
         env.stop_app().await.expect("stop_app");
     });

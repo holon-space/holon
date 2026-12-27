@@ -3,7 +3,8 @@ id: 2026-10-28-a-deleted-org-file-comes-back-from-a-stale-page-mirror
 date: 2026-10-28
 gap: ENVIRONMENT
 secondary: COVERAGE
-status: OPEN
+model: UNMODELLED
+status: FIXED
 summary: >-
   An org file the user deleted outside Holon can come back: a late block change of its page reaches the write-back while the page mirror still lists the page, so the write-back finds the old path and writes the file again.
 ---
@@ -20,5 +21,25 @@ The hand-authored keystone case `deletion-undone-stands-when-a-copy-file-is-dele
 ## Missing piece
 Litmus ENVIRONMENT: the keystone runs this path, but the two CDC streams reorder only under scheduler pressure, so the keystone is red in a few percent of loaded runs. Litmus COVERAGE (secondary): no test let a block change of a deleted page arrive before the page mirror dropped the page. Pinned by crates/holon-orgmode/tests/deleted_page_is_not_rewritten_from_a_stale_page_mirror.rs (a stale `DocumentManager` and an empty store), red on the base.
 
+## Model
+The bug is about the order of two streams. No spec had the page mirror as a variable. A spec does not
+pay off now: the new file sync has no second copy of the page list that can be late.
+
 ## Remedy
-Open. The fix belongs in crates/holon-filesystem: the write-back must not find a path for a page that the authoritative store no longer holds (or that the controller cascade-deleted), whatever the page mirror says. Until then the known-red row `deleted-file-recreated-by-stale-page-mirror` (docs/Testing/KeystoneKnownReds.md) holds the red.
+- Done in lane #1987: the new file sync (`crates/holon-file-sync`) replaces the write-back that is
+  described above. The files `file_sync_controller.rs` and `writeback.rs` and the pin test in
+  `crates/holon-orgmode/tests` are gone.
+- A change of the store gives the new sync only the ids of the pages. It reads the page from the
+  store itself (`block_raw`, or the Loro document) before it writes, never from the page mirror. A
+  page that the store has deleted gets no file.
+- Found now by two tests in `crates/holon-app/tests`, with the real app loop, over SQL and over Loro
+  (green in run u6778):
+  - `page_and_file_both_go` (`file_sync_loop/page_and_file_both_go.rs`): the page and its file go in
+    four forced orders. The change of the deleted page is handled when the file is already gone. The
+    file stays away, also after a later edit of another page. This late change is the deletion of
+    the page, not an edit of one of its lines; the sync gets the same event for both.
+  - `a_deleted_file_is_asked_about_only_when_holon_held_more` (`file_sync_loop.rs`): the user deletes
+    the file. Without an unwritten edit the page goes too. With an edit that Holon has not written
+    yet, the page stays, a notice asks the user, and no file is written.
+- The keystone step that deletes a document still checks that the file does not exist again
+  (`delete_document` in `components.rs`).

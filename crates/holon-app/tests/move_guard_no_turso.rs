@@ -96,24 +96,8 @@ impl BlockReader for ForestReader {
             .collect())
     }
 
-    async fn doc_block_topology(
-        &self,
-        doc_id: &EntityUri,
-    ) -> anyhow::Result<Vec<(EntityUri, EntityUri)>> {
-        Ok(self
-            .get_blocks(doc_id)
-            .await?
-            .into_iter()
-            .map(|b| (b.id, b.parent_id))
-            .collect())
-    }
-
     async fn get_block_authoritative(&self, id: &EntityUri) -> anyhow::Result<Option<Block>> {
         Ok(self.blocks.iter().find(|b| b.id == *id).cloned())
-    }
-
-    async fn iter_documents_with_blocks(&self) -> anyhow::Result<Vec<(EntityUri, Vec<Block>)>> {
-        Ok(Vec::new())
     }
 }
 

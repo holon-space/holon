@@ -4,18 +4,21 @@
 //! settles can never drift apart on which projections count as "drained".
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use futures::FutureExt;
 use holon::api::BackendEngine;
 use holon_api::delivery_ledger::DeliveryLedger;
-use holon_filesystem::InMemoryFileSystem;
+use holon_app::file_sync::FileSyncStarted;
+use holon_app::file_sync::FileSyncState;
+use holon_app::file_sync::MOST_NAMED;
+use holon_app::file_sync::Stage;
 use holon_filesystem::change_source::FileChange;
 use holon_filesystem::change_source::FileChangeSource;
-use holon_filesystem::writeback_net;
 use holon_loro::LoroSyncControllerHandle;
 use holon_loro::loro_share_backend::LoroShareBackend;
-use holon_net::exec::WhyNot;
-use holon_orgmode::OrgSyncIdleSignal;
 
 /// The SQL of the block matview the `BlockFeed` mirrors.
 const BLOCK_FEED_SQL: &str = "SELECT * FROM block";
@@ -114,25 +117,26 @@ pub(crate) struct Progress {
     /// registrations in flight.
     pub(crate) cdc: Option<DeliveryLedger>,
     pub(crate) block_feed: Option<FeedProgress>,
-    pub(crate) org: Option<OrgProgress>,
+    pub(crate) file_sync_owes: Option<FileSyncOwes>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileSyncOwes {
+    why: String,
+    /// The file it waits for has a notice that Holon cannot write it, so only
+    /// the user or the disk can end the wait.
+    told: bool,
+}
+
+/// How long nothing may move in any stage before a file that waits with a
+/// notice counts as settled: the sync can still be on the way to a new try.
+const TOLD_FILE_STILL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FeedProgress {
     /// The last batch the demux routed to the feed's subscription.
     pub(crate) routed: u64,
     pub(crate) consumed: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OrgProgress {
-    /// The in-memory filesystem's last change seq.
-    pub(crate) changed: u64,
-    pub(crate) processed: u64,
-    /// The change seq a completed poll pass started after: a change whose
-    /// watcher event was lost is ingested only by that pass.
-    pub(crate) polled: u64,
-    pub(crate) writeback_unsettled: Vec<String>,
 }
 
 /// The stages of `progress` short of their targets; empty = settled.
@@ -164,37 +168,18 @@ pub(crate) fn owed(progress: &Progress) -> Vec<Owed> {
             value: format!("consumed seq {}", feed.consumed),
         });
     }
-    if let Some(org) = &progress.org {
-        // A shutdown leaves queued file changes to the next boot; a settle here
-        // waits for them, because the next step reads what ingest made of them.
-        if org.processed < org.changed {
-            owed.push(Owed::Stage {
-                stage: "org-ingest",
-                target: format!("file change seq {}", org.changed),
-                value: format!("processed seq {}", org.processed),
-            });
-        } else if org.polled < org.changed {
-            // A poll pass reads disk after the queue drained: owed once ingest
-            // is.
-            owed.push(Owed::Stage {
-                stage: "org-poll",
-                target: format!("a poll pass started after file change seq {}", org.changed),
-                value: format!("polled seq {}", org.polled),
-            });
-        }
-        if !org.writeback_unsettled.is_empty() {
-            owed.push(Owed::Stage {
-                stage: "org-writeback",
-                target: "nothing unsettled".into(),
-                value: org.writeback_unsettled.join(", "),
-            });
-        }
+    if let Some(why) = &progress.file_sync_owes {
+        owed.push(Owed::Stage {
+            stage: "file-sync",
+            target: "at rest".into(),
+            value: why.why.clone(),
+        });
     }
     owed
 }
 
-/// The filesystem an org sync loop watches. Its loop sees only changes made
-/// after it subscribed; the session's initial scan covers `scanned_through`.
+/// The filesystem the file sync watches. It hears only of changes made after
+/// it subscribed; its first look covers `scanned_through`.
 pub(crate) struct OrgFiles<'a> {
     pub(crate) emitted: &'a EmittedChanges,
     pub(crate) scanned_through: u64,
@@ -208,11 +193,11 @@ pub(crate) struct EmittedChanges {
 }
 
 impl EmittedChanges {
-    pub(crate) fn watch(fs: &InMemoryFileSystem) -> Self {
-        let changes = FileChangeSource::subscribe(fs);
+    /// `through`: the last change before this call.
+    pub(crate) fn watch(files: &dyn FileChangeSource, through: u64) -> Self {
         Self {
-            changes: std::sync::Mutex::new(changes),
-            through: std::sync::atomic::AtomicU64::new(fs.last_change_seq()),
+            changes: std::sync::Mutex::new(files.subscribe()),
+            through: std::sync::atomic::AtomicU64::new(through),
         }
     }
 
@@ -230,7 +215,7 @@ impl EmittedChanges {
                 Err(TryRecvError::Lagged(_)) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Closed) => {
-                    panic!("the in-memory filesystem dropped its change channel")
+                    panic!("the files of the vault dropped their change channel")
                 }
             }
         }
@@ -238,40 +223,62 @@ impl EmittedChanges {
     }
 }
 
-/// What the write-back still owes. A catch-up that waits out its backoff after
-/// a refused write is the disclosed steady state of that file, not owed work.
-fn writeback_owed(idle: &OrgSyncIdleSignal) -> Vec<String> {
-    let mut owed = Vec::new();
-    if idle.pass_in_flight() {
-        owed.push("a write-back pass is running or a bulk re-render is owed".to_string());
+/// `None` at rest. Panics when the file sync does not run any more: that never
+/// counts as settled.
+fn file_sync_owes(sync: &FileSyncStarted, files: Option<&OrgFiles>) -> Option<FileSyncOwes> {
+    let state = sync.handle.state();
+    let (heard, watched) = {
+        let state = state.borrow();
+        (state.file_changes_heard, state.unwatched.is_none())
+    };
+    // Without a watcher only the listings find a change: a test that edits a
+    // file waits for the text.
+    if watched && let Some(owes) = files.and_then(|files| not_heard_yet(heard, files)) {
+        return Some(owes);
     }
-    if idle.writeback_fold_in_flight() {
-        owed.push("the home_by fold is running".to_string());
-    }
-    let queued = idle.queued_renders().documents();
-    if !queued.is_empty() {
-        owed.push(format!("re-renders of {} are queued", queued.join(", ")));
-    }
-    let behind = idle.writeback_net().read(|exec| {
-        exec.tokens()
-            .subjects(writeback_net::BASE)
-            .into_iter()
-            .filter(|doc| {
-                writeback_net::converged(exec, doc) == Err(writeback_net::NotConverged::ReadingDisk)
-                    || writeback_net::CATCH_UP.iter().any(|t| {
-                        matches!(
-                            writeback_net::why_not(exec, t, doc),
-                            None | Some(WhyNot::InFlight)
-                        )
-                    })
+    match sync.handle.wait_at_rest().now_or_never() {
+        Some(Ok(())) => None,
+        Some(Err(e)) => panic!("converge_signals: {e:#}"),
+        None => {
+            let state = sync.handle.state().borrow().clone();
+            Some(FileSyncOwes {
+                told: waits_with_a_notice(
+                    &state,
+                    holon_filesystem::crash_injection::any_change_fails(),
+                ),
+                why: format!("{state:?}"),
             })
-            .map(|doc| doc.to_string())
-            .collect::<Vec<_>>()
-    });
-    if !behind.is_empty() {
-        owed.push(format!("{} behind its store", behind.join(", ")));
+        }
     }
-    owed
+}
+
+/// What the file sync owes for a change of a file that it does not know of.
+fn not_heard_yet(heard: u64, files: &OrgFiles) -> Option<FileSyncOwes> {
+    let changed = files.emitted.through();
+    (changed > heard.max(files.scanned_through)).then(|| FileSyncOwes {
+        why: format!("heard of file change {heard}, the last one is {changed}"),
+        told: false,
+    })
+}
+
+/// The store call of a take-in failed. Only a test that makes it fail may rest
+/// here: in each other test it is a call that never ends.
+const TAKE_IN_END_NOT_KNOWN: &str = " has open = 0, marked = 1";
+
+fn waits_with_a_notice(state: &FileSyncState, a_test_fails_changes: bool) -> bool {
+    let told = |owed: &String| {
+        state.not_written.iter().any(|told| {
+            owed.strip_prefix(&told.file).is_some_and(|what| {
+                what.starts_with(" lacks change ")
+                    || what.starts_with(" shows ")
+                    || what == " is not taken in yet"
+                    || a_test_fails_changes && what == TAKE_IN_END_NOT_KNOWN
+            })
+        })
+    };
+    state.stage == Stage::Ready
+        && (1..MOST_NAMED).contains(&state.not_at_rest.len())
+        && state.not_at_rest.iter().all(told)
 }
 
 /// The signals a settle reads. An absent one is a stage this draw does not
@@ -280,8 +287,8 @@ pub(crate) struct Signals<'a> {
     pub(crate) engine: Option<&'a Arc<BackendEngine>>,
     pub(crate) sync: Option<Arc<LoroSyncControllerHandle>>,
     pub(crate) shares: Option<Arc<LoroShareBackend>>,
-    pub(crate) org_idle: Option<Arc<OrgSyncIdleSignal>>,
     pub(crate) org_files: Option<OrgFiles<'a>>,
+    pub(crate) file_sync: Option<Arc<FileSyncStarted>>,
     pub(crate) block_feed: Option<Arc<holon_api::live_data::LiveData<holon_api::Block>>>,
 }
 
@@ -320,55 +327,33 @@ impl Signals<'_> {
                 consumed: feed.consumed_seq(),
             }
         });
-        let org = self.org_idle.as_ref().map(|idle| {
-            let files = self
-                .org_files
-                .as_ref()
-                .expect("converge_signals: an org sync loop reads the in-memory filesystem");
-            OrgProgress {
-                changed: files.emitted.through(),
-                processed: idle.processed_change_seq().max(files.scanned_through),
-                polled: idle.polled_change_seq().max(files.scanned_through),
-                writeback_unsettled: writeback_owed(idle),
-            }
-        });
+        // Read after `cdc`: the file sync knows only what it heard, and its
+        // feed is one of the deliveries there.
+        let file_sync_owes = self
+            .file_sync
+            .as_deref()
+            .and_then(|sync| file_sync_owes(sync, self.org_files.as_ref()));
         Progress {
             loro_settled,
             shares_idle,
             cdc,
             block_feed,
-            org,
-        }
-    }
-
-    /// Asks for the poll pass that `owing` waits for, once per file change: the
-    /// loop's own tick would leave each such wait waiting out its period.
-    fn request_owed_poll(&self, progress: &Progress, owing: &[Owed], requested_for: &mut u64) {
-        if let (Some(idle), Some(org)) = (&self.org_idle, &progress.org)
-            && owing.iter().any(|o| o.stage() == "org-poll")
-            && org.changed > *requested_for
-        {
-            idle.request_poll();
-            *requested_for = org.changed;
+            file_sync_owes,
         }
     }
 }
 
-/// The stages of `signals` short of their targets now; asks for the poll pass
-/// they wait for, like the settle.
-pub(crate) async fn owed_now(signals: &Signals<'_>, poll_requested_for: &mut u64) -> Vec<Owed> {
-    let progress = signals.progress().await;
-    let owing = owed(&progress);
-    signals.request_owed_poll(&progress, &owing, poll_requested_for);
-    owing
+/// The stages of `signals` short of their targets now.
+pub(crate) async fn owed_now(signals: &Signals<'_>) -> Vec<Owed> {
+    owed(&signals.progress().await)
 }
 
 /// Wait until every stage reached its target: Loro synced to the authority's
 /// frontiers, every CDC batch up to the emitted watermark routed and applied
 /// by each reporting subscriber, the block feed caught up with what was
-/// routed to it, and org ingest and write-back caught up with the
-/// filesystem. Settled = two consecutive reads with nothing owed and nothing
-/// moved, so work that a stage started between the reads is not missed.
+/// routed to it, and the file sync at rest. Settled = two consecutive reads
+/// with nothing owed and nothing moved, so work that a stage started between
+/// the reads is not missed.
 ///
 /// `patience` only guards against a hang; `Err` names each stage still short
 /// of its target, and the caller MUST decide (the composed settle fails loud
@@ -381,7 +366,6 @@ pub(crate) async fn converge_signals(
     let poll = Duration::from_millis(2);
     let work = || {
         (
-            holon_filesystem::ingest_progress::snapshot(),
             holon_loro::projection_stats::snapshot(),
             signals.sync.as_ref().map(|s| s.last_synced_frontiers()),
         )
@@ -390,7 +374,6 @@ pub(crate) async fn converge_signals(
     let mut last_progress_at = started;
     let mut last = signals.progress().await;
     let mut polls_owed_by_stage = std::collections::BTreeMap::<&str, u32>::new();
-    let mut poll_requested_for = 0;
 
     loop {
         tokio::time::sleep(poll).await;
@@ -403,13 +386,19 @@ pub(crate) async fn converge_signals(
         for o in &owing {
             *polls_owed_by_stage.entry(o.stage()).or_default() += 1;
         }
-        signals.request_owed_poll(&now_progress, &owing, &mut poll_requested_for);
 
         let now = tokio::time::Instant::now();
         let now_work = work();
         if now_progress != last || now_work != last_work {
             last_work = now_work;
             last_progress_at = now;
+        }
+        let told = now_progress.file_sync_owes.as_ref().is_some_and(|o| o.told);
+        if told && owing.len() == 1 && now.duration_since(last_progress_at) >= TOLD_FILE_STILL {
+            static ACCEPTED: AtomicU64 = AtomicU64::new(0);
+            let count = ACCEPTED.fetch_add(1, Ordering::Relaxed) + 1;
+            eprintln!("settle accepted wait {count} with a notice: {}", owing[0]);
+            return Ok(());
         }
         last = now_progress;
 
@@ -434,9 +423,6 @@ pub(crate) async fn converge_signals(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicU64;
-    use std::sync::atomic::Ordering;
-
     use holon_api::delivery_ledger::DemuxId;
     use holon_api::delivery_ledger::Seq;
     use holon_api::delivery_ledger::ViewKey;
@@ -447,7 +433,7 @@ mod tests {
 
     use super::*;
 
-    const STAGES: [&str; 12] = [
+    const STAGES: [&str; 10] = [
         "loro",
         "share-projection",
         "cdc-routed",
@@ -457,9 +443,7 @@ mod tests {
         "watch-release",
         "watch-register",
         "block-feed",
-        "org-ingest",
-        "org-poll",
-        "org-writeback",
+        "file-sync",
     ];
 
     fn view(name: &str) -> ViewKey {
@@ -477,9 +461,8 @@ mod tests {
             0u64..3,
             proptest::collection::vec((0u64..1_000, 0u64..3), 0..3),
             0u64..1_000,
-            0u64..1_000,
         )
-            .prop_map(|(emitted, ahead, views, routed, changed)| {
+            .prop_map(|(emitted, ahead, views, routed)| {
                 let mut cdc = DeliveryLedger::default();
                 cdc.emitted(Seq(emitted));
                 cdc.routed(DemuxId(0), Seq(emitted + ahead));
@@ -496,12 +479,7 @@ mod tests {
                         routed,
                         consumed: routed,
                     }),
-                    org: Some(OrgProgress {
-                        changed,
-                        processed: changed,
-                        polled: changed,
-                        writeback_unsettled: vec![],
-                    }),
+                    file_sync_owes: None,
                 }
             })
     }
@@ -510,7 +488,6 @@ mod tests {
     fn behind(mut p: Progress, stage: &str, by: u64) -> Progress {
         let cdc = p.cdc.as_mut().expect("settled() wires cdc");
         let feed = p.block_feed.as_mut().expect("settled() wires the feed");
-        let org = p.org.as_mut().expect("settled() wires org");
         let lagging = view("watch_view_x");
         match stage {
             "loro" => p.loro_settled = Some(false),
@@ -528,12 +505,12 @@ mod tests {
             "watch-release" => cdc.watch_releases_began(by),
             "watch-register" => cdc.watch_registrations_began(by),
             "block-feed" => feed.routed += by,
-            "org-ingest" => org.changed += by,
-            "org-poll" => {
-                org.changed += by;
-                org.processed += by;
+            "file-sync" => {
+                p.file_sync_owes = Some(FileSyncOwes {
+                    why: "a.org is not written".into(),
+                    told: false,
+                })
             }
-            "org-writeback" => org.writeback_unsettled.push("pending render".into()),
             other => unreachable!("unknown stage {other}"),
         }
         p
@@ -555,6 +532,129 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum OnDisk {
+        Save,
+        Remove,
+        /// A write of Holon that the disk refuses: it takes a number, and no
+        /// watcher hears of it.
+        RefusedWrite,
+    }
+
+    proptest! {
+        /// A file change is owed until the file sync heard of it or looked
+        /// after it, and a write that changed nothing is never owed.
+        #[test]
+        fn a_file_change_is_owed_until_the_file_sync_heard_of_it(
+            steps in proptest::collection::vec(
+                (
+                    prop_oneof![Just(OnDisk::Save), Just(OnDisk::Remove), Just(OnDisk::RefusedWrite)],
+                    any::<bool>(),
+                    any::<bool>(),
+                ),
+                1..12,
+            ),
+        ) {
+            use futures::executor::block_on as run;
+            use holon_filesystem::FileSystem;
+
+            let files = holon_filesystem::InMemoryFileSystem::new();
+            let page = std::path::Path::new("/vault/page.org");
+            files.mkdir_all(std::path::Path::new("/vault"));
+            run(files.write(page, b"first")).unwrap();
+            let mut scanned_through = files.last_change_seq();
+            let emitted = EmittedChanges::watch(&files, scanned_through);
+            let (mut heard, mut open) = (0, false);
+            for (i, (step, hears, looks)) in steps.into_iter().enumerate() {
+                let before = files.last_change_seq();
+                match step {
+                    OnDisk::Save => run(files.write(page, i.to_string().as_bytes())).unwrap(),
+                    OnDisk::Remove if files.exists(page) => run(files.remove(page)).unwrap(),
+                    OnDisk::Remove => {}
+                    OnDisk::RefusedWrite if files.exists(page) => {
+                        let stamp = run(files.read_stamped(page)).unwrap().stamp;
+                        files.arm_write_failure(page);
+                        run(files.write_if_unchanged(page, &stamp, b"holon"))
+                            .expect_err("the disk refuses the write");
+                        files.clear_write_faults(page);
+                    }
+                    OnDisk::RefusedWrite => {}
+                }
+                open |= !matches!(step, OnDisk::RefusedWrite) && files.last_change_seq() > before;
+                let owes = |heard, scanned_through| {
+                    not_heard_yet(heard, &OrgFiles { emitted: &emitted, scanned_through }).is_some()
+                };
+                prop_assert_eq!(owes(heard, scanned_through), open, "after step {} {:?}", i, step);
+                if hears {
+                    heard = files.last_change_seq();
+                }
+                if looks {
+                    scanned_through = files.last_change_seq();
+                }
+                open &= !(hears || looks);
+                prop_assert_eq!(owes(heard, scanned_through), open, "heard {} looked {}", hears, looks);
+            }
+        }
+    }
+
+    /// A table, no PBT: the wait and the notice differ only in the file, the
+    /// kind of the wait and the stage.
+    #[test]
+    fn only_a_wait_for_a_file_with_a_notice_counts_as_told() {
+        for (stage, owed, told) in [
+            (
+                Stage::Ready,
+                vec!["a.org lacks change 3 of its page, it has 2"],
+                true,
+            ),
+            (Stage::Ready, vec!["a.org is not taken in yet"], true),
+            (Stage::Ready, vec!["a.org has open = 0, marked = 1"], true),
+            (Stage::Ready, vec!["b.org has open = 0, marked = 1"], false),
+            (Stage::Ready, vec!["a.org has open = 1, marked = 1"], false),
+            (
+                Stage::Ready,
+                vec!["a.org shows t:1, its last sync is t:2"],
+                true,
+            ),
+            (
+                Stage::Ready,
+                vec!["b.org lacks change 3 of its page, it has 2"],
+                false,
+            ),
+            (Stage::Ready, vec!["a.org had no look yet"], false),
+            (Stage::Ready, vec!["a.org 2 is not taken in yet"], false),
+            (Stage::FirstLooks, vec!["a.org is not taken in yet"], false),
+            (
+                Stage::Ready,
+                vec!["a.org is not taken in yet", "b.org is not taken in yet"],
+                false,
+            ),
+            (Stage::Ready, vec![], false),
+        ] {
+            let state = FileSyncState {
+                stage,
+                not_at_rest: owed.into_iter().map(String::from).collect(),
+                unwatched: None,
+                file_changes_heard: 0,
+                not_written: vec![holon_app::file_sync::NotWritten {
+                    file: "a.org".into(),
+                    why: "the disk refuses it".into(),
+                }],
+                texts_waiting: Default::default(),
+            };
+            assert_eq!(waits_with_a_notice(&state, true), told, "{state:?}");
+            let excused = state
+                .not_at_rest
+                .iter()
+                .any(|w| w.ends_with(TAKE_IN_END_NOT_KNOWN));
+            assert_eq!(
+                waits_with_a_notice(&state, false),
+                told && !excused,
+                "no test fails a change: {state:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_stage_left_unwired_owes_nothing() {
         let unwired = Progress {
@@ -562,7 +662,7 @@ mod tests {
             shares_idle: None,
             cdc: None,
             block_feed: None,
-            org: None,
+            file_sync_owes: None,
         };
         assert_eq!(owed(&unwired), vec![]);
     }
@@ -572,8 +672,8 @@ mod tests {
             engine: Some(engine),
             sync: None,
             shares: None,
-            org_idle: None,
             org_files: None,
+            file_sync: None,
             block_feed: None,
         }
     }
@@ -748,117 +848,23 @@ mod tests {
         );
     }
 
-    fn org_signals<'a>(
-        idle: &Arc<OrgSyncIdleSignal>,
-        emitted: &'a EmittedChanges,
-        scanned_through: u64,
-    ) -> Signals<'a> {
-        Signals {
-            engine: None,
-            sync: None,
-            shares: None,
-            org_idle: Some(idle.clone()),
-            org_files: Some(OrgFiles {
-                emitted,
-                scanned_through,
-            }),
-            block_feed: None,
-        }
-    }
-
-    /// With no sync loop running, a file change after the boot scan is never
-    /// ingested: the settle must name org-ingest instead of returning on a
-    /// quiet filesystem.
-    #[tokio::test]
-    async fn an_unprocessed_file_change_is_owed_to_org_ingest() {
-        let fs = InMemoryFileSystem::new();
-        holon_filesystem::FileSystem::create_dir_all(&fs, std::path::Path::new("/vault"))
+    /// A patient settle still gives up once nothing moves: it fails at the
+    /// stall bound, long before its ceiling.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_stage_fails_at_the_stall_bound() {
+        let engine = holon::di::test_helpers::create_test_engine()
             .await
-            .expect("create /vault");
-        let emitted = EmittedChanges::watch(&fs);
-        let scanned_through = fs.last_change_seq();
-        let idle = OrgSyncIdleSignal::new();
-        converge_signals(
-            org_signals(&idle, &emitted, scanned_through),
-            Patience::Budget(Duration::from_secs(5)),
-        )
-        .await
-        .unwrap_or_else(|gave_up| panic!("nothing was written, yet {gave_up}"));
-
-        holon_filesystem::FileSystem::write(&fs, std::path::Path::new("/vault/a.org"), b"* a\n")
-            .await
-            .expect("write a.org");
-        let gave_up = converge_signals(
-            org_signals(&idle, &emitted, scanned_through),
-            Patience::Budget(Duration::from_millis(100)),
-        )
-        .await
-        .expect_err("the change was never processed");
-        assert_eq!(
-            gave_up.owed.iter().map(|o| o.stage()).collect::<Vec<_>>(),
-            vec!["org-ingest"],
-            "{gave_up}"
-        );
-    }
-
-    /// A processed change whose watcher event may have been lost holds the
-    /// settle until a poll pass that started after it completes.
-    #[tokio::test]
-    async fn a_processed_change_is_owed_to_org_poll_until_a_later_pass() {
-        let fs = InMemoryFileSystem::new();
-        holon_filesystem::FileSystem::create_dir_all(&fs, std::path::Path::new("/vault"))
-            .await
-            .expect("create /vault");
-        let emitted = EmittedChanges::watch(&fs);
-        let scanned_through = fs.last_change_seq();
-        let idle = OrgSyncIdleSignal::new();
-        holon_filesystem::FileSystem::write(&fs, std::path::Path::new("/vault/a.org"), b"* a\n")
-            .await
-            .expect("write a.org");
-        idle.advance_change_seq(fs.last_change_seq());
-        let gave_up = converge_signals(
-            org_signals(&idle, &emitted, scanned_through),
-            Patience::Budget(Duration::from_millis(100)),
-        )
-        .await
-        .expect_err("no poll pass started after the change");
-        assert_eq!(
-            gave_up.owed.iter().map(|o| o.stage()).collect::<Vec<_>>(),
-            vec!["org-poll"],
-            "{gave_up}"
-        );
-
-        idle.advance_polled_change_seq(fs.last_change_seq());
-        converge_signals(
-            org_signals(&idle, &emitted, scanned_through),
-            Patience::Budget(Duration::from_secs(5)),
-        )
-        .await
-        .unwrap_or_else(|gave_up| panic!("a later poll pass completed, yet {gave_up}"));
-    }
-
-    /// A patient settle still gives up once the ingest stops moving: it fails
-    /// at the stall bound, long before its ceiling.
-    #[tokio::test]
-    async fn a_stalled_ingest_fails_at_the_stall_bound() {
-        let fs = InMemoryFileSystem::new();
-        holon_filesystem::FileSystem::create_dir_all(&fs, std::path::Path::new("/vault"))
-            .await
-            .expect("create /vault");
-        let emitted = EmittedChanges::watch(&fs);
-        let scanned_through = fs.last_change_seq();
-        let idle = OrgSyncIdleSignal::new();
-        holon_filesystem::FileSystem::write(&fs, std::path::Path::new("/vault/a.org"), b"* a\n")
-            .await
-            .expect("write a.org");
+            .expect("test engine");
+        let _watch = slow_keyed_watch(&engine, None).await;
+        insert(&engine, "a", "mine").await;
         let (stall, ceiling) = (Duration::from_millis(200), Duration::from_secs(60));
         let started = std::time::Instant::now();
         let gave_up = converge_signals(
-            org_signals(&idle, &emitted, scanned_through),
+            engine_signals(&engine),
             Patience::WhileProgressing { stall, ceiling },
         )
         .await
-        .expect_err("the change is never processed");
+        .expect_err("a subscriber that never applies cannot settle");
         let took = started.elapsed();
         assert!(
             matches!(gave_up.why, GaveUpWhy::Stalled { .. }),
@@ -867,308 +873,9 @@ mod tests {
         holon_api::duration_budget::DurationBudget::small("give-up on a stall", ceiling / 10)
             .check(took)
             .unwrap_or_else(|e| panic!("{e}: {gave_up}"));
-        assert_eq!(
-            gave_up.owed.iter().map(|o| o.stage()).collect::<Vec<_>>(),
-            vec!["org-ingest"],
-            "{gave_up}"
-        );
     }
 
-    /// A write-back pass in flight holds the settle, though no file changes.
-    #[tokio::test]
-    async fn a_running_writeback_pass_is_owed_to_org_writeback() {
-        let fs = InMemoryFileSystem::new();
-        let emitted = EmittedChanges::watch(&fs);
-        let idle = OrgSyncIdleSignal::new();
-        let pass = idle.enter_pass();
-        let gave_up = converge_signals(
-            org_signals(&idle, &emitted, fs.last_change_seq()),
-            Patience::Budget(Duration::from_millis(100)),
-        )
-        .await
-        .expect_err("the pass is still running");
-        assert_eq!(
-            gave_up.owed.iter().map(|o| o.stage()).collect::<Vec<_>>(),
-            vec!["org-writeback"],
-            "{gave_up}"
-        );
-        drop(pass);
-        converge_signals(
-            org_signals(&idle, &emitted, fs.last_change_seq()),
-            Patience::Budget(Duration::from_secs(5)),
-        )
-        .await
-        .unwrap_or_else(|gave_up| panic!("the pass ended, yet {gave_up}"));
-    }
-
-    /// The write-back windows a render can sit in that a test can hold from
-    /// outside the controller. A queued render cannot: only the controller's
-    /// own consumer queues one.
-    #[derive(Clone, Copy, Debug)]
-    enum Window {
-        Pass,
-        BulkDebounce,
-        Fold,
-        BehindItsStore,
-    }
-
-    /// An authority whose every read waits until `open`, so the fold over it
-    /// stays mid-burst. `entered` fires at the first read.
-    struct GatedAuthority {
-        entered: Arc<tokio::sync::Notify>,
-        open: tokio::sync::watch::Receiver<bool>,
-    }
-
-    impl GatedAuthority {
-        async fn gate(&self) {
-            self.entered.notify_one();
-            self.open
-                .clone()
-                .wait_for(|open| *open)
-                .await
-                .expect("the gate's sender outlives the fold");
-        }
-
-        fn placement() -> holon_api::live_data::home_by::Placement<String> {
-            holon_api::live_data::home_by::Placement {
-                doc: "doc".to_string(),
-                parent: None,
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl holon_api::live_data::home_by::HomeAuthority<String> for GatedAuthority {
-        type Memo = ();
-
-        async fn locate(
-            &self,
-            _: &str,
-            _: &mut (),
-        ) -> anyhow::Result<Option<holon_api::live_data::home_by::Placement<String>>> {
-            self.gate().await;
-            Ok(Some(Self::placement()))
-        }
-        async fn children_of(&self, _: &str, _: &mut ()) -> anyhow::Result<Vec<String>> {
-            self.gate().await;
-            Ok(Vec::new())
-        }
-        async fn subtree_of(&self, _: &str, _: &mut ()) -> anyhow::Result<Vec<String>> {
-            self.gate().await;
-            Ok(Vec::new())
-        }
-        async fn locate_batch(
-            &self,
-            ids: &[String],
-            _: &mut (),
-        ) -> anyhow::Result<
-            std::collections::BTreeMap<String, holon_api::live_data::home_by::Placement<String>>,
-        > {
-            self.gate().await;
-            Ok(ids
-                .iter()
-                .map(|id| (id.clone(), Self::placement()))
-                .collect())
-        }
-    }
-
-    const DOC: &str = "/vault/doc.org";
-
-    /// A render held in `window`. [`Self::release`] writes it to disk and only
-    /// then leaves the window, the order the write-back loop keeps.
-    enum Held {
-        Pass(holon_orgmode::di::PassGuard),
-        BulkDebounce,
-        Fold {
-            open: tokio::sync::watch::Sender<bool>,
-            /// The fold's source: dropping it ends the stream.
-            _feed: Arc<holon_api::live_data::LiveData<String>>,
-        },
-        BehindItsStore,
-    }
-
-    async fn hold(window: Window, idle: &Arc<OrgSyncIdleSignal>) -> Held {
-        match window {
-            Window::Pass => Held::Pass(idle.enter_pass()),
-            Window::BulkDebounce => {
-                idle.set_bulk_pending(true);
-                Held::BulkDebounce
-            }
-            Window::Fold => {
-                let progress = Arc::new(holon_api::live_data::home_by::HomeByProgress::default());
-                idle.attach_writeback_fold(progress.clone());
-                let feed = holon_api::live_data::LiveData::<String>::new(
-                    Vec::new(),
-                    |_| unreachable!("the feed is filled by insert"),
-                    |_| unreachable!("the feed is filled by insert"),
-                );
-                feed.insert("b1".to_string(), Arc::new("b1".to_string()));
-                let entered = Arc::new(tokio::sync::Notify::new());
-                let (open, gate) = tokio::sync::watch::channel(false);
-                let authority = Arc::new(GatedAuthority {
-                    entered: entered.clone(),
-                    open: gate,
-                });
-                let stated = |_: &String| holon_api::live_data::home_by::Stated {
-                    parent: None,
-                    is_page: false,
-                };
-                let mut homed =
-                    Box::pin(feed.home_by_with_progress::<String, _>(authority, stated, progress));
-                // Polling on is what ends the burst.
-                tokio::spawn(async move {
-                    while let Some(item) = futures::StreamExt::next(&mut homed).await {
-                        item.expect("the gated authority answers");
-                    }
-                });
-                entered.notified().await;
-                Held::Fold { open, _feed: feed }
-            }
-            Window::BehindItsStore => {
-                idle.writeback_net().write(
-                    writeback_net::AUTHORITY,
-                    "doc",
-                    writeback_net::content([("hash", "a2")]),
-                );
-                Held::BehindItsStore
-            }
-        }
-    }
-
-    async fn write_render(fs: &InMemoryFileSystem, idle: &OrgSyncIdleSignal, render: &str) {
-        holon_filesystem::FileSystem::write(fs, std::path::Path::new(DOC), render.as_bytes())
-            .await
-            .expect("write the render");
-        idle.advance_change_seq(fs.last_change_seq());
-        idle.advance_polled_change_seq(fs.last_change_seq());
-    }
-
-    impl Held {
-        async fn release(
-            self,
-            idle: &Arc<OrgSyncIdleSignal>,
-            fs: &InMemoryFileSystem,
-            render: &str,
-        ) {
-            match self {
-                Held::Pass(pass) => {
-                    write_render(fs, idle, render).await;
-                    drop(pass);
-                }
-                Held::BulkDebounce => {
-                    write_render(fs, idle, render).await;
-                    idle.set_bulk_pending(false);
-                }
-                Held::Fold { open, .. } => {
-                    write_render(fs, idle, render).await;
-                    open.send(true).expect("the fold waits at the gate");
-                }
-                Held::BehindItsStore => {
-                    let net = idle.writeback_net();
-                    let requests = net.step().expect("the write-back net steps");
-                    let [write] = &requests[..] else {
-                        panic!("one catch-up write is owed, got {requests:?}")
-                    };
-                    assert_eq!(&*write.transition, writeback_net::CATCH_UP_WRITE);
-                    write_render(fs, idle, render).await;
-                    let doc = holon_net::exec::Subject::new("doc");
-                    net.complete(
-                        write,
-                        holon_net::exec::EffectResult::Done(vec![
-                            writeback_net::output(
-                                writeback_net::BASE,
-                                &doc,
-                                [("hash", "h2"), ("authority", "a2")],
-                            ),
-                            writeback_net::output(writeback_net::ON_DISK, &doc, [("hash", "h2")]),
-                        ]),
-                    )
-                    .expect("the catch-up write completes");
-                }
-            }
-        }
-    }
-
-    /// `step`, failing loud when it hangs.
-    async fn guarded<T>(step: String, future: impl std::future::Future<Output = T>) -> T {
-        tokio::time::timeout(Duration::from_secs(5), future)
-            .await
-            .unwrap_or_else(|_| panic!("{step} did not end within 5 s"))
-    }
-
-    fn windows() -> impl Strategy<Value = Window> {
-        prop_oneof![
-            Just(Window::Pass),
-            Just(Window::BulkDebounce),
-            Just(Window::Fold),
-            Just(Window::BehindItsStore),
-        ]
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig { cases: 12, max_shrink_iters: 16, ..ProptestConfig::default() })]
-
-        /// A render held in a write-back window holds the settle on stage
-        /// org-writeback alone, and a disk read right after the settle that
-        /// follows its release reads that render.
-        #[test]
-        fn a_disk_read_after_the_settle_reads_the_render_a_window_held(
-            window in windows(),
-            render in "\\* [a-z]{1,12}\n",
-        ) {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("build the runtime");
-            rt.block_on(async {
-                let fs = Arc::new(InMemoryFileSystem::new());
-                holon_filesystem::FileSystem::create_dir_all(&*fs, std::path::Path::new("/vault"))
-                    .await
-                    .expect("create /vault");
-                holon_filesystem::FileSystem::write(&*fs, std::path::Path::new(DOC), b"* older\n")
-                    .await
-                    .expect("write the older render");
-                let emitted = EmittedChanges::watch(&fs);
-                let scanned_through = fs.last_change_seq();
-                let idle = OrgSyncIdleSignal::new();
-                let net = idle.writeback_net();
-                net.write(writeback_net::ON_DISK, "doc", writeback_net::content([("hash", "h1")]));
-                net.write(
-                    writeback_net::BASE,
-                    "doc",
-                    writeback_net::content([("hash", "h1"), ("authority", "a1")]),
-                );
-                net.write(writeback_net::AUTHORITY, "doc", writeback_net::content([("hash", "a1")]));
-                assert_eq!(owed(&org_signals(&idle, &emitted, scanned_through).progress().await), vec![]);
-
-                let held = guarded(format!("holding {window:?}"), hold(window, &idle)).await;
-                let owing = owed(&org_signals(&idle, &emitted, scanned_through).progress().await);
-                assert_eq!(
-                    owing.iter().map(|o| o.stage()).collect::<Vec<_>>(),
-                    vec!["org-writeback"],
-                    "{window:?} held: {owing:?}"
-                );
-
-                let (settled, ()) = tokio::join!(
-                    converge_signals(
-                        org_signals(&idle, &emitted, scanned_through),
-                        Patience::Budget(Duration::from_secs(5)),
-                    ),
-                    guarded(format!("releasing {window:?}"), held.release(&idle, &fs, &render)),
-                );
-                settled.unwrap_or_else(|gave_up| panic!("{window:?} released, yet {gave_up}"));
-                let read = holon_filesystem::FileSystem::read_to_string(&*fs, std::path::Path::new(DOC))
-                    .await
-                    .expect("read the render");
-                assert_eq!(read, render, "{window:?}");
-            });
-        }
-    }
-
-    /// Only detects a hang, as the session settle's own deadline does.
-    const HANG: Duration = Duration::from_secs(60);
-
-    async fn a_queued_render_holds_the_settle_until_the_loop_writes_it(
+    async fn the_newest_edit_is_in_the_file_after_the_settle(
         runtime: Arc<tokio::runtime::Runtime>,
         titles: Vec<String>,
     ) {
@@ -1181,63 +888,11 @@ mod tests {
             .await
             .expect("build the environment");
         env.settle().await;
-        let idle = env
-            .injector()
-            .expect("the app is running")
-            .resolve::<OrgSyncIdleSignal>();
-        let emitted = EmittedChanges::watch(&env.org_fs);
-        let scanned_through = env.org_fs.last_change_seq();
-
-        // The loop parks in its discovery scan, so it drains no render.
-        env.org_fs.hold_scans();
-        tokio::time::timeout(HANG, env.org_fs.scan_parked())
-            .await
-            .expect("the loop's discovery scan parks within the settle hang deadline");
         for title in &titles {
             env.update_block_content("b-1", title)
                 .await
                 .expect("edit the block");
         }
-        // The edits also start the home_by fold, which is owed on its own.
-        crate::polling::wait_until("the feed queues the render, the fold ends", HANG, || {
-            let queued = idle.queued_renders().documents();
-            let fold = idle.writeback_fold_in_flight();
-            let pass = idle.pass_in_flight();
-            async move {
-                if queued.is_empty() || fold || pass {
-                    crate::polling::Probe::NotYet(format!(
-                        "queued {queued:?}, fold in flight {fold}, pass in flight {pass}"
-                    ))
-                } else {
-                    crate::polling::Probe::Reached(())
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|hung| panic!("{hung}"));
-        let owing = owed(
-            &org_signals(&idle, &emitted, scanned_through)
-                .progress()
-                .await,
-        );
-        let [
-            Owed::Stage {
-                stage: "org-writeback",
-                value,
-                ..
-            },
-        ] = &owing[..]
-        else {
-            panic!("a queued render must be owed to org-writeback alone, got {owing:?}")
-        };
-        assert!(
-            value.starts_with("re-renders of ")
-                && value.ends_with(" are queued")
-                && !value.contains(", "),
-            "a queued render is owed as queued, not as {value:?}"
-        );
-
-        env.org_fs.release_scans();
         env.settle().await;
         let file = holon_filesystem::FileSystem::read_to_string(
             &*env.org_fs,
@@ -1248,98 +903,16 @@ mod tests {
         let newest = titles.last().expect("at least one edit");
         assert!(
             file.contains(&format!("* {newest}\n")),
-            "the write-back loop left doc.org without the newest render {newest:?}:\n{file}"
+            "the settle returned before doc.org had the newest title {newest:?}:\n{file}"
         );
-    }
-
-    /// The loop's own poll tick retries a held write-back and so leaves file
-    /// changes behind it. A fixed point started there names org-poll while no
-    /// pass comes, and ends once the loop can answer the pass it asks for.
-    async fn a_fixed_point_asks_for_the_poll_pass_it_waits_for(
-        runtime: Arc<tokio::runtime::Runtime>,
-        titles: Vec<String>,
-    ) {
-        use crate::pbt::invariants::fixed_point::OwedProbe;
-        use crate::pbt::invariants::fixed_point::fixed_point;
-        use crate::pbt::invariants::fixed_point::fixed_point_within;
-        use crate::pbt::invariants::fixed_point::with_owed_probe;
-
-        let env = crate::TestEnvironmentBuilder::new()
-            .with_org_file(
-                "doc.org",
-                "* Fixture Heading\n:PROPERTIES:\n:ID: b-1\n:END:\n",
-            )
-            .build(runtime)
-            .await
-            .expect("build the environment");
-        env.settle().await;
-        let idle = env
-            .injector()
-            .expect("the app is running")
-            .resolve::<OrgSyncIdleSignal>();
-        let scanned_through = env.org_fs.last_change_seq();
-        let emitted = std::rc::Rc::new(EmittedChanges::watch(&env.org_fs));
-        let doc = env.org_file_path("doc.org");
-
-        env.org_fs.arm_write_churn(&doc);
-        for title in &titles {
-            env.update_block_content("b-1", title)
-                .await
-                .expect("edit the block");
-        }
-        crate::polling::wait_until("a tick leaves org-poll owed", HANG, || {
-            let signals = org_signals(&idle, &emitted, scanned_through);
-            async move {
-                let owing = owed(&signals.progress().await);
-                match &owing[..] {
-                    [only] if only.stage() == "org-poll" => crate::polling::Probe::Reached(()),
-                    _ => crate::polling::Probe::NotYet(format!("{owing:?}")),
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|hung| panic!("{hung}"));
-        env.org_fs.hold_scans();
-        tokio::time::timeout(HANG, env.org_fs.scan_parked())
-            .await
-            .expect("the loop's discovery scan parks within the settle hang deadline");
-
-        let poll_requested_for = std::rc::Rc::new(std::cell::Cell::new(0));
-        let probe: OwedProbe = std::rc::Rc::new(move || {
-            let (idle, emitted) = (idle.clone(), emitted.clone());
-            let poll_requested_for = poll_requested_for.clone();
-            Box::pin(async move {
-                let mut requested_for = poll_requested_for.get();
-                let signals = org_signals(&idle, &emitted, scanned_through);
-                let owing = owed_now(&signals, &mut requested_for).await;
-                poll_requested_for.set(requested_for);
-                owing.iter().map(ToString::to_string).collect()
-            })
-        });
-        let stuck = with_owed_probe(
-            probe.clone(),
-            fixed_point_within(Duration::from_millis(200), "parked", (), || async {}),
-        )
-        .await
-        .expect_err("the parked loop runs no poll pass");
-        assert!(stuck.contains("stage org-poll"), "{stuck}");
-
-        env.org_fs.release_scans();
-        with_owed_probe(probe, fixed_point("resumed", (), || async {}))
-            .await
-            .unwrap_or_else(|stuck| panic!("{stuck}"));
-
-        env.org_fs.disarm_write_churn(&doc);
-        env.settle().await;
     }
 
     proptest! {
         #![proptest_config(ProptestConfig { cases: 4, max_shrink_iters: 4, failure_persistence: None, ..ProptestConfig::default() })]
 
-        /// A held write-back's retries never keep a fixed point waiting, and a
-        /// poll pass that never comes is named.
+        /// The settle waits for the file sync to write each edit.
         #[test]
-        fn a_fixed_point_ends_while_a_write_back_is_held(
+        fn a_disk_read_after_the_settle_reads_the_newest_edit(
             titles in proptest::collection::vec("[a-z]{3,10}", 1..4),
         ) {
             let runtime = Arc::new(
@@ -1348,26 +921,7 @@ mod tests {
                     .build()
                     .expect("build the runtime"),
             );
-            runtime.block_on(a_fixed_point_asks_for_the_poll_pass_it_waits_for(
-                runtime.clone(),
-                titles,
-            ));
-        }
-
-        /// A render the write-back loop has queued but not drained holds the
-        /// settle on stage org-writeback alone, and after the loop resumes a
-        /// disk read right after the settle reads the render the loop wrote.
-        #[test]
-        fn a_disk_read_after_the_settle_reads_the_render_the_loop_drained(
-            titles in proptest::collection::vec("[a-z]{3,10}", 1..4),
-        ) {
-            let runtime = Arc::new(
-                tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .build()
-                    .expect("build the runtime"),
-            );
-            runtime.block_on(a_queued_render_holds_the_settle_until_the_loop_writes_it(
+            runtime.block_on(the_newest_edit_is_in_the_file_after_the_settle(
                 runtime.clone(),
                 titles,
             ));

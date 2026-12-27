@@ -118,7 +118,7 @@ All mutation entry points (indent, move, set_field, etc.) return immediately. Co
 
 ### 6. Decoupled Org Sync
 
-`OrgSyncController` uses a projection+diff pattern with echo suppression. It tracks the last-written content per file (`last_projection`) and compares disk content against it to distinguish external edits from its own writes, without timing windows. See [[entities/holon-orgmode]] and [[concepts/org-sync]].
+File sync compares each file and its page in the store with the text of the last sync, so it knows an outside edit from its own write without a time window. See [[entities/holon-orgmode]] and [[concepts/org-sync]].
 
 ## Crate Dependency Graph (simplified)
 

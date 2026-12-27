@@ -34,7 +34,6 @@ use holon::storage::turso::TursoBackend;
 use holon_api::EntityUri;
 use holon_api::Value;
 use holon_core::file_format::TypedRowSink;
-use holon_orgmode::OrgSyncIdleSignal;
 use tokio::runtime::Runtime;
 
 use crate::TestEnvironment;
@@ -44,8 +43,6 @@ use crate::pbt::frontend_slice::components::RebootGap;
 const PAGE_FILE: &str = "restart-page.org";
 const PAGE_ID: &str = "restart-page";
 const PAGE: &str = "#+TITLE: Restart page\n#+ID: restart-page\n* First note\n";
-
-const SETTLE_WITHIN: Duration = Duration::from_secs(30);
 
 thread_local! {
     static BETWEEN_SESSIONS: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -128,7 +125,14 @@ impl Running {
     /// End the session, run `between`, start the next session on the same
     /// files.
     async fn restart(&mut self, end: End, between: impl FnOnce() + 'static) {
-        wait_for_the_write_back(&self.injector()).await;
+        // A crash of the component states what the file sync owes: nothing
+        // here.
+        match self {
+            Self::TestEnvironment(app) => app.settle().await,
+            Self::HeadlessFrontendComponent(component) => {
+                component.converge(Duration::from_secs(30), "restart").await;
+            }
+        }
         BETWEEN_SESSIONS.set(Some(Box::new(between)));
         match self {
             Self::TestEnvironment(app) => {
@@ -155,27 +159,6 @@ impl Running {
         assert!(
             BETWEEN_SESSIONS.take().is_none(),
             "the rig never stood between its two sessions"
-        );
-    }
-}
-
-/// A crash of the component states what the write-back owes, so it must owe
-/// nothing here.
-async fn wait_for_the_write_back(injector: &Injector) {
-    let idle = injector.resolve::<OrgSyncIdleSignal>();
-    let settled = async {
-        loop {
-            let progressed = idle.progressed();
-            if idle.writeback_unsettled().is_empty() {
-                return;
-            }
-            progressed.await;
-        }
-    };
-    if tokio::time::timeout(SETTLE_WITHIN, settled).await.is_err() {
-        panic!(
-            "the write-back is not settled after {SETTLE_WITHIN:?}: {:?}",
-            idle.writeback_unsettled()
         );
     }
 }

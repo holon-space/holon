@@ -815,20 +815,12 @@ impl SutTwoInstance for TwoInstanceHandle {
         let real = self.resolve_owner_id(page);
         let mut params = holon_api::StorageEntity::new();
         params.insert("id".into(), holon_api::Value::String(real.to_string()));
-        let unshare = || dispatch_op(&self.owner, "owner", "tree", "unshare", params.clone());
         let owner = self
             .owner
             .frontend()
             .expect("the owner boots a frontend session");
-        if let holon_pbt_core::types::FileAtShareEnd::Held { foreign, exit } = file {
-            owner
-                .refuse_end_while_file_is_held(page, foreign, *exit, unshare())
-                .await;
-            // The model gives the receiver a published block too.
-            self.settle_shares().await;
-        }
         let end = async {
-            unshare()
+            dispatch_op(&self.owner, "owner", "tree", "unshare", params)
                 .await
                 .unwrap_or_else(|e| panic!("the owner could not end its share of {real}: {e:#}"));
         };
@@ -1174,7 +1166,54 @@ impl SutReceiverBackend for TwoInstanceHandle {
                     .ok()?,
             )
             .ok()?;
-        Some(fork_a.get_deep_value() == fork_b.get_deep_value())
+        let (value_a, value_b) = (fork_a.get_deep_value(), fork_b.get_deep_value());
+        if value_a != value_b {
+            eprintln!(
+                "[crdt_converged] owner {:?} -> {:?}, its fork {:?}; receiver {:?} -> {:?}, its \
+                 fork {:?}",
+                a.peer_id(),
+                a.oplog_vv(),
+                fork_a.oplog_vv(),
+                b.peer_id(),
+                b.oplog_vv(),
+                fork_b.oplog_vv(),
+            );
+            let mut out = Vec::new();
+            differences("", &value_a, &value_b, &mut out);
+            for line in out {
+                eprintln!("[crdt_converged] owner | receiver {line}");
+            }
+        }
+        Some(value_a == value_b)
+    }
+}
+
+/// The first places where two documents differ, each with both values.
+fn differences(at: &str, a: &loro::LoroValue, b: &loro::LoroValue, out: &mut Vec<String>) {
+    use loro::LoroValue;
+    if a == b || out.len() == 12 {
+        return;
+    }
+    match (a, b) {
+        (LoroValue::Map(x), LoroValue::Map(y)) => {
+            let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+            for key in keys {
+                match (x.get(key), y.get(key)) {
+                    (Some(x), Some(y)) => differences(&format!("{at}.{key}"), x, y, out),
+                    (x, y) => out.push(format!("{at}.{key}: {x:.200?} | {y:.200?}")),
+                }
+            }
+        }
+        (LoroValue::List(x), LoroValue::List(y)) if x.len() == y.len() => {
+            for (i, (x, y)) in x.iter().zip(y.iter()).enumerate() {
+                differences(&format!("{at}[{i}]"), x, y, out);
+            }
+        }
+        _ => out.push(format!(
+            "{at}: {} | {}",
+            format!("{a:?}").chars().take(300).collect::<String>(),
+            format!("{b:?}").chars().take(300).collect::<String>()
+        )),
     }
 }
 

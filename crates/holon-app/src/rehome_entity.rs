@@ -91,8 +91,8 @@ impl RehomeEntityProvider {
         }
     }
 
-    /// The authority that answers which document holds a block, built over the
-    /// SHARED ordering and a read-only cache view.
+    /// The authority that answers which document holds a block, built over a
+    /// read-only cache view.
     ///
     /// The reader is `CacheBlockReader::new`, which carries NO block feed
     /// (`turso_seams.rs:82-88`), so it cannot wait for a write to arrive. Under
@@ -104,12 +104,9 @@ impl RehomeEntityProvider {
     /// refuses on it. A caller needing an authoritative post-move home must
     /// re-read after settle.
     fn authority(&self) -> BlockHomeAuthority {
-        BlockHomeAuthority::new(
-            Arc::new(crate::turso_seams::CacheBlockReader::new(
-                self.blocks.clone(),
-            )),
-            self.ordering.clone(),
-        )
+        BlockHomeAuthority::new(Arc::new(crate::turso_seams::CacheBlockReader::new(
+            self.blocks.clone(),
+        )))
     }
 
     /// The durable format holding `id` RIGHT NOW, read from the authority.

@@ -1006,10 +1006,18 @@ mod teeth {
     async fn boot_companion_topology(
         files: &[(&str, &str)],
     ) -> (CapMap, Arc<HeadlessFrontendComponent>) {
+        companion_topology_over(
+            HeadlessFrontendComponent::new(files, Duration::from_millis(600)).await,
+        )
+        .await
+    }
+
+    async fn companion_topology_over(
+        comp: HeadlessFrontendComponent,
+    ) -> (CapMap, Arc<HeadlessFrontendComponent>) {
         use holon_pbt_core::capabilities::SutSqlProjection;
         let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));
-        let comp =
-            Arc::new(HeadlessFrontendComponent::new(files, Duration::from_millis(600)).await);
+        let comp = Arc::new(comp);
         let engine = comp.engine();
         let mut caps = CapMap::new();
         comp.clone().register(&mut caps);
@@ -1052,15 +1060,10 @@ mod teeth {
         resolved
     }
 
-    /// GREEN regression lock: the companion writeback de-inlines an OWNED child
-    /// page LOSSLESSLY. `child-note.org` is a bare page-file (`#+ID:
-    /// child-note`); `my-notes.org` inlines its id as a heading. After
-    /// settle, `my-notes.org` converges to the bare `#+ID: my-notes` shell
-    /// (the `get_blocks` CTE excludes the `Page`-tagged child) while
-    /// `child-note` survives in its own file — no guard veto (the store
-    /// authority homes the absent child to that file, so its absence here
-    /// grounds as a move), no loss. This documents that the de-inline works
-    /// when the page owns a file.
+    /// `child-note.org` is a bare page file (`#+ID: child-note`), and
+    /// `my-notes.org` has a heading with the same id. The page keeps its file
+    /// and its id, and the heading is a copy: no file shows the page as a
+    /// heading.
     #[tokio::test(flavor = "multi_thread")]
     async fn folder_companion_deinlines_owned_child_page() {
         use holon_pbt_core::composition::CapInvariant;
@@ -1074,11 +1077,26 @@ mod teeth {
         const COMPANION_ORG: &str =
             "#+ID: my-notes\n* child-note\n:PROPERTIES:\n:ID: child-note\n:END:\n";
 
-        let (caps, _comp) = boot_companion_topology(&[
+        let files = [
             ("child-note.org", CHILD_PAGE_ORG),
             ("my-notes.org", COMPANION_ORG),
-        ])
+        ];
+        let (caps, _comp) = companion_topology_over(
+            HeadlessFrontendComponent::new_with_clock(
+                &files,
+                Duration::from_millis(600),
+                false,
+                crate::pbt::frontend_slice::components::keystone_boot_clock(),
+            )
+            .await,
+        )
         .await;
+        // A copied line waits this long for the cut of its original.
+        _comp.clock().jump(Duration::from_secs(30));
+        _comp.settle().await;
+        for (path, text) in _comp.disk_org_contents().await {
+            eprintln!("[companion] {}: {text:?}", path.display());
+        }
         let resolved = child_note_page_oracle();
         let registry: Vec<Box<dyn CapInvariant>> = vec![
             observed_errors::wire(),
@@ -1381,9 +1399,6 @@ mod teeth {
     /// stays virtual until a user edit materializes it (copy-on-write); the
     /// runtime page write-back — not the boot sweep — owns that first file.
     ///
-    /// Guards BOTH materialization sites: `materialize_missing_page_files` (B2
-    /// boot sweep) skips `is_seed_layout_doc`, and
-    /// `materialize_page_identity_file` skips it while `boot_seeding`.
     /// Booting over an unrelated companion, the default layout must reach
     /// the STORE (seeded, virtual) yet own NO file on disk.
     #[tokio::test(flavor = "multi_thread")]

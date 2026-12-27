@@ -41,7 +41,6 @@ use holon_loro::iroh_sync_adapter::create_endpoint;
 use holon_loro::iroh_sync_adapter::make_alpn;
 use holon_loro::loro_share_backend::LoroShareBackend;
 use holon_loro::share_credentials::ShareCredentials;
-use holon_orgmode::OrgSyncIdleSignal;
 
 use crate::close_keeps_typed_text::UNSAVED_FILE;
 use crate::close_keeps_typed_text::type_text;
@@ -170,27 +169,6 @@ async fn panic_in_a_task_of(injector: &fluxdi::Injector, id: &str) {
     peer.close().await;
 }
 
-/// Wait until the write-back has owed nothing for a second.
-async fn writeback_is_quiet(injector: &fluxdi::Injector) {
-    let idle = injector.resolve::<OrgSyncIdleSignal>();
-    let mut quiet = 0;
-    for _ in 0..600 {
-        quiet = if idle.writeback_unsettled().is_empty() {
-            quiet + 1
-        } else {
-            0
-        };
-        if quiet == 20 {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!(
-        "the write-back still owes: {:?}",
-        idle.writeback_unsettled()
-    );
-}
-
 /// An edit after the projection's last pass: the projection is cancelled
 /// first, so from there on only the quit's checkpoint saves the document.
 async fn edit_that_no_pass_reads(injector: &fluxdi::Injector) {
@@ -202,7 +180,12 @@ async fn edit_that_no_pass_reads(injector: &fluxdi::Injector) {
         .wait_settled()
         .await
         .expect("the projection reads every edit so far");
-    writeback_is_quiet(injector).await;
+    injector
+        .resolve_async::<holon_app::file_sync::FileSyncStarted>()
+        .await
+        .stop(std::time::Duration::from_secs(30))
+        .await
+        .expect("the files are written");
     injector.resolve::<SessionShutdown>().token().cancel();
     let doc = document(injector).await;
     LoroBackend::from_document(doc, Arc::new(holon_api::SystemClock))

@@ -3,12 +3,17 @@
 //!
 //! @pbt rung production
 //!   dispatches `writeback.accept_removal` through the production operation
-//!   dispatcher, asserts it is accepted and awaits its outcome.
+//!   dispatcher, asserts it is taken exactly when the question is the one that
+//!   the user read, and awaits its outcome.
 //! @pbt covers write-back-state-machine — an accepted removal deletes the
-//!   blocks only when the store did not change after the refusal; otherwise
-//!   the store content goes back to the file
+//!   blocks only when the store did not change after the user read the
+//!   question; otherwise the blocks and the question stay. A block edited in
+//!   Holon since the emptying stays, its file has it again, and
+//!   a notice tells it
 //!
 //! Generated only for a document whose emptied file Holon refused.
+
+use std::collections::BTreeSet;
 
 use holon_api::EntityUri;
 use holon_pbt_core::TransitionFactory;
@@ -34,6 +39,17 @@ pub struct AcceptRemoval {
 
 pub(super) fn refused_docs(state: &ReferenceState) -> Vec<EntityUri> {
     state.files.refused_docs().cloned().collect()
+}
+
+/// Whether the last accepted removal left a line that was edited in Holon.
+pub trait RefKeptEdit {
+    fn kept_an_edit(&self) -> bool;
+}
+
+impl RefKeptEdit for ReferenceState {
+    fn kept_an_edit(&self) -> bool {
+        self.files.answer_met_an_edit
+    }
 }
 
 impl TransitionFactory<ReferenceState> for AcceptRemoval {
@@ -71,33 +87,27 @@ impl TransitionRef<ReferenceState> for AcceptRemoval {
     }
 
     fn apply_to_ref(&self, state: &mut ReferenceState) {
-        let at_refusal = state
-            .files
-            .refused
-            .remove(&self.doc)
-            .expect("precondition: the document is refused");
-        let name = crate::pbt::copies_model::file_name_of(state, &self.doc);
-        state
-            .conditions
-            .clear(&name, holon_conditions::ConditionKind::VAULT_FILE_EMPTIED);
-        if at_refusal != state.doc_rows(&self.doc) {
-            state
-                .conditions
-                .raise(name, holon_conditions::ConditionKind::REMOVAL_NOT_ACCEPTED);
+        let Some(edited) = state.answer_emptied_file(&self.doc) else {
             return;
+        };
+        // An edit in Holon wins over the deletion, so its line stays below the
+        // lines above it.
+        let mut stay = BTreeSet::from([self.doc.clone()]);
+        for id in edited {
+            let mut at = id;
+            while stay.insert(at.clone()) {
+                at = state.domain.block_state.blocks[&at].parent_id.clone();
+            }
         }
-        state
-            .conditions
-            .clear(&name, holon_conditions::ConditionKind::REMOVAL_NOT_ACCEPTED);
-        let children: Vec<EntityUri> = state
+        let gone: Vec<EntityUri> = state
             .domain
             .block_state
             .blocks
             .values()
-            .filter(|b| b.parent_id == self.doc)
+            .filter(|b| !b.is_page() && stay.contains(&b.parent_id) && !stay.contains(&b.id))
             .map(|b| b.id.clone())
             .collect();
-        for id in children {
+        for id in gone {
             state.apply_content_mutation(&Mutation::Delete { id: id.clone() }, true);
             state.clear_focus_if_deleted(&id);
         }
@@ -106,8 +116,9 @@ impl TransitionRef<ReferenceState> for AcceptRemoval {
 
 crate::cap_transition! {
     AcceptRemoval: SutWriteFaults,
-    |me, _state, sut| {
-        sut.accept_removal(&me.doc).await;
+    where R: [ RefKeptEdit ],
+    |me, state, sut| {
+        sut.accept_removal(&me.doc, state.kept_an_edit()).await;
     }
 }
 

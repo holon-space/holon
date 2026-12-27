@@ -231,7 +231,7 @@ impl TuiState {
         // The status message leads: a narrow terminal clips the help, not the
         // message.
         let help_text = format!(
-            "{}{} | ^q Exit | ^r Sync | Space · leader (↑↓←→⏎ x) | ↑↓ Move | Tab Panel | Enter Edit",
+            "{}{} | ^q Exit | Space · leader (↑↓←→⏎ x) | ↑↓ Move | Tab Panel | Enter Edit",
             C::GAPS,
             self.status_message
         );
@@ -303,34 +303,6 @@ impl TuiState {
             return false;
         };
         let m = key.modifiers;
-
-        if m.ctrl && key.key == KeyKind::Char('r') {
-            match self.session.operation_engine() {
-                Some(operation_engine) => {
-                    tracing::info!("[TUI] Sync triggered (Ctrl+r)");
-                    let sync = operation_engine.execute_operation(
-                        &EntityName::new("*"),
-                        "sync",
-                        std::collections::HashMap::new(),
-                        holon_api::OpOrigin::User,
-                    );
-                    self.rt_handle.spawn(async move {
-                        match sync.await {
-                            Ok(_) => tracing::info!("[TUI] Sync completed"),
-                            Err(e) => tracing::error!("[TUI] Sync failed: {}", e),
-                        }
-                    });
-                    self.status_message = "Syncing...".to_string();
-                }
-                None => {
-                    tracing::warn!(
-                        "[TUI] Sync unavailable: no operation engine wired (no-Turso session)"
-                    );
-                    self.status_message = "Sync unavailable (no-Turso session)".to_string();
-                }
-            }
-            return false;
-        }
 
         // Ctrl+T: cycle task state on the focused Block. Mirrors GPUI's
         // Cmd+Enter on a focused editor.

@@ -1,11 +1,11 @@
 //! Transition: some process starts rewriting a document's org file with its
-//! own bytes, so every write-back to it stalls.
+//! own bytes just before each write-back to it.
 //!
 //! @pbt rung external
 //!   arms the in-memory vault's churn on the file: each conditional write
 //!   sees a new stamp over unchanged bytes.
-//! @pbt covers write-back-state-machine — churn only delays a write-back; the
-//!   end state after `DisarmWriteChurn` is the one without churn
+//! @pbt covers write-back-state-machine — each write-back lands in spite of
+//!   the churn, so the file has the store's content at rest
 //!
 //! Generated only under `HOLON_PBT_WRITEBACK_FAULTS=1`.
 
@@ -38,7 +38,7 @@ fn candidates(state: &ReferenceState) -> Vec<EntityUri> {
         .files
         .documents
         .keys()
-        .filter(|doc| !state.files.write_churn.contains(*doc))
+        .filter(|doc| !state.files.has_write_fault(doc))
         .cloned()
         .collect()
 }
@@ -81,7 +81,8 @@ impl TransitionRef<ReferenceState> for ArmWriteChurn {
     }
 
     fn apply_to_ref(&self, state: &mut ReferenceState) {
-        state.hold_write_backs(&self.doc);
+        state.files.write_churn.insert(self.doc.clone());
+        state.files.write_fault_ran = true;
     }
 }
 

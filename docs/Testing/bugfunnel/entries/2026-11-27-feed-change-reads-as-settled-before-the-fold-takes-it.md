@@ -11,8 +11,7 @@ summary: >-
 ---
 
 ## Bug
-- Found by TLC in the TLA+ model of the org write-back and settle
-  (docs/Testing/ModelChecking/SpikeReport.md, section "The current design"),
+- Found by TLC in the TLA+ model of the org write-back and settle,
   outside the PBT suite.
 - Between a block-feed change and the `home_by` fold taking it, the fold flag
   and its consumer channel both read idle. Only the feed's delivery cursor

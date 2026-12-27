@@ -3,16 +3,17 @@
 //!
 //! `DayPage.org` owns a heading; `Archive.org` holds a copy of it with some of
 //! its children. More children are added to the owner after the paste. Then
-//! either the owner's file drops some child lines (a child the copy holds
-//! stays, one it does not hold is deleted), or the store loses a child's row
-//! while the app is stopped (the file re-creates it on the next ingest).
+//! the owner's file drops some child lines.
+//!
+//! No case takes a row out of the database of a stopped app: no act of a
+//! person does that, and the file sync reads it as a deletion in Holon.
 //!
 //! @pbt kind harness
 //! @pbt covers cross-doc-membership(ingest) — the sibling order an ingest
-//! writes holds only blocks with a row: a deleted unheld child leaves it, a
-//! lost child is re-created, and the file is never refused
+//! writes holds only blocks with a row: a deleted unheld child leaves it, and
+//! the file is never refused
 //! @pbt overlaps general_e2e_composed_pbt — kept: the keystone reaches this
-//! only through a long copy sequence, and never removes a row while stopped
+//! only through a long copy sequence
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,42 +23,31 @@ use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 
+use crate::boot_suite::kept_copies::file_sync_notices;
+use crate::boot_suite::kept_copies::says_refused;
+
 const PARENT: &str = "cp-parent";
 
 /// The copied heading's children in the owner's file order. `held[i]`: the
 /// copy holds child `i` (it existed at the paste); the others are added to the
-/// owner after the paste. `gone`: the children the step removes.
+/// owner after the paste. `gone`: the children whose lines the owner's file
+/// drops then.
 #[derive(Debug, Clone)]
 struct CopyCase {
     held: Vec<bool>,
     gone: Vec<usize>,
-    step: Step,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Step {
-    /// The owner's file drops the `gone` lines.
-    DropLines,
-    /// The store loses the `gone` rows while the app is stopped, and the
-    /// owner's file is edited before the next boot.
-    LoseRows,
 }
 
 impl CopyCase {
-    /// The children the owner keeps, in file order.
+    /// The children that the owner keeps, in file order.
     fn kept(&self) -> Vec<usize> {
         (0..self.held.len())
-            .filter(|i| match self.step {
-                Step::DropLines => self.held[*i] || !self.gone.contains(i),
-                Step::LoseRows => true,
-            })
+            .filter(|i| !self.gone.contains(i))
             .collect()
     }
 
-    /// The step deletes a child under the copied heading that the copy does
-    /// not hold.
-    fn deletes_an_unheld_child(&self) -> bool {
-        self.step == Step::DropLines && self.gone.iter().any(|i| !self.held[*i])
+    fn deletes_a_child(&self, held: bool) -> bool {
+        self.gone.iter().any(|i| self.held[*i] == held)
     }
 }
 
@@ -68,28 +58,14 @@ fn copy_case() -> impl proptest::strategy::Strategy<Value = CopyCase> {
             (
                 proptest::collection::vec(proptest::bool::weighted(0.5), n),
                 proptest::collection::vec(proptest::bool::weighted(0.6), n),
-                0..n,
-                proptest::bool::weighted(0.4),
             )
         })
-        .prop_filter("a dropped line set is not empty", |(_, mask, _, lose)| {
-            *lose || mask.iter().any(|g| *g)
+        .prop_filter("a dropped line set is not empty", |(_, mask)| {
+            mask.iter().any(|g| *g)
         })
-        .prop_map(|(held, mask, lost, lose)| {
-            let n = held.len();
-            if lose {
-                CopyCase {
-                    held,
-                    gone: vec![lost],
-                    step: Step::LoseRows,
-                }
-            } else {
-                CopyCase {
-                    held,
-                    gone: (0..n).filter(|i| mask[*i]).collect(),
-                    step: Step::DropLines,
-                }
-            }
+        .prop_map(|(held, mask)| CopyCase {
+            gone: (0..held.len()).filter(|i| mask[*i]).collect(),
+            held,
         })
 }
 
@@ -174,16 +150,6 @@ async fn disk_children(env: &TestEnvironment) -> Vec<String> {
         .collect()
 }
 
-fn refused_files(env: &TestEnvironment) -> Vec<String> {
-    env.injector()
-        .expect("injector")
-        .resolve::<Arc<holon_conditions::ConditionBus>>()
-        .refused_files("org")
-        .into_iter()
-        .map(|f| format!("{}: {}", f.path, f.reason))
-        .collect()
-}
-
 async fn wait_for_rows(env: &TestEnvironment, ids: &[usize]) {
     let mut stored = Vec::new();
     for _ in 0..200 {
@@ -199,22 +165,14 @@ async fn wait_for_rows(env: &TestEnvironment, ids: &[usize]) {
     panic!("children {ids:?} never landed: {stored:?}");
 }
 
-async fn remove_rows_while_stopped(env: &mut TestEnvironment, ids: &[usize]) {
-    env.stop_app().await.expect("stop_app");
-    let db = holon_turso::turso::TursoBackend::open_database(env.temp_path().join("test.db"))
-        .expect("open the stopped app's database");
-    let conn = db
-        .connect(holon_turso::turso::ConnectOpts::new())
-        .expect("connect to the stopped app's database");
-    for i in ids {
-        conn.execute(format!(
-            "DELETE FROM block_raw WHERE id = 'block:{}'",
-            child(*i)
-        ))
-        .unwrap_or_else(|e| panic!("remove the row of {}: {e}", child(*i)));
-    }
-    drop(conn);
-    drop(db);
+/// How many lines of Holon have the text of child `i`.
+async fn lines_of(env: &TestEnvironment, i: usize) -> usize {
+    env.query_sql(&format!(
+        "SELECT id FROM block_raw WHERE content = 'Child {i}'"
+    ))
+    .await
+    .unwrap_or_else(|e| panic!("read the lines of child {i}: {e:#}"))
+    .len()
 }
 
 async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &CopyCase) -> Result<(), TestCaseError> {
@@ -222,7 +180,7 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &CopyCase) -> Result<(
     let all: Vec<usize> = (0..n).collect();
     let pasted: Vec<usize> = all.iter().copied().filter(|i| case.held[*i]).collect();
 
-    let mut env = TestEnvironment::new(rt).expect("TestEnvironment::new");
+    let env = TestEnvironment::new(rt).expect("TestEnvironment::new");
     env.set_enable_loro(false);
     env.write_org_file("DayPage.org", &day_page("Parent", &pasted))
         .await
@@ -234,29 +192,10 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &CopyCase) -> Result<(
     save_and_settle(&env, "DayPage.org", &day_page("Parent", &all)).await;
     wait_for_rows(&env, &all).await;
 
-    match case.step {
-        Step::DropLines => {
-            let left: Vec<usize> = all
-                .iter()
-                .copied()
-                .filter(|i| !case.gone.contains(i))
-                .collect();
-            save_and_settle(&env, "DayPage.org", &day_page("Parent", &left)).await;
-        }
-        Step::LoseRows => {
-            remove_rows_while_stopped(&mut env, &case.gone).await;
-            env.write_org_file("DayPage.org", &day_page("Parent edited", &all))
-                .await
-                .expect("edit DayPage.org while stopped");
-            env.start_app(true)
-                .await
-                .expect("start_app after the lost rows");
-            settle(&env).await;
-        }
-    }
+    let kept = case.kept();
+    save_and_settle(&env, "DayPage.org", &day_page("Parent", &kept)).await;
 
-    let want: Vec<String> = case
-        .kept()
+    let want: Vec<String> = kept
         .iter()
         .map(|i| format!("block:{}", child(*i)))
         .collect();
@@ -269,45 +208,57 @@ async fn run_case(rt: Arc<tokio::runtime::Runtime>, case: &CopyCase) -> Result<(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    let refused = refused_files(&env);
+    let mut refused = file_sync_notices(&env);
+    refused.retain(|n| says_refused(n, "DayPage.org") || says_refused(n, "Archive.org"));
     proptest::prop_assert!(
         refused.is_empty(),
-        "no org file is refused or quarantined: {refused:?} ({case:?})"
+        "no org file is refused: {refused:?} ({case:?})"
     );
     proptest::prop_assert_eq!(
         &stored,
         &want,
         "block_raw holds the kept children in file order"
     );
-    proptest::prop_assert_eq!(
-        &disk,
-        &want,
-        "DayPage.org is written back with the kept children"
-    );
+    proptest::prop_assert_eq!(&disk, &want, "DayPage.org shows the kept children");
+    let archive = env.org_root().join("Archive.org");
+    let archive = holon_filesystem::FileSystem::read_to_string(env.org_fs.as_ref(), &archive)
+        .await
+        .unwrap_or_else(|e| panic!("read Archive.org: {e}"));
+    for i in &case.gone {
+        proptest::prop_assert_eq!(
+            (
+                archive.contains(&format!("** Child {i}\n")),
+                lines_of(&env, *i).await > 0
+            ),
+            (case.held[*i], case.held[*i]),
+            "a dropped child lives in Archive.org and in Holon exactly when the copy holds it: \
+             child {} of {:?}\n{}",
+            i,
+            case,
+            archive
+        );
+    }
     Ok(())
 }
 
 #[test]
 fn ingest_under_a_copied_heading_orders_only_children_with_a_row() {
     let rt = runtime();
-    let unheld_deletes = std::cell::Cell::new(0usize);
-    let lost_rows = std::cell::Cell::new(0usize);
+    let drawn = std::cell::Cell::new([0usize; 2]);
     let check = |case: CopyCase| rt.block_on(run_case(rt.clone(), &case));
 
     // A child added after the paste is deleted from the owner's file.
     check(CopyCase {
         held: vec![true, false],
         gone: vec![1],
-        step: Step::DropLines,
     })
     .expect("static example: an unheld child is deleted");
-    // A child the copy holds loses its row while the app is stopped.
+    // The person deletes a child from the owner's file, and the copy holds it.
     check(CopyCase {
         held: vec![true, true, false],
         gone: vec![1],
-        step: Step::LoseRows,
     })
-    .expect("static example: a held child's row is lost");
+    .expect("static example: a held child is deleted");
 
     TestRunner::new(Config {
         cases: 12,
@@ -315,24 +266,17 @@ fn ingest_under_a_copied_heading_orders_only_children_with_a_row() {
         ..Config::default()
     })
     .run(&copy_case(), |case| {
-        if case.deletes_an_unheld_child() {
-            unheld_deletes.set(unheld_deletes.get() + 1);
+        let mut counts = drawn.get();
+        for held in [false, true] {
+            counts[usize::from(held)] += usize::from(case.deletes_a_child(held));
         }
-        if case.step == Step::LoseRows {
-            lost_rows.set(lost_rows.get() + 1);
-        }
+        drawn.set(counts);
         check(case)
     })
     .expect("ingest under a copied heading");
-    eprintln!(
-        "draws: {} case(s) delete an unheld child, {} lose a row",
-        unheld_deletes.get(),
-        lost_rows.get()
-    );
+    let [unheld, held] = drawn.get();
     assert!(
-        unheld_deletes.get() > 0 && lost_rows.get() > 0,
-        "the generator must draw both steps: {} unheld deletes, {} lost rows",
-        unheld_deletes.get(),
-        lost_rows.get()
+        unheld > 0 && held > 0,
+        "the generator must draw both: {unheld} cases delete an unheld child, {held} a held one"
     );
 }

@@ -23,7 +23,7 @@
         ▲               projects into
         │
 ┌─────────────────────────┐
-│   FileSyncController    │
+│   File sync             │
 │   (file watcher,        │
 │    feeds Loro)          │
 └─────────────────────────┘

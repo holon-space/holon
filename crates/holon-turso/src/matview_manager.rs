@@ -869,6 +869,10 @@ impl MatviewManager {
         ledger
     }
 
+    pub fn db(&self) -> &DbHandle {
+        &self.db_handle
+    }
+
     /// Changes after every change of [`Self::delivery_ledger`]: a demux
     /// routed a batch, or a reporting subscription applied one.
     pub fn delivery_changed(&self) -> tokio::sync::watch::Receiver<u64> {
