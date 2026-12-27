@@ -580,6 +580,88 @@ fn a_page_draws_beside_a_writer_of_another_page() {
     every_page_draws_beside_a_writer_of(OTHER_PAGE);
 }
 
+/// Prints when a page that opens beside a writer of its lines has its first
+/// drawing and all its rows, by the number of lines and the pause between two
+/// writes. The page was open once before, so its views exist.
+#[test]
+#[ignore = "a measurement for a release build"]
+fn the_pause_at_which_a_page_stays_empty() {
+    const GIVE_UP: Duration = Duration::from_secs(2);
+    println!("[pause]\tlines\tpause ms\twrites/s\tdrawing ms\tall rows ms");
+    for lines in [10, 100, 1000] {
+        run(async {
+            let page = Page::with_lines(lines).await;
+            let mut first = page.watch().await;
+            while first.ui.data().len() < lines {
+                first.settle().await;
+            }
+            drop(first);
+            for pause in [
+                None,
+                Some(100),
+                Some(50),
+                Some(20),
+                Some(10),
+                Some(5),
+                Some(2),
+                Some(0),
+            ] {
+                let (mut drawn, mut complete, mut rate) = (Vec::new(), Vec::new(), 0.0);
+                for _ in 0..3 {
+                    let writes = Arc::new(AtomicUsize::new(0));
+                    let ids = page.lines.clone();
+                    let writer = tokio::spawn({
+                        let (engine, writes) = (page.engine.clone(), writes.clone());
+                        async move {
+                            let Some(pause) = pause else { return };
+                            loop {
+                                let n = writes.load(Ordering::Relaxed);
+                                let id = &ids[n % ids.len()];
+                                let update = sql(format!(
+                                    "UPDATE block_raw SET content = 'text {n}' WHERE id = '{id}'"
+                                ));
+                                let db = engine.db_handle();
+                                db.transaction(vec![update]).await.expect("write");
+                                writes.fetch_add(1, Ordering::Relaxed);
+                                tokio::time::sleep(Duration::from_millis(pause)).await;
+                            }
+                        }
+                    });
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let before = writes.load(Ordering::Relaxed);
+                    let started = Instant::now();
+                    let mut watch = page.watch().await;
+                    let (mut drawing, mut rows) = (None, None);
+                    while rows.is_none() && started.elapsed() < GIVE_UP {
+                        let left = GIVE_UP.saturating_sub(started.elapsed());
+                        if let Ok(event) = tokio::time::timeout(left, watch.handle.recv()).await {
+                            watch.apply(event.expect("the watch goes on"));
+                        }
+                        let now = started.elapsed().as_millis();
+                        if watch.structures > 0 {
+                            drawing = drawing.or(Some(now));
+                        }
+                        if watch.ui.data().len() >= lines {
+                            rows = Some(now);
+                        }
+                    }
+                    let wrote = writes.load(Ordering::Relaxed) - before;
+                    rate = wrote as f64 / started.elapsed().as_secs_f64();
+                    writer.abort();
+                    drawn.push(drawing);
+                    complete.push(rows);
+                    drop(watch);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                println!("[pause]\t{lines}\t{pause:?}\t{rate:.0}\t{drawn:?}\t{complete:?}");
+            }
+
+            Ok(())
+        })
+        .expect("measure");
+    }
+}
+
 fn block(id: &str, parent: &str, content: &str, properties: &str) -> String {
     format!(
         "INSERT INTO block_raw (id, parent_id, content, properties) VALUES ('{id}', '{parent}', \
