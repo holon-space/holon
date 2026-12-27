@@ -5089,7 +5089,7 @@ mod tests {
         }
 
         #[derive(Clone, Copy, Debug)]
-        enum Parent {
+        pub(super) enum Parent {
             JournalDayExplicit,
             PageFocusRootDerived,
         }
@@ -5121,7 +5121,7 @@ mod tests {
         /// The shipped main-panel tree with the block template in place of
         /// `render_entity()`, and for a journal day the container the live
         /// path resolves `virtual_parent: true` to.
-        fn tree_dsl(parent: Parent) -> String {
+        pub(super) fn tree_dsl(parent: Parent) -> String {
             let tree = variant_render(COLLECTION_PROFILE_YAML, "tree_view")
                 .replace("render_entity()", &block_template());
             assert!(tree.contains("virtual_parent: true") && tree.contains("always()"));
@@ -5134,7 +5134,7 @@ mod tests {
             }
         }
 
-        fn block_row(id: &str, parent: &str, content: &str) -> Arc<DataRow> {
+        pub(super) fn block_row(id: &str, parent: &str, content: &str) -> Arc<DataRow> {
             let mut r = DataRow::new();
             r.insert("id".into(), Value::String(id.into()));
             r.insert("parent_id".into(), Value::String(parent.into()));
@@ -5162,7 +5162,9 @@ mod tests {
             }
         }
 
-        fn services(caret: Option<EntityUri>) -> Arc<dyn crate::reactive::BuilderServices> {
+        pub(super) fn services(
+            caret: Option<EntityUri>,
+        ) -> Arc<dyn crate::reactive::BuilderServices> {
             let stub = StubBuilderServices::new().with_block_virtual_child(
                 holon_api::entity_profile::VirtualChildConfig {
                     defaults: HashMap::from([(
@@ -5177,7 +5179,7 @@ mod tests {
             })
         }
 
-        fn collection_of(vm: &ReactiveViewModel) -> Arc<ReactiveView> {
+        pub(super) fn collection_of(vm: &ReactiveViewModel) -> Arc<ReactiveView> {
             if let Some(view) = vm.collection.as_ref() {
                 return view.clone();
             }
@@ -5419,6 +5421,407 @@ mod tests {
                 "{} creation-slot bullet failures:\n{}",
                 failures.len(),
                 failures.join("\n")
+            );
+        }
+    }
+
+    /// Where the empty line stands, over drawn pages and query results.
+    mod creation_slot_place {
+        use holon_api::Change;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+        use proptest::test_runner::TestCaseError;
+        use proptest::test_runner::TestRunner;
+
+        use super::creation_slot_bullet::Parent;
+        use super::creation_slot_bullet::block_row;
+        use super::creation_slot_bullet::collection_of;
+        use super::creation_slot_bullet::services;
+        use super::creation_slot_bullet::tree_dsl;
+        use super::*;
+        use crate::row_origin::RowOrigin;
+
+        const QUERY_PANEL: &str = "block:query-panel";
+        const NOT_SHOWN: &str = "block:not-shown";
+
+        /// What a panel shows: a page with the lines below it, or whatever
+        /// blocks a query finds.
+        #[derive(Clone, Copy, Debug)]
+        enum Panel {
+            Page,
+            Query,
+        }
+
+        /// Rows arrive in the order of their ids and show in the order of
+        /// their keys, so the two are drawn apart. `parent` picks among the
+        /// blocks that are there.
+        #[derive(Clone, Debug)]
+        struct NewLine {
+            id: u32,
+            key: u32,
+            parent: usize,
+        }
+
+        #[derive(Clone, Debug)]
+        enum Step {
+            Add(NewLine),
+            RemoveLeaf(usize),
+            MoveToFirstLevel(usize),
+        }
+
+        /// The view is built when `rows_at_build` of the first rows are there.
+        #[derive(Clone, Debug)]
+        struct Case {
+            page: u32,
+            lines: Vec<NewLine>,
+            rows_at_build: usize,
+            steps: Vec<Step>,
+        }
+
+        fn new_line() -> impl Strategy<Value = NewLine> {
+            (any::<u32>(), any::<u32>(), 0..64usize).prop_map(|(id, key, parent)| NewLine {
+                id,
+                key,
+                parent,
+            })
+        }
+
+        fn cases() -> impl Strategy<Value = Case> {
+            let step = prop_oneof![
+                new_line().prop_map(Step::Add),
+                (0..64usize).prop_map(Step::RemoveLeaf),
+                (0..64usize).prop_map(Step::MoveToFirstLevel),
+            ];
+            (
+                any::<u32>(),
+                proptest::collection::vec(new_line(), 0..8),
+                0..64usize,
+                proptest::collection::vec(step, 0..6),
+            )
+                .prop_map(|(page, lines, rows_at_build, steps)| Case {
+                    page,
+                    lines,
+                    rows_at_build,
+                    steps,
+                })
+        }
+
+        #[derive(Clone, Debug)]
+        struct Line {
+            id: String,
+            parent: String,
+            key: String,
+        }
+
+        impl Line {
+            fn row(&self) -> EnrichedRow {
+                enriched((*block_row(&self.id, &self.parent, &self.key)).clone())
+            }
+        }
+
+        struct Model {
+            panel: Panel,
+            container: String,
+            lines: Vec<Line>,
+            minted: usize,
+        }
+
+        impl Model {
+            fn new(panel: Panel, case: &Case) -> Self {
+                let mut model = Self {
+                    panel,
+                    container: QUERY_PANEL.to_string(),
+                    lines: Vec::new(),
+                    minted: 0,
+                };
+                if let Panel::Page = panel {
+                    let page = Line {
+                        id: model.mint(case.page),
+                        parent: NOT_SHOWN.to_string(),
+                        key: String::new(),
+                    };
+                    model.container = page.id.clone();
+                    model.lines.push(page);
+                }
+                for line in &case.lines {
+                    model.add(line);
+                }
+                model
+            }
+
+            fn mint(&mut self, drawn: u32) -> String {
+                self.minted += 1;
+                format!("block:{drawn:08x}-{}", self.minted)
+            }
+
+            fn first_level(&self) -> Vec<String> {
+                match self.panel {
+                    Panel::Page => vec![self.container.clone()],
+                    Panel::Query => vec![
+                        NOT_SHOWN.to_string(),
+                        EntityUri::no_parent().as_str().to_string(),
+                    ],
+                }
+            }
+
+            fn add(&mut self, line: &NewLine) -> Line {
+                let mut parents = self.first_level();
+                parents.extend(self.lines.iter().map(|l| l.id.clone()));
+                let id = self.mint(line.id);
+                let line = Line {
+                    id,
+                    parent: parents[line.parent % parents.len()].clone(),
+                    key: format!("{:08x}-{}", line.key, self.minted),
+                };
+                self.lines.push(line.clone());
+                line
+            }
+
+            /// The places in `lines` that a step may take, without the row of
+            /// the page itself.
+            fn pick(&self, among: impl Fn(&Line) -> bool, pick: usize) -> Option<usize> {
+                let places: Vec<usize> = (0..self.lines.len())
+                    .filter(|&at| self.lines[at].id != self.container && among(&self.lines[at]))
+                    .collect();
+                (!places.is_empty()).then(|| places[pick % places.len()])
+            }
+
+            fn apply(&mut self, step: &Step) -> Option<Change<EnrichedRow>> {
+                let origin = remote_origin();
+                match step {
+                    Step::Add(line) => Some(Change::Created {
+                        data: self.add(line).row(),
+                        origin,
+                    }),
+                    Step::RemoveLeaf(pick) => {
+                        let leaf = |l: &Line| self.lines.iter().all(|other| other.parent != l.id);
+                        let at = self.pick(leaf, *pick)?;
+                        Some(Change::Deleted {
+                            id: self.lines.remove(at).id,
+                            origin,
+                        })
+                    }
+                    Step::MoveToFirstLevel(pick) => {
+                        let at = self.pick(|_| true, *pick)?;
+                        let parents = self.first_level();
+                        self.lines[at].parent = parents[pick % parents.len()].clone();
+                        Some(Change::Updated {
+                            id: self.lines[at].id.clone(),
+                            data: self.lines[at].row(),
+                            origin,
+                        })
+                    }
+                }
+            }
+
+            fn is_root(&self, line: &Line) -> bool {
+                self.lines.iter().all(|other| other.id != line.parent)
+            }
+
+            /// The block that a new line goes under.
+            fn parent_of_the_empty_line(&self) -> Option<EntityUri> {
+                let uri = |id: &str| EntityUri::parse(id).expect("a drawn id is a URI");
+                if let Panel::Page = self.panel {
+                    return Some(uri(&self.container));
+                }
+                let roots: Vec<&Line> = self.lines.iter().filter(|l| self.is_root(l)).collect();
+                let top = EntityUri::no_parent();
+                match roots.as_slice() {
+                    [] => None,
+                    [only] => Some(uri(&only.id)),
+                    many => many.iter().any(|l| l.parent == top.as_str()).then_some(top),
+                }
+            }
+
+            /// Each shown line with its level, in the order of the screen.
+            fn shown(&self) -> Vec<(String, i64)> {
+                let mut lines = self.lines.clone();
+                lines.sort_by(|a, b| a.key.cmp(&b.key));
+                lines.extend(self.parent_of_the_empty_line().map(|parent| Line {
+                    id: RowOrigin::creation_placeholder_id(&parent),
+                    parent: parent.as_str().to_string(),
+                    key: String::new(),
+                }));
+                let mut shown = Vec::new();
+                for root in lines.iter().filter(|l| self.is_root(l)) {
+                    with_lines_below(root, 0, &lines, &mut shown);
+                }
+                shown
+            }
+        }
+
+        fn with_lines_below(line: &Line, level: i64, all: &[Line], out: &mut Vec<(String, i64)>) {
+            out.push((line.id.clone(), level));
+            for below in all.iter().filter(|l| l.parent == line.id) {
+                with_lines_below(below, level + 1, all, out);
+            }
+        }
+
+        /// An empty static tree draws one item that has no id.
+        fn on_screen(view: &ReactiveView) -> Vec<(String, i64)> {
+            view.children_snapshot()
+                .iter()
+                .filter_map(|item| {
+                    let level = item.prop_f64("depth").expect("a tree item has a depth");
+                    Some((item.row_id()?.as_str().to_string(), level as i64))
+                })
+                .collect()
+        }
+
+        fn ids(shown: &[(String, i64)]) -> Vec<&str> {
+            shown.iter().map(|(id, _)| id.as_str()).collect()
+        }
+
+        /// The live view reaches the rows of the model in the end; the static
+        /// one, which has no levels for the empty line, shows them at once.
+        async fn both_show(
+            model: &Model,
+            live: &ReactiveView,
+            static_view: impl Fn() -> Arc<ReactiveView>,
+        ) -> Result<(), String> {
+            let wanted = model.shown();
+            let drawn = on_screen(&static_view());
+            if ids(&drawn) != ids(&wanted) {
+                return Err(format!(
+                    "static view\n  wanted {wanted:?}\n  shown  {drawn:?}"
+                ));
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let drawn = on_screen(live);
+                if drawn == wanted {
+                    return Ok(());
+                }
+                if std::time::Instant::now() > deadline {
+                    return Err(format!(
+                        "live view\n  wanted {wanted:?}\n  shown  {drawn:?}"
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+
+        async fn check(panel: Panel, case: &Case) -> Result<(), String> {
+            crate::shadow_builders::register_render_dsl_widget_names();
+            let expr =
+                holon_api::render_dsl::parse_render_dsl(&tree_dsl(Parent::PageFocusRootDerived))
+                    .expect("the shipped tree DSL parses");
+            let services = services(None);
+            let mut model = Model::new(panel, case);
+            let container = model.container.clone();
+            let rows = Arc::new(ReactiveRowSet::new());
+            let arrive = |lines: &[Line]| {
+                for line in lines {
+                    let created = Change::Created {
+                        data: line.row(),
+                        origin: remote_origin(),
+                    };
+                    rows.apply_change(created, 0);
+                }
+            };
+            let context = || {
+                crate::RenderContext::default()
+                    .with_data_rows(rows.rows_snapshot())
+                    .with_context_entity(container.clone())
+            };
+            let static_view = || collection_of(&services.interpret(&expr, &context()));
+
+            let (early, late) = model
+                .lines
+                .split_at(case.rows_at_build % (model.lines.len() + 1));
+            arrive(early);
+            let mut live = context();
+            live.data_source = Some(rows.clone());
+            let view = collection_of(&services.interpret(&expr, &live));
+            view.start(services.clone(), &tokio::runtime::Handle::current());
+            arrive(late);
+
+            let mut outcome = both_show(&model, &view, &static_view).await;
+            for (at, step) in case.steps.iter().enumerate() {
+                if outcome.is_err() {
+                    break;
+                }
+                let Some(change) = model.apply(step) else {
+                    continue;
+                };
+                rows.apply_change(change, 0);
+                outcome = both_show(&model, &view, &static_view)
+                    .await
+                    .map_err(|e| format!("after step {at} ({step:?}): {e}"));
+            }
+            view.stop();
+            outcome
+        }
+
+        /// The fixed cases go first, through the check of the drawn ones.
+        fn holds(panel: Panel, fixed: &[Case]) {
+            let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+            let failures: Vec<String> = fixed
+                .iter()
+                .filter_map(|case| {
+                    let why = runtime.block_on(check(panel, case)).err()?;
+                    Some(format!("{case:?}: {why}"))
+                })
+                .collect();
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+            let config = Config {
+                cases: 96,
+                max_shrink_iters: 16,
+                failure_persistence: None,
+                ..Config::default()
+            };
+            TestRunner::new(config)
+                .run(&cases(), |case| {
+                    runtime
+                        .block_on(check(panel, &case))
+                        .map_err(TestCaseError::fail)
+                })
+                .unwrap_or_else(|failure| panic!("{failure}"));
+        }
+
+        fn at_start(page: u32, lines: &[(u32, usize)], rows_at_build: usize) -> Case {
+            Case {
+                page,
+                lines: lines
+                    .iter()
+                    .map(|&(id, parent)| NewLine {
+                        id,
+                        key: id,
+                        parent,
+                    })
+                    .collect(),
+                rows_at_build,
+                steps: Vec::new(),
+            }
+        }
+
+        #[test]
+        fn the_empty_line_is_the_last_line_of_the_page_on_its_first_level() {
+            holds(
+                Panel::Page,
+                &[
+                    // The page has no line, and its own row comes after the
+                    // view.
+                    at_start(1, &[], 0),
+                    // The first row by id is a line that has a line below it.
+                    at_start(9, &[(1, 0), (5, 2), (6, 0)], 4),
+                ],
+            );
+        }
+
+        /// Without a page, the blocks that the query finds say where a new line
+        /// goes: below the only root, else to the top level when one of the
+        /// roots is there, else nowhere.
+        #[test]
+        fn a_query_offers_the_empty_line_where_its_blocks_allow_it() {
+            holds(
+                Panel::Query,
+                &[
+                    at_start(0, &[], 0),
+                    at_start(0, &[(9, 0), (1, 2), (5, 2)], 3),
+                    at_start(0, &[(1, 0), (2, 0)], 2),
+                    at_start(0, &[(1, 0), (2, 1)], 2),
+                ],
             );
         }
     }
