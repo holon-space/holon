@@ -206,9 +206,7 @@ fn page_undo(kind: Kind) {
     proptest!(cases(64), |(case in person_undo_page::cases(kind))| {
         run(&case)?;
     });
-    if let Kind::Steps = kind {
-        counts.report("SQL store");
-    }
+    counts.report("SQL store", kind);
     runtime.block_on(close(&engine));
 }
 
@@ -404,7 +402,10 @@ async fn keyword_text_survives(
         ("parent_id", above.into()),
         ("content", "above".into()),
     ]);
-    engine.execute_operation(&entity, "create", first, OpOrigin::Sync).await.expect("create a");
+    engine
+        .execute_operation(&entity, "create", first, OpOrigin::Sync)
+        .await
+        .expect("create a");
     let mut second = p(vec![
         ("id", id("b").into()),
         ("parent_id", above.into()),
@@ -414,7 +415,10 @@ async fn keyword_text_survives(
     if let Some(state) = state {
         second.insert("task_state".into(), state.into());
     }
-    engine.execute_operation(&entity, "create", second, OpOrigin::Sync).await.expect("create b");
+    engine
+        .execute_operation(&entity, "create", second, OpOrigin::Sync)
+        .await
+        .expect("create b");
     let uri = EntityUri::parse(&id("b")).expect("uri");
     let read = async || {
         let line = reads.block(&uri).await.expect("read").expect("the line");
@@ -425,16 +429,34 @@ async fn keyword_text_survives(
     if step == "join_block" {
         params.insert("position".into(), 0_i64.into());
     }
-    engine.execute_operation(&entity, step, params, OpOrigin::User).await.expect("the step");
+    engine
+        .execute_operation(&entity, step, params, OpOrigin::User)
+        .await
+        .expect("the step");
     let outcome = engine.undo().await;
     let after = read().await;
-    prop_assert_eq!(&after, &before, "{} of a line, undo answered {:?}", step, outcome);
+    prop_assert_eq!(
+        &after,
+        &before,
+        "{} of a line, undo answered {:?}",
+        step,
+        outcome
+    );
     Ok(())
 }
 
 fn keyword_texts() -> impl Strategy<Value = (Option<&'static str>, &'static str, String)> {
-    let state = prop_oneof![Just(None), Just(Some("TODO")), Just(Some("DOING")), Just(Some("DONE"))];
-    (state, proptest::sample::select(vec!["TODO", "DOING", "DONE", "ab"]), "[a-z]{1,4}")
+    let state = prop_oneof![
+        Just(None),
+        Just(Some("TODO")),
+        Just(Some("DOING")),
+        Just(Some("DONE"))
+    ];
+    (
+        state,
+        proptest::sample::select(vec!["TODO", "DOING", "DONE", "ab"]),
+        "[a-z]{1,4}",
+    )
 }
 
 fn keyword_undo(step: &'static str) {
@@ -444,7 +466,16 @@ fn keyword_undo(step: &'static str) {
     let number = std::cell::Cell::new(0);
     let run = |state, word: &str, rest: &str| {
         number.set(number.get() + 1);
-        runtime.block_on(keyword_text_survives(&engine, &reads, "sentinel:no_parent", number.get(), step, state, word, rest))
+        runtime.block_on(keyword_text_survives(
+            &engine,
+            &reads,
+            "sentinel:no_parent",
+            number.get(),
+            step,
+            state,
+            word,
+            rest,
+        ))
     };
     run(Some("DOING"), "TODO", "ab").unwrap_or_else(|e| panic!("fixed case: {e}"));
     proptest!(cases(32), |((state, word, rest) in keyword_texts())| { run(state, word, &rest)?; });

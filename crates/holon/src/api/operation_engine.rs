@@ -1385,13 +1385,17 @@ impl DispatchingOperationEngine {
             .iter()
             .map(|(k, v)| (Arc::from(k.as_str()), v.clone()))
             .collect();
-        // A replay is a write like any other, so the convergence rule applies:
-        // undoing a promotion restores keyword-headed text, which IS the task
-        // again. The gesture is semantically void by construction — the escape
-        // is further undos through the typing ops that built the keyword.
-        let (params, converged) = self
-            .converge_block_write(&op.entity_name, &op.op_name, params)
-            .await?;
+        // The replay of a text write converges like the write itself: undoing a
+        // promotion restores keyword-headed text, which IS the task again.
+        // Every other op gives lines back as they were stored, or has its
+        // recorded repair behind it.
+        let writes_field = op.op_name == "set_field";
+        let (params, converged) = if writes_field {
+            self.converge_block_write(&op.entity_name, &op.op_name, params)
+                .await?
+        } else {
+            (params, None)
+        };
         let params = self
             .classify_task_state(&op.entity_name, &op.op_name, params)
             .await?;
@@ -1435,10 +1439,12 @@ impl DispatchingOperationEngine {
                 .await?;
             result.changes.extend(ch);
         }
-        let (_, _, post_ch) = self
-            .converge_after_write(&op.entity_name, &result.changes, &OpOrigin::User)
-            .await?;
-        result.changes.extend(post_ch);
+        if writes_field {
+            let (_, _, post_ch) = self
+                .converge_after_write(&op.entity_name, &result.changes, &OpOrigin::User)
+                .await?;
+            result.changes.extend(post_ch);
+        }
         Ok(result.changes)
     }
 

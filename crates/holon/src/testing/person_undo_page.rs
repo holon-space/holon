@@ -170,13 +170,14 @@ impl Counts {
         *self.0.borrow_mut().entry(what).or_default() += 1;
     }
 
-    /// Prints the counts of a [`Kind::Steps`] test. Each field of a line that a
-    /// step can take away was in a line that came back.
-    pub fn report(&self, store: &str) {
+    /// Prints the counts. In a [`Kind::Steps`] test, each field of a line that
+    /// a step can take away was in a line that came back.
+    pub fn report(&self, store: &str, kind: Kind) {
         let counts = self.0.borrow();
         for (what, count) in counts.iter() {
-            println!("{store}: {count:5} {what}");
+            println!("{store}: {kind:?} {count:5} {what}");
         }
+        let Kind::Steps = kind else { return };
         let expected = |step: &'static str, never: &'static [&'static str]| {
             let fields = fields(&plain("")).into_keys();
             fields
@@ -592,15 +593,52 @@ fn line_above(page: &[Block], at: usize) -> usize {
     above
 }
 
+fn state(line: &Block) -> Option<String> {
+    let state = line.properties.get("task_state")?.as_string_owned()?;
+    // A state that was cycled away is stored as an empty word.
+    (!state.is_empty()).then_some(state)
+}
+
+/// Whether the undo of `step` writes, field by field, a text with a task word
+/// in front into a line without a state. The engine makes such a line a task
+/// (`converge_block_write`), so the undo does not give the page back.
+fn undo_makes_a_task(step: &PageStep, page: &[Block]) -> bool {
+    let (line, text) = match *step {
+        PageStep::Write {
+            line,
+            field: "content",
+            ..
+        } => (&page[line + 1], page[line + 1].content.clone()),
+        PageStep::Split { line, at } => {
+            let line = &page[line + 1];
+            // A split at the start leaves the whole text in the line.
+            let kept = if at == 0 { usize::MAX } else { at };
+            (line, line.content.chars().take(kept).collect())
+        }
+        PageStep::Join(line) => {
+            let above = &page[line_above(page, line + 1)];
+            (
+                above,
+                format!("{}{}", above.content, page[line + 1].content),
+            )
+        }
+        _ => return false,
+    };
+    let words = holon_org_format::TaskKeywordVocabulary::default();
+    state(line).is_none() && holon_org_format::keyword_headed(&text, &words).is_some()
+}
+
+fn makes_a_task(step: &PageStep) -> String {
+    format!(
+        "{}: the undo writes a task word into a line without a state, which makes it a task, not taken",
+        step.name()
+    )
+}
+
 /// `line` with one half of a split text, or with a joined text. A text that
 /// begins with a task keyword makes a line without a state a task: `written`,
 /// the line in the store, then names the state.
 fn half(line: Block, text: &str, marks: Vec<MarkSpan>, written: &Block) -> Block {
-    let state = |line: &Block| {
-        let state = line.properties.get("task_state")?.as_string_owned()?;
-        // A state that was cycled away is stored as an empty word.
-        (!state.is_empty()).then_some(state)
-    };
     if let (None, Some(keyword)) = (state(&line), state(written)) {
         let text = text.strip_prefix(&keyword).unwrap_or(text).trim_start();
         return Block {
@@ -754,6 +792,10 @@ async fn walk(
             );
             continue;
         }
+        if undo_makes_a_task(&step, &page[0]) {
+            counts.add(makes_a_task(&step));
+            continue;
+        }
         // Two texts written into one line in a row can be one undo step.
         let typed = (name == "content").then(|| line.clone());
         if typed.is_some() && typed == typed_in {
@@ -821,6 +863,10 @@ pub async fn undo_gives_the_page_back(
     } else {
         for step in &case.steps {
             let page = pages.last().expect("a page");
+            if matches!(case.expect, Expect::ThereAndBack) && undo_makes_a_task(step, &page[0]) {
+                counts.add(makes_a_task(step));
+                return Ok(());
+            }
             let taken = take(engine, page, step, OpOrigin::User).await;
             taken.unwrap_or_else(|e| panic!("{step:?}: {e:#}"));
             let after = read(&root).await;
