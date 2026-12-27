@@ -46,6 +46,7 @@ use holon_integration_tests::pbt::composed::builder::compose_sut_windowed_base_s
 use holon_integration_tests::pbt::composed::case_budget::cases_or;
 use holon_integration_tests::pbt::op_write_cap::IdResolver;
 use holon_pbt_core::ComponentSet;
+use holon_pbt_core::EditorLeg;
 use holon_pbt_core::capabilities::CapRegion;
 use holon_pbt_core::capabilities::SutFocusWrite;
 use proptest::prelude::*;
@@ -742,7 +743,9 @@ fn boot(case: &Case) -> Booted {
     });
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));
-    let set = ComponentSet::full_headless();
+    let mut set = ComponentSet::full_headless();
+    // As the app saves typed text; the set implies the per-letter cell.
+    set.wiring.editor_leg = EditorLeg::Dispatch;
     let org = page_org(case.shape, &case.kinds);
     let mut files = vec![("layers-page.org".to_string(), org)];
     files.extend((0..SIDEBAR_PAGES).map(|place| {
