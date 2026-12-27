@@ -272,6 +272,8 @@ impl FrontendInjectorExt for Injector {
         // SessionCapabilities pin the rest of the session uses; each component
         // describes its own durable footprint.
         #[cfg(not(target_arch = "wasm32"))]
+        let joins;
+        #[cfg(not(target_arch = "wasm32"))]
         {
             let configured =
                 holon_api::capability::SessionCapabilities::detect_and_pin(loro_enabled)
@@ -290,12 +292,12 @@ impl FrontendInjectorExt for Injector {
             )?;
             disclosure.performed(BootStep::ConsolidatorEpochGuard);
             // The join itself discloses a marker that cannot be read.
-            if loro_enabled
+            joins = loro_enabled
                 && matches!(
                     holon_loro::pairing_swap::read_marker(&loro_dir),
                     Ok(Some(_))
-                )
-            {
+                );
+            if joins {
                 session_config.starting.runs(StartStep::Joining);
             }
         }
@@ -914,7 +916,14 @@ impl FrontendInjectorExt for Injector {
                         starting.runs(StartStep::ReadingFiles);
                     }
                     let post_ready_work = async move {
-                        match boot_seed(&resolver_bg, &engine_bg)
+                        let scanned = || {
+                            // The seed also writes the joined pages into the
+                            // store.
+                            if joins {
+                                starting.runs(StartStep::Joining);
+                            }
+                        };
+                        match boot_seed(&resolver_bg, &engine_bg, scanned)
                             .instrument(tracing::info_span!(
                                 "di.factory.FrontendSession.seed_default_layout"
                             ))
@@ -1166,7 +1175,11 @@ impl Module for HolonFrontendModule {
 /// controller turns a failed or skipped seed into a boot failure; never seeds
 /// over a vault the scan could not run on.
 #[cfg(not(target_arch = "wasm32"))]
-async fn boot_seed(resolver: &Injector, engine: &Arc<BackendEngine>) -> Result<(), String> {
+async fn boot_seed(
+    resolver: &Injector,
+    engine: &Arc<BackendEngine>,
+    scanned: impl FnOnce(),
+) -> Result<(), String> {
     let seed = || async {
         injected_step_failure(step_failure::SEED_DEFAULT_LAYOUT)?;
         seed_and_project_default_layout(resolver, engine).await
@@ -1197,9 +1210,12 @@ async fn boot_seed(resolver: &Injector, engine: &Arc<BackendEngine>) -> Result<(
             "the default layout was not seeded, because the org initial scan could not run: \
              {scan}"
         )),
-        Ok(()) => seed()
-            .await
-            .map_err(|e| format!("seed_default_layout failed: {e:#}")),
+        Ok(()) => {
+            scanned();
+            seed()
+                .await
+                .map_err(|e| format!("seed_default_layout failed: {e:#}"))
+        }
     };
     if let Err(msg) = &outcome {
         tracing::error!("boot [component=session stage=boot-seed]: {msg}");

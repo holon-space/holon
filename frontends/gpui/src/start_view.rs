@@ -3,6 +3,7 @@
 //! phone has one native window, so nothing here opens a second one.
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -23,21 +24,28 @@ use crate::running_session::SessionSlot;
 /// A start that ends before this shows no text, so nothing flashes.
 pub const QUIET: Duration = Duration::from_secs(1);
 
-/// When this process started, on its clock.
+/// When the start that runs began: the first one began with the process.
+/// Clones share it.
 #[derive(Clone, Debug)]
 pub struct ProcessStart {
     clock: Arc<dyn Clock>,
-    at: Mono,
+    at: Arc<Mutex<Mono>>,
 }
 
 impl ProcessStart {
     pub fn now(clock: Arc<dyn Clock>) -> Self {
-        let at = clock.now();
+        let at = Arc::new(Mutex::new(clock.now()));
         Self { clock, at }
     }
 
+    /// A start after a failed one, in the same process, begins now.
+    pub(crate) fn begins_again(&self) {
+        *self.at.lock().expect("start time poisoned") = self.clock.now();
+    }
+
     fn quiet_left(&self) -> Duration {
-        QUIET.saturating_sub(self.clock.now() - self.at)
+        let at = *self.at.lock().expect("start time poisoned");
+        QUIET.saturating_sub(self.clock.now() - at)
     }
 }
 
@@ -62,7 +70,11 @@ pub struct StartView {
     /// Keeps the text below the status bar.
     top_inset: fn() -> f32,
     shown: Shown,
-    _follows: [Task<()>; 2],
+    /// Set once the text is due. A next start that this window waits for does
+    /// not take the text away.
+    speaks: bool,
+    _follow_steps: Task<()>,
+    end_quiet: Option<Task<()>>,
 }
 
 impl StartView {
@@ -82,6 +94,10 @@ impl StartView {
                 let shown = this.update(cx, |view, cx| {
                     if !matches!(view.shown, Shown::Failed(_)) {
                         view.shown = Shown::Step(step);
+                        // Only from here on is the time of this start known.
+                        if view.end_quiet.is_none() {
+                            view.end_quiet = Some(view.end_quiet(cx));
+                        }
                         cx.notify();
                     }
                 });
@@ -90,25 +106,33 @@ impl StartView {
                 }
             }
         });
-        let quiet = process.clone();
-        let end_quiet = cx.spawn(async move |this, cx| {
+        Self {
+            process,
+            bounds,
+            top_inset,
+            shown: Shown::Nothing,
+            speaks: false,
+            _follow_steps: follow_steps,
+            end_quiet: None,
+        }
+    }
+
+    fn end_quiet(&self, cx: &mut Context<Self>) -> Task<()> {
+        let process = self.process.clone();
+        cx.spawn(async move |this, cx| {
             loop {
-                let left = quiet.quiet_left();
+                let left = process.quiet_left();
                 if left.is_zero() {
                     break;
                 }
                 cx.background_executor().timer(left).await;
             }
             // A window that is gone needs no repaint.
-            let _ = this.update(cx, |_, cx| cx.notify());
-        });
-        Self {
-            process,
-            bounds,
-            top_inset,
-            shown: Shown::Nothing,
-            _follows: [follow_steps, end_quiet],
-        }
+            let _ = this.update(cx, |view, cx| {
+                view.speaks = true;
+                cx.notify();
+            });
+        })
     }
 
     fn fail(&mut self, text: String, cx: &mut Context<Self>) {
@@ -140,7 +164,7 @@ impl Render for StartView {
             .with_displayed_text(text)
         };
         match &self.shown {
-            Shown::Step(step) if self.process.quiet_left().is_zero() => screen
+            Shown::Step(step) if self.speaks => screen
                 .flex()
                 .items_center()
                 .justify_center()
@@ -156,11 +180,9 @@ impl Render for StartView {
 /// Opens the window of a start and joins the session of `slot`, or boots it.
 /// `open_pages` puts the pages into that window. `on_failure` gets the error
 /// of the start and a function that shows a text in that window.
-#[allow(clippy::too_many_arguments)]
 pub fn open_start_window<T: Send + Sync + 'static>(
     cx: &mut App,
     slot: &'static SessionSlot<T>,
-    process: ProcessStart,
     bounds: BoundsRegistry,
     top_inset: fn() -> f32,
     boot: impl FnOnce(Starting) -> Result<T, BootError> + Send + 'static,
@@ -168,6 +190,7 @@ pub fn open_start_window<T: Send + Sync + 'static>(
     on_failure: impl FnOnce(BootError, &mut dyn FnMut(String) -> anyhow::Result<()>) + 'static,
 ) {
     let starting = slot.starting().clone();
+    let process = slot.process().clone();
     let joined = slot.join_or_boot({
         let starting = starting.clone();
         move || boot(starting)

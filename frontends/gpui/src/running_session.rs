@@ -43,7 +43,8 @@ pub struct RunningSession {
 
 type Saved = std::sync::mpsc::Sender<anyhow::Result<()>>;
 
-static SESSION: LazyLock<SessionSlot<RunningSession>> = LazyLock::new(SessionSlot::new);
+static SESSION: LazyLock<SessionSlot<RunningSession>> =
+    LazyLock::new(|| SessionSlot::new(process_start().clone()));
 
 static PROCESS: LazyLock<ProcessStart> =
     LazyLock::new(|| ProcessStart::now(Arc::new(holon_api::SystemClock)));
@@ -64,7 +65,9 @@ pub fn session_slot() -> &'static SessionSlot<RunningSession> {
 pub fn save_and_end_process() -> ! {
     let running = match &*SESSION.state.lock().expect("session slot poisoned") {
         Slot::Running(running) => running.clone(),
-        Slot::Empty | Slot::Booting(_) => unreachable!("a window asks, and it has a session"),
+        Slot::Empty | Slot::Failed | Slot::Booting(_) => {
+            unreachable!("a window asks, and it has a session")
+        }
     };
     let end = running.end.lock().expect("session end poisoned").take();
     let (saved, answer) = std::sync::mpsc::channel();
@@ -107,10 +110,13 @@ pub fn once_per_process(init: impl FnOnce()) {
 pub struct SessionSlot<T> {
     state: Mutex<Slot<T>>,
     starting: Starting,
+    process: ProcessStart,
 }
 
 enum Slot<T> {
+    /// No boot has run yet.
     Empty,
+    Failed,
     Booting(Vec<oneshot::Sender<Arc<T>>>),
     Running(Arc<T>),
 }
@@ -120,23 +126,22 @@ enum Step<T> {
     Wait(oneshot::Receiver<Arc<T>>),
 }
 
-impl<T: Send + Sync + 'static> Default for SessionSlot<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<T: Send + Sync + 'static> SessionSlot<T> {
-    pub fn new() -> Self {
+    pub fn new(process: ProcessStart) -> Self {
         Self {
             state: Mutex::new(Slot::Empty),
             starting: Starting::default(),
+            process,
         }
     }
 
     /// The step of the boot that runs, for every window that waits for it.
     pub fn starting(&self) -> &Starting {
         &self.starting
+    }
+
+    pub fn process(&self) -> &ProcessStart {
+        &self.process
     }
 
     /// The running session, or the result of `boot` when none runs. The boot
@@ -161,7 +166,10 @@ impl<T: Send + Sync + 'static> SessionSlot<T> {
                             waiters.push(tx);
                             Step::Wait(rx)
                         }
-                        Slot::Empty => {
+                        Slot::Empty | Slot::Failed => {
+                            if matches!(*state, Slot::Failed) {
+                                self.process.begins_again();
+                            }
                             *state = Slot::Booting(Vec::new());
                             let boot = boot.take().expect("a caller boots at most once");
                             Step::Boot(self.spawn_boot(boot))
@@ -178,7 +186,7 @@ impl<T: Send + Sync + 'static> SessionSlot<T> {
                             log_join("joined");
                             return Ok(session);
                         }
-                        // The boot failed and emptied the slot: boot again.
+                        // The boot failed: boot again.
                     }
                 }
             }
@@ -205,9 +213,9 @@ impl<T: Send + Sync + 'static> SessionSlot<T> {
                     .map(Arc::new);
                 let mut state = self.state.lock().expect("session slot poisoned");
                 self.starting.ended();
-                let waiters = match std::mem::replace(&mut *state, Slot::Empty) {
+                let waiters = match std::mem::replace(&mut *state, Slot::Failed) {
                     Slot::Booting(waiters) => waiters,
-                    Slot::Empty | Slot::Running(_) => {
+                    Slot::Empty | Slot::Failed | Slot::Running(_) => {
                         unreachable!("only the boot thread leaves the booting state")
                     }
                 };

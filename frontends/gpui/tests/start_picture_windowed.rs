@@ -4,9 +4,9 @@
 //!
 //! @pbt kind windowed
 //! @pbt covers start-picture — a window is there while any step of a start is
-//! held, it names the step from 1 s after the start of the process, the error
-//! or the pages take its place in the same window, a key or a touch before the
-//! pages does nothing
+//! held, it names the step from 1 s after the start of the process, or after
+//! its own begin when a start before it failed, the error or the pages take
+//! its place in the same window, a key or a touch before the pages does nothing
 //! @pbt overlaps running_session_slot_pbt — kept: that rig has no window to
 //! look at
 
@@ -68,7 +68,6 @@ use proptest::proptest;
 
 use crate::pbt_harness::settle::HANG_DEADLINE;
 use crate::pbt_harness::settle::poll_until;
-use crate::pbt_harness::settle::recv_within;
 
 const PAGES: &str = "the pages";
 const CAUSE: &str = "planted failure of the start";
@@ -128,6 +127,8 @@ struct Case {
     millis_before_window: u64,
     holds: Vec<Hold>,
     fails: bool,
+    /// How long the next start in the same process takes, after a failed one.
+    next_millis: u64,
 }
 
 fn millis() -> impl Strategy<Value = u64> {
@@ -156,12 +157,16 @@ fn case() -> impl Strategy<Value = Case> {
         hold(None),
         proptest::collection::vec(named, 0..4),
         any::<bool>(),
+        millis(),
     )
-        .prop_map(|(millis_before_window, first, named, fails)| Case {
-            millis_before_window,
-            holds: std::iter::once(first).chain(named).collect(),
-            fails,
-        })
+        .prop_map(
+            |(millis_before_window, first, named, fails, next_millis)| Case {
+                millis_before_window,
+                holds: std::iter::once(first).chain(named).collect(),
+                fails,
+                next_millis,
+            },
+        )
 }
 
 fn fixed_cases() -> Vec<Case> {
@@ -175,6 +180,7 @@ fn fixed_cases() -> Vec<Case> {
         millis_before_window: 0,
         holds,
         fails,
+        next_millis: 1000,
     };
     vec![
         case(vec![held(None, 1000)], false),
@@ -189,6 +195,11 @@ fn fixed_cases() -> Vec<Case> {
         // The error comes before the text is due.
         case(vec![held(None, 1)], true),
         case(vec![held(Some(StartStep::ReadingFiles), 1200)], true),
+        // The process is old, but the next start in it is short.
+        Case {
+            next_millis: 999,
+            ..case(vec![held(None, 1200)], true)
+        },
         // A second window of the phone opens during the start.
         case(
             vec![
@@ -275,7 +286,6 @@ struct Held {
 struct Rig {
     app: TestApp,
     clock: Arc<ProcessClock>,
-    process: ProcessStart,
     slot: &'static SessionSlot<()>,
     held: (mpsc::Sender<Held>, mpsc::Receiver<Held>),
     windows: Vec<PhoneWindow>,
@@ -289,9 +299,8 @@ impl Rig {
                 gpui_platform::current_text_system(),
                 Arc::new(()) as Arc<dyn AssetSource>,
             ),
-            process: ProcessStart::now(clock.clone()),
+            slot: Box::leak(Box::new(SessionSlot::new(ProcessStart::now(clock.clone())))),
             clock,
-            slot: Box::leak(Box::new(SessionSlot::new())),
             held: mpsc::channel(),
             windows: Vec::new(),
         }
@@ -304,14 +313,13 @@ impl Rig {
         let acted = Rc::new(Cell::new(0));
         let before = self.app.windows();
         let held = Mutex::new(self.held.0.clone());
-        let (process, slot) = (self.process.clone(), self.slot);
+        let slot = self.slot;
         let (pages_bounds, pages_acted) = (bounds.clone(), acted.clone());
         let view_bounds = bounds.clone();
         self.app.update(|cx| {
             open_start_window(
                 cx,
                 slot,
-                process,
                 view_bounds,
                 || 0.0,
                 move |starting| {
@@ -371,10 +379,15 @@ impl Rig {
     }
 
     fn next_hold(&mut self) -> Held {
-        let held = recv_within(&self.held.1, HANG_DEADLINE.at_most(WAIT))
-            .expect("the boot reaches its next step");
+        let mut held = None;
+        poll_until(HANG_DEADLINE.at_most(WAIT), || {
+            // A window that waited for a failed start begins the next one.
+            self.app.run_until_parked();
+            held = self.held.1.try_recv().ok();
+            held.is_some()
+        });
         self.app.run_until_parked();
-        held
+        held.expect("the boot reaches its next step")
     }
 
     fn pass(&mut self, millis: u64) {
@@ -507,21 +520,36 @@ fn run(case: &Case) {
         let failed =
             |t: &[String]| matches!(t, [text] if text.contains(CAUSE) && text.contains(WAY_OUT));
         rig.wait_for_text(0, "the error with the way out", failed);
-        if count == 2 {
-            // The second window starts Holon again; the first keeps its error.
-            let held = rig.next_hold();
-            rig.pass(1000);
-            assert_eq!(rig.windows[1].texts(), [step_text(StartStep::Opening)]);
-            held.go.send(()).expect("the boot waits");
-            rig.expect_pages(1);
-            rig.wait_for_text(0, "the error after the next start", failed);
+        // A second window starts Holon again; the first keeps its error. A
+        // window that already waited keeps the text that it shows.
+        let mut speaks = count == 2 && rig.clock.elapsed() >= QUIET;
+        if count == 1 {
+            rig.open_window(vec![None], false);
         }
+        let held = rig.next_hold();
+        for (millis, when) in [(0, "begins"), (case.next_millis, "is held")] {
+            rig.pass(millis);
+            speaks |= millis >= 1000;
+            let want: &[&str] = if speaks {
+                &[step_text(StartStep::Opening)]
+            } else {
+                &[]
+            };
+            assert_eq!(rig.windows[1].texts(), want, "the next start {when}");
+        }
+        held.go.send(()).expect("the boot waits");
+        rig.expect_pages(1);
+        rig.wait_for_text(0, "the error after the next start", failed);
     } else {
         for window in 0..count {
             rig.expect_pages(window);
         }
     }
-    assert_eq!(rig.app.windows().len(), count, "a start opens one window");
+    assert_eq!(
+        rig.app.windows().len(),
+        rig.windows.len(),
+        "a start opens one window"
+    );
 }
 
 #[test]

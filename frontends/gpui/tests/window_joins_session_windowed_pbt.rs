@@ -5,7 +5,7 @@
 //! @pbt covers window-joins-session — text typed before a window ends is in
 //! the org file and in the next window; an edit made while no window exists
 //! is in the next window; MCP input, geometry and reset reach the newest
-//! window
+//! window; a real start names its steps and its own window gets the pages
 //! @pbt overlaps general_e2e_composed_pbt — kept: the keystone opens one
 //! window per session
 
@@ -16,12 +16,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
+use futures_signals::signal::SignalExt;
 use gpui::AssetSource;
 use gpui::TestApp;
 use holon_app::BootError;
+use holon_frontend::starting::StartStep;
+use holon_frontend::starting::Starting;
 use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::running_session::RunningSession;
 use holon_gpui::running_session::SessionSlot;
+use holon_gpui::running_session::process_start;
 use holon_mcp::server::InteractionCommand;
 use holon_mcp::server::InteractionEvent;
 use holon_mcp::server::InteractionResponse;
@@ -170,7 +175,7 @@ pub(crate) fn boot(slot: &'static SessionSlot<RunningSession>) -> (Vault, Arc<Ru
     seed(&root);
     let running = futures::executor::block_on(slot.join_or_boot({
         let root = root.clone();
-        move || boot_in(&root)
+        move || boot_in(&root, Default::default())
     }))
     .unwrap_or_else(|e| panic!("boot the session: {e}"));
     let root = root.join("vault");
@@ -196,13 +201,81 @@ pub(crate) fn seed(root: &Path) {
 }
 
 /// A start of Holon on what lies below `root`.
-pub(crate) fn boot_in(root: &Path) -> Result<RunningSession, BootError> {
+pub(crate) fn boot_in(root: &Path, starting: Starting) -> Result<RunningSession, BootError> {
     holon_gpui::running_session::boot_session(
         Some(root.join("db").join("holon.db")),
         Some(root.join("vault")),
         root.join("config"),
-        Default::default(),
+        starting,
     )
+}
+
+/// The steps that the next start names, in their order.
+pub(crate) fn record_steps(starting: &Starting) -> std::thread::JoinHandle<Vec<StartStep>> {
+    let steps = starting.signal().to_stream();
+    std::thread::spawn(move || {
+        futures::executor::block_on(
+            steps
+                .skip_while(|step| std::future::ready(step.is_none()))
+                .take_while(|step| std::future::ready(step.is_some()))
+                .filter_map(std::future::ready)
+                .collect(),
+        )
+    })
+}
+
+/// One fixed start: the steps and the window do not depend on what the vault
+/// holds, and `start_picture_windowed` draws the times and the failures.
+#[test]
+fn a_real_start_names_its_steps_and_its_window_gets_the_pages() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+    seed(&root);
+    let slot: &'static SessionSlot<RunningSession> =
+        Box::leak(Box::new(SessionSlot::new(process_start().clone())));
+    let steps = record_steps(slot.starting());
+    let mut app = TestApp::with_text_system_and_assets(
+        gpui_platform::current_text_system(),
+        Arc::new(()) as Arc<dyn AssetSource>,
+    );
+    let has_pages = Rc::new(Cell::new(false));
+    app.update(|cx| {
+        let has_pages = has_pages.clone();
+        holon_gpui::start_view::open_start_window(
+            cx,
+            slot,
+            BoundsRegistry::new(),
+            || 0.0,
+            move |starting| boot_in(&root, starting),
+            move |cx, window, running| {
+                holon_gpui::running_session::open_window(cx, window, running)?;
+                has_pages.set(true);
+                Ok(())
+            },
+            |e, _| panic!("the start: {e}"),
+        )
+    });
+    let of_the_start = app.windows();
+    assert_eq!(of_the_start.len(), 1);
+    let met = poll_until(HANG_DEADLINE, || {
+        app.run_until_parked();
+        has_pages.get()
+    });
+    assert!(met, "the start gives no pages");
+    let running = slot.join_or_boot(|| unreachable!("the session runs"));
+    let running = futures::executor::block_on(running).expect("the session runs");
+    wait_for(
+        &mut app,
+        &running,
+        "the page's blocks are on screen",
+        || BLOCKS.iter().all(|b| block_center(&running, b).is_some()),
+    );
+    assert_eq!(app.windows(), of_the_start, "the pages opened a window");
+    assert_eq!(
+        steps.join().expect("the recorded steps"),
+        [StartStep::Opening, StartStep::ReadingFiles]
+    );
+    end(app, EndAfter::Rest, &running);
 }
 
 /// Opens a window as a phone does: the window of a start gets the pages.
@@ -212,13 +285,13 @@ pub(crate) fn open(running: &Arc<RunningSession>) -> TestApp {
         Arc::new(()) as Arc<dyn AssetSource>,
     );
     let has_pages = Rc::new(Cell::new(false));
-    let slot: &'static SessionSlot<()> = Box::leak(Box::new(SessionSlot::new()));
+    let slot: &'static SessionSlot<()> =
+        Box::leak(Box::new(SessionSlot::new(process_start().clone())));
     app.update(|cx| {
         let (running, has_pages) = (running.clone(), has_pages.clone());
         holon_gpui::start_view::open_start_window(
             cx,
             slot,
-            holon_gpui::running_session::process_start().clone(),
             BoundsRegistry::new(),
             || 0.0,
             |_| Ok(()),
@@ -789,7 +862,7 @@ fn act(
 }
 
 fn run_case(windows: &[WindowDraw], case: usize, draws: &mut Draws) {
-    let slot = Box::leak(Box::new(SessionSlot::new()));
+    let slot = Box::leak(Box::new(SessionSlot::new(process_start().clone())));
     let (vault, running) = boot(slot);
     let mut expected: Vec<String> = Vec::new();
     let mut banned = Vec::new();

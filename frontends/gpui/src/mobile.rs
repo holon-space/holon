@@ -129,7 +129,6 @@ fn open_holon_window(
     crate::start_view::open_start_window(
         cx,
         crate::running_session::session_slot(),
-        crate::running_session::process_start().clone(),
         crate::geometry::BoundsRegistry::new(),
         safe_area_top_px,
         move |starting| {

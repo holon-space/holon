@@ -26,6 +26,7 @@ use holon_app::BootComponent;
 use holon_app::BootError;
 use holon_app::BootStage;
 use holon_gpui::running_session::SessionSlot;
+use holon_gpui::running_session::process_start;
 use proptest::prelude::*;
 
 const ANSWER: Duration = Duration::from_secs(10);
@@ -215,7 +216,7 @@ impl Case {
         let (started, held_rx) = mpsc::channel();
         let (from_tx, from_rx) = mpsc::channel();
         Self {
-            slot: Box::leak(Box::new(SessionSlot::new())),
+            slot: Box::leak(Box::new(SessionSlot::new(process_start().clone()))),
             boots: Arc::new(Boots {
                 started,
                 running: AtomicUsize::new(0),
@@ -584,7 +585,7 @@ const NO_MCP: &str = "[mcp]\nenabled = false\n";
 #[test]
 fn a_real_boot_after_a_config_that_does_not_parse() {
     let p = real_boot_paths();
-    let slot = Box::leak(Box::new(SessionSlot::new()));
+    let slot = Box::leak(Box::new(SessionSlot::new(process_start().clone())));
     std::fs::write(p.config_dir.join("holon.toml"), "[mcp\nenabled = ").expect("write");
     let failed = real_boot(
         slot,
@@ -623,7 +624,7 @@ fn a_real_boot_after_a_config_that_does_not_parse() {
 #[test]
 fn a_real_boot_after_a_boot_that_failed_holding_the_vault_lock() {
     let p = real_boot_paths();
-    let slot = Box::leak(Box::new(SessionSlot::new()));
+    let slot = Box::leak(Box::new(SessionSlot::new(process_start().clone())));
     std::fs::write(p.config_dir.join("holon.toml"), NO_MCP).expect("write");
     std::fs::create_dir_all(&p.db_path).expect("a directory where the database goes");
     let failed = real_boot(
@@ -652,7 +653,8 @@ fn a_real_boot_after_a_boot_that_failed_holding_the_vault_lock() {
 /// window hears of it, so that the next boot opens the file itself.
 fn a_failed_boot_frees_its_database(plant: impl FnOnce(&RealBootPaths) -> PathBuf, cause: &str) {
     let p = real_boot_paths();
-    let slot: &'static SessionSlot<_> = Box::leak(Box::new(SessionSlot::new()));
+    let slot: &'static SessionSlot<_> =
+        Box::leak(Box::new(SessionSlot::new(process_start().clone())));
     std::fs::write(p.config_dir.join("holon.toml"), NO_MCP).expect("write");
     let in_the_way = plant(&p);
     let boot = || {
@@ -720,7 +722,8 @@ fn a_boot_that_panics_frees_its_database() {
 #[test]
 fn a_boot_beside_a_task_of_the_failed_one_is_refused() {
     let p = real_boot_paths();
-    let slot: &'static SessionSlot<_> = Box::leak(Box::new(SessionSlot::new()));
+    let slot: &'static SessionSlot<_> =
+        Box::leak(Box::new(SessionSlot::new(process_start().clone())));
     std::fs::write(p.config_dir.join("holon.toml"), NO_MCP).expect("write");
     let loro_dir = p.vault.join(".loro");
     std::fs::create_dir_all(&loro_dir).expect("loro dir");

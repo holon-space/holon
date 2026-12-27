@@ -7,8 +7,8 @@
 //! a copy waits on the disk, in each window of the session; the bar of the
 //! window that joined says it too, and nothing painted says it after a cancel;
 //! the button asks for a restart and changes nothing itself; Cancel removes the
-//! copy; a phone's process saves and ends, and its next start holds the text of
-//! both devices
+//! copy; a phone's process saves and ends, and its next start names its steps
+//! and holds the text of both devices
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -22,8 +22,10 @@ use gpui::TestApp;
 use holon_api::EntityName;
 use holon_api::Value;
 use holon_frontend::geometry::ElementInfo;
+use holon_frontend::starting::StartStep;
 use holon_gpui::running_session::RunningSession;
 use holon_gpui::running_session::SessionSlot;
+use holon_gpui::running_session::process_start;
 use holon_loro::pairing_swap::MARKER_NAME;
 use holon_loro::pairing_swap::STAGING_PREFIX;
 use holon_mcp::server::InteractionEvent;
@@ -37,6 +39,7 @@ use crate::window_joins_session_windowed_pbt::end;
 use crate::window_joins_session_windowed_pbt::mcp;
 use crate::window_joins_session_windowed_pbt::mcp_before_the_peer;
 use crate::window_joins_session_windowed_pbt::open;
+use crate::window_joins_session_windowed_pbt::record_steps;
 use crate::window_joins_session_windowed_pbt::seed;
 use crate::window_joins_session_windowed_pbt::wait_for;
 use crate::window_joins_session_windowed_pbt::wait_without_window;
@@ -398,8 +401,12 @@ fn keep_keys_in_memory() {
 #[test]
 fn a_ready_copy_is_shown_until_it_is_cancelled() {
     keep_keys_in_memory();
-    let (_owner_vault, owner) = boot(Box::leak(Box::new(SessionSlot::new())));
-    let (vault, joiner) = boot(Box::leak(Box::new(SessionSlot::new())));
+    let (_owner_vault, owner) = boot(Box::leak(Box::new(SessionSlot::new(
+        process_start().clone(),
+    ))));
+    let (vault, joiner) = boot(Box::leak(Box::new(SessionSlot::new(
+        process_start().clone(),
+    ))));
     let (owner, joiner): (Arc<RunningSession>, Arc<RunningSession>) = (owner, joiner);
     let mut screen = Screen {
         joiner: &joiner,
@@ -458,10 +465,13 @@ const AFTER_THE_COPY: &str = "text from after the copy";
 
 /// Joins, writes on, and ends its process as the button on a phone does.
 fn phone(root: PathBuf) -> ! {
-    let (_owner_vault, owner) = boot(Box::leak(Box::new(SessionSlot::new())));
+    let (_owner_vault, owner) = boot(Box::leak(Box::new(SessionSlot::new(
+        process_start().clone(),
+    ))));
     write_block(&owner, OF_THE_OWNER);
     seed(&root);
-    let started = holon_gpui::running_session::session_slot().join_or_boot(move || boot_in(&root));
+    let started = holon_gpui::running_session::session_slot()
+        .join_or_boot(move || boot_in(&root, Default::default()));
     let phone = futures::executor::block_on(started).unwrap_or_else(|e| panic!("start: {e}"));
     write_block(&phone, BEFORE_THE_COPY);
     let join = phone.session.join_device(invite_of(&owner));
@@ -509,7 +519,13 @@ fn a_phone_saves_and_ends_and_its_next_start_joins() {
         );
     }
 
-    let phone = boot_in(&root).unwrap_or_else(|e| panic!("the next start: {e}"));
+    let slot = Box::leak(Box::new(SessionSlot::new(process_start().clone())));
+    let (starting, steps) = (slot.starting().clone(), record_steps(slot.starting()));
+    let started = slot.join_or_boot({
+        let root = root.clone();
+        move || boot_in(&root, starting)
+    });
+    let phone = futures::executor::block_on(started).unwrap_or_else(|e| panic!("next start: {e}"));
     let wanted = [OF_THE_OWNER, BEFORE_THE_COPY, AFTER_THE_COPY];
     let mut missing = vec![];
     wait_without_window(|| {
@@ -523,4 +539,13 @@ fn a_phone_saves_and_ends_and_its_next_start_joins() {
     });
     assert!(missing.is_empty(), "the next start lost {missing:?}");
     assert!(!waits_on_disk(&root), "the join is finished");
+    assert_eq!(
+        steps.join().expect("the recorded steps"),
+        [
+            StartStep::Opening,
+            StartStep::Joining,
+            StartStep::ReadingFiles,
+            StartStep::Joining
+        ]
+    );
 }
