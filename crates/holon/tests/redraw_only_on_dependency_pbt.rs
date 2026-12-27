@@ -252,36 +252,26 @@ impl Page {
     }
 
     async fn watch(&self) -> Watch {
-        let cursor = Arc::new(DeliveryCursor::default());
-        let page = EntityUri::parse(PAGE).expect("a block uri");
-        let handle = reporting_to(cursor.clone(), watch_ui(self.engine.clone(), page))
-            .await
-            .expect("watch the page");
-        Watch {
-            handle,
-            cursor,
-            ui: UiState::new(RenderExpr::FunctionCall {
-                name: "nothing yet".to_string(),
-                args: Vec::new(),
-            }),
-            structures: 0,
-            rows: 0,
-        }
+        Watch::open(&self.engine, PAGE).await
     }
 
-    /// What a watch that starts now shows.
     async fn fresh_picture(&self) -> Picture {
-        let mut watch = self.watch().await;
-        let started = Instant::now();
-        while watch.structures == 0 {
-            assert!(
-                started.elapsed() < HANG_GUARD,
-                "a fresh watch draws nothing"
-            );
-            watch.settle().await;
-        }
-        watch.picture()
+        fresh_picture(&self.engine, PAGE).await
     }
+}
+
+/// What a watch that starts now shows.
+async fn fresh_picture(engine: &Arc<BackendEngine>, block: &str) -> Picture {
+    let mut watch = Watch::open(engine, block).await;
+    let started = Instant::now();
+    while watch.structures == 0 {
+        assert!(
+            started.elapsed() < HANG_GUARD,
+            "a fresh watch draws nothing"
+        );
+        watch.settle().await;
+    }
+    watch.picture()
 }
 
 /// The drawing and its rows, each row without the id of its place in a view.
@@ -296,6 +286,32 @@ struct Watch {
 }
 
 impl Watch {
+    async fn open(engine: &Arc<BackendEngine>, block: &str) -> Self {
+        let cursor = Arc::new(DeliveryCursor::default());
+        let block = EntityUri::parse(block).expect("a block uri");
+        let handle = reporting_to(cursor.clone(), watch_ui(engine.clone(), block))
+            .await
+            .expect("watch the block");
+        Self {
+            handle,
+            cursor,
+            ui: UiState::new(RenderExpr::FunctionCall {
+                name: "nothing yet".to_string(),
+                args: Vec::new(),
+            }),
+            structures: 0,
+            rows: 0,
+        }
+    }
+
+    /// Waits until the watch shows `fresh`, at most 5 s.
+    async fn comes_to(&mut self, fresh: &Picture) {
+        let started = Instant::now();
+        while self.picture() != *fresh && started.elapsed() < Duration::from_secs(5) {
+            self.settle().await;
+        }
+    }
+
     /// Applies events until the watch is quiet and owes no batch.
     async fn settle(&mut self) {
         let started = Instant::now();
@@ -424,4 +440,149 @@ fn after_every_edit_the_picture_is_that_of_a_fresh_watch() {
             })
         })
         .unwrap_or_else(|e| panic!("{e}"));
+}
+
+fn block(id: &str, parent: &str, content: &str, properties: &str) -> String {
+    format!(
+        "INSERT INTO block_raw (id, parent_id, content, properties) VALUES ('{id}', '{parent}', \
+         {}, '{properties}')",
+        quoted(content)
+    )
+}
+
+fn source(id: &str, parent: &str, language: &str, content: &str) -> String {
+    format!(
+        "INSERT INTO block_raw (id, parent_id, content, content_type, source_language) VALUES \
+         ('{id}', '{parent}', {}, 'source', '{language}')",
+        quoted(content)
+    )
+}
+
+/// `watched` stays the picture of a fresh watch while `write` switches one of
+/// its inputs; `write(false)` is the state of the setup.
+fn an_open_watch_follows(watched: &'static str, setup: Vec<String>, write: fn(bool) -> String) {
+    let config = ProptestConfig {
+        failure_persistence: None,
+        max_shrink_iters: 8,
+        ..ProptestConfig::with_cases(8)
+    };
+    let steps = proptest::collection::vec(any::<bool>(), 1..5);
+    proptest::test_runner::TestRunner::new(config)
+        .run(&steps, |steps| {
+            run(async {
+                let engine = create_test_engine().await.expect("boot an engine");
+                let db = engine.db_handle();
+                let setup = setup.iter().cloned().map(sql).collect();
+                db.transaction(setup).await.expect("write the setup");
+                // The profile of the setup reaches the resolver on its own.
+                let board = holon_api::EntityName::new("test_board");
+                let started = Instant::now();
+                while engine
+                    .profile_resolver()
+                    .resolve_collection_variants_named(&board)
+                    .is_none()
+                {
+                    prop_assert!(started.elapsed() < HANG_GUARD, "the profile never came");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+
+                let first = fresh_picture(&engine, watched).await;
+                db.transaction(vec![sql(write(true))]).await.expect("write");
+                let other = fresh_picture(&engine, watched).await;
+                prop_assert_ne!(&first, &other, "the input does not reach the picture");
+
+                let mut watch = Watch::open(&engine, watched).await;
+                watch.comes_to(&other).await;
+                prop_assert_eq!(&watch.picture(), &other, "wrong before the first step");
+                for step in steps {
+                    db.transaction(vec![sql(write(step))]).await.expect("write");
+                    let fresh = fresh_picture(&engine, watched).await;
+                    watch.comes_to(&fresh).await;
+                    prop_assert_eq!(watch.picture(), fresh, "after write({})", step);
+                }
+                Ok(())
+            })
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Two perspectives, the profile that one of them names, and a page below
+/// another page with a query on its own path.
+fn world() -> Vec<String> {
+    const NONE: &str = "sentinel:no_parent";
+    const ROOT: &str = "block:root-layout";
+    const QUERY: &str = "SELECT * FROM block WHERE parent_id = 'block:other-page'";
+    let profile = "entity_name: test_board\ncomputed: {}\nvariants:\n  - name: board_view\n    \
+                   priority: 0\n    render: 'board(#{item_template: render_entity(), lane_field: \
+                   \"task_state\"})'\n";
+    vec![
+        block(ROOT, NONE, "root", "{}"),
+        block("block:first-panel", ROOT, "first", "{}"),
+        source(
+            "block:first-panel::src",
+            "block:first-panel",
+            "holon_sql",
+            QUERY,
+        ),
+        block(
+            "block:tasks",
+            NONE,
+            "tasks",
+            "{\"perspective_profile\":\"test_board\"}",
+        ),
+        block("block:tasks-panel", "block:tasks", "panel", "{}"),
+        source(
+            "block:tasks-panel::src",
+            "block:tasks-panel",
+            "holon_sql",
+            QUERY,
+        ),
+        source("block:profile", NONE, "holon_entity_profile_yaml", profile),
+        block(OTHER_PAGE, NONE, "other", "{}"),
+        block("block:above", NONE, "above", "{}"),
+        block(PAGE, "block:above", "page", "{}"),
+        block("block:line", PAGE, "line", "{}"),
+        source(
+            "block:page::query",
+            PAGE,
+            "holon_sql",
+            "SELECT * FROM block_with_path WHERE path LIKE $context_path_prefix || '%'",
+        ),
+    ]
+}
+
+#[test]
+fn a_query_on_the_path_follows_a_moved_ancestor() {
+    an_open_watch_follows(PAGE, world(), |on| {
+        let parent = if on { OTHER_PAGE } else { "sentinel:no_parent" };
+        format!("UPDATE block_raw SET parent_id = '{parent}' WHERE id = 'block:above'")
+    });
+}
+
+fn point_to_tasks(on: bool) -> String {
+    let properties = if on {
+        "{\"active_perspective\":\"block:tasks\"}"
+    } else {
+        "{}"
+    };
+    format!("UPDATE block_raw SET properties = '{properties}' WHERE id = 'block:root-layout'")
+}
+
+#[test]
+fn a_panel_follows_the_active_perspective() {
+    an_open_watch_follows("block:tasks-panel", world(), point_to_tasks);
+}
+
+#[test]
+fn the_root_follows_a_panel_of_the_active_perspective() {
+    let mut setup = world();
+    setup.push(point_to_tasks(true));
+    an_open_watch_follows("block:root-layout", setup, |on| {
+        let properties = if on {
+            "{\"collapse_to\":\"drawer\"}"
+        } else {
+            "{}"
+        };
+        format!("UPDATE block_raw SET properties = '{properties}' WHERE id = 'block:tasks-panel'")
+    });
 }
