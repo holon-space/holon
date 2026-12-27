@@ -549,3 +549,119 @@ fn a_phone_saves_and_ends_and_its_next_start_joins() {
         ]
     );
 }
+
+/// What an earlier start left of a join that this start does not bring to an
+/// end.
+#[derive(Clone, Debug)]
+enum Left {
+    /// The stores are joined; these lines still have no parent.
+    LinesWithoutParent(u8),
+    /// A copy that is no document, so the join fails.
+    CopyThatIsNoDocument(Vec<u8>),
+}
+
+fn left() -> impl Strategy<Value = Left> {
+    prop_oneof![
+        (1..4u8).prop_map(Left::LinesWithoutParent),
+        proptest::collection::vec(any::<u8>(), 1..40).prop_map(Left::CopyThatIsNoDocument),
+    ]
+}
+
+fn write_document(dir: &Path, lines: &[(Option<&str>, String)]) {
+    use holon_api::EntityUri;
+    use holon_loro::loro_backend::LoroBackend;
+    use holon_loro::loro_backend::NewBlockWithProperties;
+    std::fs::create_dir_all(dir).expect("the folder of a document");
+    let blocks = lines
+        .iter()
+        .map(|(parent, id)| NewBlockWithProperties {
+            parent_id: parent.map_or_else(EntityUri::no_parent, EntityUri::block),
+            id: EntityUri::block(id),
+            content: holon_api::BlockContent::text(id),
+            properties: HashMap::new(),
+            edges: holon_api::BlockEdges::default(),
+        })
+        .collect();
+    let rt = tokio::runtime::Runtime::new().expect("a runtime");
+    rt.block_on(async {
+        let store = holon_loro::LoroDocumentStore::new(dir.to_path_buf());
+        let doc = store
+            .get_doc(holon_loro::DocScope::Global)
+            .await
+            .expect("the document");
+        LoroBackend::from_document(doc, Arc::new(holon_api::SystemClock))
+            .create_blocks_with_properties(blocks)
+            .await
+            .expect("the lines");
+        store.save_all().await.expect("the document is saved");
+    });
+}
+
+fn steps_of_a_start_after(left: &Left) -> Vec<StartStep> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+    seed(&root);
+    let store = root.join("vault").join(".loro");
+    write_document(&store, &[(None, "owner-root".to_string())]);
+    let marker = holon_loro::pairing_swap::PairingMarker {
+        archive: store.join("archive").join("20260905T101500Z"),
+        staging: store.join(format!("{STAGING_PREFIX}20260905T101500Z")),
+        owner: "owner-endpoint".to_string(),
+        started_at: "2026-09-05T10:15:00Z".to_string(),
+    };
+    match left {
+        Left::LinesWithoutParent(count) => {
+            let mut lines = vec![(None, "root-layout".to_string())];
+            lines.extend((0..*count).map(|n| (Some("root-layout"), format!("owed-{n}"))));
+            write_document(&marker.archive, &lines);
+        }
+        Left::CopyThatIsNoDocument(bytes) => {
+            std::fs::create_dir_all(&marker.staging).expect("the copy's folder");
+            std::fs::write(
+                holon_loro::pairing_swap::global_snapshot(&marker.staging),
+                bytes,
+            )
+            .expect("the copy");
+        }
+    }
+    holon_loro::pairing_swap::write_marker(&store, &marker).expect("the marker");
+    let slot = Box::leak(Box::new(SessionSlot::new(process_start().clone())));
+    let (starting, steps) = (slot.starting().clone(), record_steps(slot.starting()));
+    let started = slot.join_or_boot({
+        let root = root.clone();
+        move || boot_in(&root, starting)
+    });
+    let _phone = futures::executor::block_on(started).unwrap_or_else(|e| panic!("start: {e}"));
+    assert!(
+        holon_loro::pairing_swap::read_marker(&store)
+            .expect("the marker is readable")
+            .is_some(),
+        "this start did not bring the join to an end"
+    );
+    steps.join().expect("the recorded steps")
+}
+
+/// After the scan a start says "joining" only when it writes joined pages.
+#[test]
+fn a_start_that_joins_no_pages_does_not_say_so_after_the_scan() {
+    use proptest::strategy::ValueTree;
+    keep_keys_in_memory();
+    let mut wrong = vec![];
+    let mut check = |left: Left| {
+        let steps = steps_of_a_start_after(&left);
+        eprintln!("left {left:?}: {steps:?}");
+        if steps.last() != Some(&StartStep::ReadingFiles) {
+            wrong.push((left, steps));
+        }
+    };
+    check(Left::LinesWithoutParent(1));
+    check(Left::CopyThatIsNoDocument(b"no document".to_vec()));
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    for _ in 0..4 {
+        check(left().new_tree(&mut runner).expect("a case").current());
+    }
+    assert!(
+        wrong.is_empty(),
+        "joined nothing and said so last: {wrong:#?}"
+    );
+}

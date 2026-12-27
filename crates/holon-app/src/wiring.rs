@@ -46,6 +46,8 @@ use holon_loro::PublishErrorTracker;
 use holon_loro_wiring::EventInfraModule;
 use holon_loro_wiring::LoroConfig;
 use holon_loro_wiring::LoroModule;
+#[cfg(not(target_arch = "wasm32"))]
+use holon_loro_wiring::loro_module::JoinAtStart;
 
 use crate::mcp_integrations::IntegrationSupervisor;
 
@@ -919,7 +921,7 @@ impl FrontendInjectorExt for Injector {
                         let scanned = || {
                             // The seed also writes the joined pages into the
                             // store.
-                            if joins {
+                            if joins && resolver_bg.resolve::<JoinAtStart>().joined {
                                 starting.runs(StartStep::Joining);
                             }
                         };

@@ -41,13 +41,17 @@ use tracing::info;
 
 use crate::focus_roots_feed::FocusRootsFeed;
 
-/// How this start joined the stores, until [`InterruptedJoinFinished`] has told
-/// the person.
+/// How this start joined the stores.
 #[cfg(all(
     feature = "iroh-sync",
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
-struct JoinAtStart(std::sync::Mutex<Option<holon_loro::join_at_start::AtStart>>);
+pub struct JoinAtStart {
+    /// This start brought the stores together, not an earlier one.
+    pub joined: bool,
+    /// Here until [`InterruptedJoinFinished`] has told the person.
+    result: std::sync::Mutex<Option<holon_loro::join_at_start::AtStart>>,
+}
 
 /// Resolved once nothing of a join is left for this start.
 #[cfg(all(
@@ -128,13 +132,16 @@ impl Module for LoroModule {
         injector.provide::<JoinAtStart>(Provider::root(|resolver| {
             let store_dir = resolver.resolve::<LoroConfig>().storage_dir.clone();
             let clock = resolver.resolve::<holon_api::InjectedClock>().0.clone();
-            let joined =
+            let result =
                 holon_loro::join_at_start::finish_ready_join(&store_dir, clock, &mut |_| Ok(()))
                     .expect(
                         "[LoroModule] the files of the store are mixed; the next start repairs \
                          them",
                     );
-            Shared::new(JoinAtStart(std::sync::Mutex::new(Some(joined))))
+            Shared::new(JoinAtStart {
+                joined: matches!(result, holon_loro::join_at_start::AtStart::Joined { .. }),
+                result: std::sync::Mutex::new(Some(result)),
+            })
         }));
 
         // Register LoroDocumentStore
@@ -396,7 +403,7 @@ impl Module for LoroModule {
         injector.provide::<InterruptedJoinFinished>(Provider::root_async(|resolver| async move {
             let joined = resolver
                 .resolve::<JoinAtStart>()
-                .0
+                .result
                 .lock()
                 .unwrap()
                 .take()
