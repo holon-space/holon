@@ -144,10 +144,11 @@ proof-gated paths may land.
   checkable form of "no permanent loss". It additionally requires an ordering
   guarantee D3 does not yet state: a mirror application must not become durable
   before the authority commit it derives from is durable. For the blocks of the global
-  and the layout document the code keeps it: `LoroProjection::apply_ops` calls
-  `LoroDocumentStore::save_all` (update log or snapshot) before it writes SQL, and org
-  write-back renders from the SQL rows. The blocks of a share (`ShareProjection`) and
-  typed entity rows (`project_entities`) have no such ordering. Where it does not hold, a crash can yield a third end
+  and the layout document and for typed entity rows the code keeps it:
+  `LoroProjection::apply_ops` and `project_entity_rows` call
+  `LoroDocumentStore::save_all` (update log or snapshot) before they write SQL, and org
+  write-back renders from the SQL rows. The blocks of a share (`ShareProjection`) have
+  no such ordering. Where it does not hold, a crash can yield a third end
   state — the birth reborn from the org mirror via boot ingest, carrying only
   file-representable facets, with store-only facets silently gone — which the PBT
   must either forbid (once the ordering lands) or classify as the disclosed
@@ -285,17 +286,17 @@ projection is armed only rows of blocks that Loro tombstoned are deleted. So a r
 reached SQL and not Loro can stay (the D3 ordering hole). The rows of a loaded share are left to the projection of that share. Typed entity rows are not compared.
 
 **V2 — is the mirror-outruns-authority window real? Answer: not for the blocks of the
-global and the layout document; for the blocks of a share and for typed entity rows it
-is.**
+global and the layout document and not for typed entity rows; for the blocks of a share
+it is.**
 
 Evidence. `LoroProjection::apply_ops` awaits `LoroDocumentStore::save_all` before it
 hands the batch to the SQL writer. Org write-back is driven by the `block` matview feed
-and renders through `CacheBlockReader`, which reads SQL. `project_entities` writes typed
-entity rows at the start of a pass, before that save. A share has one worker that saves
+and renders through `CacheBlockReader`, which reads SQL. `project_entity_rows` reads
+the typed entity rows, awaits the same save and then writes them. A share has one worker that saves
 its snapshot and another that writes its SQL rows, and neither waits for the other.
 
-Consequence: for the blocks of the global and the layout document, and their org files,
-the window is closed by construction. The operation itself does not save: a crash between the Loro commit and the next projection
+Consequence: for the blocks of the global and the layout document, their org files and
+typed entity rows, the window is closed by construction. The operation itself does not save: a crash between the Loro commit and the next projection
 pass loses the change in the authority and in the mirrors together.
 
 **V3 — crash-injection over the order re-key mid-loop. Answer: MIS-ORDERING, not a
