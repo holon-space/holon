@@ -37,6 +37,8 @@ moved the caret with keys, so a wrong place after the click stayed unseen.
 - Each click on a line names a caret place: `nearest_offset` gives the letter
   nearest to the click, behind a line its end, also in the space above or below
   the letters.
+- Open, holon-space/holon-work#2581: after a first click behind a line that ends
+  in a link or a bold word, the next letter goes inside the link or the bold word.
 - The property draws a click behind the last letter as well, and the steps at
   the end of the text then use the caret as the click left it
   (`caret_after_click` in

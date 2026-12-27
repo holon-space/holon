@@ -47,7 +47,8 @@ found. The keys that move the caret do not close the menu.
   without its command (`EditorViewModel::line_written`).
 - An open menu closes when the caret leaves the word that was typed for it
   (`EditorView::close_left_menu`). Inside that word the menu stays, and an entry
-  replaces the whole word, not only the letters in front of the caret.
+  replaces the whole word, not only the letters in front of the caret, except
+  after an edit inside the word, holon-space/holon-work#2286.
 - `enter_cuts_the_line_when_nobody_types_for_a_menu_with_loro` and
   `_without_loro` click behind lines with marks and leave an open menu by the
   arrow keys, Home, End and a click. Enter then makes the two lines.
