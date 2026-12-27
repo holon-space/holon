@@ -20,6 +20,7 @@ use holon_integration_tests::pbt::transitions::Reboot;
 use holon_integration_tests::pbt::transitions::TypeChars;
 use holon_integration_tests::test_tracing::SpanCollector;
 use holon_pbt_core::capabilities::RefBlockTree;
+use holon_pbt_core::capabilities::RefLayout;
 use proptest_state_machine::ReferenceStateMachine;
 use proptest_state_machine::StateMachineTest;
 
