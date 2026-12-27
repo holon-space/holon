@@ -68,7 +68,7 @@ fn check_net(events: &[Event]) {
     for (n, event) in events.iter().enumerate() {
         let context = format!("event {n} of {events:?}");
         let fire = |transition: &str| {
-            let occurrence = OccurrenceId::caller(&n.to_string());
+            let occurrence = CallerId::new(&n.to_string());
             shell.fire(transition, SUBJECT, occurrence).is_ok()
         };
         match event {

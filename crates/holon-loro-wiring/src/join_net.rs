@@ -21,17 +21,18 @@ use futures::FutureExt;
 use holon_api::JoinEnd;
 use holon_api::Secret;
 use holon_net::exec::Body;
+use holon_net::exec::CallerId;
 use holon_net::exec::Class;
 use holon_net::exec::Content;
 use holon_net::exec::EffectRequest;
 use holon_net::exec::EffectResult;
 use holon_net::exec::FireError;
 use holon_net::exec::NetDef;
-use holon_net::exec::OccurrenceId;
 use holon_net::exec::Output;
 use holon_net::exec::Place;
 use holon_net::exec::Reader;
 use holon_net::exec::Receiver;
+use holon_net::exec::Stepped;
 use holon_net::exec::Subject;
 use holon_net::exec::TransitionDef;
 use holon_net::exec::Trigger;
@@ -214,7 +215,7 @@ fn put(shell: &Shell, place: &str) {
     shell
         .apply(|exec, now| {
             exec.write(place, SUBJECT, Content::new(), now)
-                .map(|q| q.requests)
+                .map(Stepped::from)
         })
         .unwrap_or_else(|e| panic!("the join net takes a {place} token: {e}"));
 }
@@ -322,7 +323,7 @@ async fn drive<S: JoinSteps>(shell: Shell, effects: Arc<Effects<S>>) {
                 let _ = job.waiter.send(end);
             }
         }
-        shell.fired().await;
+        shell.due(None).await;
     }
 }
 
@@ -364,7 +365,7 @@ impl<S: JoinSteps> JoinNet<S> {
 
     fn fire(&self, transition: &str, refusal: &'static str) -> anyhow::Result<()> {
         let n = self.issued.fetch_add(1, Ordering::Relaxed);
-        let occurrence = OccurrenceId::caller(&format!("{transition}:{n}"));
+        let occurrence = CallerId::new(&format!("{transition}:{n}"));
         match self.shell.fire(transition, SUBJECT, occurrence) {
             Ok(_) => Ok(()),
             Err(FireError::NotEnabled { .. }) => Err(anyhow::anyhow!(refusal)),
