@@ -31,17 +31,31 @@ impl DurableReplicaState for TursoDurableState {
         if self.is_ephemeral() {
             return vec![];
         }
-        ["", "-wal", "-shm", "-tshm"]
-            .iter()
-            .map(|suffix| {
-                if suffix.is_empty() {
-                    self.db_path.clone()
-                } else {
-                    PathBuf::from(format!("{}{}", self.db_path.display(), suffix))
-                }
-            })
+        std::iter::once(self.db_path.clone())
+            .chain(swap_files(&self.db_path))
+            .flat_map(|db| database_files(&db))
             .collect()
     }
+}
+
+/// The files of the one database at `db`.
+pub(crate) fn database_files(db: &Path) -> [PathBuf; 4] {
+    ["", "-wal", "-shm", "-tshm"].map(|end| beside(db, end))
+}
+
+pub(crate) const NEXT: &str = ".next";
+pub(crate) const READY: &str = ".ready";
+pub(crate) const BEFORE: &str = ".before";
+pub(crate) const BEFORE_STARTED: &str = ".before-started";
+
+/// The databases a swap of the file at `db` keeps beside it, in the order of
+/// the names above.
+pub(crate) fn swap_files(db: &Path) -> [PathBuf; 4] {
+    [NEXT, READY, BEFORE, BEFORE_STARTED].map(|end| beside(db, end))
+}
+
+fn beside(db: &Path, end: &str) -> PathBuf {
+    PathBuf::from(format!("{}{end}", db.display()))
 }
 
 /// Where per-instance Holon metadata (e.g. the consolidator-epoch marker)
@@ -73,8 +87,8 @@ mod tests {
         let state = TursoDurableState::new("/var/data/holon.db");
         // file-backed => is_ephemeral() == false => the file and its sidecars.
         assert_eq!(
-            state.durable_paths(),
-            vec![
+            state.durable_paths()[..4],
+            [
                 PathBuf::from("/var/data/holon.db"),
                 PathBuf::from("/var/data/holon.db-wal"),
                 PathBuf::from("/var/data/holon.db-shm"),

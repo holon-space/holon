@@ -45,6 +45,7 @@ use turso_core::OpenOptions;
 use turso_core::Value;
 
 use crate::durable_state::TursoDurableState;
+use crate::durable_state::database_files;
 use crate::scalar_fns;
 use crate::scalar_fns::ScalarFn;
 
@@ -703,7 +704,7 @@ fn move_database_aside(
     path: &str,
     stem: &Path,
 ) -> Result<OpenChange> {
-    for file in TursoDurableState::new(db_path).durable_paths() {
+    for file in database_files(db_path) {
         if file.exists() {
             move_aside(&file, path, stem)?;
         }
@@ -794,7 +795,7 @@ fn free_backup_stem(db_path: &Path, path: &str) -> std::path::PathBuf {
         "{path}.unusable-{}",
         chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ")
     );
-    let files = TursoDurableState::new(db_path).durable_paths();
+    let files = database_files(db_path);
     (1..)
         .map(|n| match n {
             1 => base.clone(),
@@ -938,7 +939,7 @@ fn rebuild_on_copy(
         Ok(rebuilt) => return Ok(Ok(rebuilt)),
         Err(error) => error,
     };
-    for file in TursoDurableState::new(db_path).durable_paths() {
+    for file in database_files(db_path) {
         if file.exists() {
             std::fs::remove_file(&file).map_err(|e| {
                 StorageError::DatabaseError(format!(
@@ -1747,8 +1748,7 @@ mod tests {
 
     /// The files of the database at `path`, with their bytes.
     fn files_of(path: &Path) -> Vec<(String, Vec<u8>)> {
-        TursoDurableState::new(path)
-            .durable_paths()
+        database_files(path)
             .into_iter()
             .filter(|file| file.exists())
             .map(|file| {

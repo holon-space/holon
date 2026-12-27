@@ -16,13 +16,9 @@ use rustix::fs::RenameFlags;
 use rustix::io::Errno;
 
 use super::*;
+use crate::durable_state::swap_files;
 use crate::matview_manager::view_sql_tokens;
 use crate::schema_modules::fixed_views;
-
-const NEXT: &str = ".next";
-const READY: &str = ".ready";
-const BEFORE: &str = ".before";
-const BEFORE_STARTED: &str = ".before-started";
 
 /// Whether `db` holds lines and lacks a fixed view in this build's text.
 pub fn views_are_stale(db: &Arc<Database>) -> Step<bool> {
@@ -59,10 +55,11 @@ pub fn renew(
             "{path} is a symbolic link, and a swap would replace the link, not the file"
         )));
     }
+    let [_, ready, ..] = swap_files(Path::new(path));
     let next = next_file::build(&old, Path::new(path), fns, progress)?;
     swap(old, path, &next).map_err(|error| {
         let error = error.classify(path);
-        match remove(&next).and_then(|()| remove(&sidecar(path, READY))) {
+        match remove(&next).and_then(|()| remove(&ready)) {
             Ok(()) => error,
             Err(left) => StorageError::DatabaseError(format!("{error}; {left}")),
         }
@@ -145,9 +142,9 @@ fn exchange(next: &Path, db: &Path) -> std::result::Result<(), Errno> {
 fn keep_replaced(path: &str, replaced: &Path) -> Step<()> {
     #[cfg(test)]
     fault::at(fault::Cut::Exchanged)?;
-    let before = sidecar(path, BEFORE);
+    let [_, _, before, started] = swap_files(Path::new(path));
     rename(replaced, &before)?;
-    remove(&sidecar(path, BEFORE_STARTED))?;
+    remove(&started)?;
     sync_folder(path)?;
     tracing::info!(
         "[open_database] {path} is a new file with this version's views. The replaced file stays \
@@ -159,11 +156,11 @@ fn keep_replaced(path: &str, replaced: &Path) -> Step<()> {
 
 /// The first of the two renames; [`finish`] does the second.
 fn give_up_place(path: &str, next: &Path) -> Step<()> {
-    let before = sidecar(path, BEFORE);
+    let [_, ready, before, started] = swap_files(Path::new(path));
     remove(&before)?;
-    remove(&sidecar(path, BEFORE_STARTED))?;
+    remove(&started)?;
     sync_folder(path)?;
-    rename(next, &sidecar(path, READY))?;
+    rename(next, &ready)?;
     sync_folder(path)?;
     #[cfg(test)]
     fault::at(fault::Cut::Readied)?;
@@ -174,7 +171,8 @@ fn give_up_place(path: &str, next: &Path) -> Step<()> {
 /// opens `path`, because that would create an empty database there. A database
 /// another process created in the meantime is moved aside, as the result says.
 pub fn finish(path: &str) -> Step<Option<OpenChange>> {
-    let (db, ready, before) = (Path::new(path), sidecar(path, READY), sidecar(path, BEFORE));
+    let db = Path::new(path);
+    let [_, ready, before, _] = swap_files(db);
     if !ready.exists() {
         return Ok(None);
     }
@@ -220,7 +218,7 @@ pub fn count_good_start(path: &str) {
 }
 
 fn age_replaced(path: &str) -> Step<()> {
-    let [next, before, started] = [NEXT, BEFORE, BEFORE_STARTED].map(|end| sidecar(path, end));
+    let [next, _, before, started] = swap_files(Path::new(path));
     let unfinished = sidecar(&next.to_string_lossy(), LOG_SUFFIX).exists();
     if unfinished {
         remove(&next)?;
@@ -261,7 +259,7 @@ fn drop_empty_log(db: &Path) -> Step<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io("read", &log)(e)),
         _ => {}
     }
-    for file in TursoDurableState::new(db).durable_paths() {
+    for file in database_files(db) {
         if file != db {
             remove_file(&file)?;
         }
@@ -271,7 +269,7 @@ fn drop_empty_log(db: &Path) -> Step<()> {
 
 /// Removes every file of the database at `db`.
 fn remove(db: &Path) -> Result<()> {
-    for file in TursoDurableState::new(db).durable_paths() {
+    for file in database_files(db) {
         remove_file(&file)?;
     }
     Ok(())
@@ -345,6 +343,8 @@ mod tests {
     use super::fault::Cut;
     use super::fault::Fault;
     use super::*;
+    use crate::durable_state::BEFORE;
+    use crate::durable_state::BEFORE_STARTED;
     use crate::schema_module::SchemaModule;
     use crate::schema_modules::*;
     use crate::turso::TursoBackend;
@@ -698,6 +698,35 @@ mod tests {
         ) {
             no_start_loses_a_row(&starts);
         }
+    }
+
+    /// After any starts and stops, a wipe of the durable state leaves nothing
+    /// from which the next start could bring the rows back.
+    fn a_wipe_is_final(starts: &[Start]) {
+        let mut vault = Vault::new();
+        for start in starts {
+            vault.run(*start);
+        }
+        for file in TursoDurableState::new(&vault.path).durable_paths() {
+            remove_file(&file).unwrap();
+        }
+        let db = TursoBackend::open_database(&vault.path).unwrap();
+        assert!(!has_table(&connect(&db).unwrap(), "block_raw").unwrap());
+        for end in [".next", ".ready", BEFORE, BEFORE_STARTED] {
+            assert!(!vault.has(end), "{end} outlives the wipe");
+        }
+    }
+
+    #[test]
+    fn a_wipe_leaves_nothing_of_a_swap() {
+        let half = Start::New {
+            stop: Some(Stop::At(Cut::Halfway, Fault::Crash)),
+            refused: true,
+        };
+        a_wipe_is_final(&[Start::Old { view_absent: true }, half]);
+        proptest!(ProptestConfig::with_cases(24), |(
+            starts in proptest::collection::vec(start(), 1..7),
+        )| a_wipe_is_final(&starts));
     }
 
     /// The fixed cases of the property: every step of a swap as the place
