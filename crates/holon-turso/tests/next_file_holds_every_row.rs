@@ -410,7 +410,7 @@ async fn a_next_file_that_does_not_fit_the_disk_is_refused() {
     file.set_len(length).unwrap();
     let log = std::fs::metadata(old.folder.path().join("holon.db-wal")).unwrap();
     assert!(log.len() > 0, "the log counts too");
-    let needed = length + log.len();
+    let needed = 8 * (length + log.len());
 
     let error = refused(&old, &|| {});
 

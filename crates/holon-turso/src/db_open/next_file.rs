@@ -45,6 +45,12 @@ pub fn build(
     Ok(next)
 }
 
+/// The most the new file and its log take together, as a multiple of the stored
+/// file: all rows and views go through the log in one transaction.
+// shortcut: the multiple grows with the store (5.4 at 16,000 lines), copy in
+// several transactions when stores pass 60,000.
+const PEAK: u64 = 8;
+
 fn enough_space(db_path: &Path) -> Step<()> {
     let mut needed = 0;
     for file in [
@@ -57,6 +63,7 @@ fn enough_space(db_path: &Path) -> Step<()> {
             Err(e) => return Err(invalid(format!("size of {}: {e}", file.display()))),
         };
     }
+    needed *= PEAK;
     let folder = db_path
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())

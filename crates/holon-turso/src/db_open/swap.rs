@@ -212,10 +212,10 @@ pub fn finish(path: &str) -> Step<Option<OpenChange>> {
     Ok(moved)
 }
 
-/// What `open` gives for `path`, or the error of a held file when a swap went on
-/// meanwhile: the engine opens a file before it locks it, so its lock can come
-/// late, on the replaced file. Then an error of `open` says nothing about the
-/// file now at `path`.
+/// What `open` gives for `path`, or the error of a held file when a swap went
+/// on meanwhile: the engine opens a file before it locks it, so its lock can
+/// come late, on the replaced file. Then an error of `open` says nothing about
+/// the file now at `path`.
 pub fn open_in_place(
     path: &str,
     open: impl FnOnce() -> Step<Arc<Database>>,
@@ -596,6 +596,7 @@ mod tests {
             exec(
                 &conn,
                 &format!(
+                    // ALLOW(sole_block_writer): test-only substrate seeding.
                     "INSERT INTO block_raw (id, parent_id, sort_key, content) VALUES
                      ('b{i}', 'b{}', 'A{i}', 'line {i}')",
                     i / 3
@@ -635,7 +636,8 @@ mod tests {
             .into_iter()
             .find(|cut| format!("{cut:?}") == place);
         let _planted = cut.map(|cut| fault::plant(cut, Fault::Halt));
-        let mut row: Option<u64> = place.parse().ok();
+        let mut row: Option<u64> =
+            (cut.is_none() && place != "nowhere").then(|| place.parse().unwrap());
         println!("\n@started");
         let opened = open(
             Path::new(path),
@@ -963,6 +965,7 @@ mod tests {
             if self.made_empty {
                 return exec(
                     &conn,
+                    // ALLOW(sole_block_writer): test-only substrate seeding.
                     "INSERT OR IGNORE INTO block_raw (id, parent_id, content) VALUES
                      ('b1', 'b0', 'from the org files')",
                 );
@@ -1321,7 +1324,9 @@ mod tests {
                 assert_eq!(vault.run(CLEAN), Ended::Opened);
                 open_file(same_file.to_str().unwrap(), scalar_fns::ALL)
             });
-            let error = opened.err().expect("the file is not the one at the path");
+            let Err(error) = opened else {
+                panic!("the file is not the one at the path");
+            };
             assert_eq!(error.failure(), Some(DatabaseOpenFailure::Locked));
             assert_eq!(vault.run(CLEAN), Ended::Opened);
         }

@@ -3139,6 +3139,7 @@ dependencies = [
  "holon-conditions",
  "holon-core",
  "planted-faults",
+ "rustix 1.1.6",
  "serde_json",
  "sqlparser 0.61.0",
  "thiserror 2.0.21",
