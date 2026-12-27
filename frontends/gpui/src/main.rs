@@ -1,11 +1,11 @@
 #![recursion_limit = "256"]
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Result;
 use gpui::*;
 use holon_app::BootError;
+use holon_app::boot_wait::SAY_EVERY;
 use holon_app::boot_wait::finish_boot;
 use holon_frontend::FrontendSession;
 use holon_frontend::cli;
@@ -61,7 +61,7 @@ fn main() -> Result<()> {
         tracing::info!("Starting GPUI frontend...");
 
         let mut app = fluxdi::Application::new(module);
-        finish_boot(Duration::from_secs(180), app.bootstrap()).await?;
+        finish_boot(SAY_EVERY, app.bootstrap()).await?;
         Ok::<_, BootError>(app)
     });
 

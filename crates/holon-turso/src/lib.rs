@@ -41,3 +41,6 @@ pub mod turso_actor_stats;
 pub mod turso_adapter;
 pub mod util;
 pub mod watch_view_rebuild;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub use actor_watch::running_commands;

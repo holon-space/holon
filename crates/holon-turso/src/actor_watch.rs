@@ -543,6 +543,26 @@ impl ActorWatch {
     }
 }
 
+/// The command that each SQL actor of this process runs now: its kind, its age
+/// and the redacted start of its first statement.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn running_commands() -> Vec<String> {
+    watchdog::live()
+        .iter()
+        .filter_map(|watch| {
+            let c = watch.commands();
+            let r = c.running.as_ref()?;
+            let mut sql = String::new();
+            if c.statement_count > 0 {
+                sql = redact(&c.statements[0].head);
+                sql.truncate(floor_char_boundary(&sql, RECENT_HEAD_BYTES));
+            }
+            let age = r.started.elapsed().as_secs();
+            Some(format!("`{}` since {age} s: {sql}", r.kind))
+        })
+        .collect()
+}
+
 struct Due {
     kind: &'static str,
     running: Duration,
@@ -667,6 +687,12 @@ mod watchdog {
                 .push(Arc::downgrade(watch));
         }
 
+        pub(super) fn live(&self) -> Vec<Arc<ActorWatch>> {
+            let mut watched = self.watched.lock().expect("watched actors poisoned");
+            watched.retain(|w| w.strong_count() > 0);
+            watched.iter().filter_map(Weak::upgrade).collect()
+        }
+
         /// Fails `watch` if the registry has stopped. `stop` sets the cause
         /// before it reads the watches, so a watch added after that read sees
         /// it.
@@ -757,15 +783,7 @@ mod watchdog {
 
         fn watch_until_a_panic(&self) -> Infallible {
             loop {
-                let live: Vec<Arc<ActorWatch>> = {
-                    let mut watched = self
-                        .registry
-                        .watched
-                        .lock()
-                        .expect("watched actors poisoned");
-                    watched.retain(|w| w.strong_count() > 0);
-                    watched.iter().filter_map(Weak::upgrade).collect()
-                };
+                let live = self.registry.live();
                 for watch in &live {
                     if let Err(panic) = std::panic::catch_unwind(AssertUnwindSafe(|| watch.check()))
                     {
@@ -796,6 +814,10 @@ mod watchdog {
 
     pub(super) fn watch(watch: &Arc<ActorWatch>) {
         PROCESS.watch(watch);
+    }
+
+    pub(super) fn live() -> Vec<Arc<ActorWatch>> {
+        PROCESS.registry.live()
     }
 
     fn not_disclosed(cause: &str) -> String {
