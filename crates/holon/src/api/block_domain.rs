@@ -635,7 +635,7 @@ impl<'a> BlockDomain<'a> {
 
         let closure_sql = format!(
             "SELECT * FROM {table} WHERE id = $p OR parent_id = $p OR parent_id IN (SELECT id \
-             FROM {table} WHERE parent_id = $p)",
+             FROM {table} WHERE parent_id = $p) ORDER BY sort_key, id",
             table = crate::storage::BLOCK_READ_TABLE,
         );
         let mut params = HashMap::new();

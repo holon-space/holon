@@ -4,6 +4,8 @@
 //! @c4 uses holon "core orchestration" "Rust"
 //! @c4 uses holon-api "shared value & operation types" "Rust"
 //! @c4 uses holon-core "core datasource traits" "Rust"
+//! @c4 uses holon-file-sync "file sync core" "Rust"
+//! @c4 uses holon-file-sync-ports "disk, stores and records" "Rust"
 //! @c4 uses holon-filesystem "filesystem ports" "Rust"
 //! @c4 uses holon-frontend "frontend session abstraction" "Rust"
 //! @c4 uses holon-mcp-client "MCP client providers" "Rust"
@@ -35,6 +37,7 @@ pub mod boot_error;
 #[cfg(any(unix, windows))]
 pub mod boot_wait;
 pub mod consolidator_epoch;
+pub mod file_sync;
 pub mod headless_builder_services;
 pub mod integration_projection;
 pub mod integrations_operations;

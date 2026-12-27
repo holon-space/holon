@@ -40,7 +40,7 @@ pub(crate) fn get_node_parent(tree: &loro::LoroTree, node: loro::TreeID) -> Opti
 /// Exhaustive on purpose: the three cases carry different recovery semantics
 /// (settled / retry-later / torn walk) and every reader must state its handling
 /// of each, so a new one cannot inherit the panic by omission.
-pub(crate) enum LiveNode {
+pub enum LiveNode {
     /// `STABLE_ID` has landed — the node has an `EntityUri`.
     Settled(String),
     /// Alive with readable meta but no `STABLE_ID`: an in-flight create, not a
@@ -52,7 +52,7 @@ pub(crate) enum LiveNode {
 }
 
 /// Apply the settled-read policy to one live node.
-pub(crate) fn classify(tree: &loro::LoroTree, node: loro::TreeID) -> LiveNode {
+pub fn classify(tree: &loro::LoroTree, node: loro::TreeID) -> LiveNode {
     let Ok(meta) = tree.get_meta(node) else {
         return LiveNode::MetaUnreadable;
     };

@@ -97,6 +97,7 @@ use proptest_state_machine::StateMachineTest;
 
 use crate::pbt::composed::composed_invariant_catalog;
 use crate::pbt::composed::subsystem_seed::run_with_seeded_ref;
+use crate::pbt::copies_model::is_pasted_line;
 use crate::pbt::hand_authored::CheckScope;
 use crate::pbt::invariants::fixed_point::OwedProbe;
 use crate::pbt::invariants::fixed_point::with_owed_probe;
@@ -131,6 +132,10 @@ fn is_composed_minted_synthetic_id(id: &EntityUri) -> bool {
         // reconcile pairs 1:1 with it. Composed-local (not the global split-only
         // `is_synthetic_ref_id`) for the same reason `ref-doc-` is.
         || id.as_str().starts_with("block::create-")
+        // The lines of a pasted copy: Holon writes a new id for each.
+        || is_pasted_line(id)
+        // An image line holds no id in the file, so Holon gives it one.
+        || id.as_str().contains("::img::")
         // `CreateBlockUnderFocus`'s born-equal arm mints `block:gen-N` directly on
         // both oracle and SUT (identity, no uuid). Treated like `ref-doc-` born-equal
         // doc pages so the born-equal self-map loop retains it in the reconcile map
@@ -811,11 +816,12 @@ pub type UiPump = std::rc::Rc<dyn Fn()>;
 pub type BurnedPairs = BTreeSet<(EntityUri, EntityUri)>;
 
 /// The UI creates the run drove so far: the synthetic→real reconciled pairs.
-/// Born-equal external/peer ids (key == value) are excluded, as their
-/// org-ingest / Loro path records no engine history.
+/// Born-equal external/peer ids (key == value) and pasted lines are excluded,
+/// as their org-ingest / Loro path records no engine history.
 fn ui_create_count(map: &BTreeMap<EntityUri, EntityUri>, burned: &BurnedPairs) -> usize {
-    map.iter().filter(|(k, v)| k != v).count()
-        + burned.iter().filter(|(syn, real)| syn != real).count()
+    let by_ui = |syn: &EntityUri, real: &EntityUri| syn != real && !is_pasted_line(syn);
+    map.iter().filter(|(syn, real)| by_ui(syn, real)).count()
+        + burned.iter().filter(|(syn, real)| by_ui(syn, real)).count()
 }
 
 /// How many UI creates the `block_history` of the database the SUT runs on
@@ -1353,13 +1359,22 @@ impl<S: ComposedSlice> ComposedSut<S> {
         // minted a synthetic for them, so counting them here would make
         // `real_new` outrun `synthetic` and panic on a block the model is not
         // responsible for. Their own side-scoped oracle judges them.
-        let real_new: Vec<EntityUri> = after
+        let mut real_new: Vec<EntityUri> = after
             .difference(&before)
             .filter(|id| !is_peer_scheme_id(id))
             .filter(|id| !sut.foreign_ids.contains(*id))
             .filter(|id| !ref_state.domain.block_state.blocks.contains_key(*id))
             .cloned()
             .collect();
+        // A pasted copy brings many new lines in one tick. The model numbers
+        // them in the order of the file.
+        if let Some(seam) = sut
+            .caps
+            .get::<dyn holon_pbt_core::capabilities::SutSeamMutate>()
+        {
+            let pasted = sut.rt.block_on(seam.ids_of_pasted_lines());
+            real_new.sort_by_key(|id| pasted.iter().position(|line| line == id));
+        }
         let vanished: Vec<&EntityUri> = before.difference(&after).collect();
         let (parked, parked_other, newly_failed) = sut
             .caps
@@ -1880,7 +1895,7 @@ impl<S: ComposedSlice> ComposedSut<S> {
         // ends here and the oracles judge that file once more.
         let disarms: Vec<S::Transition> = ref_state
             .files
-            .churning_docs()
+            .faulted_docs()
             .map(|doc| S::disarm_write_churn(doc.clone()))
             .collect();
         let (sut, ref_state) =
@@ -1912,8 +1927,9 @@ impl<S: ComposedSlice> ComposedSut<S> {
             .block_on(S::settle_after_apply(&self.handle, &self.caps));
         crate::test_tracing::SpanCollector::global().open_problem_window();
         let held = holon_pbt_core::capabilities::RefCopies::write_held(ref_state).files;
+        let refused = ref_state.action.history_step_refused;
         if let InvariantResult::Fail(text) =
-            super::observed_errors::InvNoObservedErrors::judge(&*observed, &held)
+            super::observed_errors::InvNoObservedErrors::judge(&*observed, &held, refused)
         {
             panic!("after the case's last check: {text}");
         }

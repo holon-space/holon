@@ -2,9 +2,7 @@
 //!
 //! The seed reads every org file's header (up to its first headline) before the
 //! initial sync may start, so its time is a delay on the first projection.
-//! The bar is its share of the controller's initial scan on the same vault.
-//! Prints both; run with
-//! `cargo test -p holon-orgmode --features di --test
+//! Run with `cargo test -p holon-orgmode --features di --test main
 //! asset_seed_header_pass_cost -- --ignored --nocapture`.
 
 #![cfg(feature = "di")]
@@ -15,8 +13,6 @@ use std::time::Instant;
 use holon_filesystem::RealFileSystem;
 use holon_orgmode::di::OrgModeConfig;
 use holon_orgmode::di::seed_default_org_assets;
-
-use crate::org_vault_double;
 
 const ASSET: &str = "#+TITLE: Journals\n#+ID: journals\n";
 
@@ -39,7 +35,6 @@ fn page(n: usize, declares_asset: bool) -> String {
 
 fn vault(files: usize, with_declarer: bool) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    // Flat: the store doubles hold one tree per file, not folder pages.
     for n in 0..files {
         std::fs::write(
             dir.path().join(format!("p{n}.org")),
@@ -61,15 +56,13 @@ async fn seed(dir: &tempfile::TempDir) -> Duration {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "a measurement; prints the seed's share of the initial scan per vault size"]
-async fn the_header_pass_share_of_the_initial_scan() {
+#[ignore = "a measurement; prints the time of the seed per vault size"]
+async fn the_time_of_the_header_pass() {
     let profile = if cfg!(debug_assertions) {
         "debug"
     } else {
         "release"
     };
-    // The scan's cost grows with the square of the file count, so a run picks
-    // its sizes.
     let sizes = std::env::var("HEADER_PASS_FILES").unwrap_or_else(|_| "1000,5000,20000".into());
     for files in sizes
         .split(',')
@@ -77,30 +70,17 @@ async fn the_header_pass_share_of_the_initial_scan() {
     {
         let declared = vault(files, true);
         let mut passes: Vec<Duration> = Vec::new();
-        let mut scans: Vec<Duration> = Vec::new();
         for _ in 0..5 {
             passes.push(seed(&declared).await);
-            scans.push(org_vault_double::initial_scan(declared.path()).await);
         }
         assert!(
             !declared.path().join("Journals.org").exists(),
             "a vault file declares the asset id, so the seed must not write it"
         );
-        let ms = |runs: &[Duration]| runs.iter().map(|d| d.as_millis()).collect::<Vec<_>>();
-        println!(
-            "header-pass profile={profile} files={files} raw_pass_ms={:?} raw_scan_ms={:?}",
-            ms(&passes),
-            ms(&scans)
-        );
         passes.sort();
-        scans.sort();
-        let (pass, scan) = (passes[2], scans[2]);
         println!(
-            "header-pass profile={profile} files={files} pass_median_ms={} scan_median_ms={} \
-             share_pct={:.1}",
-            pass.as_millis(),
-            scan.as_millis(),
-            100.0 * pass.as_secs_f64() / scan.as_secs_f64()
+            "header-pass profile={profile} files={files} pass_median_ms={} sorted={passes:?}",
+            passes[2].as_millis(),
         );
 
         let undeclared = vault(files, false);

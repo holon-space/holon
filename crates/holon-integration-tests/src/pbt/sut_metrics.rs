@@ -269,13 +269,9 @@ impl MetricsSut {
         } else {
             format!(" UNATTRIBUTED-SPANS={unattributed}")
         };
-        let stamp_summary = match metrics.hash_stamp_write_count {
+        let status_summary = match metrics.integration_status_write_count {
             0 => String::new(),
-            n => format!(" idle_hash_stamps={n}"),
-        };
-        let stamp_summary = match metrics.integration_status_write_count {
-            0 => stamp_summary,
-            n => format!("{stamp_summary} integration_status_writes={n}"),
+            n => format!(" integration_status_writes={n}"),
         };
         let periodic_summary = match metrics.periodic_span_count {
             0 => String::new(),
@@ -286,7 +282,7 @@ impl MetricsSut {
             n => format!(" harness_probe_spans_excluded={n}"),
         };
         eprintln!(
-            "[inv-sql-budget] {key}: reads={} (dedup {})/{} writes={}/{}{stamp_summary} ddl={}/{} tol={} \
+            "[inv-sql-budget] {key}: reads={} (dedup {})/{} writes={}/{}{status_summary} ddl={}/{} tol={} \
              max_q={}ms wall={}ms spans={} rss={delta:+.1}MB \
              (cum={cum:+.1}MB){state_summary}{render_summary}{cdc_summary}{perf_summary}\
              {periodic_summary}{probe_summary}{unattributed_summary}",

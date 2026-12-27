@@ -1,11 +1,11 @@
-//! Transition: the held read-only files become readable, and the backlog
-//! drains.
+//! Transition: the held read-only files become readable, and the file sync
+//! comes to rest.
 //!
 //! @pbt rung external
-//!   releases the in-memory vault's `.cook` reads and waits for
-//!   `VaultBacklogDrained` (`SutAppLifecycle::release_backlog`).
+//!   releases the vault's `.cook` reads and settles
+//!   (`SutAppLifecycle::release_backlog`).
 //! @pbt covers boot-writable-phase-first — the backlog the boot left behind
-//!   is ingested by the watch loop once its files can be read
+//!   is taken in once its files can be read
 //!
 //! Hand-authored only, after [`super::RebootWithBacklogHeld`].
 
@@ -18,6 +18,7 @@ use holon_pbt_core::validation::check;
 use proptest::strategy::BoxedStrategy;
 use validated::Validated;
 
+use crate::pbt::reference_state::ReferenceState;
 #[cfg(feature = "otel-testing")]
 use crate::pbt::transition_budgets::ExpectedSql;
 
@@ -25,7 +26,7 @@ use crate::pbt::transition_budgets::ExpectedSql;
 #[step_template("the read-only files can be read again")]
 pub struct ReleaseBacklog;
 
-impl<R: RefLifecycle> TransitionFactory<R> for ReleaseBacklog {
+impl TransitionFactory<ReferenceState> for ReleaseBacklog {
     fn required_caps() -> Vec<::holon_pbt_core::composition::CapId> {
         Self::declared_caps()
     }
@@ -35,20 +36,23 @@ impl<R: RefLifecycle> TransitionFactory<R> for ReleaseBacklog {
         ::holon_pbt_core::RequiredWiring::HasStorage(::holon_pbt_core::StorageAdapter::Turso)
     }
 
-    fn weighted_generator(_: &R) -> Validated<(u32, BoxedStrategy<Self>), Reason> {
+    fn weighted_generator(_: &ReferenceState) -> Validated<(u32, BoxedStrategy<Self>), Reason> {
         Validated::fail(Reason::HandAuthoredOnly)
     }
 }
 
-impl<R: RefLifecycle> TransitionRef<R> for ReleaseBacklog {
+impl TransitionRef<ReferenceState> for ReleaseBacklog {
     type Reason = Reason;
 
-    fn preconditions(&self, state: &R) -> Validated<(), Reason> {
+    fn preconditions(&self, state: &ReferenceState) -> Validated<(), Reason> {
         check(state.app_started(), Reason::AppNotStarted)
     }
 
     /// The recipe ingests to what the store already holds.
-    fn apply_to_ref(&self, _: &mut R) {}
+    fn apply_to_ref(&self, state: &mut ReferenceState) {
+        state.recipe_reads_held = false;
+        state.disclose_refused_recipes();
+    }
 }
 
 crate::cap_transition! {

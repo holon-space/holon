@@ -153,7 +153,7 @@ LIST_TEST = "select-tests-fork-point"
 STEP_SCRIPTS = {step: starts(step) for step in [*OPENED, LIST_TEST] if step != "deny"}
 TRIGGER, CACHE, FIXTURE, PROPERTIES, TOUR = "model-checking-trigger", "model-checking-cache", "known-reds-fixture", "known-reds-property-checks", "gate-keystone-tour"
 SPEC_TEXT = "\n".join(p.read_text() for p in sorted((REPO / SPECS).iterdir()) if p.suffix in (".tla", ".py", ".txt"))
-HOME_BY = "crates/holon-api/src/live_data/home_by.rs"
+TAKE_IN = "crates/holon-file-sync/src/decide/take.rs"
 BOOT_FAULT = "crates/holon-integration-tests/src/pbt/composed/boot_fault.rs"
 CORPUS = "crates/holon-integration-tests/hand-authored-regressions/fixture-logs-2026-07-31/new.log.zst"
 REGISTRY = "docs/Testing/KeystoneKnownReds.md"
@@ -287,7 +287,7 @@ LIVE_SCRIPTS = ("scripts/lane-check-map.py", "scripts/select-tests.py", "scripts
                 "scripts/side-by-side.py")
 RED_EXIT = 3
 # Files of the base commit that no recipe starts, so a drawn diff may delete or rename them.
-DATA_FILES = [HOME_BY, BOOT_FAULT, CORPUS, REGISTRY, "Cargo.toml", "crates/a/src/lib.rs", "docs/notes.md"]
+DATA_FILES = [TAKE_IN, BOOT_FAULT, CORPUS, REGISTRY, "Cargo.toml", "crates/a/src/lib.rs", "docs/notes.md"]
 
 
 class ScratchRepo:
@@ -377,11 +377,11 @@ ALL = list(STEP_SCRIPTS)
 # (diff, the steps that must run)
 STATIC_DIFFS = [
     ([("touch", "crates/a/src/lib.rs")], []),
-    ([("touch", HOME_BY)], [TRIGGER]),
+    ([("touch", TAKE_IN)], [TRIGGER]),
     ([("touch", REGISTRY)], [FIXTURE, PROPERTIES, TOUR]),
     ([("touch", CORPUS)], [FIXTURE, PROPERTIES, TOUR]),
     ([("touch", BOOT_FAULT)], [FIXTURE, PROPERTIES, TOUR]),
-    ([("rename", HOME_BY, "docs/home_by.rs")], [TRIGGER]),
+    ([("rename", TAKE_IN, "docs/take.rs")], [TRIGGER]),
     ([("rename", REGISTRY, "docs/Testing/Renamed.md")], [FIXTURE, PROPERTIES, TOUR]),
     ([("delete", CORPUS)], [FIXTURE, PROPERTIES, TOUR]),
     ([("touch", "Cargo.lock")], [TRIGGER]),

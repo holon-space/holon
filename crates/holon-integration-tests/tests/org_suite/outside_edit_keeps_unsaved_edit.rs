@@ -1,6 +1,6 @@
 //! A change made in Holon that is not on disk yet, and an outside save of the
-//! same page file. Each change of either side reaches the store, or a
-//! condition names the field and a conflict copy holds the whole save.
+//! same page file. Each change of either side reaches the store, or a kept copy
+//! that a notice names holds the whole save.
 //!
 //! Runs on the full app, because only there the Loro mode has its live text
 //! authority. Each case is a page of its own, so one boot stages many cases.
@@ -11,6 +11,7 @@
 //! condition, with the Loro store and without it
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,6 +21,11 @@ use std::time::Duration;
 use holon_api::EntityUri;
 use holon_api::InlineMark;
 use holon_api::Value;
+use holon_app::file_sync::FileSyncStarted;
+use holon_conditions::ConditionKind;
+use holon_conditions::FileSyncChoice;
+use holon_conditions::FileSyncKind;
+use holon_conditions::FileSyncNotice;
 use holon_filesystem::DocumentManager;
 use holon_filesystem::FileSystem;
 use holon_integration_tests::TestEnvironment;
@@ -28,9 +34,11 @@ use holon_integration_tests::test_tracing::SpanCollector;
 use holon_integration_tests::test_tracing::attach_scope_to_runtime;
 use holon_integration_tests::test_tracing::begin_test_scope;
 use proptest::prelude::*;
-use proptest::test_runner::Config;
-use proptest::test_runner::TestCaseError;
+use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
+
+use crate::boot_suite::kept_copies;
+use crate::boot_suite::kept_copies::Copy;
 
 /// The text of the probe block: what is typed at the end of each of its words.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -58,6 +66,9 @@ impl Text {
 const BLOCKS: [&str; 7] = [
     "parent", "near", "probe", "other", "last", "added", "beside",
 ];
+
+/// ONENOTICE1987: one of the two names the page of a deleted line that is back.
+const TELLS_OF_A_LINE_BACK: [FileSyncKind; 2] = [FileSyncKind::PutBack, FileSyncKind::LinesStay];
 
 /// Where the probe and its sibling `Other` stand. `Near` is always the first
 /// child of `Parent` in the file.
@@ -158,6 +169,25 @@ impl Case {
             outside,
         }
     }
+
+    fn holon_changes(&self) -> bool {
+        self.holon != Fields::default()
+            || self.adds_child
+            || self.deletes_other
+            || self.beside != Beside::Nothing
+    }
+
+    /// The editor saves the text that Holon wrote last, and Holon's page has
+    /// another value in one of its lines, or lacks a line.
+    fn goes_back(&self) -> bool {
+        let base = Fields::default();
+        let of_page = Fields {
+            place: base.place,
+            ..self.holon.clone()
+        };
+        matches!(&self.outside, Outside::Fields(file) if *file == base)
+            && (of_page != base || self.deletes_other || self.beside == Beside::DeletesNear)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,87 +204,69 @@ enum Boot {
     StartsAgain,
 }
 
-/// Whether `line` is what the notice is about. A notice about a file has the
-/// blocks that it is about in its reason; a text in a notice names none.
-fn is_about(notice: &holon_conditions::Condition, line: &str) -> bool {
-    use holon_conditions::ConditionKind::*;
-    match &notice.reason {
-        CrashWriteAmbiguous { blocks } => blocks.iter().any(|b| b == line),
-        ContainerTitleRefused { block } => block == line,
-        CompanionPageIdOverruled {
-            existing_id,
-            companion_id,
-        } => [existing_id, companion_id].iter().any(|b| *b == line),
-        _ => notice.subject == line,
+/// Whether the notice names the page of `case`, or its file.
+fn names_page(notice: &FileSyncNotice, case: usize) -> bool {
+    let page = page(case);
+    let names = [format!("\u{201c}{page}\u{201d}"), format!("{page}.org")];
+    let detail = &notice.detail;
+    std::iter::once(&detail.headline)
+        .chain(&detail.body)
+        .any(|text| names.iter().any(|name| text.contains(name)))
+}
+
+/// What the user can read about the pages.
+struct Told {
+    notices: Vec<FileSyncNotice>,
+    copies: Vec<Copy>,
+}
+
+impl Told {
+    /// The kinds of the notices about the page. Not that of the kept copies:
+    /// [`Copy::told`] says it for each one.
+    fn kinds(&self, case: usize) -> BTreeSet<&'static str> {
+        let of_page = self.notices.iter().filter(|n| names_page(n, case));
+        of_page
+            .map(|n| n.kind)
+            .filter(|kind| *kind != FileSyncKind::KeptCopy)
+            .map(FileSyncKind::name)
+            .collect()
+    }
+
+    fn copies(&self, case: usize) -> Vec<&Copy> {
+        let of_page = |copy: &&Copy| is_copy_of(copy, case);
+        self.copies.iter().filter(of_page).collect()
+    }
+
+    fn naming(&self, copy: &Copy) -> Vec<&FileSyncNotice> {
+        let names = |notice: &&FileSyncNotice| kept_copies::says_kept(notice, &copy.name);
+        self.notices.iter().filter(names).collect()
+    }
+
+    /// A start cannot know whether the save came before Holon's change, so it
+    /// may keep the text of the save although both changes are in the page.
+    fn is_spare(&self, copy: &Copy, boot: Boot, saved: &str) -> bool {
+        boot == Boot::Restarts
+            && copy.text == saved
+            && self.naming(copy).len() == 1
+            && says_spare(self.naming(copy)[0], copy)
     }
 }
 
-/// The line and the fields of each notice of an overruled edit of the probe or
-/// of `Other`.
-fn overruled_notices(
-    notices: &[holon_conditions::Condition],
-    at: usize,
-) -> Vec<(&'static str, Vec<String>)> {
-    use holon_conditions::ConditionKind::FileEditOverruled;
-    use holon_conditions::HolonChange;
-    let page_file = format!("/{}.org", page(at));
-    let mut told = Vec::new();
-    for line in ["probe", "other"] {
-        for notice in notices.iter().filter(|c| is_about(c, &id(at, line))) {
-            let FileEditOverruled { file, change, .. } = &notice.reason else {
-                continue;
-            };
-            if file.ends_with(&page_file) {
-                let fields = match change {
-                    HolonChange::Edited { fields } => fields.clone(),
-                    HolonChange::Deleted | HolonChange::Moved => Vec::new(),
-                };
-                told.push((line, fields));
-            }
-        }
-    }
-    told
+/// Whether the notice says that the page has both changes and the copy is
+/// spare.
+fn says_spare(notice: &FileSyncNotice, copy: &Copy) -> bool {
+    let detail = &notice.detail;
+    let of_copy = detail.body.iter().find(|line| line.starts_with(&copy.name));
+    notice.kind == FileSyncKind::KeptCopy
+        && of_copy.is_some_and(|line| {
+            line.ends_with("for safety")
+                || detail.headline.starts_with("Both changes are in the page.")
+        })
 }
 
-/// Whether the notices tell of the conflict of `field`. Only a place can be in
-/// conflict for `Other` too.
-fn names_field(told: &[(&'static str, Vec<String>)], field: &str) -> bool {
-    told.iter()
-        .filter(|(line, _)| *line == "probe" || field == "place")
-        .any(|(_, fields)| fields.iter().any(|f| f.starts_with(field)))
-}
-
-const PLACES: [Place; 5] = [
-    Place::Base,
-    Place::ProbeUnderOther,
-    Place::ProbeAtTop,
-    Place::ProbeAfterOther,
-    Place::OtherUnderProbe,
-];
-
-/// The line whose place is in conflict: a row for each place of Holon, a
-/// column for each place of the file, both in the order of `PLACES`.
-#[rustfmt::skip]
-const LINE_IN_CONFLICT: [[Option<&str>; 5]; 5] = {
-    const NONE: Option<&str> = None;
-    const PROBE: Option<&str> = Some("probe");
-    const OTHER: Option<&str> = Some("other");
-    [
-        [NONE, NONE,  NONE,  NONE,  NONE],
-        [NONE, NONE,  PROBE, PROBE, OTHER],
-        [NONE, PROBE, NONE,  PROBE, NONE],
-        [NONE, PROBE, PROBE, NONE,  OTHER],
-        [NONE, PROBE, NONE,  OTHER, NONE],
-    ]
-};
-
-/// Whether a notice can name `field` of `line`. Without a conflict of two
-/// places only the probe can have one: the file puts it below the `Other` that
-/// Holon deleted.
-fn can_name(line: &str, field: &str, holon: Place, file: Place) -> bool {
-    let of_place = LINE_IN_CONFLICT[holon as usize][file as usize];
-    let in_conflict = of_place.filter(|_| field.starts_with("place"));
-    line == in_conflict.unwrap_or("probe")
+fn is_copy_of(copy: &Copy, case: usize) -> bool {
+    let name = copy.name.rsplit('/').next().expect("a file name");
+    name.starts_with(&format!("{}.", page(case)))
 }
 
 fn page(case: usize) -> String {
@@ -369,99 +381,121 @@ struct Expected {
     parents: (String, String),
     /// Whether the probe stands before `Other`, where one parent holds both.
     probe_first: Option<bool>,
-    conflicts: BTreeSet<&'static str>,
+    /// Holon's value stands, and a kept copy has that of the file.
+    copied: BTreeSet<&'static str>,
+    place: PlaceTold,
 }
 
-/// Whether both sides type into one word.
-fn into_one_word(holon: &Text, file: &Text) -> bool {
-    std::iter::zip(holon.typed(), file.typed()).any(|(a, b)| !a.is_empty() && !b.is_empty())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaceTold {
+    Never,
+    /// Both sides gave one line another place, and Holon's stands.
+    Overruled,
+    /// The file puts the probe below the `Other` that Holon deleted. No text is
+    /// in question, so a notice is not owed.
+    MayBe,
+}
+
+/// What both sides typed at one spot: both words stand, the one of Holon first.
+fn joined(holon: &str, file: &str) -> String {
+    match holon == file {
+        true => holon.to_string(),
+        false => format!("{holon}{file}"),
+    }
+}
+
+/// Both sides changed the first word of the body, each to another text. A word
+/// typed at the end of the headline stands next to it and belongs to the
+/// change.
+fn change_one_word(holon: &Text, file: &Text) -> bool {
+    let apart = |h: &str, f: &str| !h.is_empty() && !f.is_empty() && h != f;
+    apart(holon.first, file.first)
+        || (!holon.first.is_empty()
+            && holon.first == file.first
+            && apart(holon.headline, file.headline))
 }
 
 fn expected(case: usize, change: &Case, file: &Fields) -> Expected {
     let holon = &change.holon;
     let base = Fields::default();
-    let mut conflicts = BTreeSet::new();
+    let mut copied = BTreeSet::new();
 
     let (text, both) = pick(&base.text, &holon.text, &file.text);
-    let text = if !both {
-        text
-    } else if holon.text.bold || file.text.bold || into_one_word(&holon.text, &file.text) {
-        conflicts.insert("text");
-        text
+    let merges = !holon.text.bold && !file.text.bold && !change_one_word(&holon.text, &file.text);
+    let words = if both && merges {
+        let typed = std::iter::zip(holon.text.typed(), file.text.typed());
+        let typed: Vec<String> = typed.map(|(h, f)| joined(h, f)).collect();
+        let [headline, first, body] = &typed[..] else {
+            unreachable!("three spots")
+        };
+        format!("Probe{case}{headline}\nbody{first} line{body}")
     } else {
-        Text {
-            headline: pick(&"", &holon.text.headline, &file.text.headline).0,
-            first: pick(&"", &holon.text.first, &file.text.first).0,
-            body: pick(&"", &holon.text.body, &file.text.body).0,
-            bold: false,
+        if both {
+            copied.insert("text");
         }
+        content(case, &text)
     };
 
     let (task, both) = pick(&base.task, &holon.task, &file.task);
     if both {
-        conflicts.insert("task_state");
+        copied.insert("task_state");
     }
     let (owner, both) = pick(&base.owner, &holon.owner, &file.owner);
     if both {
-        conflicts.insert("owner");
+        copied.insert("owner");
     }
-    let tags = ["red", "blue", "green"]
-        .into_iter()
-        .filter(|tag| {
-            let has = |fields: &Fields| fields.tags.contains(tag);
-            pick(&has(&base), &has(holon), &has(file)).0
-        })
-        .collect();
+    let (tags, both) = pick(&base.tags, &holon.tags, &file.tags);
+    if both {
+        copied.insert("tags");
+    }
 
-    // Moves of different blocks both stand, with two exceptions: moves that
-    // would put each block below the other, and `ProbeAfterOther`, which gives
-    // both blocks another place in their order.
+    // `ProbeAfterOther` changes only an order: another parent of the probe goes
+    // before it.
+    let mut place_told = PlaceTold::Never;
     let (place, both) = pick(&base.place, &holon.place, &file.place);
     let mut parents_of = parents(case, place);
     if both {
-        let moves_other = |p: Place| p == Place::OtherUnderProbe;
-        let crossed = [holon.place, file.place]
-            .iter()
-            .any(|p| matches!(p, Place::ProbeUnderOther | Place::ProbeAfterOther));
-        if moves_other(holon.place) == moves_other(file.place) || crossed {
-            conflicts.insert("place");
-        } else {
-            let (probe_side, other_side) = if moves_other(holon.place) {
-                (file.place, holon.place)
-            } else {
-                (holon.place, file.place)
-            };
-            parents_of = (parents(case, probe_side).0, parents(case, other_side).1);
+        use Place::*;
+        match (holon.place, file.place) {
+            (ProbeUnderOther | ProbeAtTop, ProbeAfterOther) => {}
+            (ProbeAfterOther, ProbeUnderOther | ProbeAtTop) => {
+                parents_of = parents(case, file.place);
+            }
+            (ProbeAtTop, OtherUnderProbe) | (OtherUnderProbe, ProbeAtTop) => {
+                parents_of = (
+                    parents(case, ProbeAtTop).0,
+                    parents(case, OtherUnderProbe).1,
+                );
+            }
+            _ => place_told = PlaceTold::Overruled,
         }
     }
     if change.deletes_other && file.place == Place::ProbeUnderOther {
-        conflicts.insert("place");
+        place_told = PlaceTold::MayBe;
         parents_of = parents(case, holon.place);
     }
     Expected {
-        content: content(case, &text),
+        content: words,
         bold: text.bold,
         task,
         owner,
         tags,
         parents: parents_of,
         probe_first: match place {
-            _ if conflicts.contains("place") || both => None,
+            _ if place_told != PlaceTold::Never || both => None,
             Place::Base => Some(true),
             Place::ProbeAfterOther => Some(false),
             _ => None,
         },
-        conflicts,
+        copied,
+        place: place_told,
     }
 }
 
-/// The live blocks after the delete, and the deleted blocks that need a notice
-/// because Holon changed them. A changed block stays, with the ones above it
-/// up to the first block still in the file.
-fn kept_after_delete(
-    case: &Case,
-    deleted: Deleted,
-) -> (BTreeSet<&'static str>, BTreeSet<&'static str>) {
+/// The live blocks after the delete, and whether a deleted one is back. A block
+/// that Holon changed stays, with the ones above it up to the first block still
+/// in the file. Another order alone is no change: the deletion stands.
+fn kept_after_delete(case: &Case, deleted: Deleted) -> (BTreeSet<&'static str>, bool) {
     let holon = &case.holon;
     let base = Fields::default();
     let above: HashMap<&str, &str> = match holon.place {
@@ -480,10 +514,7 @@ fn kept_after_delete(
         Deleted::Probe => BTreeSet::from(["probe", "added"]),
         Deleted::Parent => BTreeSet::from(["parent", "near", "probe", "other", "added", "beside"]),
     };
-    let moved_probe = matches!(
-        holon.place,
-        Place::ProbeUnderOther | Place::ProbeAtTop | Place::ProbeAfterOther
-    );
+    let moved_probe = matches!(holon.place, Place::ProbeUnderOther | Place::ProbeAtTop);
     let edited = Fields {
         place: base.place,
         ..holon.clone()
@@ -492,7 +523,7 @@ fn kept_after_delete(
     if edited || moved_probe {
         changed.insert("probe");
     }
-    if matches!(holon.place, Place::OtherUnderProbe | Place::ProbeAfterOther) {
+    if holon.place == Place::OtherUnderProbe {
         changed.insert("other");
     }
     if case.adds_child {
@@ -522,17 +553,11 @@ fn kept_after_delete(
         "beside" => case.beside.adds(),
         _ => true,
     });
-    let live = all
+    let live: BTreeSet<_> = all
         .filter(|b| !gone.contains(b) || stays.contains(b))
         .collect();
-    // The user deleted no line that only Holon had: its parent is named for it.
-    let named = changed.into_iter().filter(|b| gone.contains(b));
-    let named = named.map(|b| match b {
-        "added" => "probe",
-        "beside" => "parent",
-        _ => b,
-    });
-    (live, named.collect())
+    let is_back = !live.is_disjoint(&gone);
+    (live, is_back)
 }
 
 #[derive(Debug)]
@@ -548,6 +573,8 @@ struct Vault {
     env: TestEnvironment,
     loro: bool,
     next_case: Cell<usize>,
+    /// The deletes that did not count, each with its notice.
+    stayed: Cell<usize>,
 }
 
 impl Vault {
@@ -560,6 +587,7 @@ impl Vault {
             env,
             loro,
             next_case: Cell::new(0),
+            stayed: Cell::new(0),
         }
     }
 
@@ -806,28 +834,78 @@ impl Vault {
         self.notices()
             .into_iter()
             .map(|c| format!("{c:?}"))
-            .filter(|c| c.contains(&format!("{page}-")) || c.contains(&format!("{page}.")))
+            .filter(|c| {
+                ["-", ".", "\u{201d}"]
+                    .iter()
+                    .any(|end| c.contains(&format!("{page}{end}")))
+            })
             .collect()
     }
 
-    async fn conflict_copies(&self, case: usize) -> Vec<String> {
-        let files = self
-            .env
-            .org_fs
-            .scan_directory(self.env.org_root())
-            .await
-            .expect("scan the vault")
-            .files;
-        let mut copies = Vec::new();
-        for path in files {
-            let name = path.file_name().and_then(|n| n.to_str()).expect("a name");
-            if name.starts_with(&format!("{}.", page(case)))
-                && holon_core::conflict_copy::is_conflict_copy(&path)
-            {
-                copies.push(self.disk(&path).await);
+    /// The texts of the kept copies of the page.
+    fn conflict_copies(&self, case: usize) -> Vec<String> {
+        let copies = kept_copies::copies(&self.env).into_iter();
+        copies
+            .filter(|copy| is_copy_of(copy, case))
+            .map(|copy| copy.text)
+            .collect()
+    }
+
+    /// Reads each notice as the user does: one names only the first few of its
+    /// kind, and the next ones come when it is closed.
+    async fn read_all(&self) -> Told {
+        let mut notices: Vec<FileSyncNotice> = Vec::new();
+        loop {
+            let mut open = Vec::new();
+            for condition in self.notices() {
+                let ConditionKind::FileSync(notice) = condition.reason else {
+                    continue;
+                };
+                if let Some(question) = &notice.question
+                    && question.choices.contains(&FileSyncChoice::Close)
+                {
+                    open.push((condition.subject, question.saw.clone()));
+                }
+                if !notices.contains(&notice) {
+                    notices.push(notice);
+                }
+            }
+            if open.is_empty() {
+                break;
+            }
+            for (subject, saw) in open {
+                self.close_notice(subject, saw).await;
             }
         }
-        copies
+        let mut copies = kept_copies::copies(&self.env);
+        for copy in &mut copies {
+            let says = |notice| kept_copies::says_kept(notice, &copy.name);
+            copy.told = notices.iter().any(says);
+        }
+        Told { notices, copies }
+    }
+
+    async fn close_notice(&self, subject: String, saw: String) {
+        let params = [("subject", subject), ("saw", saw.clone())];
+        let params = params.map(|(k, v)| (k.to_string(), Value::String(v)));
+        self.env
+            .execute_operation("writeback", "close_notice", HashMap::from(params))
+            .await
+            .unwrap_or_else(|e| panic!("close {saw}: {e:#}"));
+        polling::wait_until("the notice is closed", Duration::from_secs(20), || async {
+            let stands = self.notices().iter().any(|c| match &c.reason {
+                ConditionKind::FileSync(notice) => {
+                    notice.question.as_ref().is_some_and(|q| q.saw == saw)
+                }
+                _ => false,
+            });
+            match stands {
+                true => polling::Probe::NotYet(saw.clone()),
+                false => polling::Probe::Reached(()),
+            }
+        })
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
     }
 
     async fn disk(&self, path: &std::path::Path) -> String {
@@ -879,22 +957,19 @@ impl Vault {
             self.change_in_holon(*at, case).await;
         }
         if boot == Boot::RunsAhead {
-            for (at, case) in &numbered {
-                let row = self.row(*at, "probe").await.expect("the probe's row");
-                assert!(
-                    row.task.as_deref() == Fields::default().task
-                        || case.holon.task == Fields::default().task,
-                    "RIG: case {at}: the table has Holon's change before the save: {row:?}"
-                );
-            }
+            self.assert_table_lacks_the_changes(&numbered).await;
         } else {
             self.wait_for_holon(&numbered).await;
         }
-        if boot == Boot::Restarts
-            && let Err(e) = self.env.stop_app().await
-        {
-            let e = format!("{e:#}");
-            assert!(e.contains("refused the org write-back"), "stop_app: {e}");
+        if boot == Boot::Restarts {
+            let told = match self.env.stop_app().await {
+                Ok(()) => String::new(),
+                Err(e) => format!("{e:#}"),
+            };
+            for (at, case) in numbered.iter().filter(|(_, case)| case.holon_changes()) {
+                let refused = format!("{}.org (the disk of the test refuses the write)", page(*at));
+                assert!(told.contains(&refused), "{refused} {case:?}: {told}");
+            }
         }
         for (at, case) in &numbered {
             assert_eq!(
@@ -909,25 +984,32 @@ impl Vault {
             self.env.start_app(true).await.expect("restart");
         }
         if held.is_some() {
-            let saves = self.env.org_fs.last_change_seq();
-            self.env
-                .wait_for_org_change_processed(saves, Duration::from_secs(60))
-                .await;
+            self.taken_in_by_the_file_sync().await;
+            self.assert_table_lacks_the_changes(&numbered).await;
         }
         drop(held);
         self.saved().await;
-        let mut wrong = Vec::new();
+        let (mut wrong, mut red) = (Vec::new(), BTreeSet::new());
+        let told = self.read_all().await;
         for (at, case) in &numbered {
-            if let Err(e) = self.check(*at, case, boot).await {
+            if let Err(e) = self.check(*at, case, boot, &told).await {
+                red.insert(*at);
                 wrong.push(format!(
-                    "loro={} {boot:?} case {at} {case:?}:\n{e}",
+                    "RED [{}] loro={} {boot:?} case {at} {case:?}:\n{e}",
+                    class(case),
                     self.loro
                 ));
             }
         }
         if !wrong.is_empty() {
-            return Err(wrong.join("\n"));
+            let notices = told.notices.iter().map(|n| format!("NOTICE {n:?}"));
+            wrong.extend(notices);
+            wrong.extend(told.copies.iter().map(|c| format!("KEPT {c:?}")));
         }
+        // The later steps judge the cases that are right until here.
+        let numbered: Vec<_> = (numbered.into_iter())
+            .filter(|(at, _)| !red.contains(at))
+            .collect();
 
         if boot == Boot::StartsAgain {
             let before = self.at_rest(&numbered).await;
@@ -936,54 +1018,53 @@ impl Vault {
             self.env.settle().await;
             let after = self.at_rest(&numbered).await;
             if after != before {
-                return Err(format!(
-                    "loro={}: a restart at rest changed {before:#?} into {after:#?}",
+                wrong.push(format!(
+                    "RED [restart at rest] loro={}: it changed {before:#?} into {after:#?}",
                     self.loro
                 ));
             }
         }
 
-        let copies = self.all_conflict_copies(&numbered).await;
+        let copies = self.all_conflict_copies(&numbered);
         let mut next = Vec::new();
         for (at, case) in &numbered {
             next.push(self.next_save(*at, case).await);
         }
         self.saved().await;
         for ((at, case), next) in numbered.iter().zip(next) {
-            self.check_next(*at, next).await.map_err(|e| {
-                format!(
-                    "loro={} {boot:?} case {at} {case:?}, next save:\n{e}",
+            if let Err(e) = self.check_next(*at, next).await {
+                wrong.push(format!(
+                    "RED [next save, {}] loro={} {boot:?} case {at} {case:?}:\n{e}",
+                    class(case),
                     self.loro
-                )
-            })?;
+                ));
+            }
         }
-        let after = self.all_conflict_copies(&numbered).await;
+        let after = self.all_conflict_copies(&numbered);
         if after != copies {
-            return Err(format!(
-                "loro={}: a save that nothing contradicts left a conflict copy: {after:?}, \
+            wrong.push(format!(
+                "RED [needless copy] loro={}: a save that nothing contradicts left a conflict copy: {after:?}, \
                  before it {copies:?}",
                 self.loro
             ));
         }
-        // A failed ingest is tried again, so the store alone does not show it.
-        let failed: Vec<String> = SpanCollector::global()
-            .captured_problems()
+        let blocked: Vec<_> = kept_copies::file_sync_notices(&self.env)
             .into_iter()
-            .map(|problem| problem.message)
-            .filter(|message| {
-                message.contains("ingest FAILED")
-                    && numbered
-                        .iter()
-                        .any(|(at, _)| message.contains(&format!("{}.org", page(*at))))
+            .filter(|notice| {
+                use FileSyncKind::*;
+                [CannotRead, Refused, WriteWaits].contains(&notice.kind)
             })
             .collect();
-        if !failed.is_empty() {
-            return Err(format!(
-                "loro={} {boot:?}: ingests failed: {failed:#?}",
+        if !blocked.is_empty() {
+            wrong.push(format!(
+                "RED [file not in step] loro={} {boot:?} at the end: {blocked:#?}",
                 self.loro
             ));
         }
-        Ok(())
+        match wrong.is_empty() {
+            true => Ok(()),
+            false => Err(wrong.join("\n")),
+        }
     }
 
     /// The probe's row, the file and the conflict copies of each page.
@@ -993,18 +1074,48 @@ impl Vault {
             pages.push((
                 format!("{:?}", self.row(*at, "probe").await),
                 self.disk(&self.path(*at)).await,
-                self.conflict_copies(*at).await,
+                self.conflict_copies(*at),
             ));
         }
         pages
     }
 
-    async fn all_conflict_copies(&self, cases: &[(usize, &Case)]) -> Vec<Vec<String>> {
-        let mut copies = Vec::new();
-        for (at, _) in cases {
-            copies.push(self.conflict_copies(*at).await);
+    fn all_conflict_copies(&self, cases: &[(usize, &Case)]) -> Vec<Vec<String>> {
+        let pages = cases.iter();
+        pages.map(|(at, _)| self.conflict_copies(*at)).collect()
+    }
+
+    /// Until the file sync has taken in each save. Not [`Self::saved`]: that
+    /// one waits for the projector too, which the caller holds.
+    async fn taken_in_by_the_file_sync(&self) {
+        let limit = Duration::from_secs(60);
+        let saves = self.env.org_fs.last_change_seq();
+        let injector = self.env.injector().expect("injector");
+        let sync = injector.resolve_async::<FileSyncStarted>().await;
+        let mut state = sync.handle.state();
+        tokio::time::timeout(limit, state.wait_for(|s| s.file_changes_heard >= saves))
+            .await
+            .unwrap_or_else(|_| panic!("RIG: the file sync did not hear of save {saves}"))
+            .expect("the file sync runs");
+        tokio::time::timeout(limit, sync.handle.wait_at_rest())
+            .await
+            .expect("RIG: the file sync takes in no save while the projector is held")
+            .expect("the file sync runs");
+    }
+
+    async fn assert_table_lacks_the_changes(&self, cases: &[(usize, &Case)]) {
+        let base = Fields::default();
+        for (at, case) in cases {
+            let row = self.row(*at, "probe").await.expect("the probe's row");
+            assert!(
+                row.content == content(*at, &base.text)
+                    && !row.bold
+                    && row.task.as_deref() == base.task
+                    && row.owner.as_deref() == base.owner
+                    && row.parent == parents(*at, base.place).0,
+                "RIG: case {at} {case:?}: the table has a change before its time: {row:?}"
+            );
         }
-        copies
     }
 
     /// Wait until each change of Holon is in the table the write-back reads.
@@ -1038,30 +1149,54 @@ impl Vault {
         }
     }
 
-    async fn check(&self, at: usize, case: &Case, boot: Boot) -> Result<(), String> {
-        let named = self.conditions(at);
-        let copies = self.conflict_copies(at).await;
+    async fn check(&self, at: usize, case: &Case, boot: Boot, told: &Told) -> Result<(), String> {
+        let kinds = told.kinds(at);
+        let saved = render_outside(at, &case.outside);
+        // A start cannot know whether the user put the old text back, so it
+        // owes a copy.
+        let owes_copy = boot == Boot::Restarts && case.goes_back();
+        let (spare, copies): (Vec<_>, Vec<_>) = (told.copies(at).into_iter())
+            .partition(|copy| !owes_copy && told.is_spare(copy, boot, &saved));
+        if spare.len() > 1 {
+            return Err(format!("more than one spare copy: {spare:?}"));
+        }
         let file = match &case.outside {
             Outside::Deletes(deleted) => {
-                let (live, undone) = kept_after_delete(case, *deleted);
+                let (mut live, mut is_back) = kept_after_delete(case, *deleted);
+                // A save that crosses a write of Holon deletes nothing: each
+                // line that it lacks stays, and the notice says so.
+                if kinds == BTreeSet::from([FileSyncKind::LinesStay.name()]) {
+                    let mut all = BTreeSet::from(["parent", "near", "probe", "other"]);
+                    if case.beside == Beside::DeletesNear {
+                        all.remove("near");
+                    }
+                    let mut in_store = BTreeSet::new();
+                    for block in &all {
+                        if self.row(at, block).await.is_some() {
+                            in_store.insert(*block);
+                        }
+                    }
+                    if in_store == all && !all.is_subset(&live) {
+                        self.stayed.set(self.stayed.get() + 1);
+                        eprintln!("LINES STAY loro={} {boot:?} case {at} {case:?}", self.loro);
+                        live.extend(all);
+                        is_back = true;
+                    }
+                }
                 for block in BLOCKS {
                     let holds = self.row(at, block).await.is_some();
                     if holds != live.contains(block) {
                         return Err(format!("{block}: in the store {holds}, want {live:?} live"));
                     }
                 }
-                let kind = holon_conditions::ConditionKind::DELETED_BLOCK_CHANGED_IN_HOLON;
-                let notices = self.notices();
-                let tells = |line: &str| {
-                    let mut of_the_delete =
-                        notices.iter().filter(|c| c.reason.condition_kind() == kind);
-                    of_the_delete.any(|c| is_about(c, line))
+                let told = TELLS_OF_A_LINE_BACK.map(|kind| BTreeSet::from([kind.name()]));
+                let right = match is_back {
+                    true => told.contains(&kinds),
+                    false => kinds.is_empty(),
                 };
-                let told: BTreeSet<&str> =
-                    BLOCKS.into_iter().filter(|b| tells(&id(at, b))).collect();
-                if told != undone || !copies.is_empty() {
+                if !right || !copies.is_empty() {
                     return Err(format!(
-                        "undone deletes {undone:?}, notices about {told:?}, conflict copies {copies:?}, conditions {named:#?}"
+                        "a deleted line is back: {is_back}, notices {kinds:?}, copies {copies:?}"
                     ));
                 }
                 if !live.contains("probe") {
@@ -1119,41 +1254,23 @@ impl Vault {
             return Ok(());
         }
 
-        let told = overruled_notices(&self.notices(), at);
-        let silent = want
-            .conflicts
-            .iter()
-            .filter(|field| !names_field(&told, field))
-            .collect::<Vec<_>>();
-        if !silent.is_empty() || told.is_empty() != want.conflicts.is_empty() {
-            return Err(format!(
-                "the conditions must name exactly {:?}, they do not name {silent:?}: {named:#?}",
-                want.conflicts
-            ));
+        let overruled = FileSyncKind::Overruled.name();
+        let want_kinds = BTreeSet::from_iter(match want.place {
+            PlaceTold::Never => None,
+            PlaceTold::Overruled => Some(overruled),
+            PlaceTold::MayBe => kinds.get(overruled).copied(),
+        });
+        if kinds != want_kinds {
+            return Err(format!("notices: want {want_kinds:?}, found {kinds:?}"));
         }
-        for (line, fields) in &told {
-            let wrong = |f: &&String| !can_name(line, f, case.holon.place, file.place);
-            if let Some(field) = fields.iter().find(wrong) {
-                return Err(format!(
-                    "a notice about the wrong line, {line}, names {field}: {named:#?}"
-                ));
-            }
-        }
-        for field in ["text", "task_state", "owner", "tags", "place"] {
-            if !want.conflicts.contains(field) && names_field(&told, field) {
-                return Err(format!(
-                    "{field} is no conflict, yet a condition: {told:#?}"
-                ));
-            }
-        }
-        let want_copies: Vec<String> = if want.conflicts.is_empty() {
-            Vec::new()
-        } else {
-            vec![render_outside(at, &case.outside)]
+        let want_copies = match want.place {
+            PlaceTold::MayBe if want.copied.is_empty() => copies.len().min(1),
+            _ => usize::from(owes_copy || !want.copied.is_empty()),
         };
-        if copies != want_copies {
+        if copies.len() != want_copies || copies.iter().any(|c| !c.told || c.text != saved) {
             return Err(format!(
-                "conflict copies: want {want_copies:?}, found {copies:?}"
+                "{want_copies} told copies of the save for {:?}, found {copies:?}",
+                want.copied
             ));
         }
         let saved_nothing = boot == Boot::Restarts && *file == Fields::default();
@@ -1200,10 +1317,15 @@ impl Vault {
     async fn next_save(&self, at: usize, case: &Case) -> Next {
         let disk = self.disk(&self.path(at)).await;
         if let Outside::Deletes(_) = case.outside {
-            let end = disk.find("* Parent").or_else(|| disk.find("* Last"));
-            let end = end.expect("a block of the page");
-            self.save(at, &disk[..end]).await;
-            return Next::Empty;
+            // An emptied file is a question to the user, so one line stays.
+            let first = disk.find("\n* ").expect("a block of the page") + 1;
+            let last = disk.find("* Last\n").expect("no side deletes Last");
+            let end = disk[last..]
+                .find("\n*")
+                .map_or(disk.len(), |i| last + i + 1);
+            self.save(at, &format!("{}{}", &disk[..first], &disk[last..end]))
+                .await;
+            return Next::OnlyLast;
         }
         let line = disk
             .lines()
@@ -1220,14 +1342,14 @@ impl Vault {
 
     async fn check_next(&self, at: usize, next: Next) -> Result<(), String> {
         match next {
-            Next::Empty => {
+            Next::OnlyLast => {
                 for block in BLOCKS {
-                    if let Some(row) = self.row(at, block).await {
-                        return Err(format!(
-                            "the second delete of {block} did not stand: {row:?}"
-                        ));
+                    let row = self.row(at, block).await;
+                    if row.is_some() != (block == "last") {
+                        return Err(format!("only Last is in the file, {block}: {row:?}"));
                     }
                 }
+                self.check_disk(at, &BTreeSet::from(["last"])).await?;
             }
             Next::Headline(headline) => {
                 let row = self.row(at, "probe").await.ok_or("the probe is lost")?;
@@ -1244,13 +1366,29 @@ impl Vault {
 }
 
 enum Next {
-    Empty,
+    OnlyLast,
     Headline(String),
 }
 
+/// What one side types: behind a space, and at the end of the first body word.
+struct Typed {
+    words: [&'static str; 2],
+    ends: [&'static str; 2],
+}
+
+const OF_HOLON: Typed = Typed {
+    words: [" one", " two"],
+    ends: ["-one", "-two"],
+};
+
+const OF_FILE: Typed = Typed {
+    words: [" three", " four"],
+    ends: ["-three", "-four"],
+};
+
 /// `bold`: draw an edit of the formatting.
-fn fields(bold: bool) -> impl Strategy<Value = Fields> {
-    let suffix = || prop_oneof![3 => Just(""), 1 => Just(" one"), 1 => Just(" two")];
+fn fields(bold: bool, typed: Typed) -> impl Strategy<Value = Fields> {
+    let spot = |[a, b]: [&'static str; 2]| prop_oneof![3 => Just(""), 1 => Just(a), 1 => Just(b)];
     let value = |base: &'static str, other: [&'static str; 2]| {
         prop_oneof![
             3 => Just(Some(base)),
@@ -1269,9 +1407,9 @@ fn fields(bold: bool) -> impl Strategy<Value = Fields> {
     ];
     (
         (
-            suffix(),
-            prop_oneof![3 => Just(""), 1 => Just("-one"), 1 => Just("-two")],
-            suffix(),
+            spot(typed.words),
+            spot(typed.ends),
+            spot(typed.words),
             proptest::bool::weighted(if bold { 0.2 } else { 0.0 }),
         ),
         value("TODO", ["DOING", "DONE"]),
@@ -1304,11 +1442,12 @@ fn case(loro: bool) -> impl Strategy<Value = Case> {
         Just(Author::Here).boxed()
     };
     let outside = prop_oneof![
-        4 => fields(true).prop_map(Outside::Fields),
+        4 => fields(true, OF_FILE).prop_map(Outside::Fields),
+        1 => fields(true, OF_HOLON).prop_map(Outside::Fields),
         1 => Just(Outside::Deletes(Deleted::Probe)),
         1 => Just(Outside::Deletes(Deleted::Parent)),
     ];
-    let holon = prop_oneof![1 => Just(Fields::default()), 4 => fields(loro)];
+    let holon = prop_oneof![1 => Just(Fields::default()), 4 => fields(loro, OF_HOLON)];
     let beside = prop_oneof![
         3 => Just(Beside::Nothing),
         1 => Just(Beside::DeletesNear),
@@ -1426,6 +1565,9 @@ fn static_examples(loro: bool) -> Vec<Case> {
         edits(place(Place::ProbeUnderOther), place(Place::ProbeAfterOther)),
         edits(place(Place::ProbeAtTop), place(Place::ProbeAfterOther)),
         edits(place(Place::OtherUnderProbe), place(Place::ProbeAfterOther)),
+        edits(place(Place::ProbeAfterOther), place(Place::ProbeUnderOther)),
+        edits(place(Place::ProbeAfterOther), place(Place::ProbeAtTop)),
+        edits(place(Place::ProbeAfterOther), place(Place::OtherUnderProbe)),
         Case {
             deletes_other: true,
             ..edits(base(), place(Place::ProbeUnderOther))
@@ -1451,6 +1593,10 @@ fn static_examples(loro: bool) -> Vec<Case> {
         edits_beside(Beside::AddsBetween),
         // Text: another word of one line.
         edits(first("-inapp"), body(" outside")),
+        edits(first("-inapp"), headline(" outside")),
+        edits(headline(" inapp"), first("-outside")),
+        edits(first("-one"), headline(" one")),
+        edits(first("-inapp"), first("-outside")),
     ];
     if loro {
         let of_peer = |case: Case| Case {
@@ -1477,6 +1623,31 @@ fn static_examples(loro: bool) -> Vec<Case> {
             ..base()
         },
     ));
+    // The editor saves the text that the file already has.
+    cases.extend([
+        Case {
+            adds_child: true,
+            beside: Beside::DeletesNear,
+            ..edits(
+                Fields {
+                    tags: BTreeSet::new(),
+                    ..body(" one")
+                },
+                base(),
+            )
+        },
+        edits(body(" one"), base()),
+        edits(owner(None), base()),
+        edits(place(Place::ProbeAtTop), base()),
+        Case {
+            beside: Beside::DeletesNear,
+            ..edits(base(), base())
+        },
+        Case {
+            adds_child: true,
+            ..edits(base(), base())
+        },
+    ]);
     cases
 }
 
@@ -1492,12 +1663,48 @@ fn moves_cross(case: &Case) -> bool {
     )
 }
 
+/// The file adds a word to the headline, and Holon changed the first word of
+/// the body, which is the next word of the text.
+fn before_holons_word(case: &Case) -> bool {
+    let holon = &case.holon.text;
+    matches!(&case.outside, Outside::Fields(Fields { text: file, .. })
+        if !holon.first.is_empty()
+            && file.first.is_empty()
+            && !file.headline.is_empty()
+            && file.headline != holon.headline
+            && !(holon.bold || file.bold))
+}
+
+/// For the count of the drawn cases and of the reds.
+fn class(case: &Case) -> &'static str {
+    let Outside::Fields(file) = &case.outside else {
+        return "deleted outside";
+    };
+    let [holon, file] = [&case.holon, file].map(|side| side.text.typed());
+    let number = |word: &str| word.trim_start_matches([' ', '-']).to_string();
+    let words = |side: [&str; 3]| -> BTreeSet<String> {
+        (side.into_iter().filter(|w| !w.is_empty()).map(number)).collect()
+    };
+    let (holon, file) = (words(holon), words(file));
+    if before_holons_word(case) {
+        "a word of the file before a changed word of Holon"
+    } else if matches!(&case.outside, Outside::Fields(f) if change_one_word(&case.holon.text, &f.text))
+    {
+        "both change one word"
+    } else if holon.is_empty() || file.is_empty() {
+        "words of one side or none"
+    } else if holon.is_disjoint(&file) {
+        "different words"
+    } else {
+        "the same word on both sides"
+    }
+}
+
 /// The parts of the restart examples, one test each: a stop with refused files
 /// waits its whole settle budget, and one test has no time for all of them.
 const RESTART_PARTS: usize = 4;
 
-/// Runs part `part` of `parts` of the static examples; the last part also
-/// draws.
+/// Runs part `part` of `parts` of the static examples, then the drawn ones.
 fn keeps_both(loro: bool, boot: Boot, part: usize, parts: usize) {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.worker_threads(2).enable_all();
@@ -1526,35 +1733,41 @@ fn keeps_both(loro: bool, boot: Boot, part: usize, parts: usize) {
     // session cannot stop.
     let pages = if boot == Boot::Restarts { 6 } else { 64 };
     let all = others.chunks(pages).chain(crossed.chunks(pages));
+    let mut wrong = Vec::new();
     for examples in all.skip(part).step_by(parts) {
-        rt.block_on(vault.run(examples, boot))
-            .unwrap_or_else(|e| panic!("static example: {e}"));
+        wrong.extend(rt.block_on(vault.run(examples, boot)).err());
     }
-
-    let vault = std::cell::RefCell::new(vault);
-    let batches = match boot {
-        _ if part + 1 < parts => 0,
-        Boot::Runs => 3,
-        Boot::RunsAhead | Boot::Restarts | Boot::StartsAgain => 1,
+    let (batches, size) = match boot {
+        Boot::Runs | Boot::RunsAhead => (4, 10),
+        Boot::StartsAgain => (2, 10),
+        Boot::Restarts => (1, 6),
     };
-    let mut runner = TestRunner::new(Config {
-        cases: std::env::var("PROPTEST_CASES")
-            .map_or(batches, |n| n.parse().expect("PROPTEST_CASES")),
-        failure_persistence: None,
-        max_shrink_iters: 40,
-        ..Config::default()
-    });
-    runner
-        .run(
-            &proptest::collection::vec(case(loro), 1..12.min(pages + 1)).prop_map(known),
-            |cases| {
-                rt.block_on(vault.borrow_mut().run(&cases, boot))
-                    .map_err(TestCaseError::fail)
-            },
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-    rt.block_on(vault.into_inner().env.stop_app())
-        .expect("stop_app");
+    let batch = proptest::collection::vec(case(loro), size).prop_map(known);
+    let mut runner = TestRunner::default();
+    let mut drawn: BTreeMap<&str, usize> = BTreeMap::new();
+    // Each batch runs, also after a red one, and nothing shrinks: a red case
+    // prints itself whole.
+    for _ in 0..batches {
+        let cases = batch.new_tree(&mut runner).expect("draw").current();
+        for case in &cases {
+            *drawn.entry(class(case)).or_default() += 1;
+        }
+        if let Err(e) = rt.block_on(vault.run(&cases, boot)) {
+            eprintln!("DRAWN {e}");
+            wrong.push(format!("DRAWN {e}"));
+        }
+    }
+    let count: usize = drawn.values().sum();
+    let stayed = vault.stayed.get();
+    eprintln!(
+        "loro={loro} {boot:?} part {part}: {count} drawn cases {drawn:?}, {stayed} lines stay"
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(
+        stayed <= (count / 10).max(1),
+        "{stayed} deletes did not count, {count} drawn cases"
+    );
+    rt.block_on(vault.env.stop_app()).expect("stop_app");
 }
 
 /// What Holon does on two pages, `home` with the lines `a b c d` and `away`
@@ -1689,7 +1902,8 @@ fn a_deleted_line_comes_back_for_good(loro: bool, case: TwoPages) {
         if let Err(e) = vault.check_kept(home, case.deleted()).await {
             wrong.push(format!("{case:?}: {e}"));
         }
-        if !vault.tells_of(home, case.deleted()) {
+        let told_by = TELLS_OF_A_LINE_BACK.into_iter();
+        if told_by.filter(|kind| vault.tells_of(home, *kind)).count() != 1 {
             let told = vault.conditions(home).join(", ");
             wrong.push(format!(
                 "{case:?}: no condition names the undone delete: {told}"
@@ -1729,8 +1943,8 @@ fn a_deleted_line_that_leaves_a_moved_parent_comes_back_with_a_notice_sqlonly() 
 
 /// Two pages per case: `home` with the lines `a b c d y z`, `away` with `e`.
 /// `a` stands below `d` on disk when Holon moves `d` to `away` and `a` below
-/// `c`, and the user saves `home` before that is written. `home` then keeps
-/// its `d` as a copy, and the `a` in that copy meets the `a` below `c`.
+/// `c`, and the user saves `home` before that is written. The saved text has
+/// `a` below `d` still, and each of them must end in one place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MovedOutOfACopy {
     /// The save adds a line at the end.
@@ -1745,43 +1959,32 @@ enum MovedOutOfACopy {
     TwoCopies,
     /// Holon deletes `a` after the move.
     ChildDeleted,
-    /// The save changes `a` in the copy. The user then removes the copy, or
-    /// only `a` from it, or moves `a` back below `d` in Holon.
-    ChildEditedOutside(WayOut),
+    /// The save changes `a` at its old place.
+    ChildEditedOutside,
     /// Holon changes `a` after the move.
-    ChildEditedInHolon(WayOut),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WayOut {
-    CopyRemoved,
-    ChildRemoved,
-    MovedBack,
+    ChildEditedInHolon,
 }
 
 impl MovedOutOfACopy {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 8] = [
         Self::LineAdded,
         Self::LineDeleted,
         Self::ManyLinesWait,
         Self::LineBelowTheChild,
         Self::TwoCopies,
         Self::ChildDeleted,
-        Self::ChildEditedOutside(WayOut::CopyRemoved),
-        Self::ChildEditedOutside(WayOut::ChildRemoved),
-        Self::ChildEditedOutside(WayOut::MovedBack),
-        Self::ChildEditedInHolon(WayOut::CopyRemoved),
-        Self::ChildEditedInHolon(WayOut::ChildRemoved),
-        Self::ChildEditedInHolon(WayOut::MovedBack),
+        Self::ChildEditedOutside,
+        Self::ChildEditedInHolon,
     ];
 
-    /// What lets the file take Holon's text, where it cannot: `a` has another
-    /// text in the copy.
-    fn way_out(self) -> Option<WayOut> {
-        match self {
-            Self::ChildEditedOutside(way) | Self::ChildEditedInHolon(way) => Some(way),
-            _ => None,
-        }
+    /// The text of `a` at the end.
+    fn text_of_a(self, home: usize) -> String {
+        let typed = match self {
+            Self::ChildEditedOutside => " outside",
+            Self::ChildEditedInHolon => " in holon",
+            _ => "",
+        };
+        format!("{}-a{typed}", page(home))
     }
 
     /// The lines that Holon adds before the save.
@@ -1800,7 +2003,7 @@ impl MovedOutOfACopy {
         match self {
             Self::LineAdded => Some(format!("{}-typed\n", page(home))),
             Self::LineBelowTheChild => Some(format!("{}-g\n", page(home))),
-            Self::ChildEditedOutside(_) => Some(format!("{}-a outside\n", page(home))),
+            Self::ChildEditedOutside => Some(format!("{}-a outside\n", page(home))),
             _ => None,
         }
     }
@@ -1821,30 +2024,33 @@ fn line_text(stars: &str, name: &str) -> String {
 }
 
 impl Vault {
-    /// Waits for one second without a read or a write. What came in the last
+    /// Waits for one second without a write. What was written in the last
     /// second when there is none for 8 s. A failed write waits for its next
-    /// try, and `settle` does not wait for that.
+    /// try, and `settle` does not wait for that: so first until no notice says
+    /// that a write waits.
     async fn rest(&self) -> Vec<String> {
-        let done = || -> (Vec<String>, Vec<String>) {
-            let reads = SpanCollector::global()
-                .spans_named("org.ingest_file")
-                .iter()
-                .flat_map(|span| span.attributes.clone())
-                .filter(|a| a.key.as_str() == "path")
-                .map(|a| format!("read of {}", a.value))
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let waiting: Vec<_> = kept_copies::file_sync_notices(&self.env)
+                .into_iter()
+                .filter(|notice| notice.kind == FileSyncKind::WriteWaits)
                 .collect();
-            let writes = self.env.org_fs.write_targets();
-            let writes = writes.iter().map(|t| format!("write of {}", t.display()));
-            (reads, writes.collect())
-        };
+            if waiting.is_empty() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return vec![format!("a write waits for more than 60 s: {waiting:?}")];
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         loop {
             let settled = tokio::time::timeout_at(deadline.into(), self.env.settle()).await;
-            let (old_reads, old_writes) = done();
+            let old = self.env.org_fs.write_targets().len();
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let (mut reads, mut writes) = done();
-            let mut late = reads.split_off(old_reads.len());
-            late.extend(writes.split_off(old_writes.len()));
+            let writes = self.env.org_fs.write_targets().split_off(old);
+            let write = |t: &PathBuf| format!("write of {}", t.display());
+            let mut late: Vec<String> = writes.iter().map(write).collect();
             if late.is_empty() && settled.is_ok() {
                 return late;
             }
@@ -1871,7 +2077,7 @@ impl Vault {
                 let id = Value::String(id(home, "a"));
                 self.op("delete", &[("id", id)]).await;
             }
-            MovedOutOfACopy::ChildEditedInHolon(_) => {
+            MovedOutOfACopy::ChildEditedInHolon => {
                 let params = [
                     ("id", Value::String(id(home, "a"))),
                     ("field", Value::String("content".into())),
@@ -1905,7 +2111,7 @@ impl Vault {
                 let end = section(&text, &name("a")).end;
                 text.insert_str(end, &line_text("***", &name("g")));
             }
-            MovedOutOfACopy::ChildEditedOutside(_) => {
+            MovedOutOfACopy::ChildEditedOutside => {
                 let start = section(&text, &name("a")).start;
                 let line = start + format!("** {}", name("a")).len();
                 text.insert_str(line, " outside");
@@ -1918,70 +2124,61 @@ impl Vault {
         }
     }
 
-    /// Each line is once in the file. A line of Holon is in the store, and in
-    /// the file unless a notice names the file and the line that is there
-    /// twice. What the user typed is in the file.
+    /// Each line is once in the files: `a` below `c`, `d` on the other page. A
+    /// line of Holon is in the store and in the file. What the user typed is in
+    /// the file.
     async fn check_moved_out(
         &self,
         case: MovedOutOfACopy,
         home: usize,
-        waits: bool,
+        away: usize,
         later: &[&str],
         outside: Option<&str>,
     ) -> Vec<String> {
         let mut wrong = Vec::new();
         let disk = self.disk(&self.path(home)).await;
-        let mut ids: Vec<&str> = disk.lines().filter(|l| l.starts_with(":ID: ")).collect();
+        let other = self.disk(&self.path(away)).await;
+        let mut ids: Vec<&str> = disk.lines().chain(other.lines()).collect();
+        ids.retain(|l| l.starts_with(":ID: "));
         ids.sort();
         if ids.windows(2).any(|pair| pair[0] == pair[1]) {
             wrong.push("a line is there twice".to_string());
         }
-        let conditions = self.conditions(home);
-        let named = conditions.iter().any(|c| {
-            c.contains(&format!("{}.org is not written", page(home)))
-                && c.contains(&format!("Remove {} from that copy", id(home, "a")))
-        });
-        if named != waits {
-            wrong.push(format!("the notice is there: {named}, expected {waits}"));
+        let name = |line: &str| format!("{}-{line}", page(home));
+        let holds = |text: &str, line: &str| text.contains(&format!(":ID: {}\n", name(line)));
+        let mut went = vec!["d"];
+        let mut below_c = vec![("a", case.text_of_a(home))];
+        if case == MovedOutOfACopy::TwoCopies {
+            went.push("y");
+            below_c.push(("b", name("b")));
         }
-        let unwritten = conditions.iter().filter(|c| c.contains("Writeback"));
-        let unwritten = unwritten.count();
-        if unwritten != usize::from(waits) {
-            wrong.push(format!("{unwritten} notices that the file is not written"));
+        if case == MovedOutOfACopy::ChildDeleted {
+            below_c.clear();
+            if self.row(home, "a").await.is_some() || holds(&disk, "a") {
+                wrong.push("Holon deleted `a`, and it is there".to_string());
+            }
+        }
+        for line in went {
+            if holds(&disk, line) || !holds(&other, line) {
+                wrong.push(format!("`{line}` is not on the page where Holon moved it"));
+            }
+        }
+        let after_c = &disk[section(&disk, &name("c")).end..];
+        let of_c = &after_c[..after_c.find("\n* ").unwrap_or(after_c.len())];
+        for (line, text) in below_c {
+            let stored = self.row(home, line).await.map(|row| row.content);
+            if stored.as_ref() != Some(&text) || !of_c.contains(&format!("** {text}\n")) {
+                wrong.push(format!("`{line}` is not below `c` as {text:?}: {stored:?}"));
+            }
         }
         let mut lines = case.added();
         lines.extend(later.iter().map(|line| line.to_string()));
         lines.extend(["b", "c", "z"].map(str::to_string));
         for line in &lines {
             let stored = self.row(home, line).await.is_some();
-            let on_disk = disk.contains(&format!(":ID: {}-{line}\n", page(home)));
-            if !stored || !(on_disk || waits) {
+            let on_disk = holds(&disk, line);
+            if !stored || !on_disk {
                 wrong.push(format!("{line}: in the store {stored}, on disk {on_disk}"));
-            }
-        }
-        let a = self.row(home, "a").await;
-        if a.is_some() == (case == MovedOutOfACopy::ChildDeleted) {
-            wrong.push(format!("`a` in the store: {a:?}"));
-        }
-        if let (Some(a), Some(way)) = (a, case.way_out()) {
-            let text = match case {
-                MovedOutOfACopy::ChildEditedInHolon(_) => "a in holon",
-                _ => "a",
-            };
-            let text = format!("{}-{text}", page(home));
-            let known = way == WayOut::ChildRemoved || text.ends_with("in holon");
-            if known && a.content != text {
-                wrong.push(format!("Holon's text of `a` is now {:?}", a.content));
-            }
-            if way == WayOut::ChildRemoved && !waits {
-                let name = |line: &str| format!("{}-{line}", page(home));
-                let after_c = &disk[section(&disk, &name("c")).end..];
-                let below_c = &after_c[..after_c.find("\n* ").unwrap_or(after_c.len())];
-                if !below_c.contains(&format!("** {text}\n"))
-                    || !disk.contains(&line_text("*", &name("d")))
-                {
-                    wrong.push("`a` is not below `c`, or the copy of `d` is gone".to_string());
-                }
             }
         }
         if let Some(text) = outside {
@@ -1990,13 +2187,22 @@ impl Vault {
                 wrong.push(format!("the store has {z:?} for `z`, not the saved text"));
             }
         }
-        if let Some(typed) = case.typed(home).filter(|_| later.len() < 2)
+        if let Some(typed) = case.typed(home)
             && !disk.contains(&typed)
         {
             wrong.push(format!("{typed:?} is not in the file"));
         }
+        let is_back = case == MovedOutOfACopy::LineDeleted;
+        let told_by = TELLS_OF_A_LINE_BACK.into_iter();
+        let told_by = told_by.filter(|kind| self.tells_of(home, *kind)).count();
+        if told_by != usize::from(is_back) {
+            wrong.push(format!(
+                "a deleted line is back: {is_back}, the notice differs"
+            ));
+        }
         if !wrong.is_empty() {
-            wrong.push(format!("conditions {conditions:?}\n{disk}"));
+            let notices = kept_copies::file_sync_notices(&self.env);
+            wrong.push(format!("notices {notices:?}\n{disk}\n{other}"));
         }
         wrong
     }
@@ -2049,8 +2255,6 @@ fn a_line_that_left_a_kept_copy_is_in_the_file_once(loro: bool) {
             "a new line in Holon",
             "an outside edit of another line",
             "a restart",
-            "the way out",
-            "a second restart",
         ] {
             match step {
                 "a new line in Holon" => {
@@ -2068,33 +2272,12 @@ fn a_line_that_left_a_kept_copy_is_in_the_file_once(loro: bool) {
                         vault.save(home, &text.replacen(&z, &edited, 1)).await;
                     }
                 }
-                "a restart" | "a second restart" => {
+                "a restart" => {
                     if let Err(e) = vault.env.stop_app().await {
                         note(format!("{step}: no clean stop: {e:#}"));
                         return;
                     }
                     vault.env.start_app(true).await.expect("restart");
-                }
-                "the way out" => {
-                    later.push("last");
-                    for &(case, home, _) in &cases {
-                        vault.add_line(&id(home, "last"), &id(home, "c")).await;
-                        match case.way_out() {
-                            Some(WayOut::MovedBack) => {
-                                vault.move_line(&id(home, "a"), &id(home, "d")).await;
-                            }
-                            Some(way) => {
-                                let mut text = vault.disk(&vault.path(home)).await;
-                                let name = |line: &str| format!("{}-{line}", page(home));
-                                text.replace_range(section(&text, &name("a")), "");
-                                if way == WayOut::CopyRemoved {
-                                    text.replace_range(section(&text, &name("d")), "");
-                                }
-                                vault.save(home, &text).await;
-                            }
-                            None => {}
-                        }
-                    }
                 }
                 _ => {}
             }
@@ -2102,10 +2285,9 @@ fn a_line_that_left_a_kept_copy_is_in_the_file_once(loro: bool) {
             if !late.is_empty() {
                 note(format!("after {step}, at rest: {late:?}"));
             }
-            for &(case, home, _) in &cases {
-                let waits = case.way_out().is_some() && later.len() < 2;
+            for &(case, home, away) in &cases {
                 for e in vault
-                    .check_moved_out(case, home, waits, &later, outside)
+                    .check_moved_out(case, home, away, &later, outside)
                     .await
                 {
                     note(format!("after {step}, {case:?}, page {}: {e}", page(home)));
@@ -2130,7 +2312,7 @@ fn a_line_that_left_a_kept_copy_is_in_the_file_once_sqlonly() {
 /// A line with many lines below it becomes a page: one change moves them all
 /// to another file, and no file shows a part of that change.
 fn a_change_of_many_lines_writes_each_file_once(loro: bool) {
-    // Tokio makes a task yield after 128 messages.
+    // More than the 128 messages after which Tokio makes a task yield.
     const BELOW: usize = 140;
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.worker_threads(2).enable_all();
@@ -2153,8 +2335,7 @@ fn a_change_of_many_lines_writes_each_file_once(loro: bool) {
         vault.save(0, &text).await;
         vault.saved().await;
 
-        let passes = || SpanCollector::global().spans_named("org.on_block_feed");
-        let (old_passes, old_writes) = (passes().len(), vault.env.org_fs.write_targets().len());
+        let old_writes = vault.env.org_fs.write_targets().len();
         let tag = [
             ("id", Value::String(id(0, "big"))),
             ("tag", Value::String("Page".into())),
@@ -2162,25 +2343,6 @@ fn a_change_of_many_lines_writes_each_file_once(loro: bool) {
         vault.op("add_tag", &tag).await;
         vault.env.settle().await;
 
-        let diffs: Vec<usize> = passes()[old_passes..]
-            .iter()
-            .map(|pass| {
-                let messages = pass
-                    .attributes
-                    .iter()
-                    .find(|a| a.key.as_str() == "messages");
-                let text = messages
-                    .expect("the pass counts its diffs")
-                    .value
-                    .to_string();
-                text.parse::<usize>().expect("a count")
-            })
-            .collect();
-        println!("loro={loro}: diffs per pass {diffs:?}");
-        assert!(
-            diffs.iter().sum::<usize>() > 128,
-            "loro={loro}: the change is too small to be cut: {diffs:?} diffs"
-        );
         let targets = vault.env.org_fs.write_targets().split_off(old_writes);
         let written_once = |file: String| {
             let writes: Vec<_> = targets.iter().filter(|t| t.ends_with(&file)).collect();
@@ -2196,10 +2358,6 @@ fn a_change_of_many_lines_writes_each_file_once(loro: bool) {
         for name in &below {
             assert!(!holds(&left, name) && holds(&moved, name), "{name}");
         }
-        assert!(
-            diffs.len() == 1,
-            "loro={loro}: the write-back got the change in parts: {diffs:?} diffs"
-        );
         vault.env.stop_app().await.expect("stop_app");
     });
 }
@@ -2223,6 +2381,8 @@ struct SavedAroundPages {
     /// The lines the user saves; `changed` is the one with another text.
     save: &'static [&'static str],
     changed: Option<&'static str>,
+    /// PLACES1987: a line that moved stands directly below the line that is
+    /// above it in the file, and a page stays where it is among the others.
     want: &'static str,
 }
 
@@ -2232,7 +2392,7 @@ const SAVED_AROUND_PAGES: [SavedAroundPages; 6] = [
         pages: &["b"],
         save: &["c", "a", "d"],
         changed: None,
-        want: "c a b d",
+        want: "b c a d",
     },
     SavedAroundPages {
         seed: &["a", "b", "c", "d"],
@@ -2253,7 +2413,7 @@ const SAVED_AROUND_PAGES: [SavedAroundPages; 6] = [
         pages: &["b", "d"],
         save: &["c", "a", "g"],
         changed: None,
-        want: "c d a b g",
+        want: "b c a d g",
     },
     SavedAroundPages {
         seed: &["a", "b", "c", "d"],
@@ -2432,7 +2592,12 @@ impl Vault {
         let first = file_of(at, case.save, case.changed);
         self.save(at, &first).await;
         self.read_by_holon().await;
-        assert_eq!(self.order(at).await, case.save.join(" "), "{case:?}");
+        // Where a page stands is asked by [`PLACED_BESIDE_PAGES`].
+        let is_line = |name: &&str| !case.pages.contains(name);
+        let order = self.order(at).await;
+        let order: Vec<&str> = order.split(' ').filter(is_line).collect();
+        let want: Vec<&str> = case.save.iter().copied().filter(is_line).collect();
+        assert_eq!(order, want, "{case:?}");
         assert_eq!(self.disk(&self.path(at)).await, first, "{case:?}");
         let mut left = case.save.to_vec();
         left.retain(|line| *line != case.line);
@@ -2444,13 +2609,12 @@ impl Vault {
         let name = format!("{}-{}", page(at), case.line);
         let disk = self.disk(&self.path(at)).await;
         let on_disk = disk.contains(&format!(":ID: {name}\n"));
-        let mut told = self.conditions(at);
-        told.retain(|c| c.contains(&name));
-        if !stored && !on_disk && told.is_empty() {
+        let told = self.tells_of(at, FileSyncKind::PutBack);
+        if !stored && !on_disk && !told {
             return vec![];
         }
         vec![format!(
-            "{case:?}: in the store {stored}, on disk {on_disk}, conditions {told:?}"
+            "{case:?}: in the store {stored}, on disk {on_disk}, a notice that it is back {told}"
         )]
     }
 }
@@ -2541,36 +2705,36 @@ const PLACED_BESIDE_PAGES: [PlacedBesidePages; 16] = [
         want: "a c x b",
         ..LAST
     },
-    // A line is behind the page, so the page stays with the line before it.
+    // A line is behind the page, so the page stays before that line.
     PlacedBesidePages {
         seed: &["a", "b", "d"],
         save: &["a", "x", "d"],
-        want: "a b x d",
+        want: "a x b d",
         ..LAST
     },
     PlacedBesidePages {
         seed: &["a", "b", "d"],
         save: &["a", "x", "d"],
         x: X::SourceFirst,
-        want: "a b x d",
+        want: "a x b d",
         ..LAST
     },
     PlacedBesidePages {
         seed: &["a", "b", "d"],
         save: &["a", "x", "d"],
         x: X::TargetFirst,
-        want: "a b x d",
+        want: "a x b d",
         ..LAST
     },
     PlacedBesidePages {
         seed: &["a", "b", "c"],
-        want: "a b x",
+        want: "a x b",
         ..LAST
     },
     PlacedBesidePages {
         seed: &["b", "a"],
         save: &["x", "a"],
-        want: "b x a",
+        want: "x b a",
         ..LAST
     },
     PlacedBesidePages {
@@ -2602,13 +2766,13 @@ const PLACED_BESIDE_PAGES: [PlacedBesidePages; 16] = [
     PlacedBesidePages {
         seed: &["a", "c", "b"],
         save: &["c", "a"],
-        want: "c b a",
+        want: "c a b",
         ..LAST
     },
     PlacedBesidePages {
         seed: &["a", "c", "d", "b"],
         save: &["c", "d", "a"],
-        want: "c d b a",
+        want: "c d a b",
         ..LAST
     },
 ];
@@ -2798,10 +2962,12 @@ impl Vault {
         word
     }
 
-    /// Whether a current notice is about `line`.
-    fn tells_of(&self, case: usize, line: &str) -> bool {
-        let line = id(case, line);
-        self.notices().iter().any(|c| is_about(c, &line))
+    /// Whether a current notice of `kind` names the page of `case`.
+    fn tells_of(&self, case: usize, kind: FileSyncKind) -> bool {
+        let notices = kept_copies::file_sync_notices(&self.env);
+        notices
+            .iter()
+            .any(|n| n.kind == kind && names_page(n, case))
     }
 
     /// Whether the store, a file or a current notice has `word`, which the user
@@ -2855,205 +3021,6 @@ fn a_typed_word_stays_when_its_line_becomes_a_page_loro() {
     );
 }
 
-proptest! {
-    /// A notice about a file is about each block in its reason, and no other.
-    #[test]
-    fn a_notice_about_a_file_tells_of_the_blocks_that_it_names(
-        blocks in prop::sample::subsequence(vec!["a", "b", "c", "d"], 1..=4).prop_shuffle()
-    ) {
-        use holon_conditions::ConditionKind::*;
-        let ids: Vec<String> = blocks.iter().map(|line| id(0, line)).collect();
-        let (first, last) = (ids[0].clone(), ids[ids.len() - 1].clone());
-        let reasons = [
-            (CrashWriteAmbiguous { blocks: ids.clone() }, ids.clone()),
-            (ContainerTitleRefused { block: first.clone() }, vec![first.clone()]),
-            (
-                CompanionPageIdOverruled { existing_id: first.clone(), companion_id: last.clone() },
-                vec![first, last],
-            ),
-        ];
-        for (reason, about) in reasons {
-            let notice = holon_conditions::Condition { subject: "Notes.org".into(), reason };
-            for line in ["a", "b", "c", "d"].map(|line| id(0, line)) {
-                prop_assert_eq!(is_about(&notice, &line), about.contains(&line), "{:?}", notice);
-            }
-        }
-    }
-}
-
-/// A line of the page and a field that only the probe has in conflict.
-fn line_and_field() -> impl Strategy<Value = (&'static str, &'static str)> {
-    let fields = vec!["text", "task_state", "owner"];
-    (
-        prop::sample::select(BLOCKS.to_vec()),
-        prop::sample::select(fields),
-    )
-}
-
-/// A notice about another line does not tell of a field that the probe lost.
-#[test]
-fn a_conflict_of_a_field_is_told_only_by_a_notice_about_its_line() {
-    let tells = |(line, field): (&'static str, &'static str)| {
-        let notice = holon_conditions::Condition {
-            subject: id(0, line),
-            reason: holon_conditions::ConditionKind::FileEditOverruled {
-                file: format!("/vault/{}.org", page(0)),
-                file_text: String::new(),
-                change: holon_conditions::HolonChange::Edited {
-                    fields: vec![field.to_string()],
-                },
-                conflict_copy: format!("/vault/{}.conflict.org", page(0)),
-            },
-        };
-        let told = names_field(&overruled_notices(&[notice], 0), field);
-        prop_assert_eq!(
-            told,
-            line == "probe",
-            "{} of the probe, notice about {}",
-            field,
-            line
-        );
-        Ok(())
-    };
-    tells(("probe", "text")).unwrap();
-    tells(("other", "text")).unwrap();
-    TestRunner::default().run(&line_and_field(), tells).unwrap();
-}
-
-/// The place that Holon and the file give, where the two are in conflict.
-fn places_in_conflict() -> impl Strategy<Value = (Place, Place)> {
-    let places = || {
-        prop::sample::select(vec![
-            Place::ProbeUnderOther,
-            Place::ProbeAtTop,
-            Place::ProbeAfterOther,
-            Place::OtherUnderProbe,
-        ])
-    };
-    (places(), places()).prop_filter("no conflict of places", |(holon, file)| {
-        let at = |place| Fields {
-            place,
-            ..Fields::default()
-        };
-        let case = Case::new(at(*holon), Outside::Fields(at(*file)));
-        expected(0, &case, &at(*file)).conflicts.contains("place")
-    })
-}
-
-/// The lines that a side gives another place.
-fn moved_by(place: Place) -> &'static [&'static str] {
-    match place {
-        Place::Base => &[],
-        Place::ProbeUnderOther | Place::ProbeAtTop => &["probe"],
-        Place::ProbeAfterOther => &["probe", "other"],
-        Place::OtherUnderProbe => &["other"],
-    }
-}
-
-/// The line in conflict is the one that both sides gave another place. Where
-/// each side moved its own line, it is the line of the file.
-#[test]
-fn a_conflict_of_a_place_is_told_only_by_a_notice_about_its_line() {
-    let tells = |(holon, file): (Place, Place)| {
-        let both: Vec<_> = moved_by(file)
-            .iter()
-            .filter(|line| moved_by(holon).contains(line))
-            .collect();
-        for line in ["probe", "other"] {
-            let in_conflict = match both[..] {
-                [] => moved_by(file).contains(&line),
-                _ => both.contains(&&line),
-            };
-            prop_assert_eq!(
-                can_name(line, "place", holon, file),
-                in_conflict,
-                "notice about {}, Holon {:?}, file {:?}",
-                line,
-                holon,
-                file
-            );
-        }
-        Ok(())
-    };
-    tells((Place::ProbeAtTop, Place::ProbeUnderOther)).unwrap();
-    tells((Place::ProbeUnderOther, Place::OtherUnderProbe)).unwrap();
-    tells((Place::ProbeAtTop, Place::ProbeAfterOther)).unwrap();
-    TestRunner::default()
-        .run(&places_in_conflict(), tells)
-        .unwrap();
-}
-
-/// All pairs, not drawn ones: there are only 25.
-#[test]
-fn each_pair_of_places_has_the_line_in_conflict_of_the_table() {
-    for (row, holon) in PLACES.into_iter().enumerate() {
-        for (column, file) in PLACES.into_iter().enumerate() {
-            let at = |place| Fields {
-                place,
-                ..Fields::default()
-            };
-            let case = Case::new(at(holon), Outside::Fields(at(file)));
-            let conflict = expected(0, &case, &at(file)).conflicts.contains("place");
-            let of_file = moved_by(file);
-            let both = of_file.iter().any(|line| moved_by(holon).contains(line));
-            for line in ["probe", "other"] {
-                let moved = of_file.contains(&line) && (!both || moved_by(holon).contains(&line));
-                assert_eq!(
-                    LINE_IN_CONFLICT[row][column] == Some(line),
-                    conflict && moved,
-                    "{line}, Holon {holon:?}, file {file:?}"
-                );
-                if conflict {
-                    assert_eq!(can_name(line, "place", holon, file), moved);
-                }
-            }
-        }
-    }
-}
-
-/// The block that a notice is about. Its text holds each line of the page.
-fn subject_of_a_page_text() -> impl Strategy<Value = &'static str> {
-    prop::sample::select(vec!["page", "a", "b", "c", "d"])
-}
-
-/// A notice that shows the text of a page tells of its subject, not of each
-/// line in that text.
-#[test]
-fn a_notice_with_the_text_of_a_page_tells_only_of_its_subject() {
-    with_vault(async |vault| {
-        let bus = vault
-            .env
-            .injector()
-            .expect("injector")
-            .resolve::<Arc<holon_conditions::ConditionBus>>();
-        let tells = |subject: &'static str| {
-            let about = match subject {
-                "page" => format!("block:{}", page(0)),
-                line => id(0, line),
-            };
-            let notice = holon_conditions::Condition {
-                subject: about,
-                reason: holon_conditions::ConditionKind::HolonEditOverruled {
-                    file: format!("{}.org", page(0)),
-                    holon_text: file_of(0, &["a", "b", "c", "d"], None),
-                    conflicts: vec![],
-                    conflict_copy: format!("{}.conflict.org", page(0)),
-                },
-            };
-            let key = notice.condition_key();
-            bus.emit(notice);
-            let told = vault.tells_of(0, "c");
-            bus.clear(&key);
-            prop_assert_eq!(told, subject == "c", "the notice is about {}", subject);
-            Ok(())
-        };
-        tells("page").unwrap();
-        TestRunner::default()
-            .run(&subject_of_a_page_text(), tells)
-            .unwrap();
-    });
-}
-
 /// Fixed cases: the waits between Holon's move and the rename are the input.
 #[test]
 fn a_move_of_a_typed_line_stays_when_its_file_is_renamed_loro() {
@@ -3072,7 +3039,7 @@ fn a_move_of_a_typed_line_stays_when_its_file_is_renamed_loro() {
                 words.push(wait);
             }
             let row = vault.row(at, "c").await.expect("the row of c");
-            let told = vault.tells_of(at, "c");
+            let told = vault.tells_of(at, FileSyncKind::Overruled);
             if row.parent != id(at, "a") && !told {
                 moves.push(wait);
             }

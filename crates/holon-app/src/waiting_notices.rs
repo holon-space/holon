@@ -25,9 +25,12 @@ use holon_conditions::Condition;
 use holon_conditions::ConditionBus;
 use holon_conditions::ConditionKey;
 use holon_conditions::ConditionKind;
+use holon_core::resolve_if_bound_async;
 use holon_core::storage::types::StorageEntity;
-use holon_orgmode::VaultBacklogDrained;
 use tokio_stream::StreamExt;
+
+use crate::file_sync::FileSyncHandle;
+use crate::file_sync::FileSyncStarted;
 
 type KindOf = fn(Vec<String>) -> ConditionKind;
 
@@ -51,13 +54,23 @@ pub(crate) fn follow_requirements(injector: &fluxdi::Injector) {
     let shutdown = injector.resolve::<SessionShutdown>();
     let views = injector.resolve::<MatviewManager>();
     let conditions = (*injector.resolve::<Arc<ConditionBus>>()).clone();
-    // Absent without a vault: then nothing is imported.
-    let import = injector.try_resolve::<VaultBacklogDrained>().ok();
+    let injector = injector.clone();
     let cancelled = shutdown.cancelled();
     shutdown.spawn("waiting-notices", async move {
         tokio::select! {
             () = cancelled => {}
-            end = follow(&views, conditions, import.as_deref()) => {
+            end = async {
+                // Absent without a vault.
+                let sync = resolve_if_bound_async::<FileSyncStarted>(
+                    &injector,
+                    "[waiting-notices] file sync",
+                )
+                .await
+                .map(|started| started.handle.clone());
+                // It must not keep the database open.
+                drop(injector);
+                follow(&views, conditions, sync).await
+            } => {
                 let Err(error) = end;
                 panic!("the notices of waiting tasks stopped: {error:#}");
             }
@@ -68,12 +81,12 @@ pub(crate) fn follow_requirements(injector: &fluxdi::Injector) {
 async fn follow(
     views: &MatviewManager,
     conditions: Arc<ConditionBus>,
-    import: Option<&VaultBacklogDrained>,
+    sync: Option<FileSyncHandle>,
 ) -> Result<std::convert::Infallible> {
-    // Before the import ends, a target can be in a file that is not read yet.
-    if let Some(import) = import {
-        if let Err(error) = import.wait_drained().await {
-            tracing::warn!("[waiting-notices] the import ended with an error: {error:#}");
+    // Before that, a target can be in a file whose blocks are not stored yet.
+    if let Some(sync) = sync {
+        if let Err(error) = sync.wait_at_rest().await {
+            tracing::warn!("[waiting-notices] not every file is taken in: {error:#}");
         }
     }
     let mut notices = Notices::new(conditions);

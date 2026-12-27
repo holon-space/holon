@@ -2,7 +2,6 @@
 
 mod a_join_blocks_no_action;
 mod advice_live_mcp_gate;
-mod an_undone_move_under_lag;
 mod attestation_counter_reader;
 mod attestation_oracle;
 mod attestation_zero_draw_refusal;
@@ -58,7 +57,6 @@ mod span_capture_suite;
 mod stale_rewrite_sibling_order;
 mod store_suite;
 mod structural_burst_under_lag;
-mod subtree_of_bfs_cost_turso;
 mod task_keyword_under_lag;
 mod template_instantiation_under_lag;
 mod timing_assertion_scanner_pbt;

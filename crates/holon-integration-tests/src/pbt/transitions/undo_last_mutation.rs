@@ -16,6 +16,7 @@
 use holon_pbt_core::TransitionFactory;
 use holon_pbt_core::TransitionRef;
 use holon_pbt_core::capabilities::RefBlockTreeMut;
+use holon_pbt_core::capabilities::RefConditions;
 use holon_pbt_core::capabilities::RefLifecycle;
 use holon_pbt_core::capabilities::SutHistoryWrite;
 use holon_pbt_core::validation::Reason;
@@ -93,9 +94,9 @@ impl<R: RefLifecycle + RefBlockTreeMut> TransitionRef<R> for UndoLastMutation {
 
 crate::cap_transition! {
     UndoLastMutation: SutHistoryWrite,
-    where R: [ RefLifecycle ],
-    |_me, _state, sut| {
-        sut.undo_last_mutation().await;
+    where R: [ RefLifecycle + RefConditions ],
+    |_me, state, sut| {
+        sut.undo_last_mutation(state.history_step_refused()).await;
     }
     sql_budget: |_me, state| {
         let watches = state.active_watch_count();

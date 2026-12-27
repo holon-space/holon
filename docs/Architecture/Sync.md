@@ -4,7 +4,7 @@
 
 
 
-The Loro CRDT and device sync live in `crates/holon-loro`, their wiring in `crates/holon-loro-wiring`, file sync in `crates/holon-filesystem` and `crates/holon-orgmode`, and the sync of external systems in `crates/holon-mcp-client`.
+The Loro CRDT and device sync live in `crates/holon-loro`, their wiring in `crates/holon-loro-wiring`, file sync in `crates/holon-file-sync` (the rules), `crates/holon-file-sync-ports` (disk, store and records) and `crates/holon-app/src/file_sync` (the shell), and the sync of external systems in `crates/holon-mcp-client`.
 
 The core architectural pattern is **Authority + Projection**: each entity type has exactly one *authority* (the system that can refuse a write); Turso is uniformly downstream as a query-shaped projection of that authority. For blocks the authority is **Loro** (post the 2026-05 authority-flip — see the Cells plan); for external systems (Todoist, JIRA) the authority is the third-party API; for a file of a read-only format the authority is the file on disk.
 
@@ -79,10 +79,10 @@ Holon uses a **hybrid data model** where different storage technologies are used
 
 **Key Distinctions**:
 
-- **Loro = the authoritative block adapter under the default wiring** (post-2026-05 authority-flip; the block *domain* remains canonical per [ADR 0004](../adr/0004-domain-adapter-actor-split.md) — authority is a DI choice, not a permanent property of Loro). Block writes land in the LoroDoc, fire `on_loro_changed`, and are projected to Turso by `LoroProjection` / `BlockConsolidator`. `LoroBlockOperations` serves the CRUD operations; `SqlBlockOperations` serves the structural operations and org ingest, and writes to Loro through `BlockCellRegistry`. **Exceptions in `BlockCellRegistry::write_field`** (`crates/holon-loro/src/block_cell_registry.rs`): it does not handle the fields `id`, `depth`, `content_type` and `source_name` or the `_expected_*` control fields, and `SqlBlockOperations::set_field` then writes them to SQL. Turso may hold the values of these fields without a Loro write. A write to a block that the Loro tree does not hold is refused with `BlockNotInWriteAuthority`; it does not fall back to SQL.
+- **Loro = the authoritative block adapter under the default wiring** (post-2026-05 authority-flip; the block *domain* remains canonical per [ADR 0004](../adr/0004-domain-adapter-actor-split.md) — authority is a DI choice, not a permanent property of Loro). Block writes land in the LoroDoc, fire `on_loro_changed`, and are projected to Turso by `LoroProjection` / `BlockConsolidator`. `LoroBlockOperations` serves the CRUD operations; `SqlBlockOperations` serves the structural operations, and writes to Loro through `BlockCellRegistry`. **Exceptions in `BlockCellRegistry::write_field`** (`crates/holon-loro/src/block_cell_registry.rs`): it does not handle the fields `id`, `depth`, `content_type` and `source_name` or the `_expected_*` control fields, and `SqlBlockOperations::set_field` then writes them to SQL. Turso may hold the values of these fields without a Loro write. A write to a block that the Loro tree does not hold is refused with `BlockNotInWriteAuthority`; it does not fall back to SQL.
 - **Turso = projection only** for blocks (with above carve-outs). The `block` table is downstream of Loro; matviews built on top of `block` (focus_roots, blocks_with_paths, etc.) project from there. Direct SQL writes to the `block` table outside `BlockConsolidator` and the startup-seed path are forbidden (archlint-enforced via the `sole_block_writer` smell — see [Archlint.md](Archlint.md)). The code differs today: `SqlOperationProvider` and (in SqlOnly mode) `SqlBlockOperations` write it too, and the lint allows them.
 - **Sync Adapters (Iroh, local file persist)**: Transport-only. Iroh syncs Loro CRDT documents between devices via P2P. Local persistence serializes Loro state to disk. These are independently optional.
-- **Org ingest** writes to Loro, at boot and at runtime: it creates, places, updates and deletes blocks through `BlockOrdering` (`SqlBlockOperations`), which writes to Loro through `BlockCellRegistry`. Only the fields that `write_field` does not handle go to SQL.
+- **File sync** writes to Loro through its own `LoroStore` (`crates/holon-file-sync-ports/src/loro_store/`), at boot and at runtime. In SqlOnly mode `SqlStore` takes that place. See [File sync](#file-sync).
 - **External Systems (right)**: Third-party data where the external API is authoritative. A change is sent as an MCP tool call, which the external system may reject. Their cell registries (Phase F5 follow-up) will give consumers the same uniform read interface.
 
 **Component Decomposition and Independence**
@@ -121,22 +121,50 @@ When Loro is enabled (the production configuration), block writes — from org i
 
 When Loro is disabled (SqlOnly mode), `LwwTextCellBacking` substitutes the Loro-backed text cell with last-write-wins semantics for direct cell writes. There is no P2P sync in this mode; conflicts can only arise from OrgMode file changes racing with UI operations.
 
-### An outside edit of a file against a change in Holon
+### File sync
 
-One rule holds with and without Loro. The ingest of an org file compares the file with its Base (the content both sides last agreed on, held in the `BaseStore` and, across a restart, in `.holon/bases`), never with the store, and merges per field:
+File sync keeps each page file and its page in the store equal. The rules are the same with and without Loro. [ADR 0038](../adr/0038-file-sync-core.md) has the decision and its reasons.
 
-- A field only one side changed takes that side's value. A field the file removed is a change.
-- Text without formatting that both sides changed is merged base-3-way through a transient `LoroText` (the merge *function* only; nothing of it is stored). With Loro, the current text is read, merged and written under one hold of the document's write lock, and only the difference from the current text becomes ops. When both sides insert text into one word, or an edit is too large to merge, it is a conflict as below.
-- Tags and other fields without an order take the adds and removes of both sides.
-- Where both sides changed one field apart (a task state, a property, formatted text, the place), Holon's value stays, the `FileEditOverruled` condition names the field and the file's value, and a conflict copy keeps the whole file. A move in the file that Holon's move or deletion makes impossible is such a conflict.
-- A block that Holon deleted or moved out of the page stays deleted or moved. If the file edited it, or added a block below a deleted one, the `FileEditOverruled` condition and a conflict copy keep the file's version. If the file held only a copy of a block that another page owned and Holon deleted, the block comes back as a block of that file, and `DeletedBlockKeptInFile` names it.
-- A block the file deleted is deleted, unless Holon changed it or a block below it since the Base. Then it stays, the write-back puts it back, and the `DeletedBlockChangedInHolon` condition names the deleted block closest to the change. If another file holds a copy of the block, the deletion does not remove it. The block moves to that file. If only a block below the copied heading was deleted, that block comes back, and `DeletionUndoneBlockInOtherFile` names it until no copy holds it; then the deletion takes effect. If the block was edited, moved or got new children after Holon put it back, the deletion ends, the block stays, and `DeletionEndedByEdit` names it. If the copy and Holon's version were edited apart, both stay, and `BlockEditedInTwoFiles` names the block. The user's next deletion of the block from its own file decides: the copy wins, and `HolonEditOverruled` with a conflict copy keeps Holon's version. A page whose heading the file removed is not deleted. A block the file deleted from a copy also comes back when Holon then moves the copied block to the file's page, and `DeletedBlockChangedInHolon` names it. Holon keeps in memory only which blocks a copy had, so after a restart between the deletion and the move the block comes back without that condition.
+**Three parts:**
 
-A file without a Base, which Holon neither read nor wrote before, is read over the store's version of the page: the file's values win, and a block that the file lacks is deleted. If the store has a text that the file lacks, a conflict copy keeps the store's version and the `HolonEditOverruled` condition names the page. Text that Holon ships in a bundled asset does not count.
+| Part | Crate | Job |
+|---|---|---|
+| Core | `holon-file-sync` | Decides. It opens no file and no store, and it reads no clock. `FileSync` holds a petri net and says which effects are due; `carry_out` runs one effect against the ports. |
+| Ports | `holon-file-sync-ports` | `FilePort` (the vault on the disk), `StorePort` (`LoroStore` or `SqlStore`), `RecordStore` (what the last sync left), and the format, text merge and follow-up adapters. |
+| Shell | `holon-app/src/file_sync` | One task. It passes changes of the disk and the store to the core, runs the effects and passes their ends back. It decides nothing about a page or a file. |
 
-If the Base that the `file` row records is missing or does not match it, the file is also read over the store's version. `WritebackDegraded` says so, and no conflict copy is made. The file of a shared page is held instead ([ADR 0037](../adr/0037-shared-page-file-takes-outside-edits.md)).
+**The record of a file.** For each file the record store keeps a `FileRecord`: the page, the **base** (the text that both sides had at the last sync), the version of the store at that sync, an open write, and the lines that wait. The rows are in SQL and the texts are in `<vault>/.holon/bases/`. Work is due when the disk, the record and the store differ.
 
-Without Loro, SqlOnly keeps no record of a delete. At the first read of a file after a restart, a block that the store lacks comes back from the file, unless the `file` row says that the file was behind the store (an empty `content_hash`) and the Base holds the block. Then the delete stands.
+**After a join each page file is older than the store.** A start that joined another device forgets the records (`RecordStore::joined`), because they name the store from before the join. The text of the joined store stands. A file with another text goes into a kept copy with a notice, also when somebody edited it while Holon was closed. A line that only the file has gets into the store or into the kept copy, and no line of the store goes because a file lacks it. This ends when each file was read once, also after a stop in between. Until then no start is an everyday one.
+
+**A write never renames over a page.** Holon's text goes into a slot (`<vault>/.holon/slots/`) first. Then the slot and the page trade places in one step of the disk. A save of another program before that step is in the slot afterwards, and file sync takes it in; a save after that step is in the page. The record holds the open write before the first step on the disk, so a start after a crash knows which text can be on the disk. A disk that has no such step gets no write, and a notice names the file.
+
+**An edit goes before the work of a start.** The page that a person edits is written before the pages and files that wait since the start. Edits without a pause do not hold that work back for ever: writes and the waiting work take turns (`start_has_the_turn` and `backlog_has_the_turn` in `crates/holon-file-sync/src/net/def.rs`).
+
+**Only a listing proves that a file is gone.** A read error, a folder that is not there or a vault without its hidden folder .holon proves nothing. When all known files go together, their pages stay and a notice names the files.
+
+**A store change lands whole or not at all.** `StorePort::apply` compares each expected value before the first write. The writes go to one document in one commit. When a value differs, the core reads again and decides again.
+
+**What an edit on both sides gives.** File sync compares the file and the store with the base, field by field:
+
+- A field that one side changed takes the value of that side.
+- Plain text that both sides changed is merged by words, on a transient `LoroText` that nothing stores.
+- When both sides changed the same word, or another field such as the task state, the tags or a property, Holon's value stays. The text of the file goes into a kept copy, with a notice.
+- When both sides moved a line, Holon's place stays, with a notice.
+- A line that one side deleted and the other side left alone goes. A line that the file lost and Holon changed stays. A line that Holon deleted and the file changed or moved comes back. A notice names each line that stays or comes back.
+- A line leaves the store or a file only with a proof. When the store cannot say that a line was deleted (`LineNow::NotHeld`, `NotLoaded`, `NotReachable`), the line stays in the file.
+
+Without a base the values of the file win, and a text of the store that they replace goes into a kept copy.
+
+**Lines and pages that change their file.** The job of the file that gets a line makes the store change of the move, and the file that loses the line waits for it. So the order in which files are read decides nothing. A pasted line whose original stays becomes a line of its own with a new id. [Model.md](Model.md) has the rules for the page of a file and its path.
+
+**A page whose file went** leaves the store when the file held all that the page has. Else file sync asks the user, and the page stays until the answer.
+
+**Kept copies** are in `<vault>/.holon/kept/`. No listing reads this folder as pages. A notice (`ConditionKind::FileSync`) names each copy.
+
+**Rows and images** follow a text after it landed: typed rows go to their tables, and image bytes go between the vault and the store (`crates/holon-file-sync-ports/src/adapters/follow.rs`). The command `hooks.post_org_write` of the user runs after each file that Holon writes or removes.
+
+The rules are checked by the `File*.tla` specs in [Testing/ModelChecking](../Testing/ModelChecking/README.md) and by the drawn tests of `crates/holon-file-sync`.
 
 **Loro Data Model in Holon**
 
@@ -200,7 +228,7 @@ Each block contains:
   SqlOperationProvider → Turso (LWW) → CDC → UI
 ```
 
-**There is no SQL→Loro path.** At boot, the file-sync controller ingests the vault files into the LoroDoc. The file-sync controller is **format-agnostic** (it speaks only to a `FileFormatAdapter` through the `FormatRegistry`) — the vault registry holds org plus the bundled wasm format plugins (`.cook`), and only org is written back (see the `FileFormatAdapter` section below).
+**There is no SQL→Loro path.** At boot, [file sync](#file-sync) takes the vault files into the LoroDoc. File sync is **format-agnostic** (it speaks only to a `FileFormatAdapter` through the `FormatRegistry`) — the vault registry holds org plus the bundled wasm format plugins (`.cook`), and only org is written back (see the `FileFormatAdapter` section below).
 
 **P2P Sync Flow (Iroh)**
 
@@ -497,7 +525,7 @@ impl P2POperations for LoroBackend { /* ... */ }
 
 ### FileFormatAdapter (file-backed sync)
 
-File-backed adapters share the parse-watch-write-echo-suppress loop. The format-specific surface is captured as the `FileFormatAdapter` trait in `crates/holon-core/src/file_format.rs`; the shape below is abridged:
+File-backed formats share [file sync](#file-sync). The format-specific surface is captured as the `FileFormatAdapter` trait in `crates/holon-core/src/file_format.rs`; the shape below is abridged:
 
 ```rust
 pub trait FileFormatAdapter: Send + Sync {
@@ -514,7 +542,7 @@ pub trait FileFormatAdapter: Send + Sync {
 
 `write_tier` has no default: an adapter that says nothing about its write half would inherit "writable" by silence, and be found out only by overwriting a user's file.
 
-`FileSyncController` holds `formats: Arc<FormatRegistry>` (`crates/holon-filesystem/src/file_sync_controller.rs`) and routes parse + render through the trait; the watcher and the echo suppression (the per-file write-back net) stay generic, so no new sync controller is needed per format.
+The adapters in `crates/holon-file-sync-ports/src/adapters` route parse and render through this trait and the `FormatRegistry`, so a new format needs no new sync code.
 
 | Impl | Crate | Extensions | Write tier | In the vault registry |
 |---|---|---|---|---|
@@ -527,16 +555,9 @@ The app has one vault `FormatRegistry`, built from `OrgFormatAdapter` and the bu
 
 **Cooklang front matter.** Each front-matter key except `title` becomes one document property whose value is one text. A scalar keeps its own text and a list of scalars joins with `", "`. A nested value (a map, or a list holding a map or list) is stored as canonical JSON: source key order, integers and floats kept apart. A value JSON cannot hold losslessly (a non-string map key, a YAML tag, NaN or infinity) inside a nested value refuses the whole recipe by name with the path to the value. At top level a YAML tag, a non-string key and an empty (null) value, also inside a scalar list, are refused the same way, while a scalar or scalar list that holds NaN or infinity is kept as its YAML text. The unclosed-component-brace guard scans the body only, because a wrapped flow map in the front matter legitimately leaves a `{` open at a line end. No `.cook` writer exists. A future writer emits a nested value as block YAML (a small leaf map may use flow style), never as the embedded JSON string, and builds it from `yaml_from_property_text` in `guests/cooklang/src/metadata.rs`. `crates/holon-plugin-host/tests/cook_metadata_pbt.rs` pins the round trip. The code differs today: a key that differs from `title` only in letter case, and a `title` value that is not a string, become no property and are not refused, and the page takes its title from the file name unless a string `title` key exists. The code differs today: the brace guard skips the front matter only when its opening `---` is the first line of the file, while the cooklang parser also accepts front matter that starts later.
 
-**Foreign markdown vaults are never written.** Both adapters report `WriteTier::ReadOnly`, and three layers enforce it: `FileSyncController` checks the write tier before it writes (`refuses_projection_change`), the adapter's `writeback_drops` refuses, and its render functions return an error. Pinned by `crates/holon-markdown/tests/write_guard.rs`; ingest is pinned by `logseq_ingest.rs` and `obsidian_ingest.rs`.
+**Foreign markdown vaults are never written.** Both adapters report `WriteTier::ReadOnly`, and the adapter enforces it: `writeback_drops` refuses, and the render functions return an error. For a file of a read-only format in the vault, the shell also tells the dispatcher which blocks stand in it (`ReadOnlyDocuments`, `crates/holon-app/src/file_sync/layers.rs`). Pinned by `crates/holon-markdown/tests/write_guard.rs`; ingest is pinned by `logseq_ingest.rs` and `obsidian_ingest.rs`.
 
-**A write-back never overwrites a change it did not read (ruling D70.d).** A write-back of a share mount file exchanges the two texts in one atomic step (`FileSystem::write_swapping`) and puts the user's text back when it is not the one that Holon read. Every other write-back is compare-and-rename: `FileSystem::read_stamped` returns the text with a `FileStamp` (inode, size, mtime, or "absent") taken from the open handle, and `FileSystem::write_if_unchanged` stages the new bytes in a temp file, re-checks the target against that stamp, and renames only on a match (`crates/holon-filesystem/src/fs_port.rs`). Only `holon-filesystem` can make a stamp, and there only the file-system adapters do, so a write-back takes the stamp of the read it is based on. A stamp is not content: a touch, a no-op save or a sync client's rewrite gives the file a new stamp over the same bytes. The write-back of each document is the per-file write-back net (ADR 0032 §9.5, `crates/holon-filesystem/src/writeback_net.rs`, effects in `crates/holon-filesystem/src/file_sync_controller/writeback.rs`): after a write that the stamp check rejects, or that another save replaced, the controller reads the file again. A new text puts `DiskChanged`, `ReadDisk` reads it, and `CatchUpIngest` fires on the new `OnDisk`. The same text as before the write is a disclosed `CatchUpWrite` failure with a retry. A write the disk does not take is a `CatchUpWrite` failure mark with a retry timer (100 ms, bounded) — the construction net revision 2 retires in favour of `tries` on the token (planned, not in the code; ADR 0032 §9.1, §9.5): the file stays Behind, `WritebackDisclosure::writeback_stalled` names it, and the retry or the next input clears it, and an external edit meanwhile is ingested at once because the ingest has its own retry; a rename moves the disclosure to the new path. A file whose stamp Holon owes (an id-less file the ingest normalized) stays Behind until the stamp lands, and a file whose hash did not change is not parsed again, so its blocks keep their ids. An ingest is the 3-way merge of the base, the store and the file, so a disk edit after a stalled write keeps the store's edit. The controller keeps the path tracked (`schedule_reingest`), at the last projection or, without one, at the text it read, so the watcher, the poll backstop or the next block-driven write-back re-ingests the user's change or cascades the delete. That tracking can put a path Holon never projected into `last_projection`, with `""` for a path read as absent; `poll_new_files` then skips it and `poll_tracked_files` picks it up. A block-driven write-back or re-render whose pending-external-change ingest wrote the file re-reads it before it writes. The remaining window is the interval between the re-check and the rename. A delete is not stamp-guarded. When a page's home moves, `materialize_page_identity_file` removes the old home file if it still carries the page's `#+ID:`, even when its bytes differ from Holon's last projection (store-wins), so a user edit made to the old home in that window is lost. Pinned by `crates/holon-orgmode/tests/writeback_compare_and_rename.rs`. A page the store no longer holds (a delete, or the undo of convert-to-page) leaves no file: its catch-up write removes the file instead of writing 0 bytes, under the same ownership proof (the bytes are Holon's last projection or still carry the page's `#+ID:`), and forgets the path's alias, home and last projection, so an undo writes the file anew. It refuses a file where another page has its home and a read-only file, and a path outside the vault never resolves. Pinned by `crates/holon-orgmode/tests/a_deleted_page_leaves_no_file.rs`.
-
-#### Deferred adapter responsibilities (informed by the second impl)
-
-Phase 1 of `docs/Plans/0006-pre-velocity-refactors.md` deferred two responsibilities to "decide once a markdown adapter exists." Now that it does, the verdict:
-
-- **Image handling** (`materialize_images` + `ingest_images` in `FileSyncController`): stays in the controller. An image child is a `ContentType::Image` block with a relative file path on `block.content`; the disk-side materialize/ingest is format-agnostic. The format-specific bit is only the *syntax* (org's `[[file:path.png]]`), which lives in the adapter's parser/renderer. The markdown adapters produce no image blocks. No optional adapter method is needed.
-- **`post_write_hook`** (renamed from `post_org_write_hook`): kept on the controller. Same shape applies to a vault (e.g. trigger an Obsidian plugin reload). The user-facing config key stays `hooks.post_org_write`. `PostWriteCommand` (`crates/holon-filesystem/src/post_write_command.rs`) runs it as a small net: a write puts its path into the one token `WriteWantsCommand`, and `RunCommand` takes that token and `CommandFree`, so there is at most one run at a time and always a whole run after the last write. Runs beside each other are not safe: concurrent `jj new` runs with the jj setting `snapshot.auto-update-stale=true` put older bytes back into the vault, which Holon then reads as an outside save. A failed run, or one that takes longer than 60 seconds, is the `post-write-command-failed` condition until the next good run. A write never waits for the command; a quit waits up to 5 seconds and never stops it.
+**The user's command after a file write.** The config key is `hooks.post_org_write`. `PostWriteCommand` (`crates/holon-app/src/file_sync/post_write_command.rs`) runs it as a small net: a write puts its path into the one token `WriteWantsCommand`, and `RunCommand` takes that token and `CommandFree`, so there is at most one run at a time and always a whole run after the last write. Runs beside each other are not safe: concurrent `jj new` runs with the jj setting `snapshot.auto-update-stale=true` put older bytes back into the vault, which Holon then reads as an outside save. A failed run, or one that takes longer than 60 seconds, is the `post-write-command-failed` condition until the next good run. A write never waits for the command; a quit waits up to 5 seconds and never stops it.
 
 ### Sync Wiring (no EventBus)
 
@@ -593,8 +614,8 @@ keeps only shared vocabulary (re-exports of `EventOrigin`, `PublishErrorTracker`
    LiveData<Block> (BlockFeed)         enrich_batch → ReactiveRowSet
             │                          (the UI rows of one query)
             ▼
-   OrgMode re-render (FileSyncController,
-   base-diff suppresses its own echoes)
+   file sync (writes the file when it
+   differs from the store)
 ```
 
 A watched query reads a matview (`watch_view_*`), which the watches of the same statement share. `BlockFeed` is such a watch over `SELECT * FROM block`. A query that the engine cannot maintain as a matview has no watch view: `BackendEngine::eager_requery_stream` runs it again after CDC batches and sends the difference.
@@ -606,21 +627,13 @@ A Loro-backed cell does not wait for this stream: `Cell.signal()` fires from the
 **Loop Prevention:** the `_change_origin` CDC column carries the trace context of
 the writing span (`ChangeOrigin` in `crates/holon-api/src/streaming.rs`). It does
 not carry the `EventOrigin` of a batch: `SqlOperationProvider` ignores that
-argument. `FileSyncController` skips no ingest because the bytes equal its
-`last_projection` map; that map holds the text of `Base`, the merge base. Holon's own write
-puts `Base` and `OnDisk` at the written hash, so its watcher event reads an
-unchanged `OnDisk` and enables nothing, and its own row writes render to the
-recorded `Base.authority` (ADR 0032 §9.5, see [Replication](Replication.md) §3). The chain also terminates because CRDT
-convergence makes re-applied writes no-ops.
+argument. File sync skips nothing because of its origin: after a write of Holon
+the disk, the record and the store are equal, so its own watcher event makes no
+work due. The chain also terminates because CRDT convergence makes re-applied
+writes no-ops.
 
-**Disk at the base, store ahead:** the store wins (ADR 0032 §9, WB-restore.a).
-Known limit: a user restore of the exact pre-edit bytes, made after a crash
-between Holon's write and the stamp of its hash, is overwritten at the next boot.
-
-**External caches (files, MCP integrations such as Todoist)** bypass blocks entirely:
-they write their rows with `QueryableCache::apply_batch`. A task feeds the file cache
-from the broadcast of `OrgModeSyncProvider` (`crates/holon-app/src/turso_seams.rs`),
-and `McpSyncEngine` feeds the integration caches. They have no
+**External caches (MCP integrations such as Todoist)** bypass blocks entirely:
+they write their rows with `QueryableCache::apply_batch`. They have no
 shared feed like `BlockFeed`. The UI watches a query over these rows like a query
 over blocks, so a changed row reaches the screen through the same CDC stream.
 
@@ -631,10 +644,11 @@ prevents lost updates:
 
 1. Turso loads from disk (instant, local)
 2. Loro loads CRDT state from disk (includes offline P2P changes)
-3. The initial scan compares each vault file with its Base and writes the file's changes to Loro
-4. The scan flushes the projection. Its first pass diffs Loro against the SQL rows (`SinkReader`) and writes the difference to `block_raw`
-5. After the scan, or after a time limit with an error in the log, `LoroSyncController` starts its reconcile loop (`wait_for_boot_gate`)
-6. The file writer updates the .org files that are behind the store
+3. File sync takes its first look at each vault file, compares it with its base and writes the changes of the file to the store
+4. The default layout is seeded, only after each file had its first look (`boot_seed` in `crates/holon-app/src/wiring.rs`). Then `seed_and_project_default_layout` flushes the projection, so the changes of the files and the layout are in SQL
+5. The sync gate opens. `LoroSyncController` starts its reconcile loop, or it starts after a time limit with an error in the log (`wait_for_boot_gate`)
+
+**An everyday start does not hold step 5.** When Loro holds each version that the records of File sync name, and all that SQL got from it, the projection starts before step 3 (`ProjectionGate`). So an edit shows at once, and does not wait for the first looks. Any other start keeps the order above: the first pass of the projection deletes each SQL row that Loro lacks.
 
 Step 2 before step 3 ensures that Loro's P2P state is known before the file changes arrive.
 

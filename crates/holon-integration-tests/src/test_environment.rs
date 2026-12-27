@@ -41,7 +41,14 @@ use holon_api::Value;
 use holon_api::block::Block;
 use holon_api::reactive::CdcAccumulator;
 use holon_app::register_block_query_frontend;
+use holon_file_sync::file_port::FilePort;
+use holon_file_sync::store_port::StorePort;
+use holon_file_sync_ports::disk::DiskFiles;
+use holon_file_sync_ports::loro_store::LoroStore;
+use holon_file_sync_ports::sql_store::SqlStore;
+use holon_filesystem::FileChangeSource;
 use holon_filesystem::FileSystem;
+use holon_filesystem::NotifyWatcher;
 use holon_frontend::FrontendSession;
 use holon_frontend::HolonConfig;
 use holon_frontend::SessionConfig;
@@ -57,6 +64,13 @@ use holon_loro_wiring::loro_block_query_source::register_loro_operation_engine;
 use holon_pbt_core::types::LoroCorruptionType;
 use tempfile::TempDir;
 use tokio::sync::RwLock;
+
+use crate::file_meter::FileCalls;
+use crate::file_meter::MeteredFiles;
+use crate::file_meter::MeteredPort;
+use crate::held_watcher::HeldWatcher;
+use crate::vault_files::VaultFiles;
+use crate::vault_files::VaultPort;
 
 /// Only detects a hang: a session that is making progress reaches its
 /// targets long before it.
@@ -189,10 +203,6 @@ pub struct TestEnvironment {
     /// Provides BuilderServices, keybinding registry, operation dispatch.
     pub reactive_engine: OnceCell<Arc<holon_frontend::reactive::ReactiveEngine>>,
 
-    /// Idle signal for the FileSyncController loop: the org-ingest and
-    /// org-writeback stages of `settle`.
-    org_sync_idle: OnceCell<Arc<holon_orgmode::OrgSyncIdleSignal>>,
-
     /// The E2ETestContext for operations (wraps BackendEngine) - only valid
     /// after start_app()
     ctx: OnceCell<E2ETestContext>,
@@ -294,19 +304,10 @@ pub struct TestEnvironment {
     /// `start_app`; `None` for a Turso session or before startup.
     loro_backend: OnceCell<Arc<LoroBackend>>,
 
-    /// Idle signal + keepalive for the no-Turso `FileSyncController` loop
-    /// started by resolving `FileSyncStarted`. Holding this strong `Arc`
-    /// keeps the loop alive (the loop holds a `Weak` and exits when this
-    /// drops). `None` for a Turso session or before startup.
-    loro_org_idle: OnceCell<std::sync::Arc<holon_orgmode::di::OrgSyncIdleSignal>>,
-
-    /// Shared in-memory org filesystem (ADR 0011 P3). All harness org-file
-    /// I/O goes through it, and `start_app` overrides the DI `FileSystem` /
-    /// `FileChangeSource` bindings so the production org sync path reads and
-    /// writes the SAME instance — a write fires the change event synchronously
-    /// on completion, making org sync deterministic (no fsevents debounce,
-    /// no partial-write window). Survives app restarts within one env.
-    pub org_fs: Arc<holon_filesystem::InMemoryFileSystem>,
+    /// The files of the vault. All harness org-file I/O goes through it: the
+    /// app hears of each change at once, so a settle can wait for it. Survives
+    /// app restarts within one env.
+    pub org_fs: Arc<VaultFiles>,
 
     /// The org ingest target: what `org_fs` broadcast to the sync loop.
     /// Watched from construction on, so no write escapes it.
@@ -316,16 +317,57 @@ pub struct TestEnvironment {
     /// covers every change up to it.
     org_scanned_through: Cell<u64>,
 
-    /// Canonicalized temp-dir path — the org root as the controller sees it
-    /// (`OrgModeConfig::new` canonicalizes; macOS `/var` → `/private/var`).
-    /// All in-memory org paths must be built from this so `CanonicalPath`
-    /// (which falls back to the raw path for files not on the real disk)
-    /// yields keys that strip_prefix against the controller root.
+    /// The folder `vault` in the canonicalized temp dir — the org root as the
+    /// controller sees it (`OrgModeConfig::new` canonicalizes; macOS `/var` →
+    /// `/private/var`). All org paths must be built from this so they
+    /// strip_prefix against the controller root.
     org_root: PathBuf,
+
+    /// The app has the production file bindings, metered, with the watcher of
+    /// the system, and `org_fs` is unused.
+    on_disk: bool,
+
+    /// What an app over the real folder does at the file system port.
+    pub file_calls: Arc<FileCalls>,
+
+    /// Set before the start, an app over the real folder hears of a change
+    /// only while nobody holds this lock.
+    pub watch_gate: Option<crate::held_watcher::WatchGate>,
 
     /// The clock of every boot of this environment, the first and each
     /// `start_app`.
-    boot_clock: Arc<dyn holon_api::Clock>,
+    pub boot_clock: Arc<dyn holon_api::Clock>,
+}
+
+/// Ends the tasks of a session that a test drops without a quit. A file sync
+/// that outlives its database or its runtime reports a fault.
+pub(crate) fn end_dropped_session(shutdown: &holon_api::lifecycle::SessionShutdown) {
+    shutdown.token().cancel();
+    let here = tokio::runtime::Handle::try_current();
+    if here.is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread) {
+        // Its tasks cannot run while this thread waits.
+        return;
+    }
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a runtime to wait in");
+            let ended = rt.block_on(shutdown.shutdown(std::time::Duration::from_secs(2)));
+            if let Err(late) = ended {
+                eprintln!("[test harness] a dropped session still runs: {late}");
+            }
+        });
+    });
+}
+
+impl Drop for TestEnvironment {
+    fn drop(&mut self) {
+        if let Some(injector) = self.injector.get() {
+            end_dropped_session(&injector.resolve::<holon_api::lifecycle::SessionShutdown>());
+        }
+    }
 }
 
 impl std::fmt::Debug for TestEnvironment {
@@ -341,11 +383,7 @@ impl std::fmt::Debug for TestEnvironment {
 /// Builder for TestEnvironment that allows pre-populating org files before
 /// engine initialization.
 ///
-/// This is critical for reproducing the Flutter startup bug where:
-/// 1. Org files already exist when the app starts
-/// 2. OrgModeSyncProvider scans and emits ALL existing files/blocks
-/// 3. preload_startup_views runs DDL concurrently with event publishing
-/// 4. Events are dropped due to "Database schema changed" errors
+/// The app then reads files in while `preload_startup_views` runs DDL.
 ///
 /// # Example
 /// ```rust,ignore
@@ -488,12 +526,14 @@ impl TestEnvironmentBuilder {
         let temp_dir =
             TempDir::new().map_err(|e| anyhow::anyhow!("Failed to create temp dir: {}", e))?;
         let org_root = std::fs::canonicalize(temp_dir.path())
-            .map_err(|e| anyhow::anyhow!("Failed to canonicalize temp dir: {}", e))?;
-        let org_fs = Arc::new(holon_filesystem::InMemoryFileSystem::with_path_case(
-            holon_filesystem::PathCase::Insensitive,
-        ));
+            .map_err(|e| anyhow::anyhow!("Failed to canonicalize temp dir: {}", e))?
+            .join("vault");
+        let org_fs = Arc::new(VaultFiles::default());
         org_fs.mkdir_all(&org_root);
-        let org_emitted = crate::pbt::convergence::EmittedChanges::watch(&org_fs);
+        let org_emitted = crate::pbt::convergence::EmittedChanges::watch(
+            org_fs.as_ref(),
+            org_fs.last_change_seq(),
+        );
 
         // Write pre-populated org files BEFORE engine initialization
         // This is the key to reproducing the Flutter bug
@@ -525,7 +565,7 @@ impl TestEnvironmentBuilder {
         let holon_config = HolonConfig {
             db_path: Some(temp_dir.path().join("test.db")),
             vault: holon_frontend::config::VaultConfig {
-                root: Some(temp_dir.path().to_path_buf()),
+                root: Some(org_root.clone()),
             },
             crdt: crdt_preferences(enable_loro),
             ..Default::default()
@@ -549,7 +589,7 @@ impl TestEnvironmentBuilder {
         let boot_step_fault = self.boot_step_fault;
         let os_file_watcher =
             boot_step_fault.is_some_and(holon_pbt_core::BootStepFault::fires_in_os_watcher);
-        let (session, backend_engine, (doc_store, reactive_engine, idle_signal, injector)) =
+        let (session, backend_engine, (doc_store, reactive_engine, injector)) =
             holon_app::new_from_config_with_di(
                 holon_config,
                 session_config,
@@ -560,7 +600,7 @@ impl TestEnvironmentBuilder {
                     holon::testing::database_stuck_guard::report_database_stuck_in(injector);
                     install_headless_render_interpreter(
                         injector,
-                        &org_fs_for_di,
+                        Some(&org_fs_for_di),
                         &secret_namespace,
                         os_file_watcher,
                     );
@@ -581,16 +621,10 @@ impl TestEnvironmentBuilder {
                     } else {
                         None
                     };
-                    let idle_signal = injector
-                        .try_resolve::<holon_orgmode::OrgSyncIdleSignal>()
-                        .ok();
-                    (doc_store, engine, idle_signal, injector.clone())
+                    (doc_store, engine, injector.clone())
                 },
             )
             .await?;
-        // The OS watcher never sees `org_fs`, so no change seq of it is a
-        // target the org loop reaches.
-        let idle_signal = idle_signal.filter(|_| !os_file_watcher);
         let debug_services =
             holon_mcp::di::populate_debug_services(&injector, Some(reactive_engine.clone())).await;
         let sync_handle = if enable_loro
@@ -602,20 +636,11 @@ impl TestEnvironmentBuilder {
         };
         let wait_for_file_watcher = self.wait_for_file_watcher;
         if wait_for_file_watcher {
-            wait_for_vault_backlog(&injector).await?;
-        }
-
-        if wait_for_file_watcher {
-            // A controller that died at start never ingests what it owes.
-            let org_idle = idle_signal
-                .clone()
-                .filter(|_| !start_degradation_disclosed(&injector));
             converge_session(
                 Some(&backend_engine),
                 sync_handle.clone(),
                 Some(&injector),
-                org_idle,
-                &org_emitted,
+                (!os_file_watcher).then_some(&org_emitted),
                 org_scanned_through,
                 SETTLE_HANG_DEADLINE,
             )
@@ -632,6 +657,9 @@ impl TestEnvironmentBuilder {
             boot_clock: clock,
             org_fs,
             org_root,
+            on_disk: false,
+            file_calls: Arc::default(),
+            watch_gate: None,
             temp_dir,
             runtime,
             org_emitted,
@@ -645,7 +673,6 @@ impl TestEnvironmentBuilder {
             debug_services: filled_once_cell(debug_services),
             loro_sync_handle: once_cell_from_option(sync_handle),
             reactive_engine: filled_once_cell(reactive_engine),
-            org_sync_idle: once_cell_from_option(idle_signal),
             ctx: filled_once_cell(ctx),
             documents: RefCell::new(documents),
             active_watches: RefCell::new(HashMap::new()),
@@ -664,7 +691,6 @@ impl TestEnvironmentBuilder {
             block_cell_registry: Cell::new(false),
             storage: StorageSelector::Turso,
             loro_backend: OnceCell::new(),
-            loro_org_idle: OnceCell::new(),
         })
     }
 }
@@ -675,17 +701,24 @@ async fn converge_session(
     engine: Option<&Arc<BackendEngine>>,
     sync: Option<Arc<holon_loro::LoroSyncControllerHandle>>,
     injector: Option<&fluxdi::Injector>,
-    org_idle: Option<Arc<holon_orgmode::OrgSyncIdleSignal>>,
-    org_emitted: &crate::pbt::convergence::EmittedChanges,
+    org_emitted: Option<&crate::pbt::convergence::EmittedChanges>,
     scanned_through: u64,
     deadline: std::time::Duration,
 ) -> std::result::Result<(), crate::pbt::convergence::GaveUp> {
-    let org_files = org_idle
-        .as_ref()
-        .map(|_| crate::pbt::convergence::OrgFiles {
-            emitted: org_emitted,
-            scanned_through,
-        });
+    let org_files = org_emitted.map(|emitted| crate::pbt::convergence::OrgFiles {
+        emitted,
+        scanned_through,
+    });
+    let file_sync = match injector {
+        Some(injector) => {
+            holon_core::resolve_if_bound_async::<holon_app::file_sync::FileSyncStarted>(
+                injector,
+                "[settle] file sync",
+            )
+            .await
+        }
+        None => None,
+    };
     let block_feed = injector.and_then(|injector| {
         injector
             .try_resolve::<holon_api::live_data::BlockFeed>()
@@ -697,8 +730,8 @@ async fn converge_session(
             engine,
             sync,
             shares: injector.and_then(built_share_backend),
-            org_idle,
             org_files,
+            file_sync,
             block_feed,
         },
         crate::pbt::convergence::Patience::Budget(deadline),
@@ -706,9 +739,6 @@ async fn converge_session(
     .await
 }
 
-/// A session is ready once the writable files are in (D108.a); a test that
-/// waits for the boot also waits for the read-only backlog, so recipes are in
-/// the store as before.
 /// The handle has an async provider: only an async resolve builds it when
 /// nothing resolved it yet, as on a boot that does not wait for ready.
 async fn loro_sync_handle(
@@ -740,55 +770,19 @@ fn built_share_backend(
     }
 }
 
-async fn wait_for_vault_backlog(injector: &fluxdi::Injector) -> Result<()> {
-    let outcome = injector
-        .resolve::<holon_orgmode::VaultBacklogDrained>()
-        .wait_drained()
-        .await;
-    let Err(e) = outcome else {
-        return Ok(());
-    };
-    // A controller that never started, or died mid-start, leaves the backlog
-    // undrained forever and discloses it; prod boots on (holon-app wiring
-    // `post_ready` logs the same error), so a harness that aborts here cannot
-    // test that disclosure.
-    if start_degradation_disclosed(injector) {
-        return Ok(());
-    }
-    Err(e.context("the vault's read-only backlog"))
-}
-
-/// The boot disclosed that the file sync never started, or that it did not
-/// finish starting.
-fn start_degradation_disclosed(injector: &fluxdi::Injector) -> bool {
-    injector
-        .resolve::<Arc<holon_conditions::ConditionBus>>()
-        .current()
-        .iter()
-        .any(|c| {
-            let kind = c.reason.condition_kind();
-            kind == holon_conditions::ConditionKind::VAULT_SYNC_NOT_STARTED
-                || kind == holon_conditions::ConditionKind::VAULT_START_INCOMPLETE
-        })
-}
-
 impl Default for TestEnvironmentBuilder {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Replace the production org-file adapters with the env-shared in-memory
-/// filesystem (ADR 0011 P3). Runs in `extra_setup`, after `add_frontend`
-/// registered the real-disk defaults and before anything resolves them.
-/// A write through this fs fires its change event synchronously on
-/// completion — org sync becomes deterministic (no fsevents debounce,
-/// no partial-write window, no 9s recursive-watch arming).
-/// With `os_file_watcher` the production change source stays bound: the
-/// session's OS watcher is real while its files stay in memory.
+/// Puts [`VaultFiles`] around the production org-file adapters. Runs in
+/// `extra_setup`, after `add_frontend` registered the defaults and before
+/// anything resolves them. The app hears of a write through `org_fs` at once.
+/// With `os_file_watcher` it hears of it from the watcher of the system.
 pub(crate) fn override_org_fs_bindings(
     injector: &fluxdi::Injector,
-    org_fs: &Arc<holon_filesystem::InMemoryFileSystem>,
+    org_fs: &Arc<VaultFiles>,
     os_file_watcher: bool,
 ) {
     let fs = org_fs.clone();
@@ -804,24 +798,74 @@ pub(crate) fn override_org_fs_bindings(
     ));
 }
 
+/// Puts the vault of the test around the file port of the file sync. A
+/// container without [`holon_app::file_sync`] has no such port.
+fn override_file_port(injector: &fluxdi::Injector, org_fs: &Arc<VaultFiles>) {
+    let vault = org_fs.clone();
+    injector.override_provider::<dyn FilePort>(fluxdi::Provider::root_async(move |r| {
+        let vault = vault.clone();
+        async move {
+            let formats = holon_orgmode::di::resolve_format_registry(&r).await;
+            let root = r
+                .resolve::<holon_orgmode::OrgModeConfig>()
+                .root_directory
+                .clone();
+            let disk = Arc::new(DiskFiles::open(&root, formats.extensions()));
+            Arc::new(VaultPort { disk, vault, root }) as Arc<dyn FilePort>
+        }
+    }));
+}
+
+/// Keeps each call at the two ports of the file sync, over the disk and the
+/// store of the product.
+fn meter_file_sync(injector: &fluxdi::Injector, calls: Arc<FileCalls>, loro: bool) {
+    let files = calls.clone();
+    injector.override_provider::<dyn FilePort>(fluxdi::Provider::root_async(move |r| {
+        let calls = files.clone();
+        async move {
+            let formats = holon_orgmode::di::resolve_format_registry(&r).await;
+            let config = r.resolve::<holon_orgmode::OrgModeConfig>();
+            let inner: Arc<dyn FilePort> = Arc::new(DiskFiles::open(
+                &config.root_directory,
+                formats.extensions(),
+            ));
+            Arc::new(MeteredPort { calls, inner }) as Arc<dyn FilePort>
+        }
+    }));
+    injector.override_provider::<dyn StorePort>(fluxdi::Provider::root_async(move |r| {
+        let calls = calls.clone();
+        async move {
+            let inner: Arc<dyn StorePort> = if loro {
+                r.resolve_async::<LoroStore>().await
+            } else {
+                r.resolve_async::<SqlStore>().await
+            };
+            Arc::new(MeteredPort { calls, inner }) as Arc<dyn StorePort>
+        }
+    }));
+}
+
 /// The CapMap↔fluxdi bridge, `extra_setup` half (ADR 0019 §5). fluxdi's
 /// `add_frontend` / `new_from_config_with_di` assembles the REAL frontend app;
 /// a headless PBT host then wraps that assembled app as CapMap capabilities —
 /// it does NOT re-implement the wiring. This is the one shared adapter every
-/// headless boot runs in its `extra_setup` closure: rebind the org filesystem
-/// to the in-memory `org_fs` and install the render interpreter over
+/// headless boot runs in its `extra_setup` closure: put `org_fs` around the
+/// org filesystem, if there is one, and install the render interpreter over
 /// `BuilderServicesSlot`. Site-specific registrations (debug services, fake
 /// MCP) run AFTER this, in the caller. Keeping it in ONE place is why the boot
 /// sites (`TestEnvironment`, `HeadlessFrontendComponent`) no longer each copy
 /// the block.
 pub(crate) fn install_headless_render_interpreter(
     injector: &fluxdi::Injector,
-    org_fs: &Arc<holon_filesystem::InMemoryFileSystem>,
+    org_fs: Option<&Arc<VaultFiles>>,
     secret_namespace: &std::path::Path,
     os_file_watcher: bool,
 ) {
     use holon_frontend::reactive::RenderInterpreterInjectorExt;
-    override_org_fs_bindings(injector, org_fs, os_file_watcher);
+    if let Some(org_fs) = org_fs {
+        override_org_fs_bindings(injector, org_fs, os_file_watcher);
+        override_file_port(injector, org_fs);
+    }
     install_test_share_credentials(injector, secret_namespace);
     let slot = injector.resolve::<BuilderServicesSlot>();
     injector.set_render_interpreter(holon_frontend::reactive::make_interpret_fn(slot.0.clone()));
@@ -1061,18 +1105,23 @@ impl TestEnvironment {
         let temp_dir =
             TempDir::new().map_err(|e| anyhow::anyhow!("Failed to create temp dir: {}", e))?;
         let org_root = std::fs::canonicalize(temp_dir.path())
-            .map_err(|e| anyhow::anyhow!("Failed to canonicalize temp dir: {}", e))?;
-        let org_fs = Arc::new(holon_filesystem::InMemoryFileSystem::with_path_case(
-            holon_filesystem::PathCase::Insensitive,
-        ));
+            .map_err(|e| anyhow::anyhow!("Failed to canonicalize temp dir: {}", e))?
+            .join("vault");
+        let org_fs = Arc::new(VaultFiles::default());
         org_fs.mkdir_all(&org_root);
-        let org_emitted = crate::pbt::convergence::EmittedChanges::watch(&org_fs);
+        let org_emitted = crate::pbt::convergence::EmittedChanges::watch(
+            org_fs.as_ref(),
+            org_fs.last_change_seq(),
+        );
         let org_scanned_through = org_fs.last_change_seq();
 
         Ok(Self {
             boot_clock: Arc::new(holon_api::SystemClock),
             org_fs,
             org_root,
+            on_disk: false,
+            file_calls: Arc::default(),
+            watch_gate: None,
             temp_dir,
             runtime,
             org_emitted,
@@ -1083,7 +1132,6 @@ impl TestEnvironment {
             debug_services: OnceCell::new(),
             loro_sync_handle: OnceCell::new(),
             reactive_engine: OnceCell::new(),
-            org_sync_idle: OnceCell::new(),
             ctx: OnceCell::new(),
             documents: RefCell::new(HashMap::new()),
             active_watches: RefCell::new(HashMap::new()),
@@ -1102,8 +1150,16 @@ impl TestEnvironment {
             block_cell_registry: Cell::new(false),
             storage: StorageSelector::Turso,
             loro_backend: OnceCell::new(),
-            loro_org_idle: OnceCell::new(),
         })
+    }
+
+    /// A test environment whose vault is the real, empty folder
+    /// [`org_root`](Self::org_root), with the file system and the file watcher
+    /// of the product. The caller reads and writes the files with `std::fs`.
+    pub fn new_on_disk(runtime: Arc<tokio::runtime::Runtime>) -> Result<Self> {
+        let mut env = Self::new(runtime)?;
+        env.on_disk = true;
+        Ok(env)
     }
 
     /// Create a new test environment with an explicit storage substrate
@@ -1130,24 +1186,17 @@ impl TestEnvironment {
         &self.org_root
     }
 
-    /// Deterministically wait until the FileSyncController has processed every
-    /// in-memory file change up to and including `seq` (ADR 0011: pair with
+    /// Deterministically wait until the file sync has processed every in-memory
+    /// file change up to and including `seq` (ADR 0011: pair with
     /// `org_fs.last_change_seq()` right after a write). Panics on timeout —
     /// a controller that never processes a synchronously-delivered change is
     /// a wedged sync loop, not a condition to paper over.
     pub async fn wait_for_org_change_processed(&self, seq: u64, timeout: std::time::Duration) {
-        let signal = self
-            .org_sync_idle
-            .get()
-            .or(self.loro_org_idle.get())
-            .expect("wait_for_org_change_processed: no org sync loop is running");
-        if !signal.wait_for_change_seq(seq, timeout).await {
-            panic!(
-                "Org sync did not process change seq {} within {:?} (watermark at {})",
-                seq,
-                timeout,
-                signal.processed_change_seq()
-            );
+        let emitted = self.org_fs.last_change_seq();
+        assert!(seq <= emitted, "change {seq} of {emitted} was never made");
+        // It waits for every file change that was made, `seq` too.
+        if let Err(gave_up) = self.settle_within(timeout).await {
+            panic!("the file sync did not process change {seq} {gave_up}");
         }
     }
 
@@ -1173,6 +1222,7 @@ impl TestEnvironment {
     /// Can be called both before and after `start_app()`.
     /// When called before startup, the file will be synced when the app starts.
     pub async fn write_org_file(&self, filename: &str, content: &str) -> Result<PathBuf> {
+        assert!(!self.on_disk, "the caller writes the files with std::fs");
         let file_path = self.org_root.join(filename);
 
         // Create parent directories if needed
@@ -1307,7 +1357,7 @@ impl TestEnvironment {
         let holon_config = HolonConfig {
             db_path: Some(self.temp_dir.path().join("test.db")),
             vault: holon_frontend::config::VaultConfig {
-                root: Some(self.temp_dir.path().to_path_buf()),
+                root: Some(self.org_root.clone()),
             },
             crdt: crdt_preferences(self.enable_loro.get()),
             ..Default::default()
@@ -1322,7 +1372,10 @@ impl TestEnvironment {
             let peer = TestEnvironmentBuilder::install_fake_mcp(&config_dir).await;
             *self.fake_mcp_peer.borrow_mut() = Some(peer);
         }
-        let org_fs_for_di = self.org_fs.clone();
+        let org_fs_for_di = (!self.on_disk).then(|| self.org_fs.clone());
+        let metered_files = self.on_disk.then(|| self.file_calls.clone());
+        let loro = self.enable_loro.get();
+        let watch_gate = self.watch_gate.clone();
         let secret_namespace = config_dir.clone();
         let next_boot = self.next_boot.borrow_mut().take();
         let bus = next_boot.as_ref().map_or_else(
@@ -1331,7 +1384,7 @@ impl TestEnvironment {
         );
 
         let enable_loro = self.enable_loro.get();
-        let (session, backend_engine, (doc_store, reactive_engine, idle_signal, injector)) =
+        let (session, backend_engine, (doc_store, reactive_engine, injector)) =
             holon_app::new_from_config_with_di(
                 holon_config,
                 session_config,
@@ -1351,10 +1404,34 @@ impl TestEnvironment {
                     holon::testing::database_stuck_guard::report_database_stuck_in(injector);
                     install_headless_render_interpreter(
                         injector,
-                        &org_fs_for_di,
+                        org_fs_for_di.as_ref(),
                         &secret_namespace,
                         false,
                     );
+                    if let Some(calls) = metered_files {
+                        meter_file_sync(injector, calls.clone(), loro);
+                        injector.override_provider::<dyn FileSystem>(fluxdi::Provider::root(
+                            move |_| {
+                                Arc::new(MeteredFiles {
+                                    calls: calls.clone(),
+                                    inner: Arc::new(holon_filesystem::RealFileSystem)
+                                        as Arc<dyn FileSystem>,
+                                }) as Arc<dyn FileSystem>
+                            },
+                        ));
+                    }
+                    if let Some(gate) = watch_gate {
+                        injector.override_provider::<dyn FileChangeSource>(fluxdi::Provider::root(
+                            move |r| {
+                                let formats = r.resolve::<holon_core::FormatRegistry>();
+                                let endings = formats.extensions().map(|e| e.to_string());
+                                let watcher =
+                                    NotifyWatcher::new_unarmed_for_extensions(endings.collect());
+                                Arc::new(HeldWatcher::new(watcher, gate.clone()))
+                                    as Arc<dyn FileChangeSource>
+                            },
+                        ));
+                    }
                     holon_mcp::di::register_debug_services(injector);
                     Ok(())
                 },
@@ -1369,10 +1446,7 @@ impl TestEnvironment {
                     } else {
                         None
                     };
-                    let idle_signal = injector
-                        .try_resolve::<holon_orgmode::OrgSyncIdleSignal>()
-                        .ok();
-                    (doc_store, engine, idle_signal, injector.clone())
+                    (doc_store, engine, injector.clone())
                 },
             )
             .await?;
@@ -1383,10 +1457,6 @@ impl TestEnvironment {
         } else {
             None
         };
-        if wait_for_ready {
-            wait_for_vault_backlog(&injector).await?;
-        }
-
         let ctx = E2ETestContext::from_engine(backend_engine);
 
         holon::testing::database_stuck_guard::assert_guarded_in(&injector);
@@ -1412,11 +1482,15 @@ impl TestEnvironment {
         .await
         .expect("installing the editor-cell registry for this test session");
         self.latch_reactive_engine(reactive_engine);
-        if let Some(idle_signal) = idle_signal {
-            self.latch_org_sync_idle(idle_signal);
-        }
         self.latch_ctx(ctx);
 
+        if wait_for_ready {
+            self.settle_within(SETTLE_HANG_DEADLINE)
+                .await
+                .map_err(|gave_up| {
+                    anyhow::anyhow!("the started session did not settle {gave_up}")
+                })?;
+        }
         Ok(())
     }
 
@@ -1434,21 +1508,38 @@ impl TestEnvironment {
     /// Both halves run through the production `holon_app::shutdown_session`, so
     /// the harness cannot drift from the ordering the frontends use.
     pub async fn stop_app(&mut self) -> Result<()> {
+        self.each_seeded_block_is_one_node().await?;
         self.end_app(false).await
+    }
+
+    /// The take-in of `Journals.org` and the boot seed both make these blocks.
+    /// Each reader looks for a node by its id, so only a count shows a second
+    /// one.
+    async fn each_seeded_block_is_one_node(&self) -> Result<()> {
+        let Some(store) = self.loro_doc_store() else {
+            return Ok(());
+        };
+        let mut nodes: HashMap<String, usize> = HashMap::new();
+        for scope in [DocScope::Global, DocScope::Layout] {
+            let doc = store.read().await.get_doc(scope).await?;
+            let index = doc.with_read(|d| Ok(holon_loro::loro_backend::build_tid_index(d)))?;
+            for id in index.into_values() {
+                *nodes.entry(id).or_default() += 1;
+            }
+        }
+        for block in FrontendSession::<()>::build_default_layout_blocks(true)? {
+            let id = block.id.as_str();
+            let count = nodes.get(id).copied().unwrap_or(0);
+            assert!(count <= 1, "SECOND NODE: {id} has {count} nodes in Loro");
+        }
+        Ok(())
     }
 
     /// End the application as a killed process ends, through the production
     /// `holon_app::kill_session`: nothing is waited for and nothing is saved.
     /// [`Self::start_app`] then boots on what is left.
     pub async fn kill_app(&mut self) -> Result<()> {
-        holon_filesystem::crash_injection::arm("skip_written_hash_stamp");
-        self.end_app(true).await?;
-        assert_eq!(
-            holon_filesystem::crash_injection::armed(),
-            None,
-            "kill_app: the killed file sync never reached its hash stamp"
-        );
-        Ok(())
+        self.end_app(true).await
     }
 
     async fn end_app(&mut self, killed: bool) -> Result<()> {
@@ -1483,20 +1574,18 @@ impl TestEnvironment {
         self.debug_services.take();
         self.loro_sync_handle.take();
         self.reactive_engine.take();
-        self.org_sync_idle.take();
         self.loro_backend.take();
-        self.loro_org_idle.take();
         self.ctx.take();
-        shut_down?;
         #[cfg(test)]
         crate::pbt::frontend_slice::restart_reads_file::between_sessions();
         if let Some(database) = database {
             database
                 .freed(holon::di::session_database::FREE_WITHIN)
                 .await
-                .unwrap_or_else(|e| panic!("end_app: {e:#}"));
+                .unwrap_or_else(|e| panic!("end_app: {e:#}; the shutdown gave {shut_down:?}"));
         }
-        Ok(())
+        // After the wait: a caller can accept the error and start again.
+        shut_down
     }
 
     /// Assemble a `LoroMemory` (no-Turso) session entirely through DI
@@ -1544,76 +1633,11 @@ impl TestEnvironment {
                 let backend = backend.clone();
                 let shared_store = shared_store.clone();
                 let doc = doc.clone();
-                let org_fs = self.org_fs.clone();
-                let org_root = self.org_root.clone();
                 move |injector| {
-                    use holon_app::loro_seams::LoroAliasRegistrar;
-                    use holon_app::loro_seams::LoroBlockOrdering;
-                    use holon_app::loro_seams::LoroBlockReader;
-                    use holon_app::loro_seams::LoroDocumentManager;
                     vault.register(injector);
                     register_loro_block_query_source(injector, backend.clone());
                     register_loro_operation_engine(injector, shared_store.clone(), doc.clone());
                     register_block_query_frontend(injector);
-
-                    // Org file-sync over the Loro seams — the SAME
-                    // backend-blind core the Turso path uses (ADR 0004).
-                    // Register the three seams + alias registrar + config, then
-                    // the core; resolving the `FileSyncStarted` marker
-                    // (post-seed, below) spawns the controller. No `spawn_*`
-                    // call.
-                    injector.provide::<holon_orgmode::OrgModeConfig>(fluxdi::Provider::root(
-                        move |_| {
-                            fluxdi::Shared::new(holon_orgmode::OrgModeConfig::new(org_root.clone()))
-                        },
-                    ));
-                    let seed_gate = holon_orgmode::BootSeedGate::new();
-                    injector.provide::<holon_orgmode::BootSeedGate>(fluxdi::Provider::root(
-                        move |_| fluxdi::Shared::new(seed_gate.clone()),
-                    ));
-                    {
-                        let b = backend.clone();
-                        injector.provide::<dyn holon_filesystem::BlockReader>(
-                            fluxdi::Provider::root(move |_| {
-                                Arc::new(LoroBlockReader::new(b.clone()))
-                                    as Arc<dyn holon_filesystem::BlockReader>
-                            }),
-                        );
-                    }
-                    {
-                        let b = backend.clone();
-                        injector.provide::<dyn holon_filesystem::DocumentManager>(
-                            fluxdi::Provider::root(move |_| {
-                                Arc::new(LoroDocumentManager::new(b.clone()))
-                                    as Arc<dyn holon_filesystem::DocumentManager>
-                            }),
-                        );
-                    }
-                    {
-                        let b = backend.clone();
-                        injector.provide::<dyn holon_core::block_ordering::BlockOrdering>(
-                            fluxdi::Provider::root(move |_| {
-                                Arc::new(LoroBlockOrdering::new(b.clone()))
-                                    as Arc<dyn holon_core::block_ordering::BlockOrdering>
-                            }),
-                        );
-                    }
-                    {
-                        let store = shared_store.clone();
-                        injector.provide::<dyn holon_filesystem::AliasRegistrar>(
-                            fluxdi::Provider::root(move |_| {
-                                Arc::new(LoroAliasRegistrar {
-                                    doc_store: store.clone(),
-                                })
-                                    as Arc<dyn holon_filesystem::AliasRegistrar>
-                            }),
-                        );
-                    }
-                    holon_orgmode::di::register_org_file_sync_core(injector)
-                        .map_err(|e| anyhow::anyhow!("register_org_file_sync_core: {e}"))?;
-                    // Force the in-memory org fs over the core's real-disk
-                    // defaults.
-                    override_org_fs_bindings(injector, &org_fs, false);
                     Ok(())
                 }
             },
@@ -1627,43 +1651,7 @@ impl TestEnvironment {
         self.latch_session(session);
         self.latch_reactive_engine(reactive_engine);
 
-        // Start org sync by resolving the backend-blind FileSyncStarted marker
-        // (registered above via register_org_file_sync_core). Same
-        // self-starting DI path the Turso container uses — no `spawn_*` call,
-        // no hardcoded adapters.
-        injector
-            .resolve_async::<holon_orgmode::di::FileSyncStarted>()
-            .await;
-
-        // Seed the default layout (journals page, `__default__`, the bundled
-        // index.org root-layout/sidebars) as Block instances written straight
-        // into the Loro main storage once the initial scan has ingested the
-        // vault — the no-Turso analog of the Turso session's boot seed. Like
-        // it, only what the files lack is created.
-        let gate = injector.resolve::<holon_orgmode::BootSeedGate>();
-        let answer = gate.seed_answer();
-        let shutdown = injector.resolve::<holon_api::lifecycle::SessionShutdown>();
-        let seeded: anyhow::Result<()> = match gate.wait_scanned(&shutdown).await {
-            Err(scan) => Err(anyhow::anyhow!(
-                "no-Turso boot seed skipped, the initial scan could not run: {scan}"
-            )),
-            Ok(()) => seed_no_turso_layout(&backend).await,
-        };
-        answer.send(seeded.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
-        seeded?;
-        let mut org_ready = (*injector.resolve::<holon_orgmode::FileWatcherReadySignal>())
-            .clone()
-            .into_receiver();
-        org_ready
-            .wait_for(|v| v.is_some())
-            .await
-            .expect("FileWatcherReadySignal sender dropped");
-        match org_ready.borrow().as_ref().unwrap() {
-            Ok(()) => {}
-            Err(msg) => anyhow::bail!("no-Turso org sync startup failed: {msg}"),
-        }
-        wait_for_vault_backlog(&injector).await?;
-        self.latch_loro_org_idle(injector.resolve::<holon_orgmode::OrgSyncIdleSignal>());
+        seed_no_turso_layout(&backend).await?;
 
         self.latch_loro_backend(backend);
         self.latch_loro_doc_store(shared_store);
@@ -1739,12 +1727,6 @@ impl TestEnvironment {
             .unwrap_or_else(|_| panic!("reactive_engine already latched (start_app ran twice?)"));
     }
 
-    fn latch_org_sync_idle(&self, value: Arc<holon_orgmode::OrgSyncIdleSignal>) {
-        self.org_sync_idle
-            .set(value)
-            .unwrap_or_else(|_| panic!("org_sync_idle already latched (start_app ran twice?)"));
-    }
-
     fn latch_ctx(&self, value: E2ETestContext) {
         self.ctx
             .set(value)
@@ -1755,12 +1737,6 @@ impl TestEnvironment {
         self.loro_backend
             .set(value)
             .unwrap_or_else(|_| panic!("loro_backend already latched (start_app ran twice?)"));
-    }
-
-    fn latch_loro_org_idle(&self, value: std::sync::Arc<holon_orgmode::di::OrgSyncIdleSignal>) {
-        self.loro_org_idle
-            .set(value)
-            .unwrap_or_else(|_| panic!("loro_org_idle already latched (start_app ran twice?)"));
     }
 
     /// Whether any publish or op-dispatch failure was recorded since boot.
@@ -1845,10 +1821,8 @@ impl TestEnvironment {
     }
 
     /// The evidence for "an earlier store write did NOT reach the disk":
-    /// writes `sentinel` into org block `block_id` through the store, waits
-    /// until `file_name` holds it, then settles. Write-back runs in feed
-    /// order, so once the sentinel is on disk every earlier write has passed
-    /// write-back too.
+    /// writes `sentinel` into org block `block_id` through the store, settles,
+    /// and `file_name` must hold it.
     pub async fn sentinel_writeback(&self, file_name: &str, block_id: &str, sentinel: &str) {
         self.test_ctx()
             .query(
@@ -1858,62 +1832,37 @@ impl TestEnvironment {
             )
             .await
             .unwrap_or_else(|e| panic!("sentinel write into {block_id}: {e:#}"));
-        let net = self
-            .org_sync_idle
-            .get()
-            .or(self.loro_org_idle.get())
-            .expect("sentinel_writeback: no org sync loop is running")
-            .writeback_net()
-            .subscribe();
-        crate::polling::wait_woken(
-            &format!("sentinel {sentinel:?} written back to {file_name}"),
-            SETTLE_HANG_DEADLINE,
-            crate::polling::watch_wake(net),
-            || async {
-                let scanned = self
-                    .org_fs
-                    .scan_directory(self.org_root())
-                    .await
-                    .expect("scan the vault root");
-                let Some(path) = scanned
-                    .files
-                    .iter()
-                    .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(file_name))
-                else {
-                    return crate::polling::Probe::NotYet(format!("no file {file_name}"));
-                };
-                let content = self
-                    .org_fs
-                    .read_to_string(path)
-                    .await
-                    .expect("read a vault file the scan just listed");
-                if content.contains(sentinel) {
-                    crate::polling::Probe::Reached(())
-                } else {
-                    crate::polling::Probe::NotYet(content)
-                }
-            },
-        )
-        .await
-        .unwrap_or_else(|hung| panic!("{hung}"));
         self.settle().await;
+        let scanned = self
+            .org_fs
+            .scan_directory(self.org_root())
+            .await
+            .expect("scan the vault root");
+        let path = scanned
+            .files
+            .iter()
+            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(file_name))
+            .unwrap_or_else(|| panic!("no file {file_name} in the vault"));
+        let content = self
+            .org_fs
+            .read_to_string(path)
+            .await
+            .expect("read a vault file the scan just listed");
+        assert!(
+            content.contains(sentinel),
+            "sentinel {sentinel:?} was not written to {file_name}: {content}"
+        );
     }
 
     pub(crate) async fn settle_within(
         &self,
         deadline: std::time::Duration,
     ) -> std::result::Result<(), crate::pbt::convergence::GaveUp> {
-        let org_idle = self
-            .org_sync_idle
-            .get()
-            .or(self.loro_org_idle.get())
-            .cloned();
         converge_session(
             self.ctx.get().map(|ctx| ctx.engine()),
             self.loro_sync_handle.get().cloned(),
             self.injector.get(),
-            org_idle,
-            &self.org_emitted,
+            (!self.on_disk).then_some(&self.org_emitted),
             self.org_scanned_through.get(),
             deadline,
         )

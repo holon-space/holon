@@ -64,16 +64,12 @@ pub enum OpId {
     PairRetryReimport,
     /// Takes the refused type's name as `type`.
     DropRefusedTypeTable,
-    /// Takes the emptied file's document as `doc`.
+    /// Takes the condition's `subject` and the `saw` of its question.
     AcceptRemoval,
-    /// Takes the document as `doc`.
+    /// Takes the condition's `subject` and the `saw` of its question.
     RewriteFromStore,
-    /// Takes the held file's document as `doc`.
-    DiscardFileEdit,
-    /// Takes the held file's document as `doc`.
-    KeepFileCopy,
-    /// Takes the held file's document as `doc`.
-    PublishHere,
+    /// Takes the condition's `subject` and the `saw` of its question.
+    CloseNotice,
     /// Replaces an unreadable device key; only the user's own gesture fires it.
     CreateDeviceKey,
     LoadDeviceKey,
@@ -84,11 +80,7 @@ impl OpId {
         match self {
             Self::PairRetryReimport | Self::CreateDeviceKey | Self::LoadDeviceKey => "device",
             Self::DropRefusedTypeTable => "type_table",
-            Self::AcceptRemoval
-            | Self::RewriteFromStore
-            | Self::DiscardFileEdit
-            | Self::KeepFileCopy
-            | Self::PublishHere => "writeback",
+            Self::AcceptRemoval | Self::RewriteFromStore | Self::CloseNotice => "writeback",
         }
     }
 
@@ -98,9 +90,7 @@ impl OpId {
             Self::DropRefusedTypeTable => "drop_refused_table",
             Self::AcceptRemoval => "accept_removal",
             Self::RewriteFromStore => "rewrite_from_store",
-            Self::DiscardFileEdit => "discard_file_edit",
-            Self::KeepFileCopy => "keep_file_copy",
-            Self::PublishHere => "publish_here",
+            Self::CloseNotice => "close_notice",
             Self::CreateDeviceKey => "create_device_key",
             Self::LoadDeviceKey => "load_device_key",
         }
@@ -147,7 +137,6 @@ pub enum ClearingEvent {
     AcceptRemoval,
     RewriteFromStore,
     GoHome,
-    MountFileSwap,
     PostWriteCommand,
 }
 
@@ -160,9 +149,6 @@ pub enum AllClear {
     NextSuccessOf(ClearingEvent),
     /// The next ingest of the file the instance names that reports no problem.
     NextCleanIngest,
-    /// The next write-back render of the file the instance names that holds
-    /// every stored value.
-    NextFaithfulRender,
     /// The ingest that leaves the block the instance names in one file: the
     /// owner's file released it and a copy was adopted, or the copies are gone.
     BlockInOneFile,
@@ -173,6 +159,8 @@ pub enum AllClear {
     /// tasks that somebody can do, or is done or deleted itself.
     RequirementCanEnd,
     RemedyApplied,
+    /// The file sync finds the cause gone.
+    CauseEnds,
     /// Info only. See [`ConditionProfile::new`].
     Elapsed(Duration),
     /// The operation that raised it returns, whatever its outcome.
@@ -395,33 +383,6 @@ const VAULT_FILE_EMPTIED: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
-const REMOVAL_NOT_ACCEPTED: ConditionProfile = ConditionProfile::new(
-    ConditionSeverity::Warning,
-    "Removal not accepted",
-    icons::WARN,
-    ConditionPlacement::Toast,
-    AllClear::NextSuccessOf(ClearingEvent::AcceptRemoval),
-    &[],
-);
-
-const REWRITE_FROM_STORE_FAILED: ConditionProfile = ConditionProfile::new(
-    ConditionSeverity::Error,
-    "File not rewritten from Holon",
-    icons::BLOCKED,
-    ConditionPlacement::Toast,
-    AllClear::NextSuccessOf(ClearingEvent::RewriteFromStore),
-    &[],
-);
-
-const MOUNT_SWAP_REFUSED: ConditionProfile = ConditionProfile::new(
-    ConditionSeverity::Error,
-    "Shared page file not written",
-    icons::BLOCKED,
-    ConditionPlacement::Toast,
-    AllClear::NextSuccessOf(ClearingEvent::MountFileSwap),
-    &[],
-);
-
 const POST_WRITE_COMMAND_FAILED: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "Command after a file write failed",
@@ -431,34 +392,13 @@ const POST_WRITE_COMMAND_FAILED: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
-const CRASH_WRITE_AMBIGUOUS: ConditionProfile = ConditionProfile::new(
-    ConditionSeverity::Warning,
-    "Check blocks an interrupted write touched",
-    icons::WARN,
-    ConditionPlacement::Toast,
-    AllClear::UntilRestart,
-    &[],
-);
-
-const CONTAINER_TITLE_REFUSED: ConditionProfile = ConditionProfile::new(
-    ConditionSeverity::Warning,
-    "Title of a shared block's page not changed",
-    icons::WARN,
-    ConditionPlacement::Toast,
-    AllClear::UntilRestart,
-    &[],
-);
-
 const SHARE_FILE_HELD: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "Shared page file held",
     icons::BLOCKED,
     ConditionPlacement::Toast,
     AllClear::RemedyApplied,
-    &[
-        RemedySlot::Retry(OpId::DiscardFileEdit),
-        RemedySlot::Retry(OpId::KeepFileCopy),
-    ],
+    &[],
 );
 
 const SHARE_FILE_HELD_FOREIGN_ID: ConditionProfile = ConditionProfile::new(
@@ -467,11 +407,7 @@ const SHARE_FILE_HELD_FOREIGN_ID: ConditionProfile = ConditionProfile::new(
     icons::BLOCKED,
     ConditionPlacement::Toast,
     AllClear::RemedyApplied,
-    &[
-        RemedySlot::Retry(OpId::PublishHere),
-        RemedySlot::Retry(OpId::DiscardFileEdit),
-        RemedySlot::Retry(OpId::KeepFileCopy),
-    ],
+    &[],
 );
 
 const FILE_COPY_KEPT: ConditionProfile = ConditionProfile::new(
@@ -516,15 +452,6 @@ const LOCAL_EDIT_NOT_APPLIED: ConditionProfile = ConditionProfile::new(
     icons::BLOCKED,
     ConditionPlacement::Toast,
     AllClear::UntilRestart,
-    &[],
-);
-
-const WRITEBACK_LOSSY: ConditionProfile = ConditionProfile::new(
-    ConditionSeverity::Warning,
-    "Some values of this file could not be written to it",
-    icons::WARN,
-    ConditionPlacement::Toast,
-    AllClear::NextFaithfulRender,
     &[],
 );
 
@@ -843,15 +770,6 @@ const OWNER_RECOVERY_CODE_NOT_SHOWN: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
-const VAULT_BACKLOG_INGESTING: ConditionProfile = ConditionProfile::new(
-    ConditionSeverity::Warning,
-    "Reading the read-only files",
-    icons::RETRY,
-    ConditionPlacement::Toast,
-    AllClear::RaisingOperationEnds,
-    &[],
-);
-
 const WATCH_VIEWS_REBUILDING: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "Rebuilding views",
@@ -935,15 +853,6 @@ const DELETION_ENDED_BY_EDIT: ConditionProfile = ConditionProfile::new(
 const DELETED_BLOCK_CHANGED_IN_HOLON: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "A deleted block was put back",
-    icons::WARN,
-    ConditionPlacement::Toast,
-    AllClear::UntilRestart,
-    &[],
-);
-
-const COMPANION_PAGE_ID_OVERRULED: ConditionProfile = ConditionProfile::new(
-    ConditionSeverity::Warning,
-    "A folder's page `#+ID` was not applied",
     icons::WARN,
     ConditionPlacement::Toast,
     AllClear::UntilRestart,
@@ -1296,12 +1205,7 @@ impl ConditionKind {
             Self::ForeignIdCollision(_) => FOREIGN_ID_COLLISION,
             Self::VaultIngestFailed(_) => VAULT_INGEST_FAILED,
             Self::VaultFileEmptied { .. } => VAULT_FILE_EMPTIED,
-            Self::RemovalNotAccepted { .. } => REMOVAL_NOT_ACCEPTED,
-            Self::RewriteFromStoreFailed { .. } => REWRITE_FROM_STORE_FAILED,
-            Self::MountSwapRefused { .. } => MOUNT_SWAP_REFUSED,
             Self::PostWriteCommandFailed { .. } => POST_WRITE_COMMAND_FAILED,
-            Self::CrashWriteAmbiguous { .. } => CRASH_WRITE_AMBIGUOUS,
-            Self::ContainerTitleRefused { .. } => CONTAINER_TITLE_REFUSED,
             Self::ShareFileHeld {
                 of: crate::HeldFor::NoBase | crate::HeldFor::OpenWrite,
                 ..
@@ -1316,7 +1220,6 @@ impl ConditionKind {
             Self::EditRefusedByShape { .. } => EDIT_REFUSED_BY_SHAPE,
             Self::LocalEditNotApplied { .. } => LOCAL_EDIT_NOT_APPLIED,
             Self::WritebackDegraded(_) => WRITEBACK_DEGRADED,
-            Self::WritebackLossy { .. } => WRITEBACK_LOSSY,
             Self::IntegrationConnectFailed { .. } => INTEGRATION_CONNECT_FAILED,
             Self::IntegrationConnectSlow { .. } => INTEGRATION_CONNECT_SLOW,
             Self::IntegrationDiscoveryIncomplete { .. } => INTEGRATION_DISCOVERY_INCOMPLETE,
@@ -1356,7 +1259,6 @@ impl ConditionKind {
             Self::NestedShareLoaded { .. } => NESTED_SHARE_LOADED,
             Self::DuplicateMount { .. } => DUPLICATE_MOUNT,
             Self::WatchViewsRebuilding => WATCH_VIEWS_REBUILDING,
-            Self::VaultBacklogIngesting { .. } => VAULT_BACKLOG_INGESTING,
             Self::ProfileRefused { .. } => PROFILE_REFUSED,
             Self::TypeProfileRefused(_) => TYPE_PROFILE_REFUSED,
             Self::IntegrationTypeRefused { .. } => INTEGRATION_TYPE_REFUSED,
@@ -1366,7 +1268,6 @@ impl ConditionKind {
             Self::DeletionUndoneBlockInOtherFile { .. } => DELETION_UNDONE_BLOCK_IN_OTHER_FILE,
             Self::DeletionEndedByEdit { .. } => DELETION_ENDED_BY_EDIT,
             Self::DeletedBlockChangedInHolon { .. } => DELETED_BLOCK_CHANGED_IN_HOLON,
-            Self::CompanionPageIdOverruled { .. } => COMPANION_PAGE_ID_OVERRULED,
             Self::FileEditOverruled { .. } => FILE_EDIT_OVERRULED,
             Self::HolonEditOverruled { .. } => HOLON_EDIT_OVERRULED,
             Self::VaultSyncNotStarted { .. } => VAULT_SYNC_NOT_STARTED,
@@ -1404,6 +1305,7 @@ impl ConditionKind {
             Self::DeviceKeyUnavailable { .. } => DEVICE_KEY_UNAVAILABLE,
             Self::DeviceKeyReplaced { .. } => DEVICE_KEY_REPLACED,
             Self::HomeNotSet { .. } => HOME_NOT_SET,
+            Self::FileSync(notice) => notice.kind.profile(),
         }
     }
 }

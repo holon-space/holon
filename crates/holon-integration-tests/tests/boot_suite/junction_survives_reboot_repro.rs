@@ -1,62 +1,12 @@
-//! Reproducer for task #71 (dogfood, 2026-07-29): after an app restart over an
-//! existing DB, `block_tags` holds ZERO rows while the vault's pages are still
-//! `Page`-tagged — every page then renders a degraded breadcrumb banner.
-//!
-//! The restart seam has two halves and the bug needs both:
-//!
-//! 1. `BlockSchemaModule::ensure_schema` unconditionally `DROP TABLE IF EXISTS
-//!    block_tags` (and `block_requires`, `advice_suppressed`) on EVERY boot,
-//!    then recreates them empty. `block_raw` is `CREATE TABLE IF NOT EXISTS`
-//!    and survives — so the junctions, and only the junctions, start each boot
-//!    empty.
-//! 2. `FileSyncController`'s cold-boot fast path skips ingest for every file
-//!    whose disk bytes still hash to the persisted `file.content_hash`. That
-//!    skip is what would otherwise re-assert the junction rows, so on an
-//!    unchanged vault nothing ever refills them.
-//!
-//! WHAT THESE TESTS DO AND DO NOT PROVE — measured, not assumed:
-//!
-//! WHETHER BOOT 2 TAKES THE COLD-BOOT SKIP IS UNRESOLVED. Do not build on
-//! either answer.
-//!
-//! `reboot_harness_takes_the_cold_boot_fast_path_skip` asks the question with a
-//! sound discriminator: corrupt a block's `content` in SQL only, leaving the
-//! org file and its stored hash untouched. An ingest that RUNS finds
-//! `content_differs` true and overwrites the corruption; a SKIPPED ingest
-//! leaves it standing. In this file the corruption is consistently OVERWRITTEN
-//! (2/2 runs, including in isolation), i.e. boot 2 re-ingests and the skip does
-//! NOT fire — which contradicts an independent run of the same probe shape that
-//! saw the corruption survive. Until that is reconciled the probe asserts only
-//! its premise and PRINTS the verdict.
-//!
-//! Note what does NOT work, because this file got it wrong once: comparing a
-//! block's `updated_at` across an unwiped reboot is not evidence of a skip, as
-//! a re-ingest of an unchanged vault writes nothing either. Only a store-vs-org
-//! divergence discriminates — which is why the question above is open rather
-//! than answered.
-//!
-//! Independently of that open question,
-//! `wiped_junction_is_repaired_on_next_boot` shows a junction emptied between
-//! boots coming back on the next boot. In the Loro wiring the repair is the
-//! projection's cold-boot reconcile: it diffs the SQL sink against the Loro
-//! tree, the root's missing `Page` row is a difference, and an update writes
-//! it back. Measured: dropping the reconcile's updates leaves the row missing;
-//! dropping the `set_page(true)` of the ingest's page re-creation does not.
-//!
-//! So the self-heal is re-derivation triggered by MISSING DERIVED STATE rather
-//! than by the file changing.
-//!
-//! CONSEQUENCE: these cases cannot go red for the LIVE symptom (a real vault
-//! stuck at zero rows), because in this configuration the system self-repairs.
-//! They are regression guards for the reboot contract, not a reproduction of
-//! the dogfooded bug. The live mystery is the BOUNDARY of that self-heal: a
-//! page whose re-creation cannot complete — a quarantined file or an identity
-//! collision, both of which Martin's vault has — never heals. Do not read a
-//! green run here as evidence that a deployed database is healthy.
+//! The junction tables `block_tags` and `block_requires` hold the same rows
+//! after a restart over an existing database, and a junction that an earlier
+//! version emptied comes back at the next start: the projection compares the
+//! SQL rows with the Loro tree and writes each missing row. An unchanged file
+//! writes nothing at a start, so no file brings the rows back.
 //!
 //! @pbt kind harness
 //! @pbt covers reboot-junction-loss — block_tags/block_requires emptied by the
-//! boot schema migration and never rebuilt behind the unchanged-file fast path
+//! boot schema migration and never rebuilt
 //! @pbt overlaps general_e2e_composed_pbt — kept: the keystone's
 //! `SimulateRestart` is a file-touch re-ingest, not a storage reboot (F9), so
 //! it structurally cannot see a boot-time DROP.
@@ -115,25 +65,6 @@ async fn wait_for_seed(env: &TestEnvironment) {
             std::time::Instant::now() < deadline,
             "org scan never populated both seeded blocks (have {} rows)",
             rows.len()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// Wait until the org scan has landed `alpha.org`'s block.
-async fn wait_for_seed_alpha(env: &TestEnvironment) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(25);
-    loop {
-        let rows = env
-            .query_sql("SELECT id FROM block_raw WHERE id = 'block:blk-a'")
-            .await
-            .expect("query block_raw");
-        if !rows.is_empty() {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "org scan never populated block:blk-a"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -329,43 +260,12 @@ fn loro_written_edge_fields_survive_reboot_over_existing_db() {
     });
 }
 
-/// Diagnostic: the `(file_id, content_hash)` pairs the NEXT boot's cold-boot
-/// fast path loads. A file with no stored hash can never be skipped, so an
-/// empty result means the harness does not exercise the skip at all — the
-/// reboot seam would then be covered only in its re-ingesting form.
-async fn file_hashes(env: &TestEnvironment) -> Vec<(String, String)> {
-    env.query_sql("SELECT id, content_hash FROM file")
-        .await
-        .expect("query file hashes")
-        .iter()
-        .map(|r| {
-            let id = r
-                .get("id")
-                .and_then(|v| v.as_string())
-                .unwrap_or("<none>")
-                .to_string();
-            let hash = r
-                .get("content_hash")
-                .and_then(|v| v.as_string())
-                .unwrap_or("")
-                .to_string();
-            (id, hash)
-        })
-        .collect()
-}
-
 /// The EXISTING-DATABASE repair case: every already-deployed database has had
-/// its junctions wiped by a previous boot's `DROP TABLE`, and the
-/// unchanged-file fast path means nothing re-derives them. Removing the DROP
-/// fixes new databases but leaves those permanently degraded.
+/// its junctions wiped by a previous boot's `DROP TABLE`, and an unchanged file
+/// re-derives nothing.
 ///
 /// This models such a database directly: populate, wipe the junction the way a
 /// pre-repair boot did, then reboot. Boot 2 must bring the rows back.
-///
-/// It doubles as the experiment that decides HOW the repair must work: if a
-/// plain re-ingest restores the rows, the repair only has to refuse the
-/// fast-path skip for one boot; if it does not, the rows must be re-projected
-/// from the Loro tree, which is the authority that holds them.
 #[test]
 fn wiped_junction_is_repaired_on_next_boot() {
     let rt = runtime();
@@ -386,10 +286,6 @@ fn wiped_junction_is_repaired_on_next_boot() {
         assert!(
             boot1.iter().any(|(_, t)| t == "Page"),
             "premise: boot-1 derives Page tags. block_tags = {boot1:?}"
-        );
-        eprintln!(
-            "[wipe-repair] boot-1 file hashes = {:?}",
-            file_hashes(&env).await
         );
         let root_page = ("block:page-alpha".to_string(), "Page".to_string());
         assert!(
@@ -417,7 +313,7 @@ fn wiped_junction_is_repaired_on_next_boot() {
         eprintln!("[wipe-repair] boot-2 block_tags = {boot2:?}");
 
         // The cold-boot reconcile (SQL sink vs Loro tree) writes the root's
-        // wiped `Page` row back; see the module doc. A page whose re-creation
+        // wiped `Page` row back. A page whose re-creation
         // cannot complete (quarantined file, identity collision) is the open
         // boundary of this self-heal.
         assert!(
@@ -438,90 +334,7 @@ fn wiped_junction_is_repaired_on_next_boot() {
     });
 }
 
-/// FIDELITY PROBE (task #87): does the reboot harness actually exercise the
-/// cold-boot fast-path SKIP?
-///
-/// It matters because the skip is the half of the junction-loss bug that makes
-/// the loss PERMANENT: a re-ingested file re-derives its `Page` tag from org
-/// (`parser.rs` `set_page(true)`), so only a SKIPPED file stays empty. If this
-/// harness re-ingests every file on boot 2, then no test built on it can go red
-/// for the live symptom, and the coverage it appears to provide is illusory.
-///
-/// THE DISCRIMINATOR: corrupt a block's `content` in SQL ONLY between boots,
-/// leaving the org file and the stored `file.content_hash` untouched. The org
-/// text and the store now disagree, so an ingest that RUNS finds
-/// `content_differs` true and overwrites the corruption from disk; an ingest
-/// that is SKIPPED leaves it standing. Surviving corruption therefore proves
-/// the skip fired.
-///
-/// It has to be a divergence like this. Comparing a block's `updated_at` (or
-/// any field) across an UNWIPED reboot proves nothing, because on an unchanged
-/// vault a re-ingest writes nothing either — an earlier revision of this file
-/// did exactly that and read a no-op as evidence of a skip.
-#[test]
-fn reboot_harness_takes_the_cold_boot_fast_path_skip() {
-    let rt = runtime();
-    rt.clone().block_on(async move {
-        let mut env = TestEnvironment::new(rt).expect("TestEnvironment::new");
-        env.write_org_file("alpha.org", ALPHA_ORG)
-            .await
-            .expect("write alpha.org");
-
-        env.start_app(true).await.expect("boot-1 start_app");
-        wait_for_seed_alpha(&env).await;
-        settle(&env).await;
-
-        let hashes = file_hashes(&env).await;
-        assert!(
-            hashes.iter().any(|(_, h)| !h.is_empty()),
-            "premise: boot-1 persists a `file.content_hash`, without which the skip is \
-             unreachable by construction. file rows = {hashes:?}"
-        );
-
-        // SQL only — the org file on disk and its stored hash stay as they
-        // were, so the fast path still believes this file is unchanged.
-        env.query_sql(
-            "UPDATE block_raw SET content = 'CORRUPTED-BY-PROBE' WHERE id = 'block:blk-a'",
-        )
-        .await
-        .expect("corrupt block content in SQL");
-
-        env.stop_app().await.expect("stop_app");
-        env.start_app(true).await.expect("boot-2 start_app");
-        wait_for_seed_alpha(&env).await;
-        settle(&env).await;
-
-        let after = env
-            .query_sql("SELECT content FROM block_raw WHERE id = 'block:blk-a'")
-            .await
-            .expect("read content after reboot")
-            .first()
-            .and_then(|r| r.get("content"))
-            .and_then(|v| v.as_string())
-            .expect("block:blk-a must exist")
-            .to_string();
-
-        let skipped = after == "CORRUPTED-BY-PROBE";
-        eprintln!(
-            "[fidelity] boot-2 content = {after:?} => boot-2 {}",
-            if skipped {
-                "TOOK THE SKIP (corruption survived — no ingest)"
-            } else {
-                "RE-INGESTED (corruption overwritten from org — skip did NOT fire)"
-            }
-        );
-        // Asserts the PREMISE only, deliberately. Two independent runs of this
-        // discriminator disagree on the verdict (see the module doc), so
-        // pinning either answer here would encode a conclusion the evidence
-        // does not yet support. Read the printed verdict.
-        assert!(
-            hashes.iter().any(|(_, h)| !h.is_empty()),
-            "the stored `file.content_hash` must still exist for the skip to be reachable at all"
-        );
-    });
-}
-
-/// The SECOND, separable finding: why the left sidebar keeps rendering a tree
+/// Why the left sidebar keeps rendering a tree
 /// while its own SQL returns nothing.
 ///
 /// The sidebar's backing query (`assets/default/index.org`,

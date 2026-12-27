@@ -30,7 +30,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use holon_filesystem::FileSystem as _;
 use holon_integration_tests::TestEnvironmentBuilder;
+
+use super::kept_copies;
 
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
@@ -40,6 +43,15 @@ fn init_tracing() {
         .with_writer(std::io::stderr)
         .with_test_writer()
         .try_init();
+}
+
+/// The list that the MCP tool `refused_files` shows.
+fn listed(app: &holon_integration_tests::TestEnvironment) -> Vec<holon_conditions::RefusedFile> {
+    let bus = app
+        .injector()
+        .expect("injector")
+        .resolve::<Arc<holon_conditions::ConditionBus>>();
+    bus.refused_files("org")
 }
 
 fn runtime() -> Arc<tokio::runtime::Runtime> {
@@ -96,18 +108,28 @@ const BAD_FILE: &str = "\
 :END:
 ";
 
-// A `:Page:` under a plain heading owns no derivable file, so its ingest is
-// refused (`UNRESOLVABLE INGEST DROP`): a real per-file scan failure.
+/// One headline with two priorities, so Holon cannot read it as a page.
 const REFUSED_FILE: &str = "\
 #+ID: refused-doc
 #+TITLE: Refused Doc
-* Plain Heading
+* [#A] Plain Heading
 :PROPERTIES:
 :ID: refused-plain
+:priority: B
+:END:
+";
+
+/// A page as a line below a plain heading.
+const NESTED_PAGE_FILE: &str = "\
+#+ID: nesting-doc
+#+TITLE: Nesting Doc
+* Plain Heading
+:PROPERTIES:
+:ID: nesting-plain
 :END:
 ** Nested :Page:
 :PROPERTIES:
-:ID: refused-nested-page
+:ID: nesting-nested-page
 :END:
 ";
 
@@ -125,21 +147,11 @@ fn a_refused_file_does_not_skip_the_default_layout_seed() {
             .await
             .expect("boot must not fail when one vault file is refused");
 
-        let scan_error = format!(
-            "{:#}",
-            env.injector()
-                .expect("the Turso test environment latches its injector")
-                .resolve::<holon_orgmode::FileWatcherReadySignal>()
-                .wait_ready()
-                .await
-                .expect_err(
-                    "the refused file must surface as a per-file scan failure — otherwise this \
-                     test does not exercise one",
-                )
-        );
+        env.settle().await;
+        let refused = listed(&env);
         assert!(
-            scan_error.contains("zzz_refused.org"),
-            "the scan failure must name the refused file; got: {scan_error}"
+            refused.len() == 1 && refused[0].path.ends_with("zzz_refused.org"),
+            "premise: this one file is refused: {refused:?}"
         );
 
         env.wait_for_block("block:good-root", SYNC_TIMEOUT).await
@@ -153,6 +165,129 @@ fn a_refused_file_does_not_skip_the_default_layout_seed() {
             .unwrap_or_else(|hung| panic!("seeded block {id} is missing: one refused file skipped the whole default-layout \
                  seed: {hung}"));
         }
+    });
+}
+
+/// A page below a plain heading: each line of the file stays in a file of the
+/// vault and on a page, after the start and after the next one.
+#[test]
+fn a_page_below_a_plain_heading_keeps_its_text() {
+    init_tracing();
+    let rt = runtime();
+    rt.clone().block_on(async {
+        let mut app = TestEnvironmentBuilder::new()
+            .with_org_file("nesting.org", NESTED_PAGE_FILE)
+            .build(rt.clone())
+            .await
+            .expect("boot");
+        for moment in ["the start", "the next start"] {
+            app.settle().await;
+            let scanned = app.org_fs.scan_directory(app.org_root()).await;
+            let mut files = Vec::new();
+            for path in scanned.expect("scan the vault").files {
+                let text = app.org_fs.read_to_string(&path).await.expect("read");
+                if text.contains("nesting-") {
+                    files.push((path.display().to_string(), text));
+                }
+            }
+            let sql = "SELECT id || ' < ' || coalesce(parent_id, '') || ' ' || content AS found \
+                       FROM block_raw WHERE id LIKE 'block:nesting-%' ORDER BY id";
+            let rows = app.query_sql(sql).await.expect("the rows");
+            let rows: Vec<&str> = rows
+                .iter()
+                .map(|row| row["found"].as_string().expect("text"))
+                .collect();
+            let told = listed(&app)
+                .iter()
+                .any(|file| file.path.ends_with("nesting.org"));
+            println!(
+                "[nested] {moment}: files {files:#?} rows {rows:#?} notices {:#?}",
+                kept_copies::file_sync_notices(&app)
+            );
+            for id in ["nesting-plain", "nesting-nested-page"] {
+                assert!(
+                    files.iter().any(|(_, text)| text.contains(id)),
+                    "{moment}: {id} is in no file: {files:#?}"
+                );
+                assert!(
+                    rows.iter()
+                        .any(|row| row.starts_with(&format!("block:{id} ")))
+                        || told,
+                    "{moment}: {id} is on no page, and no notice says so"
+                );
+            }
+            app.stop_app().await.expect("stop");
+            app.start_app(true).await.expect("start");
+        }
+        app.stop_app().await.expect("stop");
+    });
+}
+
+/// A line with two priorities beside a plain line, there at the first start:
+/// the file keeps both values and is in the list of refused files, over an edit
+/// in Holon and a restart. The file that the user puts right leaves the list.
+#[test]
+fn a_file_with_two_priorities_keeps_both() {
+    init_tracing();
+    let rt = runtime();
+    rt.clone().block_on(async {
+        let text = format!("{REFUSED_FILE}* Other line\n:PROPERTIES:\n:ID: refused-other\n:END:\n");
+        let mut app = TestEnvironmentBuilder::new()
+            .with_org_file("mmm_good.org", GOOD_FILE)
+            .with_org_file("zzz_refused.org", text.as_str())
+            .build(rt.clone())
+            .await
+            .expect("boot");
+        app.settle().await;
+        let shown = app
+            .query_sql("SELECT id FROM block_raw WHERE id = 'block:refused-other'")
+            .await
+            .expect("the rows");
+        println!("[two priorities] the other line in Holon: {shown:?}");
+        let edited = if shown.is_empty() {
+            "good-root"
+        } else {
+            "refused-other"
+        };
+        app.update_block_content(edited, "Edited in Holon")
+            .await
+            .expect("the edit in Holon");
+        for moment in ["after the edit", "after the next start"] {
+            app.settle().await;
+            let path = app.org_file_path("zzz_refused.org");
+            let file = app.org_fs.read_to_string(&path).await.expect("read");
+            let refused = listed(&app);
+            println!("[two priorities] {moment}: {file:?} refused {refused:?}");
+            assert!(
+                file.contains("* [#A] Plain Heading") && file.contains(":priority: B"),
+                "{moment}: a priority is gone: {file}"
+            );
+            assert!(
+                refused.len() == 1 && refused[0].path.ends_with("zzz_refused.org"),
+                "{moment}: the list of refused files: {refused:?}"
+            );
+            app.stop_app().await.expect("stop");
+            app.start_app(true).await.expect("start");
+        }
+        app.settle().await;
+        let right = text.replace("[#A] ", "");
+        app.write_org_file("zzz_refused.org", &right)
+            .await
+            .expect("put the file right");
+        let seq = app.org_fs.last_change_seq();
+        app.wait_for_org_change_processed(seq, SYNC_TIMEOUT).await;
+        for moment in ["put right", "put right, after the next start"] {
+            app.settle().await;
+            assert!(listed(&app).is_empty(), "{moment}: {:?}", listed(&app));
+            let rows = app
+                .query_sql("SELECT id FROM block_raw WHERE id = 'block:refused-plain'")
+                .await
+                .expect("the rows");
+            assert_eq!(rows.len(), 1, "{moment}: the page is not in Holon");
+            app.stop_app().await.expect("stop");
+            app.start_app(true).await.expect("start");
+        }
+        app.stop_app().await.expect("stop");
     });
 }
 

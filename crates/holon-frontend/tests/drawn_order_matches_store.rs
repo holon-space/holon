@@ -187,6 +187,36 @@ struct Booted {
     _dir: tempfile::TempDir,
     engine: Arc<ReactiveEngine>,
     session: Arc<holon_frontend::FrontendSession>,
+    shutdown: Arc<holon_api::lifecycle::SessionShutdown>,
+}
+
+/// Ends the tasks of a session that a test drops without a quit. A file sync
+/// that outlives its database or its runtime reports a fault.
+fn end_dropped_session(shutdown: &holon_api::lifecycle::SessionShutdown) {
+    shutdown.token().cancel();
+    let here = tokio::runtime::Handle::try_current();
+    if here.is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread) {
+        // Its tasks cannot run while this thread waits.
+        return;
+    }
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a runtime to wait in");
+            let ended = rt.block_on(shutdown.shutdown(std::time::Duration::from_secs(2)));
+            if let Err(late) = ended {
+                eprintln!("[test harness] a dropped session still runs: {late}");
+            }
+        });
+    });
+}
+
+impl Drop for Booted {
+    fn drop(&mut self) {
+        end_dropped_session(&self.shutdown);
+    }
 }
 
 async fn boot(loro: bool) -> Booted {
@@ -245,6 +275,7 @@ async fn boot(loro: bool) -> Booted {
         _dir: dir,
         engine,
         session,
+        shutdown: injector.resolve(),
     }
 }
 

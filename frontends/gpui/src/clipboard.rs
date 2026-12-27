@@ -66,6 +66,7 @@ pub fn say(outcome: Result<String, String>, cx: &mut App) {
             detail: detail.into(),
             condition: None,
             refusals: None,
+            question: None,
         },
         cx,
     );

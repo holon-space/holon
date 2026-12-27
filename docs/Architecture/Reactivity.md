@@ -41,8 +41,7 @@ Three refinements that make this precise:
    from the dispatch until the apply. `UiWatermark::owed()` names every such
    entry by key.
 2. **Applies to every derived holder, not just SQL matviews.** Turso matviews,
-   `LiveData` mirrors, stream combinators, the per-document
-   membership of `FileSyncController`, UI row snapshots
+   `LiveData` mirrors, stream combinators, UI row snapshots
    (`ReactiveRenderedRows`) — anything that caches a function of upstream
    state owes the same equation.
 3. **A violation is an architecture bug, not a call-site bug.** When a holder
@@ -70,10 +69,6 @@ The abstraction is `LiveData::group_by`
 emitting `GroupedDiff::Remove { group: old }` **strictly before**
 `Upsert { group: new }` on a key change, and routing feed-level `Remove`s via
 the accumulator (the value is gone; retained state is the only truth).
-The org write-back (`crates/holon-orgmode/src/di.rs`) consumes its successor
-`LiveData::home_by` (`crates/holon-api/src/live_data/home_by.rs`), which keeps
-the owning document **and** the previous sibling of each block in its
-accumulator.
 
 ### 2. Retraction before assertion
 
@@ -148,9 +143,7 @@ A combinator's `Err` item ends the stream permanently — correct for corrupt
 internal state (continuing would fold on garbage), far too fatal for
 transient upstream faults. The pattern: **encode recoverable fallbacks in the
 key/value domain** and `tracing::error!` loudly, reserving
-stream-`Err` for genuinely unrecoverable states. `home_by` ends its stream on
-an authority error; the org write-back runs it under `spawn_supervised`, which
-starts a fresh subscription and discloses when it gives up. Never a silent skip: that is
+stream-`Err` for genuinely unrecoverable states. Never a silent skip: that is
 the swallowed-error anti-pattern with extra steps.
 
 ### 5. Enforcement is differential, not anecdotal
@@ -164,8 +157,8 @@ Two mechanical patterns keep the contract honest:
   (`HOLON_PBT_MATVIEW_STALE`) proving the red end-to-end.
 - **Per-event fold-equality PBTs** for combinators: after every input diff,
   the fold of emitted output diffs must equal the naive recomputation over
-  the reference model (`prop_convergence` in the tests of `group_by` and `home_by`), with a
-  **strawman red** (`home_diffs_strawman`) proving the property catches the real defect
+  the reference model (`prop_convergence` in the tests of `group_by`), with a
+  **strawman red** proving the property catches the real defect
   class before the implementation exists.
 
 When an oracle cannot go red deterministically (a race needs an injection

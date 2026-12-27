@@ -449,7 +449,7 @@ Local files (Org Mode, and read-only formats from bundled plugins) provide an ad
 └─────────────────────────────────────────┘
 ```
 
-The "bidirectional sync" arrow is not a direct file↔Loro coupling: it runs through ports. A format-agnostic `FileSyncController` (in `holon-filesystem`) drives the sync, parsing/rendering each file through a `FileFormatAdapter` (`OrgFormatAdapter`, `PluginFormatAdapter`) and writing through ports such as `BlockOrdering` and `DocumentManager` — so file formats are peers, and the CRDT box is the default-wired backend, both swappable. `crates/holon-markdown` holds read-only Markdown adapters that are not registered. See [Sync.md §FileFormatAdapter](Sync.md) and [ADR 0004](../adr/0004-domain-adapter-actor-split.md).
+The "bidirectional sync" arrow is not a direct file↔Loro coupling: it runs through ports. The core of file sync (`crates/holon-file-sync`) knows no org text and no Loro. It decides on parsed lines and works through a file port, a store port and a `Format`, so file formats are peers and the store behind the port is Loro or SQL. `crates/holon-markdown` holds read-only Markdown adapters that are not registered. See [Sync.md, File sync](Sync.md#file-sync) and [ADR 0004](../adr/0004-domain-adapter-actor-split.md).
 
 **Capabilities**:
 
@@ -458,7 +458,7 @@ The "bidirectional sync" arrow is not a direct file↔Loro coupling: it runs thr
 - Enables interop with other tools
 - Provides human-readable backup and portability
 
-**Reconciliation strategy (shipped)**: every file replica keeps a per-replica **base** in `SyncBaseStore` (`crates/holon-filesystem/src/sync_base_store.rs`); an external file edit becomes inbound intent as `diff(base, current)` (conflict detection in `sync_conflict.rs`, ports in `sync_ports.rs`), driven by the format-agnostic `FileSyncController`. The consolidator resolves it as a 3-way merge against the base; per-field merge fidelity degrades down the ladder **op-CRDT ≻ base-limited 3-way ≻ LWW**, with text getting real op-level merges from states alone via `TransientLoroTextMerge` (`crates/holon-loro/src/text_merge_provider.rs`). See [Replication.md](Replication.md) §3/§9 and [Model.md](Model.md) invariants 9–11. The goal holds: you can always edit your notes in any text editor, and Holon incorporates those changes.
+**Reconciliation strategy**: for each file, file sync keeps the text that the file and the store had at the last sync, the **base**. It compares both sides with the base, so an outside edit and an edit in Holon are both known as edits, and it merges them field by field. A text that the merge cannot keep goes into a kept copy, with a notice. [Sync.md, File sync](Sync.md#file-sync) has the rules, [Replication.md](Replication.md) §3 the model behind them. The goal holds: you can always edit your notes in any text editor, and Holon incorporates those changes.
 
 ### Sync Token Management
 

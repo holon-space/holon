@@ -1819,6 +1819,7 @@ impl Render for EditorView {
                                             detail: detail.into(),
                                             condition: None,
                                             refusals: None,
+                                            question: None,
                                         },
                                         cx,
                                     );
@@ -2266,6 +2267,7 @@ fn apply_popup_action(
                                     detail: detail.into(),
                                     condition: None,
                                     refusals: None,
+                                    question: None,
                                 },
                                 cx,
                             );
@@ -2315,6 +2317,7 @@ fn apply_popup_action(
                     detail: message.into(),
                     condition: None,
                     refusals: None,
+                    question: None,
                 },
                 cx,
             );

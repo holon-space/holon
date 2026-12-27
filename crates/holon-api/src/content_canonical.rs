@@ -34,5 +34,20 @@ pub fn canonicalize_stored_content(content: &str, is_source: bool) -> String {
     }
 }
 
+/// The text without the spaces and tabs at the ends of its title and the blank
+/// lines at the ends of its body: org has no place for those, and a person who
+/// types leaves them at each pause.
+pub fn without_end_blanks(text: &str) -> String {
+    let own = |line: &str| line.trim_matches([' ', '\t']).to_string();
+    let (title, body) = text.split_once('\n').unwrap_or((text, ""));
+    let lines: Vec<&str> = body.split('\n').collect();
+    let first = lines.iter().position(|line| !own(line).is_empty());
+    let last = lines.iter().rposition(|line| !own(line).is_empty());
+    match first.zip(last) {
+        Some((first, last)) => format!("{}\n{}", own(title), lines[first..=last].join("\n")),
+        None => own(title),
+    }
+}
+
 #[cfg(test)]
 mod tests;

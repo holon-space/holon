@@ -43,11 +43,8 @@
 //! `HOLON_SOAK_ONE_FILE_BLOCKS=N` seeds a SINGLE org file of N blocks nested
 //! `HOLON_SOAK_ONE_FILE_BRANCHING` (default 8) wide — the shape of a real
 //! vault's dominant file, and the only one whose boot is dominated by
-//! INTRA-file work. Two opt-in budgets fail the run when exceeded (both `0` =
-//! off, so a plain diagnostic run is never a timing gate):
-//! `HOLON_SOAK_BOOT_BUDGET_MS` on wall time, and
-//! `HOLON_SOAK_MAX_CHILDREN_READS` on the ingest's per-parent ordering reads
-//! (`holon_filesystem::ingest_progress`) — a load-independent observable.
+//! INTRA-file work. `HOLON_SOAK_BOOT_BUDGET_MS` fails a run whose boot takes
+//! longer (`0` = off, so a plain diagnostic run is never a timing gate).
 //!
 //! ```text
 //! HOLON_SOAK_ONE_FILE_BLOCKS=16000 HOLON_SOAK_BOOT_BUDGET_MS=60000 \
@@ -241,11 +238,9 @@ fn main() -> anyhow::Result<()> {
     // only one whose cold boot is dominated by INTRA-file work.
     let one_file_blocks = env_usize("HOLON_SOAK_ONE_FILE_BLOCKS", 0);
     let one_file_branching = env_usize("HOLON_SOAK_ONE_FILE_BRANCHING", 8);
-    // Boot budget + ingest-read budget. Both opt-in (0 = off) so a CI run that
+    // Boot budget, opt-in (0 = off) so a CI run that
     // just wants the harness output is never made flaky by a timing gate.
     let budget_ms = env_usize("HOLON_SOAK_BOOT_BUDGET_MS", 0) as u128;
-    let max_children_reads = env_usize("HOLON_SOAK_MAX_CHILDREN_READS", 0) as u64;
-    let max_create_commits = env_usize("HOLON_SOAK_MAX_CREATE_COMMITS", 0) as u64;
 
     let rt2 = rt.clone();
     rt.block_on(async move {
@@ -372,40 +367,7 @@ fn main() -> anyhow::Result<()> {
             },
         );
 
-        // Ingest read counters + the two opt-in budgets. `children_reads` is
-        // the load-independent half of the boot budget: it counts the ingest's
-        // per-parent ordering reads, so a regression that re-introduces
-        // per-block reads fails here on any machine, not just a slow one.
-        let ingest = holon_filesystem::ingest_progress::snapshot();
         let boot_ms = t_boot.elapsed().as_millis();
-        eprintln!(
-            "[diag] INGEST READS: files={} blocks={} children_reads={} doc_walks={} \
-             create_commits={}",
-            ingest.files,
-            ingest.blocks,
-            ingest.children_reads,
-            ingest.doc_walks,
-            ingest.create_commits,
-        );
-        if max_create_commits > 0 {
-            anyhow::ensure!(
-                ingest.create_commits <= max_create_commits,
-                "ingest issued {} create commit(s) for {} block(s) — budget is \
-                 {max_create_commits}; creates are committing per block",
-                ingest.create_commits,
-                ingest.blocks,
-            );
-        }
-        if max_children_reads > 0 {
-            anyhow::ensure!(
-                ingest.children_reads <= max_children_reads,
-                "ingest issued {} children read(s) for {} block(s) over {} file(s) — budget is \
-                 {max_children_reads}; the per-parent reads are scaling with block count",
-                ingest.children_reads,
-                ingest.blocks,
-                ingest.files,
-            );
-        }
         if budget_ms > 0 {
             anyhow::ensure!(
                 boot_ms <= budget_ms,

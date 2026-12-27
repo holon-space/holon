@@ -1,7 +1,7 @@
-# Model checking: write-back and settle
+# Model checking: file sync, settle and hand-overs
 
-TLA+ specs of the org write-back pipeline and of the settle waits that tests
-use, checked with TLC. One model is also written in Quint.
+TLA+ specs of [file sync](../../Architecture/Sync.md#file-sync), of the settle waits
+that tests use, and of other hand-overs, checked with TLC.
 
 How model checking, the Petri-net executor and the tests fit together:
 [ModelVerification.md](ModelVerification.md).
@@ -10,28 +10,30 @@ How model checking, the Petri-net executor and the tests fit together:
 
 | File | What it holds |
 |---|---|
-| `SettleProperties.tla` | The user-level properties every spec checks |
-| `Writeback.tla` | Org write-back of one block, a test that settles and reads the file |
+| `SettleProperties.tla` | The user-level properties that `SettleWake.tla` checks |
+| `FileCrash.tla` | File sync of one page file and its page: a stop, a failed store change, an undo |
+| `FileHang.tla` | A write or a take-in that passes the time limit of its job and lands later |
+| `FileSlot.tla` | The open write of one page file, and the files that came off their slots |
+| `FileSlotOrder.tla` | `FileSlot` with the order of a save in a slot and a later save in the page |
+| `FileSlotWins.tla` | `FileSlotOrder` with the text that stands when both sides changed a line |
+| `FileSlotTime.tla`, `FileSlotLooks.tla` | Two slots with news: which goes in first, and looks that fail |
+| `FileMove.tla`, `FileMoveSeen.tla` | Lines that go from one page file to another |
+| `FileCopyBase.tla` | The text that a pasted line started from |
+| `FileParent.tla` | Lines with a parent, in two page files |
+| `FilePages.tla` | Whole files: which file has which page, lost events, and when a page may be deleted |
+| `FileOpenGone.tla` | An open write of a page whose file is not at its path any more |
 | `SettleWake.tla` | A windowed settle that waits on `UiWatermark::changed` |
-| `HomeBySettle.tla` | The `home_by` fold, its write-back consumer and the delivery cursor; the action alphabet of the PBT in `crates/holon-api/src/live_data/home_by/tests/supervision/settle_spec.rs` |
-| `HomeBySettle_trace.cfg` | The design that PBT replays its recorded runs against, in process (tla-checker) |
-| `ShareFileBase.tla` | The org file of a shared page, its persisted Base, Intent and swap write, and which file Holon takes the swapped-out text from, and the two steps of a hold exit; the action alphabet of the harness PBT in `crates/holon-orgmode/tests/a_registered_mount_file_takes_edits_after_boot.rs`. `NoOwnWriteIngested` (`ownRead = {}`) lets an ingest read a peer's edit in only when a user put that edit back on the page (`putBack`). It does not cover a block that a peer deleted, several versions of one block, an edit that the user discarded (`NeverDiscardedEditBack` shows that one), and a stop between a read beside an open "publish it here" and the end of it. `NoSilentReplacement`: a file at the slot goes on the page only when an exchange is recorded, and Holon's text goes to a kept copy first when that file is not the recorded one |
-| `RefusedFile.tla` | A page file that the user saves with text Holon cannot read, while the page is edited in Holon |
-| `ShareFileBase_trace.cfg` | The design that harness PBT replays its recorded runs against, in process (tla-checker) |
 | `BlockCarriers.tla` | Devices that sync Loro batches and create one block id offline: the import path, the carrier merge step and delete; see [ModelVerification.md](ModelVerification.md#block-carriers-after-sync) |
 | `PeerHeal.tla` | A failed push to a peer and its later retry: today's forgotten push, the heal loop of [DeviceSyncReach.md](../../Architecture/DeviceSyncReach.md), and a planted bug |
 | `ShareEndKeeps.tla` | The end of a share by its owner, who keeps the page: the order of its steps, the order of its two write guards, a reader that asks the main document and then the share, the refusal while the page's file is held, a share without a recorded role, and the rows of the page: the last pass of the share, the lock of the main projection's passes around the move, and the first main pass, which compares every row. A hold that begins after the last question is in the model and is not refused. A step that returns an error is not in the model, but a pass that SQL refuses is |
 | `AdviceRuleWatch.tla` | The hand-over of one advice rule from its reconciler to the weaver, with the lock around the DROP and build of its view. A CREATE that waits for a table other than the rule's view is not in the model |
 | `OccurrenceRetention.tla` | When the net executor may drop its entry of a firing: attempts that answer late, a parked firing that a person resolves, a second fire of an id |
 | `DueWake.tla` | The wait of the owner of a net shell for the next due time, against calls on other threads that queue an effect or make an earlier time due |
-| `Writeback.qnt` | The pre-fix settle of `Writeback.tla` in Quint |
 | `*.cfg` | One design of a spec each: constants only |
-| `Writeback_through_oracle.cfg` | The oracle of a red test, checked on the design that closes its race |
 | `run.py` | Checks the configs a change reaches, with one TLC run per config for the properties that must hold, and compares each property with its expected outcome |
 | `tlc.py` | The only place that starts TLC: the result cache and the java check |
 | `test_tlc_cache.py` | The cache gives what TLC gives on the same input and starts TLC once per input; `just cargo-free-checks` runs it |
 | `test_run_exit_codes.py` | Pins the exit codes of `run.py` and the run level its `--if-touched` trigger picks; `just cargo-free-checks` runs the tests that call no cargo; `python3 docs/Testing/ModelChecking/test_run_exit_codes.py --cargo` runs the others |
-| `windows.py` | Counts the violating settle returns by the stage that holds the newest edit |
 
 Each action in a spec names the code it models (`Models: <file>:<function>`)
 or says why it has no anchor (`Modelling choice: ...`).
@@ -77,7 +79,6 @@ the machine.
   file to run TLC again.
 - `--fresh` runs TLC also on a hit; when the verdict (exit code and `Error:`
   lines) differs from the stored one, it exits 2 and names both.
-- The state graph dump for `windows.py` is never cached.
 - Folder: ~/.cache/holon-tlc, or `TLC_CACHE_DIR`. Tests and probes always
   set `TLC_CACHE_DIR`. A probe that edits `tlc.py` gets keys of its own.
 
@@ -92,9 +93,6 @@ the machine.
 - TLC: `tla2tools.jar` of TLA+ release v1.7.4. `run.py` downloads it to
   `target/model-checking/` and checks its sha256, or takes the path in
   `TLA2TOOLS_JAR`.
-- Quint 0.34.0 (npm package @informalsystems/quint). `run.py` installs it
-  under `target/model-checking/`, or takes the binary in `QUINT`. On its first
-  run Quint downloads its Rust evaluator to `~/.quint/`.
 - Nothing is installed into the tracked tree.
 
 ## Rules

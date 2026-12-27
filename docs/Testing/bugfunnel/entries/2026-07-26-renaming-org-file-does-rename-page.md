@@ -3,7 +3,7 @@ id: 2026-07-26-renaming-org-file-does-rename-page
 date: 2026-07-26
 gap: COVERAGE
 secondary: null
-status: OPEN
+status: FIXED
 summary: >-
   Renaming an org file does NOT rename the page (identity audit, found
   accidentally while investigating the page-id collision above, and
@@ -50,5 +50,9 @@ tracks the filename.
 
 ## Remedy
 
-OPEN (fix = apply the filename-derived title on the existing-doc arm, gated
-behind the new rename transition going red first)
+- Done in lane #1987: the new file sync (`crates/holon-file-sync`) replaces
+  the old file sync controller. A file with a new name gives this name to its page.
+- Found now by `a_renamed_file_gives_its_name_to_the_page_and_nothing_else`
+  (`crates/holon-file-sync/src/run/tests/title.rs`, green in run u6682). It is a test of one job,
+  not of the whole app. It covers a new name, a new name with an edit, and a new folder. When only
+  the spelling (`a.org`, `A.org`) differs, the title of the page stays.

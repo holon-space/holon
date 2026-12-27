@@ -10,7 +10,6 @@ use holon_frontend::reactive::BuilderServices;
 use holon_frontend::user_driver::UserDriver;
 use holon_loro::LoroDocumentStore;
 use holon_loro::LoroSyncControllerHandle;
-use holon_orgmode::OrgSyncIdleSignal;
 use rmcp::ErrorData as McpError;
 use rmcp::RoleServer;
 use rmcp::ServerHandler;
@@ -306,9 +305,8 @@ pub struct DebugHandlesCell {
     /// The frontend's Loro sync controller — `last_synced_frontiers()` is the
     /// Loro convergence watermark; `error_count()` backs `loro_had_errors`.
     pub loro_sync_handle: Option<Arc<LoroSyncControllerHandle>>,
-    /// The file-sync controller's idle signal — `current_tick()` bumps after
-    /// every processed change, the org convergence signal.
-    pub org_idle_signal: Option<Arc<OrgSyncIdleSignal>>,
+    /// The file sync of the session. `None` without a database.
+    pub file_sync: Option<Arc<holon_app::file_sync::FileSyncStarted>>,
     /// The CDC-driven `LiveData<Block>`/`LiveData<FocusRoot>` mirror producer —
     /// `snapshot()` captures the live mirrors (NOT a matview SQL read).
     pub block_query_source: Option<Arc<dyn BlockQuerySource>>,

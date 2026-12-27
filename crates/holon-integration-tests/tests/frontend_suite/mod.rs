@@ -16,6 +16,7 @@ mod navigate_back_keeps_panel_populated;
 mod now_query_task_rows_render_structured;
 #[cfg(feature = "pbt")]
 mod page_title_survives_a_never_task_block;
+mod panels_keep_the_order_of_their_file;
 mod perspective_slot_resolution;
 #[cfg(feature = "pbt")]
 mod recursive_query_renders_descendants;

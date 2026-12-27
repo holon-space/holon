@@ -93,6 +93,12 @@ fn is_irohs_refused_redundant_path_close(problem: &str) -> bool {
         && problem.ends_with("): could not close last open path")
 }
 
+/// The app tells of an undo or redo step that it takes off the list; the model
+/// says when it must.
+fn is_the_refused_history_step(problem: &str) -> bool {
+    problem.contains("do: dropped the top step (state changed under undo: ")
+}
+
 /// Fails when any ERROR-level tracing event or panic was captured during the
 /// transition window — the swallowed-error guard the advice panic slipped past.
 pub struct InvNoObservedErrors;
@@ -112,16 +118,20 @@ impl Invariant<CapMap, CapMap> for InvNoObservedErrors {
             .get::<dyn holon_pbt_core::capabilities::RefCopies>()
             .map(|r| r.write_held().files)
             .unwrap_or_default();
-        Self::judge(sut, &held)
+        let refused = reference
+            .get::<dyn holon_pbt_core::capabilities::RefConditions>()
+            .is_some_and(|r| r.history_step_refused());
+        Self::judge(sut, &held, refused)
     }
 }
 
 impl InvNoObservedErrors {
     /// The verdict on what `sut` observed, given the files the model holds
-    /// armed now.
+    /// armed now, and whether the last transition was a refused undo or redo.
     pub fn judge(
         sut: &dyn ObservedProblems,
         held: &std::collections::BTreeSet<String>,
+        history_step_refused: bool,
     ) -> InvariantResult {
         let observed = sut.observed_problems(held);
         let unallowed = |p: &String, held: &std::collections::BTreeSet<String>| {
@@ -137,6 +147,7 @@ impl InvNoObservedErrors {
             .problems
             .iter()
             .filter(|p| unallowed(p, held))
+            .filter(|p| !(history_step_refused && is_the_refused_history_step(p)))
             .cloned()
             .collect();
         match (carried.len(), fresh.len()) {

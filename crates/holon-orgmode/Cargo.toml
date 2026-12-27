@@ -24,15 +24,11 @@ holon-core.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 futures.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
-uuid.workspace = true
 holon-api.workspace = true
-holon-conditions.workspace = true
 holon-filesystem.workspace = true
-holon-net-shell.workspace = true
 fluxdi.workspace = true
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
@@ -40,14 +36,11 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 # The lib tests install their capturing tracing subscriber before libtest starts.
 ctor = "0.4"
 holon-block-roundtrip-testing.workspace = true
-holon-net.workspace = true
-holon-markdown.workspace = true
 proptest.workspace = true
-proptest-state-machine.workspace = true
 tempfile.workspace = true
-tla-checker = { git = "https://github.com/nightscape/tla-rs", rev = "f6bb735b5784e714fd59750e5a7da52b5383d3c4", default-features = false }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 tracing-subscriber.workspace = true
+uuid.workspace = true
 
 [[test]]
 name = "main"

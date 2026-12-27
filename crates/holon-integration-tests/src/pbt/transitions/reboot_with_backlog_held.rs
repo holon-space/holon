@@ -20,6 +20,7 @@ use holon_pbt_core::validation::Reason;
 use proptest::strategy::BoxedStrategy;
 use validated::Validated;
 
+use crate::pbt::reference_state::ReferenceState;
 #[cfg(feature = "otel-testing")]
 use crate::pbt::transition_budgets::ExpectedSql;
 
@@ -27,7 +28,7 @@ use crate::pbt::transition_budgets::ExpectedSql;
 #[step_template("the app boots again while its read-only files cannot be read yet")]
 pub struct RebootWithBacklogHeld;
 
-impl<R: RefLifecycle + RefLayout + RefReboot> TransitionFactory<R> for RebootWithBacklogHeld {
+impl TransitionFactory<ReferenceState> for RebootWithBacklogHeld {
     fn required_caps() -> Vec<::holon_pbt_core::composition::CapId> {
         Self::declared_caps()
     }
@@ -37,22 +38,24 @@ impl<R: RefLifecycle + RefLayout + RefReboot> TransitionFactory<R> for RebootWit
         ::holon_pbt_core::RequiredWiring::HasStorage(::holon_pbt_core::StorageAdapter::Turso)
     }
 
-    fn weighted_generator(_: &R) -> Validated<(u32, BoxedStrategy<Self>), Reason> {
+    fn weighted_generator(_: &ReferenceState) -> Validated<(u32, BoxedStrategy<Self>), Reason> {
         Validated::fail(Reason::HandAuthoredOnly)
     }
 }
 
-impl<R: RefLifecycle + RefLayout + RefReboot> TransitionRef<R> for RebootWithBacklogHeld {
+impl TransitionRef<ReferenceState> for RebootWithBacklogHeld {
     type Reason = Reason;
 
-    fn preconditions(&self, state: &R) -> Validated<(), Reason> {
+    fn preconditions(&self, state: &ReferenceState) -> Validated<(), Reason> {
         crate::pbt::transitions::Reboot.preconditions(state)
     }
 
     /// The store keeps the recipe from the boot before, so the model has no
     /// pending state: a held backlog only delays what is already there.
-    fn apply_to_ref(&self, state: &mut R) {
+    fn apply_to_ref(&self, state: &mut ReferenceState) {
         state.reboot_drops_in_memory_state();
+        state.recipe_reads_held = true;
+        state.disclose_refused_recipes();
     }
 }
 

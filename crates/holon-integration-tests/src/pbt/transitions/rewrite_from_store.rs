@@ -64,19 +64,7 @@ impl TransitionRef<ReferenceState> for RewriteFromStore {
     }
 
     fn apply_to_ref(&self, state: &mut ReferenceState) {
-        state
-            .files
-            .refused
-            .remove(&self.doc)
-            .expect("precondition: the document is refused");
-        let name = crate::pbt::copies_model::file_name_of(state, &self.doc);
-        state
-            .conditions
-            .clear(&name, holon_conditions::ConditionKind::VAULT_FILE_EMPTIED);
-        state.conditions.clear(
-            &name,
-            holon_conditions::ConditionKind::REWRITE_FROM_STORE_FAILED,
-        );
+        state.answer_emptied_file(&self.doc);
     }
 }
 

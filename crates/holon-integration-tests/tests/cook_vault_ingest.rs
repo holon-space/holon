@@ -186,72 +186,63 @@ fn a_cook_file_in_the_vault_ingests_beside_org() {
     });
 }
 
-/// Red 2 — the write half. The recipe file is authoritative: a store-side edit
-/// of one of its blocks must leave the `.cook` bytes untouched AND must not
-/// mint an org-format second home for the same page.
+/// Red 2 — the write half. The recipe file is authoritative: a step that
+/// changes in the store itself, as another device can change it, must leave
+/// the `.cook` bytes untouched AND must not mint an org-format second home for
+/// the same page.
 #[test]
 fn a_cook_file_is_never_written_back_and_grows_no_second_home() {
     init_tracing();
-    let rt = runtime();
-    rt.clone().block_on(async {
-        let env = TestEnvironmentBuilder::new()
-            .with_vault_file("Pancakes.cook", PANCAKES_COOK)
-            .with_vault_file("Notes.org", NOTES_ORG)
-            .build(rt.clone())
-            .await
-            .expect("a vault holding a `.cook` file must boot");
+    for loro in [true, false] {
+        let rt = runtime();
+        rt.clone().block_on(async {
+            let mut builder = TestEnvironmentBuilder::new()
+                .with_vault_file("Pancakes.cook", PANCAKES_COOK)
+                .with_vault_file("Notes.org", NOTES_ORG);
+            if !loro {
+                builder = builder.without_loro();
+            }
+            let env = builder
+                .build(rt.clone())
+                .await
+                .expect("a vault holding a `.cook` file must boot");
+            wait_for_recipe(&env, "Pancakes.cook").await;
 
-        env.wait_for_block("block:Pancakes.cook::b::0", SYNC_TIMEOUT)
-            .await
-            .unwrap_or_else(|hung| {
-                panic!("precondition: the recipe's first step must be in the store: {hung}")
-            });
-
-        // Read through the FileSystem port and address files by NAME: the
-        // vault root is an in-memory tree whose paths are canonicalized, so a
-        // hand-joined path can miss.
-        let before = read_vault_file(&env, "Pancakes.cook")
-            .await
-            .expect("the recipe file must exist before the edit");
-
-        // Edit a recipe block in the store. In an org document this is exactly
-        // what triggers write-back of the owning file.
-        env.test_ctx()
-            .query(
-                "UPDATE block_raw SET content = 'REWRITTEN BY THE STORE' WHERE id = \
-                 'block:Pancakes.cook::b::0'"
-                    .to_string(),
-                QueryLanguage::HolonSql,
-                HashMap::new(),
+            const REWRITTEN: &str = "REWRITTEN BY THE STORE";
+            match env.loro_backend() {
+                Some(tree) => tree
+                    .update_block_text(RECIPE_STEP, REWRITTEN)
+                    .await
+                    .expect("change the step in the Loro tree"),
+                None => {
+                    env.query_sql(&format!(
+                        "UPDATE block_raw SET content = '{REWRITTEN}' WHERE id = '{RECIPE_STEP}'"
+                    ))
+                    .await
+                    .expect("change the step in the table");
+                }
+            }
+            rows_until(
+                &env,
+                &format!("SELECT content FROM block_raw WHERE id = '{RECIPE_STEP}'"),
+                "premise: the store holds the changed step",
+                |rows| rows.iter().any(|r| text(r, "content") == Some(REWRITTEN)),
             )
-            .await
-            .expect("edit a recipe block in the store");
+            .await;
+            an_edit_reaches_its_file(&env, "block:notes-child", "Notes.org", "AFTER THE RECIPE")
+                .await;
 
-        env.sentinel_writeback(
-            "Notes.org",
-            "block:notes-child",
-            "SENTINEL AFTER THE RECIPE EDIT",
-        )
-        .await;
-
-        let after = read_vault_file(&env, "Pancakes.cook")
-            .await
-            .expect("the recipe file must still exist after the edit");
-        assert_eq!(
-            before, after,
-            "the authoritative `.cook` file was REWRITTEN by write-back — Inc A ships no cooklang \
-             renderer, so whatever landed on disk is a reconstruction, not the user's recipe"
-        );
-
-        // The second-home hazard: the page-file derivation appends `.org`, so
-        // an ungated write-back materializes an org twin beside the recipe
-        // instead of refusing.
-        assert!(
-            read_vault_file(&env, "Pancakes.org").await.is_none(),
-            "an org-format SECOND home was minted for a page that already owns Pancakes.cook — \
-             the same recipe now has two divergent files"
-        );
-    });
+            assert_eq!(
+                read_vault_file(&env, "Pancakes.cook").await.as_deref(),
+                Some(PANCAKES_COOK),
+                "loro {loro}: the authoritative `.cook` file was rewritten"
+            );
+            assert!(
+                read_vault_file(&env, "Pancakes.org").await.is_none(),
+                "loro {loro}: an org file was made for a page that Pancakes.cook owns"
+            );
+        });
+    }
 }
 
 /// A recipe with an ingredient nothing in the pantry covers, so the blocker
@@ -1104,12 +1095,7 @@ fn an_edit_to_a_recipe_block_is_refused_at_the_dispatcher() {
             "the refusal must name the format and the authoritative file, got: {refusal}"
         );
 
-        env.sentinel_writeback(
-            "Notes.org",
-            "block:notes-child",
-            "SENTINEL AFTER THE REFUSAL",
-        )
-        .await;
+        an_edit_reaches_its_file(&env, "block:notes-child", "Notes.org", "AFTER THE REFUSAL").await;
         assert_eq!(
             stored_content(&env, RECIPE_STEP).await.as_deref(),
             Some(before.as_str()),
@@ -1163,6 +1149,37 @@ fn an_edit_to_a_recipe_block_is_refused_at_the_dispatcher() {
     });
 }
 
+/// Edits the org line `id`, and waits until `file` holds the new text. Each
+/// earlier change of the store was heard by then.
+async fn an_edit_reaches_its_file(
+    env: &holon_integration_tests::TestEnvironment,
+    id: &str,
+    file: &str,
+    content: &str,
+) {
+    env.test_ctx()
+        .execute_op(
+            "block",
+            "set_field",
+            params(&[
+                ("id", holon_api::Value::String(id.to_string())),
+                ("field", holon_api::Value::String("content".to_string())),
+                ("value", holon_api::Value::String(content.to_string())),
+            ])
+            .into_iter()
+            .map(|(k, v)| (std::sync::Arc::from(k.as_str()), v))
+            .collect(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("edit {id}: {e:#}"));
+    env.settle().await;
+    let on_disk = read_vault_file(env, file).await;
+    assert!(
+        on_disk.as_deref().is_some_and(|t| t.contains(content)),
+        "{file} must hold {content:?}: {on_disk:?}"
+    );
+}
+
 /// Dispatch a content edit at `id` and return the refusal, or `None` when the
 /// store took it.
 async fn edit_refusal(env: &holon_integration_tests::TestEnvironment, id: &str) -> Option<String> {
@@ -1185,30 +1202,6 @@ async fn edit_refusal(env: &holon_integration_tests::TestEnvironment, id: &str) 
         .await
         .err()
         .map(|e| e.to_string())
-}
-
-/// The `read_only_blocks` cell of a file row, verbatim.
-async fn stored_membership(
-    env: &holon_integration_tests::TestEnvironment,
-    file_id: &str,
-) -> Option<String> {
-    rows(
-        env,
-        &format!("SELECT read_only_blocks FROM file WHERE id = '{file_id}'"),
-    )
-    .await
-    .first()
-    .and_then(|r| text(r, "read_only_blocks").map(str::to_string))
-}
-
-/// The re-save that makes the controller stamp the recipe's `file` row.
-///
-/// The row itself is production's: `persist_file_projection` UPSERTS it, which
-/// is the only reason a `.cook` file has one at all — `OrgmodeSyncProvider`
-/// creates rows for org files only. The stamp happens on an ingest, and only a
-/// CHANGED file re-ingests, so the re-save is what arms the next boot.
-async fn arm_the_cold_boot_skip(env: &holon_integration_tests::TestEnvironment, content: &str) {
-    re_save(env, content).await;
 }
 
 /// The recipe with one extra step — different bytes, same shape.
@@ -1256,34 +1249,7 @@ fn a_recipe_edit_is_refused_after_a_reboot() {
             .unwrap_or_else(|hung| {
                 panic!("precondition: the recipe's first step must be in the store: {hung}")
             });
-        arm_the_cold_boot_skip(&env, PANCAKES_COOK_V2).await;
-
-        // The premise of the whole test: boot-1 stamped BOTH halves of the
-        // row. Without the hash the second boot re-ingests and proves nothing;
-        // without the membership the second boot has nothing to load. Polled:
-        // the ingest's row write and this read are separate transactions.
-        let mut membership = String::new();
-        for _ in 0..100 {
-            membership = stored_membership(&env, "file:Pancakes.cook")
-                .await
-                .unwrap_or_default();
-            if !membership.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(
-            membership.contains(RECIPE_STEP),
-            "premise: the recipe's ingest must persist its block membership beside the content \
-             hash, else the next boot's skip cannot know the file's blocks. \
-             file.read_only_blocks = {membership:?}"
-        );
-        assert_eq!(
-            stored_membership(&env, "file:Notes.org").await,
-            None,
-            "a writable file must carry no read-only membership — the registry it feeds decides \
-             whether an edit is refused"
-        );
+        re_save(&env, PANCAKES_COOK_V2).await;
 
         env.stop_app().await.expect("stop_app after boot-1");
         env.start_app(true).await.expect("boot-2 start_app");
@@ -1314,63 +1280,6 @@ fn a_recipe_edit_is_refused_after_a_reboot() {
             edit_refusal(&env, "block:notes-child").await,
             None,
             "an org block in the same vault must still be editable after the reboot"
-        );
-    });
-}
-
-/// Red 11 — a `file` row whose membership is missing (written by a build that
-/// predates the column, or damaged) must not resolve as "this file has no
-/// read-only blocks". The next boot re-ingests the file and rewrites the row,
-/// so the repair happens once. The controller's fast path refuses to SKIP on
-/// such a row for the same reason: of the two states the skip could otherwise
-/// reach, one is the per-block store walk and the other is a registry that
-/// holds none of the file's blocks — the read amplification and the silent
-/// edits-accepted hole.
-#[test]
-fn a_file_row_missing_its_membership_is_rewritten_by_the_next_boot() {
-    init_tracing();
-    let rt = runtime();
-    rt.clone().block_on(async {
-        let mut env = TestEnvironmentBuilder::new()
-            .with_vault_file("Pancakes.cook", PANCAKES_COOK)
-            .build(rt.clone())
-            .await
-            .expect("a vault holding a `.cook` file must boot");
-
-        env.wait_for_block(RECIPE_STEP, SYNC_TIMEOUT)
-            .await
-            .unwrap_or_else(|hung| {
-                panic!("precondition: the recipe's first step must be in the store: {hung}")
-            });
-        arm_the_cold_boot_skip(&env, PANCAKES_COOK_V2).await;
-
-        // Damage the membership ONLY: the hash stays, so the next boot's fast
-        // path still believes the file is unchanged and would take the skip.
-        env.query_sql("UPDATE file SET read_only_blocks = NULL WHERE id = 'file:Pancakes.cook'")
-            .await
-            .expect("clear the persisted membership");
-
-        env.stop_app().await.expect("stop_app after boot-1");
-        env.start_app(true).await.expect("boot-2 start_app");
-        env.wait_for_block(RECIPE_STEP, SYNC_TIMEOUT)
-            .await
-            .unwrap_or_else(|hung| panic!("the recipe's blocks must survive the reboot: {hung}"));
-        env.settle().await;
-
-        let refusal = edit_refusal(&env, RECIPE_STEP)
-            .await
-            .expect("a recipe step must stay refused even when its row lost its membership");
-        assert!(
-            refusal.contains("read-only format"),
-            "the refusal must name the format, got: {refusal}"
-        );
-        let membership = stored_membership(&env, "file:Pancakes.cook")
-            .await
-            .unwrap_or_default();
-        assert!(
-            membership.contains(RECIPE_STEP),
-            "the re-ingest must rewrite the membership, or every later boot repeats the repair. \
-             file.read_only_blocks = {membership:?}"
         );
     });
 }
@@ -1850,10 +1759,57 @@ fn a_read_only_file_is_never_parsed_by_the_share_probe() {
         wait_for_recipe(&env, "Sharing.cook").await;
 
         let parses = holon_plugin_host::guest_parses() - before;
-        assert_eq!(
-            parses, 1,
+        // One for the lines, one for the typed rows, which name the picture
+        // beside the file.
+        assert!(
+            parses <= 2,
             "booting one recipe ran the guest {parses} times; a read-only file is parsed by the \
              ingest and by nothing else"
+        );
+    });
+}
+
+/// A start runs the plugin at most twice and a change at most three times, and
+/// nothing is read while nothing happens.
+///
+/// Example: a boot of the whole app for each case is too slow to draw the
+/// texts; `a_plugin_reads_each_text_of_a_file_once` draws them at the format.
+#[test]
+fn a_text_of_a_recipe_runs_its_plugin_a_few_times() {
+    init_tracing();
+    let rt = runtime();
+    rt.clone().block_on(async {
+        let runs = holon_plugin_host::guest_parses;
+        let before = runs();
+        let app = TestEnvironmentBuilder::new()
+            .with_vault_file("Good.cook", recipe("Good", "Stir"))
+            .build(rt.clone())
+            .await
+            .expect("a vault of one recipe must boot");
+        wait_for_recipe(&app, "Good.cook").await;
+        app.settle().await;
+        let start = runs() - before;
+        // Time behavior: the poll of the folder must come round a few times.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let rest = runs() - before - start;
+
+        let before = runs();
+        app.write_org_file("Good.cook", &recipe("Good", "Fold"))
+            .await
+            .expect("edit Good.cook");
+        let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+        while !format!("{:?}", recipe_blocks(&app, "Good.cook").await).contains("Fold") {
+            assert!(std::time::Instant::now() < deadline, "the edit never came");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        app.settle().await;
+        let edit = runs() - before;
+        // One for the lines, one for the typed rows, which name the picture
+        // beside the file. At a change the typed rows of the old text can come
+        // once more.
+        assert!(
+            start <= 2 && rest == 0 && edit <= 3,
+            "plugin runs: start {start}, rest {rest}, edit {edit}"
         );
     });
 }
@@ -1947,34 +1903,52 @@ fn refused_recipe(step: &str) -> String {
 /// An org page the org adapter refuses: a page id carries no scheme.
 const REFUSED_ORG: &str = "#+TITLE: Broken\n#+ID: doc:broken\n* A heading\n";
 
-/// The `vault-ingest-failed` conditions in effect.
-fn ingest_refusals(
+/// Waits until the refused files are exactly `cooklang` and `org`, and one
+/// notice tells them; without a refused file no such notice stands.
+async fn refused_files_are(
     app: &holon_integration_tests::TestEnvironment,
-) -> Vec<holon_conditions::Condition> {
-    app.injector()
-        .expect("a booted app has an injector")
-        .resolve::<Arc<holon_conditions::ConditionBus>>()
-        .current()
-        .into_iter()
-        .filter(|c| {
-            c.reason.condition_kind() == holon_conditions::ConditionKind::VAULT_INGEST_FAILED
-        })
-        .collect()
-}
-
-/// The refusal conditions once the session settled; fails with them unless
-/// `expected` holds. Ingest raises a refusal before it reports the file done.
-async fn settled_refusals(
-    app: &holon_integration_tests::TestEnvironment,
-    expected: impl Fn(&[holon_conditions::Condition]) -> bool,
-) -> Vec<holon_conditions::Condition> {
-    app.settle().await;
-    let refusals = ingest_refusals(app);
-    assert!(
-        expected(&refusals),
-        "the settled refusal conditions are not the expected ones: {refusals:?}"
-    );
-    refusals
+    cooklang: &[&str],
+    org: &[&str],
+) {
+    use holon_conditions::file_sync_notice::FileSyncKind;
+    let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+    loop {
+        app.settle().await;
+        let all = app
+            .injector()
+            .expect("a booted app has an injector")
+            .resolve::<Arc<holon_conditions::ConditionBus>>()
+            .current();
+        let told: Vec<String> = all
+            .iter()
+            .filter(|c| {
+                matches!(&c.reason, holon_conditions::ConditionKind::FileSync(notice)
+                    if notice.kind == FileSyncKind::Refused)
+            })
+            .map(|c| format!("{c:?}"))
+            .collect();
+        let listed = (refused_names(app, "cooklang"), refused_names(app, "org"));
+        let wanted = cooklang.len() + org.len();
+        let right = listed == (names(cooklang), names(org))
+            && told.len() == usize::from(wanted > 0)
+            && told.iter().all(|t| {
+                cooklang.iter().chain(org).any(|file| t.contains(file))
+                    && (wanted == 1 || t.contains(&format!("{wanted} notices")))
+            });
+        if right || std::time::Instant::now() > deadline {
+            eprintln!("NOTICES right={right} listed={listed:?}");
+            for condition in &all {
+                eprintln!("NOTICE {condition:?}");
+            }
+            assert!(
+                right,
+                "wanted the refused files {cooklang:?} and {org:?} in one notice, listed: \
+                 {listed:?}, told: {told:?}"
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 const REFUSED_RECIPES: [&str; 4] = ["Bad1.cook", "Bad2.cook", "Bad3.cook", "Bad4.cook"];
@@ -1987,32 +1961,6 @@ fn file_name(path: &str) -> String {
         .into_owned()
 }
 
-/// `format`'s condition as `(count, example file names)`, and the file names
-/// the bus records as refused for it.
-fn refusal_group(
-    app: &holon_integration_tests::TestEnvironment,
-    refusals: &[holon_conditions::Condition],
-    format: &str,
-) -> ((usize, Vec<String>), Vec<String>) {
-    let condition = refusals
-        .iter()
-        .find(|c| c.subject == format)
-        .unwrap_or_else(|| panic!("no {format} refusal condition in {refusals:?}"));
-    let holon_conditions::ConditionKind::VaultIngestFailed(group) = &condition.reason else {
-        unreachable!("ingest_refusals keeps only VaultIngestFailed");
-    };
-    assert_eq!(group.format(), format);
-    let shown = (
-        group.count().get(),
-        group
-            .examples()
-            .iter()
-            .map(|f| file_name(&f.path))
-            .collect(),
-    );
-    (shown, refused_names(app, format))
-}
-
 fn refused_names(app: &holon_integration_tests::TestEnvironment, format: &str) -> Vec<String> {
     app.injector()
         .expect("a booted app has an injector")
@@ -2021,23 +1969,6 @@ fn refused_names(app: &holon_integration_tests::TestEnvironment, format: &str) -
         .iter()
         .map(|f| file_name(&f.path))
         .collect()
-}
-
-/// Settles once `formats` conditions are raised and cooklang's counts `count`
-/// files.
-fn cooklang_counts(
-    formats: usize,
-    count: usize,
-) -> impl Fn(&[holon_conditions::Condition]) -> bool {
-    move |refusals| {
-        refusals.len() == formats
-            && refusals.iter().any(|c| match &c.reason {
-                holon_conditions::ConditionKind::VaultIngestFailed(group) => {
-                    group.format() == "cooklang" && group.count().get() == count
-                }
-                _ => false,
-            })
-    }
 }
 
 fn names(files: &[&str]) -> Vec<String> {
@@ -2063,37 +1994,12 @@ fn refused_files_are_disclosed_once_per_format() {
             .expect("a vault holding refused files must boot");
         wait_for_recipe(&app, "Pancakes.cook").await;
 
-        let refusals = settled_refusals(&app, cooklang_counts(2, 4)).await;
-        assert_eq!(
-            refusals.len(),
-            2,
-            "one condition per refusing format (cooklang, org), got {} subjects: {:?}",
-            refusals.len(),
-            refusals.iter().map(|c| &c.subject).collect::<Vec<_>>()
-        );
-        let expected_cooklang = ((4, names(&REFUSED_RECIPES[..3])), names(&REFUSED_RECIPES));
-        let expected_org = ((1, names(&["Broken.org"])), names(&["Broken.org"]));
-        assert_eq!(
-            refusal_group(&app, &refusals, "cooklang"),
-            expected_cooklang
-        );
-        assert_eq!(refusal_group(&app, &refusals, "org"), expected_org);
+        refused_files_are(&app, &REFUSED_RECIPES, &["Broken.org"]).await;
 
         app.stop_app().await.expect("stop the app");
         app.start_app(true).await.expect("boot the app again");
         wait_for_recipe(&app, "Pancakes.cook").await;
-        let refusals = settled_refusals(&app, cooklang_counts(2, 4)).await;
-        assert_eq!(
-            refusals.len(),
-            2,
-            "after a restart the refused files are one condition per format again: {:?}",
-            refusals.iter().map(|c| &c.subject).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            refusal_group(&app, &refusals, "cooklang"),
-            expected_cooklang
-        );
-        assert_eq!(refusal_group(&app, &refusals, "org"), expected_org);
+        refused_files_are(&app, &REFUSED_RECIPES, &["Broken.org"]).await;
     });
 }
 
@@ -2118,13 +2024,7 @@ fn a_file_refused_at_boot_is_its_formats_condition_not_a_failed_scan() {
             .expect("a vault holding a refused file must boot");
         wait_for_recipe(&app, "Pancakes.cook").await;
 
-        let scan_outcome = app
-            .injector()
-            .expect("a booted app has an injector")
-            .resolve::<holon_orgmode::FileWatcherReadySignal>()
-            .wait_ready()
-            .await;
-        let refusals = settled_refusals(&app, cooklang_counts(1, 1)).await;
+        refused_files_are(&app, &["Bad1.cook"], &[]).await;
         let errors: Vec<String> = collector
             .captured_problems()
             .into_iter()
@@ -2133,20 +2033,9 @@ fn a_file_refused_at_boot_is_its_formats_condition_not_a_failed_scan() {
             .collect();
 
         assert!(
-            scan_outcome.is_ok(),
-            "the initial scan reported the refused file as a failed scan (start-failed banner) on \
-             top of its format's condition: {:#}",
-            scan_outcome.unwrap_err(),
-        );
-        assert!(
             errors.is_empty(),
             "boot logged {} error(s) for a refusal the bus already discloses: {errors:#?}",
             errors.len()
-        );
-        let one = names(&["Bad1.cook"]);
-        assert_eq!(
-            refusal_group(&app, &refusals, "cooklang"),
-            ((1, one.clone()), one)
         );
     });
 }
@@ -2168,30 +2057,13 @@ fn a_formats_refusal_shrinks_as_its_files_are_repaired_and_clears_with_the_last(
             .await
             .expect("a vault holding refused files must boot");
         wait_for_recipe(&app, "Pancakes.cook").await;
-        let refusals = settled_refusals(&app, cooklang_counts(1, 3)).await;
-        assert_eq!(
-            refusals.len(),
-            1,
-            "three refused recipes are one condition: {:?}",
-            refusals.iter().map(|c| &c.subject).collect::<Vec<_>>()
-        );
-        let three = names(&REFUSED_RECIPES[..3]);
-        assert_eq!(
-            refusal_group(&app, &refusals, "cooklang"),
-            ((3, three.clone()), three)
-        );
+        refused_files_are(&app, &REFUSED_RECIPES[..3], &[]).await;
 
         app.write_org_file("Bad1.cook", &recipe("Bad1", "Stir"))
             .await
             .expect("repair Bad1.cook");
         wait_for_recipe(&app, "Bad1.cook").await;
-        let refusals = settled_refusals(&app, cooklang_counts(1, 2)).await;
-        assert_eq!(refusals.len(), 1, "two refused recipes stay one condition");
-        let two = names(&REFUSED_RECIPES[1..3]);
-        assert_eq!(
-            refusal_group(&app, &refusals, "cooklang"),
-            ((2, two.clone()), two)
-        );
+        refused_files_are(&app, &REFUSED_RECIPES[1..3], &[]).await;
 
         app.org_fs
             .remove_file(&app.org_root().join("Bad2.cook"))
@@ -2202,32 +2074,13 @@ fn a_formats_refusal_shrinks_as_its_files_are_repaired_and_clears_with_the_last(
                 &app.org_root().join("Moved.cook"),
             )
             .expect("rename Bad3.cook");
-        let refusals = settled_refusals(&app, |r| {
-            cooklang_counts(1, 1)(r) && refused_names(&app, "cooklang") == ["Moved.cook"]
-        })
-        .await;
-        assert_eq!(
-            refusals.len(),
-            1,
-            "the renamed file is still refused, under its new path only"
-        );
-        let moved = names(&["Moved.cook"]);
-        assert_eq!(
-            refusal_group(&app, &refusals, "cooklang"),
-            ((1, moved.clone()), moved)
-        );
+        refused_files_are(&app, &["Moved.cook"], &[]).await;
 
         app.write_org_file("Moved.cook", &recipe("Moved", "Fold"))
             .await
             .expect("repair Moved.cook");
         wait_for_recipe(&app, "Moved.cook").await;
-        let refusals = settled_refusals(&app, |r| r.is_empty()).await;
-        assert!(
-            refusals.is_empty(),
-            "every refused recipe is repaired or gone, so nothing is disclosed: {:?}",
-            refusals.iter().map(|c| &c.subject).collect::<Vec<_>>()
-        );
-        assert!(refused_names(&app, "cooklang").is_empty());
+        refused_files_are(&app, &[], &[]).await;
     });
 }
 
@@ -2284,17 +2137,13 @@ fn an_ingested_recipe_edited_into_a_refusal_logs_no_error() {
         app.write_org_file("Good.cook", &refused_recipe("Good"))
             .await
             .expect("break Good.cook");
-        let refusals = settled_refusals(&app, cooklang_counts(1, 1)).await;
+        refused_files_are(&app, &["Good.cook"], &[]).await;
         app.settle().await;
         // Time behavior: the poll backstop re-reads a file only on its own
         // ticks, so several of them must pass before the log is checked.
         tokio::time::sleep(Duration::from_millis(500)).await;
 
-        let one = names(&["Good.cook"]);
-        assert_eq!(
-            refusal_group(&app, &refusals, "cooklang"),
-            ((1, one.clone()), one)
-        );
+        refused_files_are(&app, &["Good.cook"], &[]).await;
         let errors = problems_naming(collector, &["Good.cook"]);
         assert!(
             errors.is_empty(),
@@ -2306,8 +2155,8 @@ fn an_ingested_recipe_edited_into_a_refusal_logs_no_error() {
 
 /// Renaming a refused file that HAS a document moves the refusal with it: the
 /// old path is gone, so it leaves the group; the new path holds the refused
-/// bytes, so it joins. The page title follows the new file name although its
-/// content is refused, and the repair clears the group.
+/// bytes, so it joins. The repair clears the group and gives one page, with
+/// the new file name.
 #[test]
 fn renaming_a_refused_recipe_with_a_document_moves_its_refusal_to_the_new_path() {
     let collector = holon_integration_tests::test_tracing::SpanCollector::global();
@@ -2324,7 +2173,7 @@ fn renaming_a_refused_recipe_with_a_document_moves_its_refusal_to_the_new_path()
         app.write_org_file("Good.cook", &refused_recipe("Good"))
             .await
             .expect("break Good.cook");
-        settled_refusals(&app, cooklang_counts(1, 1)).await;
+        refused_files_are(&app, &["Good.cook"], &[]).await;
 
         app.org_fs
             .rename_file(
@@ -2332,21 +2181,7 @@ fn renaming_a_refused_recipe_with_a_document_moves_its_refusal_to_the_new_path()
                 &app.org_root().join("Renamed.cook"),
             )
             .expect("rename Good.cook");
-        let refusals = settled_refusals(&app, |r| {
-            cooklang_counts(1, 1)(r) && refused_names(&app, "cooklang") == ["Renamed.cook"]
-        })
-        .await;
-        let renamed = names(&["Renamed.cook"]);
-        assert_eq!(
-            refusal_group(&app, &refusals, "cooklang"),
-            ((1, renamed.clone()), renamed),
-            "the refusal must follow the file to its new path and leave the old one"
-        );
-        assert_eq!(
-            recipe_page_title(&app, "Good.cook").await,
-            "Renamed",
-            "the page title follows the file name even while the file's content is refused"
-        );
+        refused_files_are(&app, &["Renamed.cook"], &[]).await;
         let errors = problems_naming(collector, &["Good.cook", "Renamed.cook"]);
         assert!(
             errors.is_empty(),
@@ -2357,13 +2192,14 @@ fn renaming_a_refused_recipe_with_a_document_moves_its_refusal_to_the_new_path()
         app.write_org_file("Renamed.cook", &recipe("Renamed", "Fold"))
             .await
             .expect("repair Renamed.cook");
-        let refusals = settled_refusals(&app, |r| r.is_empty()).await;
-        assert!(
-            refusals.is_empty(),
-            "the only refused recipe is repaired, so nothing is disclosed: {:?}",
-            refusals.iter().map(|c| &c.subject).collect::<Vec<_>>()
+        wait_for_recipe(&app, "Renamed.cook").await;
+        refused_files_are(&app, &[], &[]).await;
+        assert_eq!(recipe_page_title(&app, "Renamed.cook").await, "Renamed");
+        assert_eq!(
+            recipe_blocks(&app, "Good.cook").await,
+            Vec::new(),
+            "the old path still has steps"
         );
-        assert!(refused_names(&app, "cooklang").is_empty());
     });
 }
 
@@ -2382,9 +2218,92 @@ const PASTA_ORG_WITH_ID: &str =
     "#+TITLE: Pasta\n#+ID: pasta-page\n* My pasta notes\n:PROPERTIES:\n:ID: pasta-note\n:END:\n";
 const PASTA_ORG_WITHOUT_ID: &str = "* My pasta notes\n:PROPERTIES:\n:ID: pasta-note\n:END:\n";
 
-/// A boot ingests the org page first, so the org page keeps the page and the
-/// recipe is refused: the org page stays editable, neither file takes the
-/// other's content, and the refusal is disclosed.
+/// `Pasta.org` beside the recipe is a page of its own: the file may get the
+/// line with its page id and nothing else, and no org file gets the recipe.
+async fn the_org_twin_keeps_its_text(app: &holon_integration_tests::TestEnvironment) {
+    use holon_filesystem::FileSystem;
+    app.settle().await;
+    let org = read_vault_file(app, "Pasta.org")
+        .await
+        .expect("Pasta.org stays on disk");
+    let below_the_id = match org.strip_prefix("#+ID: ") {
+        Some(rest) => rest.split_once('\n').expect("the id has its line").1,
+        None => &org,
+    };
+    assert_eq!(below_the_id, PASTA_ORG_WITHOUT_ID, "Pasta.org was changed");
+    let files = app
+        .org_fs
+        .scan_directory(app.org_root())
+        .await
+        .expect("scan the vault root")
+        .files;
+    for path in files {
+        if path.extension().is_some_and(|ending| ending == "org") {
+            let text = app.org_fs.read_to_string(&path).await.expect("an org file");
+            assert!(
+                !text.contains(PASTA_STEP_TEXT),
+                "the recipe was written into {path:?}:\n{text}"
+            );
+        }
+    }
+}
+
+/// Both files keep their text and have their own page, and the step of the
+/// recipe stays refused as read-only.
+async fn both_twins_are_pages(app: &holon_integration_tests::TestEnvironment) {
+    the_org_twin_keeps_its_text(app).await;
+    assert_eq!(
+        read_vault_file(app, "Pasta.cook").await.as_deref(),
+        Some(PASTA_COOK),
+        "the authoritative recipe file was rewritten"
+    );
+    the_twins_have_two_pages(app).await;
+    refused_files_are(app, &[], &[]).await;
+}
+
+async fn the_twins_have_two_pages(app: &holon_integration_tests::TestEnvironment) {
+    let step = "block:Pasta.cook::b::0";
+    let pages = rows_eventually(
+        app,
+        &format!(
+            "SELECT DISTINCT parent_id FROM block_raw WHERE id IN ('{step}', 'block:pasta-note')"
+        ),
+        2,
+        "the step and the note have two pages",
+    )
+    .await;
+    assert_eq!(pages.len(), 2);
+    let refusal = edit_refusal(app, step).await;
+    assert!(
+        refusal
+            .as_deref()
+            .is_some_and(|r| r.contains("read-only format") && r.contains("Pasta.cook")),
+        "the recipe step must stay homed in Pasta.cook and refused as read-only, got {refusal:?}"
+    );
+}
+
+/// The stopped app forgets its database; the vault with its Loro tree stays.
+fn lose_the_database(app: &holon_integration_tests::TestEnvironment) {
+    let mut lost = 0;
+    for entry in std::fs::read_dir(app.temp_dir.path()).expect("list the vault root") {
+        let path = entry.expect("read a vault root entry").path();
+        if path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("test.db"))
+        {
+            std::fs::remove_file(&path)
+                .unwrap_or_else(|e| panic!("delete {}: {e}", path.display()));
+            lost += 1;
+        }
+    }
+    assert!(
+        lost > 0,
+        "premise: the database is in the folder of the test"
+    );
+}
+
+/// Two files of one name at the first start are two pages: the org page stays
+/// editable, the recipe read-only, and neither file takes the other's text.
 #[test]
 fn an_org_page_and_a_same_stem_recipe_stay_two_files_at_boot() {
     init_tracing();
@@ -2425,66 +2344,30 @@ fn an_org_page_and_a_same_stem_recipe_stay_two_files_at_boot() {
                 Some(PASTA_COOK),
                 "the authoritative recipe file was rewritten"
             );
-            settled_refusals(&app, |r| !r.is_empty()).await;
-            assert_eq!(
-                refused_names(&app, "cooklang"),
-                names(&["Pasta.cook"]),
-                "the recipe that collides with the org page must be disclosed as refused"
-            );
+            the_twins_have_two_pages(&app).await;
+            refused_files_are(&app, &[], &[]).await;
         });
     }
 }
 
-/// An org file created beside a recipe the session already ingested must not
-/// take the recipe's page: write-back would render the recipe into it.
+/// An org file created beside a recipe of this session must not take the
+/// recipe's page: the recipe would be rendered into it.
 #[test]
-fn an_org_file_written_beside_an_ingested_recipe_is_refused() {
+fn an_org_file_written_beside_an_ingested_recipe_is_a_page_of_its_own() {
     init_tracing();
     let rt = runtime();
     rt.clone().block_on(async {
-        let app = TestEnvironmentBuilder::new()
-            .with_vault_file("Pasta.cook", PASTA_COOK)
-            .build(rt.clone())
-            .await
-            .expect("a vault holding a recipe must boot");
-        app.wait_for_block("block:Pasta.cook::b::0", SYNC_TIMEOUT)
-            .await
-            .unwrap_or_else(|hung| {
-                panic!("precondition: the recipe's step must be in the store: {hung}")
-            });
-
+        let app = boot_a_recorded_recipe(rt.clone()).await;
         app.write_org_file("Pasta.org", PASTA_ORG_WITHOUT_ID)
             .await
             .expect("write Pasta.org beside the recipe");
-        app.settle().await;
-
-        assert_eq!(
-            read_vault_file(&app, "Pasta.org").await.as_deref(),
-            Some(PASTA_ORG_WITHOUT_ID),
-            "write-back rewrote the org file that shares the recipe's page name"
-        );
-        let refusal = edit_refusal(&app, "block:Pasta.cook::b::0").await;
-        assert!(
-            refusal
-                .as_deref()
-                .is_some_and(|r| r.contains("read-only format")),
-            "the recipe step must stay homed in Pasta.cook and refused as read-only, got \
-             {refusal:?}"
-        );
-        settled_refusals(&app, |r| !r.is_empty()).await;
-        assert_eq!(
-            refused_names(&app, "org"),
-            names(&["Pasta.org"]),
-            "the org file that collides with the recipe must be disclosed as refused"
-        );
+        both_twins_are_pages(&app).await;
     });
 }
 
-/// The warm-boot leg of the collision: the recipe's page was recorded by an
-/// earlier boot, so it is the first claimant even though this boot ingests
-/// the org file first. The org file is refused and keeps its bytes.
+/// The same with the org file written while the app is off.
 #[test]
-fn an_org_file_added_beside_a_recipe_between_boots_is_refused() {
+fn an_org_file_added_beside_a_recipe_between_boots_is_a_page_of_its_own() {
     init_tracing();
     let rt = runtime();
     rt.clone().block_on(async {
@@ -2494,94 +2377,42 @@ fn an_org_file_added_beside_a_recipe_between_boots_is_refused() {
             .await
             .expect("write Pasta.org while the app is stopped");
         app.start_app(true).await.expect("boot 2 start_app");
-        app.settle().await;
-
-        assert_eq!(
-            read_vault_file(&app, "Pasta.org").await.as_deref(),
-            Some(PASTA_ORG_WITHOUT_ID),
-            "boot 2 rewrote the org file that shares the persisted recipe's page name"
-        );
-        let refusal = edit_refusal(&app, "block:Pasta.cook::b::0").await;
-        assert!(
-            refusal
-                .as_deref()
-                .is_some_and(|r| r.contains("read-only format")),
-            "the recipe step must stay homed in Pasta.cook and refused as read-only, got \
-             {refusal:?}"
-        );
-        settled_refusals(&app, |r| !r.is_empty()).await;
-        assert_eq!(
-            refused_names(&app, "org"),
-            names(&["Pasta.org"]),
-            "the org file that collides with the persisted recipe must be disclosed as refused"
-        );
+        both_twins_are_pages(&app).await;
     });
 }
 
-/// The warm-boot collision when the recorded file state cannot be read at
-/// boot: no recorded home claims the recipe's page, so the org file must not
-/// adopt the page while it holds blocks the org file does not declare.
+/// The same after the database was lost: only the Loro tree knows the page of
+/// the recipe. The org file is taken in before the recipe can be read.
+/// Known red: card "Make no second file beside a recipe that Holon cannot
+/// read".
 #[test]
-fn an_org_file_beside_a_recipe_is_refused_when_the_recorded_file_state_is_unreadable() {
+fn known_red_an_org_file_read_before_its_recipe_after_a_lost_database_is_a_page_of_its_own() {
     init_tracing();
     let rt = runtime();
     rt.clone().block_on(async {
         let mut app = boot_a_recorded_recipe(rt.clone()).await;
         app.stop_app().await.expect("stop_app after boot 1");
+        lose_the_database(&app);
         app.write_org_file("Pasta.org", PASTA_ORG_WITHOUT_ID)
             .await
             .expect("write Pasta.org while the app is stopped");
-        holon_filesystem::crash_injection::arm("load_file_projections");
-        app.start_app(true).await.expect("boot 2 start_app");
-        app.settle().await;
-        assert_eq!(
-            holon_filesystem::crash_injection::armed(),
-            None,
-            "premise: boot 2 never loaded the recorded file state"
-        );
-
-        assert_eq!(
-            read_vault_file(&app, "Pasta.org").await.as_deref(),
-            Some(PASTA_ORG_WITHOUT_ID),
-            "boot 2 rewrote the org file that shares the recipe's page name"
-        );
-        let refusal = edit_refusal(&app, "block:Pasta.cook::b::0").await;
-        assert!(
-            refusal
-                .as_deref()
-                .is_some_and(|r| r.contains("read-only format")),
-            "the recipe step must stay homed in Pasta.cook and refused as read-only, got \
-             {refusal:?}"
-        );
-        settled_refusals(&app, |r| !r.is_empty()).await;
-        assert_eq!(
-            refused_names(&app, "org"),
-            names(&["Pasta.org"]),
-            "the org file must be disclosed as refused"
-        );
-        let incomplete: Vec<_> = app
-            .injector()
-            .expect("a booted app has an injector")
-            .resolve::<Arc<holon_conditions::ConditionBus>>()
-            .current()
-            .into_iter()
-            .filter(|c| {
-                c.reason.condition_kind() == holon_conditions::ConditionKind::VAULT_START_INCOMPLETE
-            })
-            .collect();
-        assert_eq!(
-            incomplete.len(),
-            1,
-            "the unreadable recorded file state must be disclosed: {incomplete:?}"
-        );
+        app.org_fs.hold_reads_with_extension("cook");
+        app.start_app(false).await.expect("boot 2 start_app");
+        app.wait_for_block("block:pasta-note", SYNC_TIMEOUT)
+            .await
+            .unwrap_or_else(|hung| panic!("premise: Pasta.org is taken in: {hung}"));
+        app.org_fs.release_reads_with_extension("cook");
+        both_twins_are_pages(&app).await;
     });
 }
 
-/// The refusal above when the recipe beside the org file is refused too, so no
-/// file this session ever records the page's home: the org file's refusal is
-/// still reported once, not re-read and re-logged on every discovery tick.
+/// A refused recipe beside an org file of its name, after the database was
+/// lost: only the recipe is refused, and later looks at the folder neither
+/// read it nor report it again.
+/// Known red: card "After a lost database, a recipe that cannot be read or is
+/// refused gets a second page file".
 #[test]
-fn an_org_file_refused_for_an_unrecorded_page_home_is_reported_once() {
+fn known_red_a_refused_recipe_beside_an_org_file_is_reported_once() {
     let collector = holon_integration_tests::test_tracing::SpanCollector::global();
     let _scope = holon_integration_tests::test_tracing::begin_test_scope();
     collector.reset();
@@ -2589,41 +2420,35 @@ fn an_org_file_refused_for_an_unrecorded_page_home_is_reported_once() {
     rt.clone().block_on(async {
         let mut app = boot_a_recorded_recipe(rt.clone()).await;
         app.stop_app().await.expect("stop_app after boot 1");
+        lose_the_database(&app);
         app.write_org_file("Pasta.cook", &refused_recipe("Boil"))
             .await
             .expect("break Pasta.cook while the app is stopped");
         app.write_org_file("Pasta.org", PASTA_ORG_WITHOUT_ID)
             .await
             .expect("write Pasta.org while the app is stopped");
-        holon_filesystem::crash_injection::arm("load_file_projections");
         app.start_app(true).await.expect("boot 2 start_app");
-        app.settle().await;
-        // Several discovery ticks (2 s each) past the first rediscovery.
-        tokio::time::sleep(Duration::from_secs(7)).await;
-        assert_eq!(
-            refused_names(&app, "org"),
-            names(&["Pasta.org"]),
-            "premise: the org file is refused for the page home nothing recorded"
-        );
+        refused_files_are(&app, &["Pasta.cook"], &[]).await;
+        the_org_twin_keeps_its_text(&app).await;
 
-        let reports: Vec<String> = problems_naming(collector, &["Pasta.org"])
-            .into_iter()
-            .filter(|m| m.contains("PAGE HOME UNKNOWN"))
-            .collect();
+        let told = || problems_naming(collector, &["Pasta.cook", "Pasta.org"]);
+        let (parses, reports) = (holon_plugin_host::guest_parses(), told());
+        // Time behavior: the folder is looked at again on its own ticks.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        refused_files_are(&app, &["Pasta.cook"], &[]).await;
+        assert_eq!(told(), reports, "the refusal is reported again");
         assert_eq!(
-            reports.len(),
-            1,
-            "the refusal must be reported once, not once per discovery tick: {reports:#?}"
+            holon_plugin_host::guest_parses(),
+            parses,
+            "the refused recipe is read again and again"
         );
     });
 }
 
-/// With the recorded file state unreadable, an org file whose headlines carry
-/// no `:ID:` re-parses to fresh block ids, so its page holds blocks it does not
-/// declare. No other file shares its name, so it is still that page's home and
-/// is ingested.
+/// An org file that loses its ids while the app is off keeps its page, and
+/// each line stands in it once.
 #[test]
-fn an_org_file_without_ids_keeps_its_page_when_the_recorded_file_state_is_unreadable() {
+fn an_org_file_that_loses_its_ids_while_the_app_is_off_keeps_its_page() {
     init_tracing();
     const NOTES: &str = "* One\n* Two\n";
     let rt = runtime();
@@ -2648,14 +2473,8 @@ fn an_org_file_without_ids_keeps_its_page_when_the_recorded_file_state_is_unread
         app.write_org_file("Notes.org", NOTES)
             .await
             .expect("drop the ids from Notes.org while the app is stopped");
-        holon_filesystem::crash_injection::arm("load_file_projections");
         app.start_app(true).await.expect("boot 2 start_app");
         app.settle().await;
-        assert_eq!(
-            holon_filesystem::crash_injection::armed(),
-            None,
-            "premise: boot 2 never loaded the recorded file state"
-        );
 
         assert_eq!(
             refused_names(&app, "org"),
@@ -2856,16 +2675,6 @@ async fn wait_for_backlog(app: &holon_integration_tests::TestEnvironment, recipe
     }
 }
 
-/// The default-layout seed's wait on the org scan, answered.
-async fn wait_scanned(app: &holon_integration_tests::TestEnvironment) {
-    let injector = app.injector().expect("a booted app has an injector");
-    let gate = injector.resolve::<holon_orgmode::BootSeedGate>();
-    let shutdown = injector.resolve::<holon_api::lifecycle::SessionShutdown>();
-    gate.wait_scanned(&shutdown)
-        .await
-        .expect("the org scan must run on this vault");
-}
-
 /// D108.a: the default-layout seed waits for the writable org files only.
 /// While every recipe read is held, the seed is still answered; once the
 /// reads go through, every recipe is ingested.
@@ -2880,10 +2689,11 @@ fn the_default_layout_seed_is_answered_while_the_recipe_backlog_is_held() {
             .build(rt.clone())
             .await
             .expect("a vault of org files and recipes must boot");
-        let seeded = tokio::time::timeout(Duration::from_secs(60), wait_scanned(&app)).await;
+        let seeded =
+            tokio::time::timeout(Duration::from_secs(60), file_sync(&app).await.ready()).await;
         app.org_fs.release_reads_with_extension("cook");
         assert!(
-            seeded.is_ok(),
+            matches!(seeded, Ok(Ok(()))),
             "the default-layout seed is not answered while the recipe backlog is held: the \
              org scan waits for the read-only files"
         );
@@ -2909,9 +2719,11 @@ fn the_default_layout_seed_does_not_wait_for_the_recipe_backlog() {
             .instrument(tracing::info_span!("backlog.boot"))
             .await
             .expect("a vault of org files and recipes must boot");
-        wait_scanned(&app)
+        let sync = file_sync(&app).await;
+        sync.ready()
             .instrument(tracing::info_span!("backlog.seed"))
-            .await;
+            .await
+            .expect("the default layout may be seeded");
         let at_seed = ingested_recipes(&app).await;
         app.stop_app()
             .instrument(tracing::info_span!(
@@ -2955,12 +2767,11 @@ fn the_default_layout_seed_does_not_wait_for_the_recipe_backlog() {
 }
 
 /// Stopping the app at any point of the recipe backlog seals its import:
-/// the file in flight completes, no file is imported after the seal, the
-/// shutdown reports no lost edit, and no recipe file changes on disk. A seal
-/// already requested, as by a second shutdown, changes none of this.
+/// no file is read after it, the shutdown reports no lost edit, and no recipe
+/// file changes on disk. A stop of the file sync before it changes none of
+/// this.
 fn stop_at_any_point_of_the_backlog(recipes: usize, quit_after: usize, sealed_before: bool) {
     use holon_filesystem::FileSystem;
-    use tracing::Instrument;
 
     let collector = holon_integration_tests::test_tracing::SpanCollector::global();
     collector.reset();
@@ -2970,57 +2781,38 @@ fn stop_at_any_point_of_the_backlog(recipes: usize, quit_after: usize, sealed_be
             .build(rt.clone())
             .await
             .expect("a vault of org files and recipes must boot");
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            collector.wait_for_spans("FileSyncController.ingest_backlog_file", quit_after),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "the backlog did not reach {quit_after} of {recipes} recipes: {} imported",
-                collector.count_spans("FileSyncController.ingest_backlog_file")
-            )
-        });
-        if sealed_before {
-            app.injector()
-                .expect("a booted app has an injector")
-                .resolve::<holon_orgmode::OrgSyncIdleSignal>()
-                .seal_backlog()
-                .await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while ingested_recipes(&app).await < quit_after {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the backlog did not reach {quit_after} of {recipes} recipes"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let stopped = app
-            .stop_app()
-            .instrument(tracing::info_span!("backlog.stop"))
-            .await;
+        let at_stop = ingested_recipes(&app).await;
+        let begins = std::time::Instant::now();
+        if sealed_before {
+            let sync = file_sync(&app).await;
+            let ends = sync.stop(holon_app::session::WRITEBACK_SETTLE_BUDGET).await;
+            ends.unwrap_or_else(|e| panic!("the file sync does not stop: {e:#}"));
+        }
+        let stopped = app.stop_app().await;
+        eprintln!(
+            "[backlog] stop of {recipes} recipes, {at_stop} in, sealed before {sealed_before}: \
+             {} ms",
+            begins.elapsed().as_millis()
+        );
         assert!(
             stopped.is_ok(),
             "stopping with the backlog at {quit_after} of {recipes} recipes reported lost \
              edits: {stopped:?}"
         );
-        let ingests = collector.spans_named("FileSyncController.ingest_backlog_file");
-        let stop = collector.spans_named("backlog.stop");
-        // One file may start before the loop sees the seal; it completes.
-        let started_after_stop = ingests
-            .iter()
-            .filter(|ingest| ingest.start_time > stop[0].start_time)
-            .count();
-        assert!(
-            started_after_stop <= 1,
-            "{started_after_stop} backlog files were imported after the shutdown began"
-        );
-        let seals = collector.spans_named("OrgSyncIdleSignal.seal_backlog");
+        let parses = holon_plugin_host::guest_parses();
+        tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(
-            seals.len(),
-            1 + usize::from(sealed_before),
-            "the shutdown seals the backlog once: {seals:?}"
-        );
-        let late: Vec<_> = ingests
-            .into_iter()
-            .filter(|ingest| ingest.end_time > seals[0].end_time)
-            .collect();
-        assert!(
-            late.is_empty(),
-            "files were imported after the seal: {late:?}"
+            holon_plugin_host::guest_parses(),
+            parses,
+            "recipes are read after the stop"
         );
         for i in 0..recipes {
             let path = app.org_root().join(format!("Resources/R{i:04}.cook"));
@@ -3079,8 +2871,10 @@ fn stopping_at_the_backlog_edges_imports_nothing_after_the_seal() {
 /// A boot over a fresh database knows no file of the recipe's document, while
 /// the Loro store still holds it. Until the pending recipe is ingested and
 /// claims its document, no page file is written beside it.
+/// Known red: card "After a lost database, a recipe that cannot be read or is
+/// refused gets a second page file".
 #[test]
-fn a_recipe_page_waiting_in_the_backlog_gets_no_org_twin() {
+fn known_red_a_recipe_page_waiting_in_the_backlog_gets_no_org_twin() {
     init_tracing();
     let rt = runtime();
     rt.clone().block_on(async {
@@ -3091,24 +2885,11 @@ fn a_recipe_page_waiting_in_the_backlog_gets_no_org_twin() {
             .expect("a vault of org files and one recipe must boot");
         wait_for_backlog(&app, 1).await;
         app.stop_app().await.expect("stop_app after boot 1");
-        for entry in std::fs::read_dir(app.temp_dir.path()).expect("list the vault root") {
-            let path = entry.expect("read a vault root entry").path();
-            if path
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("test.db"))
-            {
-                std::fs::remove_file(&path)
-                    .unwrap_or_else(|e| panic!("delete {}: {e}", path.display()));
-            }
-        }
+        lose_the_database(&app);
         app.org_fs.hold_reads_with_extension("cook");
         app.start_app(false).await.expect("boot 2 start_app");
-        app.injector()
-            .expect("a booted app has an injector")
-            .resolve::<holon_orgmode::FileWatcherReadySignal>()
-            .wait_ready()
-            .await
-            .expect("the writable files are ingested while the recipe reads are held");
+        let sync = file_sync(&app).await;
+        sync.ready().await.expect("the first looks end");
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while ingested_recipes(&app).await == 0 {
             assert!(
@@ -3126,12 +2907,6 @@ fn a_recipe_page_waiting_in_the_backlog_gets_no_org_twin() {
             while_held.is_err(),
             "a page file was written beside the recipe that waits in the backlog: {while_held:?}"
         );
-        app.injector()
-            .expect("a booted app has an injector")
-            .resolve::<holon_orgmode::VaultBacklogDrained>()
-            .wait_drained()
-            .await
-            .expect("the backlog drains once the recipe reads go through");
         app.settle().await;
         assert!(
             app.org_fs.read_to_string(&twin).await.is_err(),
@@ -3140,37 +2915,35 @@ fn a_recipe_page_waiting_in_the_backlog_gets_no_org_twin() {
     });
 }
 
-/// The `ingest_refusal` cell of `file:{name}`, once `done` holds for it.
-async fn stored_refusal(
-    app: &holon_integration_tests::TestEnvironment,
-    name: &str,
-    what: &str,
-    done: impl Fn(Option<&str>) -> bool,
-) -> Option<String> {
-    let rows = rows_until(
-        app,
-        &format!("SELECT ingest_refusal FROM file WHERE id = 'file:{name}'"),
-        what,
-        |rows| done(rows.first().and_then(|r| text(r, "ingest_refusal"))),
-    )
-    .await;
-    rows.first()
-        .and_then(|r| text(r, "ingest_refusal"))
-        .map(str::to_string)
-}
-
-/// Boot the stopped app with every recipe read held. Returns once the
-/// writable files are ingested.
+/// Starts the stopped app while no recipe can be read, and lets the reads go
+/// after the first looks. Until then a listed recipe has only that reason: a
+/// refusal of the earlier session is not told again.
 async fn boot_with_recipe_reads_held(app: &mut holon_integration_tests::TestEnvironment) {
     app.org_fs.hold_reads_with_extension("cook");
     app.start_app(false).await.expect("boot 2 start_app");
+    let sync = file_sync(app).await;
+    sync.ready().await.expect("the first looks end");
+    let listed = app
+        .injector()
+        .expect("a booted app has an injector")
+        .resolve::<Arc<holon_conditions::ConditionBus>>()
+        .refused_files("cooklang");
+    assert!(
+        listed
+            .iter()
+            .all(|file| file.reason.contains("cannot be read yet")),
+        "a recipe that nobody could read yet is told as refused: {listed:?}"
+    );
+    app.org_fs.release_reads_with_extension("cook");
+}
+
+async fn file_sync(
+    app: &holon_integration_tests::TestEnvironment,
+) -> Arc<holon_app::file_sync::FileSyncStarted> {
     app.injector()
         .expect("a booted app has an injector")
-        .resolve::<holon_orgmode::FileWatcherReadySignal>()
-        .wait_ready()
+        .resolve_async::<holon_app::file_sync::FileSyncStarted>()
         .await
-        .expect("the writable files are ingested while the recipe reads are held");
-    app.settle().await;
 }
 
 /// A refused recipe keeps its refusal on its `file` row; the repair clears
@@ -3190,30 +2963,17 @@ fn a_repaired_recipe_clears_its_recorded_refusal() {
         app.write_org_file("Good.cook", &refused_recipe("Good"))
             .await
             .expect("break Good.cook");
-        settled_refusals(&app, cooklang_counts(1, 1)).await;
-        let recorded =
-            stored_refusal(&app, "Good.cook", "the refusal on the row", |c| c.is_some()).await;
-        assert!(
-            recorded.as_deref().is_some_and(|c| c.contains("cooklang")),
-            "the refusal names its format: {recorded:?}"
-        );
+        refused_files_are(&app, &["Good.cook"], &[]).await;
 
         app.write_org_file("Good.cook", &recipe("Good", "Fold"))
             .await
             .expect("repair Good.cook");
-        let refusals = settled_refusals(&app, |r| r.is_empty()).await;
-        assert!(refusals.is_empty(), "the repair clears the condition");
-        let cell = stored_refusal(&app, "Good.cook", "the cleared row", |c| c.is_none()).await;
-        assert_eq!(cell, None, "the repair must clear the recorded refusal");
+        refused_files_are(&app, &[], &[]).await;
 
         app.stop_app().await.expect("stop_app after boot 1");
         boot_with_recipe_reads_held(&mut app).await;
-        let held = ingest_refusals(&app);
-        app.org_fs.release_reads_with_extension("cook");
-        assert!(
-            held.is_empty(),
-            "a boot over a repaired recipe disclosed a refusal: {held:?}"
-        );
+        wait_for_recipe(&app, "Good.cook").await;
+        refused_files_are(&app, &[], &[]).await;
     });
 }
 
@@ -3230,28 +2990,288 @@ fn a_refused_recipe_changed_while_the_app_is_off_is_judged_again() {
             .build(rt.clone())
             .await
             .expect("a vault of one refused recipe must boot");
-        settled_refusals(&app, cooklang_counts(1, 1)).await;
-        stored_refusal(&app, "Good.cook", "the refusal on the row", |c| c.is_some()).await;
+        refused_files_are(&app, &["Good.cook"], &[]).await;
 
         app.stop_app().await.expect("stop_app after boot 1");
         app.write_org_file("Good.cook", &recipe("Good", "Fold"))
             .await
             .expect("repair Good.cook while the app is off");
         boot_with_recipe_reads_held(&mut app).await;
-        let held = ingest_refusals(&app);
-        app.org_fs.release_reads_with_extension("cook");
-        assert!(
-            held.is_empty(),
-            "the boot trusted a refusal of bytes the file no longer holds: {held:?}"
-        );
 
         wait_for_recipe(&app, "Good.cook").await;
-        let refusals = settled_refusals(&app, |r| r.is_empty()).await;
-        assert!(
-            refusals.is_empty(),
-            "the repaired recipe ingested, yet a refusal is disclosed: {refusals:?}"
-        );
-        let cell = stored_refusal(&app, "Good.cook", "the cleared row", |c| c.is_none()).await;
-        assert_eq!(cell, None, "the ingest must clear the stale refusal");
+        refused_files_are(&app, &[], &[]).await;
     });
+}
+
+/// Assures that an edit of a recipe beside a closed app is the text of its
+/// page, and that Holon keeps no copy and tells nothing: it cannot render a
+/// recipe, so it must not take its own text for one that lacks the edit. Fixed
+/// cases: the texts are drawn in the tests of `holon-file-sync`.
+#[test]
+fn a_recipe_edited_while_the_app_is_off_gets_no_kept_copy() {
+    init_tracing();
+    let rt = runtime();
+    for loro in [true, false] {
+        rt.clone().block_on(async {
+            let mut app = holon_integration_tests::TestEnvironment::new_on_disk(rt.clone()).unwrap();
+            app.set_enable_loro(loro);
+            let path = app.org_root().join("Good.cook");
+            std::fs::write(&path, recipe("Good", "Stir")).unwrap();
+            app.start_app(true).await.unwrap();
+            wait_for_recipe(&app, "Good.cook").await;
+            app.settle().await;
+            app.stop_app().await.unwrap();
+
+            let edited = recipe("Good", "Fold");
+            std::fs::write(&path, &edited).unwrap();
+            app.start_app(true).await.unwrap();
+            let sql = "SELECT id FROM block_raw WHERE id LIKE 'block:Good.cook::b::%' AND content LIKE '%Fold%'";
+            rows_eventually(&app, sql, 1, "the edited step").await;
+            app.settle().await;
+
+            let steps = recipe_blocks(&app, "Good.cook").await;
+            assert!(
+                steps.iter().all(|(_, step)| !step.contains("Stir")),
+                "loro {loro}: {steps:?}"
+            );
+            let kept = app.org_root().join(".holon/kept");
+            let copies: Vec<_> = match std::fs::read_dir(&kept) {
+                Ok(copies) => copies.map(|copy| copy.unwrap().path()).collect(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => panic!("{}: {e}", kept.display()),
+            };
+            assert_eq!(copies, Vec::<std::path::PathBuf>::new(), "loro {loro}");
+            let bus = app
+                .injector()
+                .unwrap()
+                .resolve::<Arc<holon_conditions::ConditionBus>>();
+            let mut told = bus.current();
+            told.retain(|c| matches!(c.reason, holon_conditions::ConditionKind::FileSync(_)));
+            assert!(told.is_empty(), "loro {loro}: {told:?}");
+            app.stop_app().await.unwrap();
+            let file = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(file, edited, "loro {loro}");
+        });
+    }
+}
+
+/// Assures that a page never goes back to the older text of its recipe: after a
+/// restart, one edit beside the running app is one change of the page. Fixed
+/// case: this order of the steps is the whole input.
+fn a_recipe_edited_after_a_restart_changes_its_page_once(loro: bool) {
+    init_tracing();
+    let rt = runtime();
+    rt.clone().block_on(async {
+        let mut app = holon_integration_tests::TestEnvironment::new_on_disk(rt.clone()).unwrap();
+        app.set_enable_loro(loro);
+        let path = app.org_root().join("Good.cook");
+        std::fs::write(&path, recipe("Good", "Stir")).unwrap();
+        app.start_app(true).await.unwrap();
+        wait_for_recipe(&app, "Good.cook").await;
+        file_sync_rests(&app).await;
+        app.stop_app().await.unwrap();
+        app.start_app(true).await.unwrap();
+        file_sync_rests(&app).await;
+
+        let blocks = TableCommits::listen(&app, "block").await;
+        std::fs::write(&path, recipe("Good", "Fold")).unwrap();
+        let sql = "SELECT id FROM block_raw WHERE id LIKE 'block:Good.cook::b::%' AND content LIKE '%Fold%'";
+        rows_eventually(&app, sql, 1, "the edited step").await;
+        file_sync_rests(&app).await;
+
+        let steps_of = |state: &RowsById| -> Vec<(String, String)> {
+            (state.iter())
+                .filter(|(id, _)| id.starts_with("block:Good.cook::b::"))
+                .map(|(id, row)| {
+                    let content = row.get("content").and_then(|c| c.as_string());
+                    (id.clone(), content.unwrap_or("NO CONTENT").to_string())
+                })
+                .collect()
+        };
+        let states = distinct_runs(blocks.states().iter().map(steps_of).collect());
+        let mut listed = format!("loro {loro}, {} commits", blocks.states().len() - 1);
+        for state in &states {
+            listed.push_str(&format!("\n    {state:?}"));
+        }
+        let now = recipe_blocks(&app, "Good.cook").await;
+        listed.push_str(&format!("\n    the database: {now:?}"));
+        println!("{listed}");
+        assert_eq!(states.last(), Some(&now), "the listener missed a change: {listed}");
+        let has = |state: &Vec<(String, String)>, word: &str| {
+            state.iter().any(|(_, content)| content.contains(word))
+        };
+        assert!(!has(&now, "Stir") && has(&now, "Fold"), "a wrong end: {listed}");
+        // One commit can hold the step of both texts, or of none.
+        assert!(
+            states.iter().map(|s| has(s, "Stir")).is_sorted_by(|a, b| a >= b)
+                && states.iter().map(|s| has(s, "Fold")).is_sorted(),
+            "the page went back: {listed}"
+        );
+        let kept = app.org_root().join(".holon/kept");
+        assert!(
+            !kept.exists() || std::fs::read_dir(&kept).unwrap().next().is_none(),
+            "loro {loro}: a kept copy"
+        );
+        app.stop_app().await.unwrap();
+    });
+}
+
+/// Until nothing was owed for three seconds.
+async fn file_sync_rests(app: &holon_integration_tests::TestEnvironment) {
+    let mut state = file_sync(app).await.handle.state();
+    let rests = async {
+        loop {
+            (state.wait_for(|s| {
+                s.stage == holon_app::file_sync::Stage::Ready && s.not_at_rest.is_empty()
+            }))
+            .await
+            .expect("the file sync runs");
+            let owes = state.wait_for(|s| !s.not_at_rest.is_empty());
+            if tokio::time::timeout(Duration::from_secs(3), owes)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(100), rests)
+        .await
+        .expect("the file sync comes to rest");
+}
+
+#[test]
+fn a_recipe_edited_after_a_restart_changes_its_page_once_loro() {
+    a_recipe_edited_after_a_restart_changes_its_page_once(true);
+}
+
+#[test]
+fn a_recipe_edited_after_a_restart_changes_its_page_once_store() {
+    a_recipe_edited_after_a_restart_changes_its_page_once(false);
+}
+
+/// A vault of an older program gets recipes: each one has the page of its path,
+/// as the older program gave it, also when a folder has that path or when
+/// another file names its id.
+async fn recipes_have_the_pages_of_their_paths(
+    rt: &Arc<tokio::runtime::Runtime>,
+    loro: bool,
+    packed: &[u8],
+) {
+    use std::io::Write;
+
+    use holon_api::link_parser::PageId;
+
+    let mut env = holon_integration_tests::TestEnvironment::new_on_disk(rt.clone()).unwrap();
+    env.set_enable_loro(loro);
+    let mut tar = std::process::Command::new("tar")
+        .args(["-xzf", "-", "-C"])
+        .arg(env.temp_path())
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    tar.stdin.take().unwrap().write_all(packed).unwrap();
+    assert!(tar.wait().unwrap().success());
+
+    let pasta = PageId::for_path("Pasta").unwrap().into_entity_uri();
+    let taken = PageId::for_path("Carbonara").unwrap().into_entity_uri();
+    let carbonara = PageId::for_path_beside("Carbonara", &taken)
+        .unwrap()
+        .into_entity_uri();
+    let recipes = [
+        (
+            "Pasta.cook",
+            "Boil the @spaghetti{200%g} in @water{2%l}.\n\nServe it.\n",
+        ),
+        ("Carbonara.cook", "Fry the @bacon{100%g}.\n"),
+    ];
+    let noodles = format!("#+ID: {}\n* Not a recipe\n", taken.id());
+    let notes = [
+        ("Pasta/Sauce.org", "* Tomatoes\n"),
+        ("Noodles.org", noodles.as_str()),
+        (
+            "Recipe links.org",
+            "* Cook [[Pasta]] today\n* Cook [[Carbonara]] later\n",
+        ),
+    ];
+    let vault = env.org_root().to_path_buf();
+    std::fs::create_dir_all(vault.join("Pasta")).unwrap();
+    for (name, text) in recipes.iter().chain(&notes) {
+        std::fs::write(vault.join(name), text).unwrap();
+    }
+
+    for after in ["the first start", "the second start"] {
+        env.start_app(true).await.unwrap();
+        for (sql, column, want) in [
+            ("SELECT id FROM block WHERE content = 'Pasta'", "id", &pasta),
+            (
+                "SELECT id FROM block WHERE content = 'Carbonara'",
+                "id",
+                &carbonara,
+            ),
+            (
+                "SELECT id FROM block WHERE content = 'Noodles'",
+                "id",
+                &taken,
+            ),
+            (
+                "SELECT parent_id FROM block WHERE content = 'Sauce'",
+                "parent_id",
+                &pasta,
+            ),
+            (
+                "SELECT l.resolved_id FROM block_links l JOIN block b ON b.id = l.source_block_id \
+                 WHERE b.content LIKE 'Cook %today'",
+                "resolved_id",
+                &pasta,
+            ),
+            (
+                "SELECT l.resolved_id FROM block_links l JOIN block b ON b.id = l.source_block_id \
+                 WHERE b.content LIKE 'Cook %later'",
+                "resolved_id",
+                &carbonara,
+            ),
+        ] {
+            let what = format!("loro {loro}, {after}, {sql}, wanted {want}");
+            rows_until(&env, sql, &what, |got| {
+                got.len() == 1 && text(&got[0], column) == Some(want.as_str())
+            })
+            .await;
+        }
+        rows_eventually(&env, "SELECT id FROM recipe", 2, "recipes").await;
+        rows_eventually(&env, "SELECT id FROM ingredient_use", 3, "ingredients").await;
+        env.stop_app().await.unwrap();
+        for (name, text) in recipes {
+            assert_eq!(
+                std::fs::read_to_string(vault.join(name)).unwrap(),
+                text,
+                "loro {loro}, {name} after {after}"
+            );
+        }
+        for home in ["Pasta.org", "Carbonara.org"] {
+            assert!(
+                !vault.join(home).exists(),
+                "loro {loro}, {home} after {after}"
+            );
+        }
+    }
+}
+
+/// Assures the ids and the links of recipes in the app over both stores. Fixed
+/// cases: the input is the stored state of an older program; the paths are
+/// drawn in the tests of `holon-file-sync`.
+#[test]
+fn a_recipe_in_an_old_vault_has_the_page_of_its_path_loro() {
+    init_tracing();
+    let rt = runtime();
+    let packed = include_bytes!("fixtures/old_vault_loro.tar.gz");
+    rt.block_on(recipes_have_the_pages_of_their_paths(&rt, true, packed));
+}
+
+#[test]
+fn a_recipe_in_an_old_vault_has_the_page_of_its_path_store() {
+    init_tracing();
+    let rt = runtime();
+    let packed = include_bytes!("fixtures/old_vault_store.tar.gz");
+    rt.block_on(recipes_have_the_pages_of_their_paths(&rt, false, packed));
 }

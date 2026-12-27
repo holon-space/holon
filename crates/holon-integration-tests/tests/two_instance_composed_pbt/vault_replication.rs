@@ -533,6 +533,718 @@ fn fixed_id_twins_keep_every_child_reachable_without_a_drain() {
     assert!(lost.is_empty(), "{}", lost.join("\n"));
 }
 
+/// The org files of one side that hold `text`: path and text.
+async fn files_with(handle: &TwoInstanceHandle, owner: bool, text: &str) -> Vec<(String, String)> {
+    let pairs = handle.org_render_pairs(owner, &Default::default()).await;
+    pairs
+        .into_iter()
+        .filter(|(_, disk, _)| disk.contains(text))
+        .map(|(path, disk, _)| (path, disk))
+        .collect()
+}
+
+fn headlines(text: &str) -> Vec<String> {
+    (text.lines().filter(|l| l.starts_with('*')))
+        .map(|l| l.trim_end().to_string())
+        .collect()
+}
+
+struct Headline {
+    text: String,
+    id: Option<String>,
+}
+
+impl Headline {
+    fn depth(&self) -> usize {
+        self.text.chars().take_while(|c| *c == '*').count()
+    }
+}
+
+/// [`headlines`] of an org file, where the lines directly below a block of
+/// `two` are sorted, each with all that stands below it. The number counts the
+/// sorted ones.
+fn headlines_free_below(two: &BTreeSet<String>, text: &str) -> (Vec<String>, usize) {
+    let mut page = None;
+    let mut rows: Vec<Headline> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with('*') {
+            rows.push(Headline {
+                text: line.trim_end().to_string(),
+                id: None,
+            });
+        } else if let Some(id) = line.trim().strip_prefix(":ID:")
+            && let Some(row) = rows.last_mut()
+        {
+            row.id = Some(format!("block:{}", id.trim()));
+        } else if let Some(id) = line.strip_prefix("#+ID:")
+            && rows.is_empty()
+        {
+            page = Some(format!("block:{}", id.trim()));
+        }
+    }
+    let mut free = 0;
+    let lines = sorted_below(page.as_deref(), &rows, two, &mut free);
+    (lines, free)
+}
+
+fn sorted_below(
+    parent: Option<&str>,
+    rows: &[Headline],
+    two: &BTreeSet<String>,
+    free: &mut usize,
+) -> Vec<String> {
+    let Some(first) = rows.first() else {
+        return vec![];
+    };
+    let mut starts: Vec<usize> = (0..rows.len())
+        .filter(|i| rows[*i].depth() <= first.depth())
+        .collect();
+    starts.push(rows.len());
+    let mut parts: Vec<Vec<String>> = Vec::new();
+    for ends in starts.windows(2) {
+        let row = &rows[ends[0]];
+        let mut part = vec![row.text.clone()];
+        let below = &rows[ends[0] + 1..ends[1]];
+        part.extend(sorted_below(row.id.as_deref(), below, two, free));
+        parts.push(part);
+    }
+    if parent.is_some_and(|id| two.contains(id)) {
+        *free += parts.len();
+        parts.sort();
+    }
+    parts.concat()
+}
+
+/// Example, not a property: a table of what the judge of the files lets pass.
+#[test]
+fn only_the_order_directly_below_a_block_with_two_nodes_is_free() {
+    let text = |rows: &[(usize, &str)]| {
+        let mut out = String::from("#+ID: day\n");
+        for (depth, id) in rows {
+            let stars = "*".repeat(*depth);
+            out.push_str(&format!(
+                "{stars} word {id}\n:PROPERTIES:\n:ID: {id}\n:END:\n"
+            ));
+        }
+        out
+    };
+    let screen = [
+        (1, "a"),
+        (2, "a1"),
+        (2, "a2"),
+        (1, "b"),
+        (2, "b1"),
+        (3, "x"),
+        (3, "y"),
+        (2, "b2"),
+    ];
+    let same = |two: &[&str], disk: &[(usize, &str)]| {
+        let two = two.iter().map(|id| format!("block:{id}")).collect();
+        headlines_free_below(&two, &text(disk)).0 == headlines_free_below(&two, &text(&screen)).0
+    };
+    let swapped_b = [
+        (1, "a"),
+        (2, "a1"),
+        (2, "a2"),
+        (1, "b"),
+        (2, "b2"),
+        (2, "b1"),
+        (3, "x"),
+        (3, "y"),
+    ];
+    let swapped_top = [
+        (1, "b"),
+        (2, "b1"),
+        (3, "x"),
+        (3, "y"),
+        (2, "b2"),
+        (1, "a"),
+        (2, "a1"),
+        (2, "a2"),
+    ];
+    assert!(same(&["b"], &screen));
+    assert!(same(&["b"], &swapped_b));
+    assert!(same(&["day"], &swapped_top));
+    assert!(!same(&[], &swapped_b), "no block has two nodes");
+    assert!(!same(&["a"], &swapped_b), "another block has two nodes");
+    assert!(!same(&["b"], &swapped_top), "the order beside it");
+    let red: [(&str, &[(usize, &str)]); 7] = [
+        (
+            "a missing line",
+            &[
+                (1, "a"),
+                (2, "a1"),
+                (2, "a2"),
+                (1, "b"),
+                (2, "b1"),
+                (3, "x"),
+                (3, "y"),
+            ],
+        ),
+        (
+            "a double line",
+            &[
+                (1, "a"),
+                (2, "a1"),
+                (2, "a2"),
+                (1, "b"),
+                (2, "b1"),
+                (3, "x"),
+                (3, "y"),
+                (2, "b2"),
+                (2, "b2"),
+            ],
+        ),
+        (
+            "another parent",
+            &[
+                (1, "a"),
+                (2, "a1"),
+                (2, "a2"),
+                (2, "b2"),
+                (1, "b"),
+                (2, "b1"),
+                (3, "x"),
+                (3, "y"),
+            ],
+        ),
+        (
+            "another parent below it",
+            &[
+                (1, "a"),
+                (2, "a1"),
+                (2, "a2"),
+                (1, "b"),
+                (2, "b1"),
+                (3, "x"),
+                (2, "b2"),
+                (3, "y"),
+            ],
+        ),
+        (
+            "another depth",
+            &[
+                (1, "a"),
+                (2, "a1"),
+                (2, "a2"),
+                (1, "b"),
+                (2, "b1"),
+                (3, "x"),
+                (3, "y"),
+                (3, "b2"),
+            ],
+        ),
+        (
+            "the order one line further down",
+            &[
+                (1, "a"),
+                (2, "a1"),
+                (2, "a2"),
+                (1, "b"),
+                (2, "b1"),
+                (3, "y"),
+                (3, "x"),
+                (2, "b2"),
+            ],
+        ),
+        (
+            "the order below a line with one node",
+            &[
+                (1, "a"),
+                (2, "a2"),
+                (2, "a1"),
+                (1, "b"),
+                (2, "b1"),
+                (3, "x"),
+                (3, "y"),
+                (2, "b2"),
+            ],
+        ),
+    ];
+    for (what, disk) in red {
+        assert!(!same(&["b"], disk), "{what}");
+    }
+}
+
+/// The blocks that two live nodes of the side's store have.
+async fn blocks_with_two_nodes(handle: &TwoInstanceHandle, owner: bool) -> BTreeSet<String> {
+    let mut two = BTreeSet::new();
+    for (id, nodes) in handle.live_node_counts(owner).await {
+        // The count holds the layout document too.
+        if nodes > 1
+            && (handle
+                .carrier_children(owner, &EntityUri::from_raw(&id))
+                .await)
+                .len()
+                > 1
+        {
+            two.insert(id);
+        }
+    }
+    two
+}
+
+/// The files of one side with a line of these tests hold the same lines at the
+/// same depth, in the same order, as the screen. The order of the lines
+/// directly below a block with two live nodes is not judged: the file has them
+/// node by node, the screen by their keys.
+async fn files_are_as_the_screen(handle: &TwoInstanceHandle, owner: bool) {
+    let side = side_name(owner);
+    let two = blocks_with_two_nodes(handle, owner).await;
+    let ours = |text: &str| text.contains("made on both devices") || text.contains("wrote this");
+    let mut judged = 0;
+    for (path, disk, screen) in handle.org_render_pairs(owner, &Default::default()).await {
+        if ours(&disk) || ours(&screen) {
+            judged += 1;
+            let (on_disk, free) = headlines_free_below(&two, &disk);
+            assert_eq!(
+                on_disk,
+                headlines_free_below(&two, &screen).0,
+                "{side} {path}"
+            );
+            if free > 0 {
+                let other = headlines(&disk) != headlines(&screen);
+                eprintln!("[order free] {side} {path}: {free} lines, other order: {other}");
+            }
+        }
+    }
+    assert!(judged > 0, "no file of the {side} has these lines");
+}
+
+/// Example, not a property: the port draws it (`Do::DeleteInHolon`). The delete
+/// in Holon takes the first of two nodes, so the line stands at the other one:
+/// each side moves it to the other file once, with the line below it, and tells
+/// nothing.
+#[test]
+fn a_line_whose_other_place_takes_over_goes_to_its_other_file_once() {
+    let ref_state = wide_e2e_ref();
+    rt().block_on(async {
+        let pair = Pair::boot(&ref_state).await;
+        let pages = pair.shared_pages().await;
+        let line = EntityUri::block("made-on-both");
+        for (owner, page) in [(true, &pages[0]), (false, &pages[1])] {
+            pair.create(owner, page, "made on both devices", &line)
+                .await;
+            let side = side_name(owner);
+            let below = EntityUri::block(&format!("below-on-the-{side}"));
+            let text = format!("only the {side} wrote this");
+            pair.create(owner, &line, &text, &below).await;
+        }
+        pair.sync().await;
+        let mut before = Vec::new();
+        for owner in [true, false] {
+            let files = files_with(&pair.handle, owner, "made on both devices").await;
+            assert_eq!(files.len(), 1, "{}: {files:#?}", side_name(owner));
+            before.push((files[0].0.clone(), pair.handle.conditions(owner).await));
+        }
+
+        pair.two.delete_on_receiver(&line, true).await;
+        converge_handle(pair.side(false), SETTLE).await;
+        pair.sync().await;
+
+        let mut after = Vec::new();
+        for (owner, (path, told)) in [true, false].into_iter().zip(before) {
+            let side = side_name(owner);
+            let files = files_with(&pair.handle, owner, "made on both devices").await;
+            assert_eq!(files.len(), 1, "{side}: {files:#?}");
+            assert_ne!(
+                files[0].0, path,
+                "{side}: the line stands in its other file"
+            );
+            let kept = files_with(&pair.handle, owner, "only the receiver wrote this").await;
+            assert_eq!(kept, files, "{side}: the line below it goes with it");
+            assert_eq!(pair.handle.conditions(owner).await, told, "{side}");
+            files_are_as_the_screen(&pair.handle, owner).await;
+            after.push(
+                pair.handle
+                    .org_render_pairs(owner, &Default::default())
+                    .await,
+            );
+        }
+        pair.sync().await;
+        for (owner, after) in [true, false].into_iter().zip(after) {
+            let again = pair
+                .handle
+                .org_render_pairs(owner, &Default::default())
+                .await;
+            assert_eq!(again, after, "{}: it moves once", side_name(owner));
+        }
+    });
+}
+
+/// Example, not a property: the draws are in the port's
+/// `both_devices_show_each_line_that_nobody_deleted`. This assures the rest of
+/// the way: with one line made on two pages the file sync of both devices goes
+/// on, also after a new start, and each word stands in one file.
+#[test]
+fn a_line_both_devices_made_on_two_pages_ends_no_file_sync() {
+    for to_two_pages in [
+        ToTwoPages::MadeThere,
+        ToTwoPages::MovedAfterTheyMeet,
+        ToTwoPages::MovedBeforeTheyMeet,
+    ] {
+        eprintln!("[two pages] {to_two_pages:?}");
+        run_line_on_two_pages(to_two_pages);
+    }
+}
+
+/// How the two nodes of one line come to two pages. The last two are a line
+/// that a rule puts on the page of the day on each device.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ToTwoPages {
+    MadeThere,
+    MovedAfterTheyMeet,
+    MovedBeforeTheyMeet,
+}
+
+fn run_line_on_two_pages(to_two_pages: ToTwoPages) {
+    let ref_state = wide_e2e_ref();
+    rt().block_on(async {
+        let pair = Pair::boot(&ref_state).await;
+        let pages = pair.shared_pages().await;
+        let line = EntityUri::block("made-on-both");
+        let second = usize::from(to_two_pages == ToTwoPages::MadeThere);
+        for (owner, page) in [(true, &pages[0]), (false, &pages[second])] {
+            pair.create(owner, page, "made on both devices", &line)
+                .await;
+            let side = side_name(owner);
+            let below = EntityUri::block(&format!("below-on-the-{side}"));
+            let text = format!("only the {side} wrote this");
+            pair.create(owner, &line, &text, &below).await;
+        }
+        if to_two_pages == ToTwoPages::MovedBeforeTheyMeet {
+            pair.handle.move_on(false, &line, &pages[1]).await;
+            converge_handle(pair.side(false), SETTLE).await;
+        }
+        pair.sync().await;
+        if to_two_pages == ToTwoPages::MovedAfterTheyMeet {
+            pair.handle.move_on(true, &line, &pages[1]).await;
+            converge_handle(pair.side(true), SETTLE).await;
+            pair.sync().await;
+        }
+
+        let words = ["only the owner wrote this", "only the receiver wrote this"];
+        for (owner, text) in [true, false]
+            .into_iter()
+            .flat_map(|o| words.map(|w| (o, w)))
+        {
+            let files = files_with(&pair.handle, owner, text).await;
+            assert_eq!(
+                files.len(),
+                1,
+                "{} files with {text:?}: {files:#?}",
+                side_name(owner)
+            );
+        }
+
+        for owner in [true, false] {
+            files_are_as_the_screen(&pair.handle, owner).await;
+        }
+
+        let Pair {
+            owner_caps,
+            receiver_caps,
+            handle,
+            two,
+            ..
+        } = pair;
+        drop((receiver_caps, two));
+        let handle = handle.restart_receiver(owner_caps).await;
+        let (path, disk) = files_with(&handle, false, words[1]).await.remove(0);
+        let frontend = handle.receiver().frontend().expect("receiver frontend");
+        holon_filesystem::FileSystem::write(
+            frontend.org_fs().as_ref(),
+            std::path::Path::new(&path),
+            format!("{disk}\n* typed in the file\n").as_bytes(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the save of {path}: {e}"));
+        converge_handle(handle.receiver(), SETTLE).await;
+        let state = handle.loro_tree_state(false, &BTreeSet::new()).await;
+        assert!(
+            state
+                .values()
+                .any(|b| b.block.content == "typed in the file"),
+            "the line typed in {path} is not in Holon"
+        );
+        handle
+            .peer_create_block(&line, "typed in Holon", &EntityUri::block("typed-in-holon"))
+            .await;
+        converge_handle(handle.receiver(), SETTLE).await;
+        for text in words
+            .into_iter()
+            .chain(["typed in the file", "typed in Holon"])
+        {
+            let files = files_with(&handle, false, text).await;
+            assert_eq!(
+                files.len(),
+                1,
+                "files with {text:?} after the start: {files:#?}"
+            );
+        }
+        files_are_as_the_screen(&handle, false).await;
+    });
+}
+
+/// Example, not a property: the draws of double lines are in the port. This
+/// assures that a save of the file after the devices met comes to rest.
+#[test]
+fn a_save_of_a_file_with_a_line_made_on_both_devices_comes_to_rest() {
+    run_saves_after_they_met(false);
+}
+
+/// Example, not a property: as for the line, with a page as both devices make
+/// the page of a day.
+#[test]
+fn a_save_of_the_file_of_a_page_made_on_both_devices_comes_to_rest() {
+    run_saves_after_they_met(true);
+}
+
+fn run_saves_after_they_met(is_page: bool) {
+    let ref_state = wide_e2e_ref();
+    rt().block_on(async {
+        let pair = Pair::boot(&ref_state).await;
+        let on = pair.shared_pages().await.remove(0);
+        let both = EntityUri::block("made-on-both");
+        let mut words = Vec::new();
+        for owner in [true, false] {
+            if is_page {
+                create_page(&pair, owner, &on, "Both", &both).await;
+            } else {
+                pair.create(owner, &on, "made on both devices", &both).await;
+            }
+            let side = side_name(owner);
+            for n in 1..=2 {
+                let id = EntityUri::block(&format!("{side}-{n}"));
+                let text = format!("the {side} wrote this {n}");
+                pair.create(owner, &both, &text, &id).await;
+                words.push(text);
+            }
+        }
+        pair.sync().await;
+        for owner in [true, false] {
+            let two = blocks_with_two_nodes(&pair.handle, owner).await;
+            assert!(two.contains(both.as_str()), "{}: {two:?}", side_name(owner));
+        }
+
+        for saver in [false, true] {
+            let side = side_name(saver);
+            let (path, disk) = files_with(&pair.handle, saver, &words[0]).await.remove(0);
+            save_and_rest(&pair, saver, &path, &disk, &words).await;
+
+            let (path, disk) = files_with(&pair.handle, saver, &words[0]).await.remove(0);
+            let typed = format!("the agent of the {side} typed this");
+            let saved = with_a_line_between_the_nodes(&disk, &typed);
+            words.push(typed);
+            save_and_rest(&pair, saver, &path, &saved, &words).await;
+        }
+    });
+}
+
+async fn create_page(pair: &Pair, owner: bool, parent: &EntityUri, title: &str, id: &EntityUri) {
+    let text = |s: &str| holon_api::Value::String(s.to_string());
+    let mut fields = holon_api::StorageEntity::new();
+    fields.insert("id".into(), text(id.as_str()));
+    fields.insert("content".into(), text(title));
+    fields.insert("parent_id".into(), text(parent.as_str()));
+    fields.insert(
+        "tags".into(),
+        holon_api::Value::Array(vec![text(holon_api::PAGE_TAG)]),
+    );
+    let block: holon_api::EntityName = "block".to_string().into();
+    let side = side_name(owner);
+    let engine = pair.side(owner).engine().expect("each side has an engine");
+    engine
+        .execute_operation(&block, "create", fields, holon_api::OpOrigin::User)
+        .await
+        .unwrap_or_else(|e| panic!("the {side} refused to create {id}: {e:#}"));
+    converge_handle(pair.side(owner), SETTLE).await;
+}
+
+/// `disk` with the headline `typed` between the last line of one device and the
+/// first line of the other.
+fn with_a_line_between_the_nodes(disk: &str, typed: &str) -> String {
+    let lines: Vec<&str> = disk.lines().collect();
+    let made: Vec<(usize, bool)> = (lines.iter().enumerate())
+        .filter(|(_, l)| l.starts_with('*'))
+        .filter_map(|(at, l)| {
+            let by = |owner| l.contains(&format!("the {} wrote this", side_name(owner)));
+            (by(true) || by(false)).then(|| (at, by(true)))
+        })
+        .collect();
+    let at = (made.windows(2).find(|w| w[0].1 != w[1].1))
+        .unwrap_or_else(|| panic!("no line of one device beside one of the other:\n{disk}"))[1]
+        .0;
+    let stars: String = lines[at].chars().take_while(|c| *c == '*').collect();
+    let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    out.insert(at, format!("{stars} {typed}"));
+    out.join("\n") + "\n"
+}
+
+/// The ops of `peer` in the text of [`TwoInstanceHandle::oplog_vvs`].
+fn ops_of(vvs: &str, peer: u64) -> u64 {
+    let numbers: Vec<u64> = (vvs.split(|c: char| !c.is_ascii_digit()))
+        .filter(|n| !n.is_empty())
+        .map(|n| n.parse().expect("digits"))
+        .collect();
+    assert!(numbers.len() % 2 == 0, "pairs of peer and count: {vvs}");
+    (numbers.chunks(2).filter(|p| p[0] == peer))
+        .map(|p| p[1])
+        .sum()
+}
+
+/// Saves `text` on one side as an agent does. The devices rest after at most
+/// one round, both have each of `words` once, and the file of the saver keeps
+/// the order of the save.
+async fn save_and_rest(pair: &Pair, saver: bool, path: &str, text: &str, words: &[String]) {
+    const LIMIT: usize = 6;
+    let handle = &pair.handle;
+    let side = side_name(saver);
+    let peers = pair.two.live_doc_peer_ids().await;
+    let ops = async || {
+        [
+            ops_of(&handle.oplog_vvs(true).await, peers.0),
+            ops_of(&handle.oplog_vvs(false).await, peers.1),
+        ]
+    };
+    let file_writes = async || {
+        [
+            handle.org_write_targets(true).await.len(),
+            handle.org_write_targets(false).await.len(),
+        ]
+    };
+    let state = async || {
+        (
+            handle.oplog_vvs(true).await,
+            handle.oplog_vvs(false).await,
+            handle.org_disk_files(true).await,
+            handle.org_disk_files(false).await,
+        )
+    };
+    let told = [
+        handle.conditions(true).await,
+        handle.conditions(false).await,
+    ];
+    let ops_before = ops().await;
+    let mut writes_before = file_writes().await;
+    let frontend = pair
+        .side(saver)
+        .frontend()
+        .expect("each side has a session");
+    holon_filesystem::FileSystem::write(
+        frontend.org_fs().as_ref(),
+        std::path::Path::new(path),
+        text.as_bytes(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the save of {path}: {e}"));
+    // The save itself.
+    writes_before[usize::from(!saver)] += 1;
+    converge_handle(pair.side(saver), SETTLE).await;
+
+    let mut rounds = 0;
+    loop {
+        let before = state().await;
+        for to_receiver in [true, false] {
+            pair.two.sync_now(to_receiver).await;
+            converge_handle(pair.side(!to_receiver), SETTLE).await;
+        }
+        if state().await == before {
+            break;
+        }
+        rounds += 1;
+        assert!(
+            rounds < LIMIT,
+            "NO REST after {rounds} rounds, save on the {side}"
+        );
+    }
+    let (ops_after, writes_after) = (ops().await, file_writes().await);
+    let told_after = [
+        handle.conditions(true).await,
+        handle.conditions(false).await,
+    ];
+    eprintln!(
+        "[agent saves] on the {side}, {} lines: rounds {rounds}; ops owner {} receiver {}; file writes owner {} receiver {}; same notices {}",
+        words.len(),
+        ops_after[0] - ops_before[0],
+        ops_after[1] - ops_before[1],
+        writes_after[0] - writes_before[0],
+        writes_after[1] - writes_before[1],
+        told_after == told,
+    );
+    assert!(rounds <= 1, "{rounds} rounds after the save on the {side}");
+    for owner in [true, false] {
+        for word in words {
+            let files = files_with(handle, owner, word).await;
+            let times: usize = files
+                .iter()
+                .map(|(_, disk)| disk.matches(word).count())
+                .sum();
+            assert_eq!(times, 1, "{word:?} on the {}: {files:#?}", side_name(owner));
+        }
+        files_are_as_the_screen(handle, owner).await;
+    }
+    let (_, disk) = files_with(handle, saver, &words[0]).await.remove(0);
+    assert_eq!(
+        headlines(&disk),
+        headlines(text),
+        "the save on the {side} keeps its order"
+    );
+}
+
+/// Example, not a property: the port test of a page below such a line draws the
+/// order of the nodes. This assures the path on the disk: the file of the page
+/// goes to the folder of the page that shows the line, on both devices.
+#[test]
+fn a_line_both_devices_made_on_two_pages_has_the_page_below_it_in_its_folder() {
+    let ref_state = wide_e2e_ref();
+    rt().block_on(async {
+        let pair = Pair::boot(&ref_state).await;
+        let pages = pair.shared_pages().await;
+        let line = EntityUri::block("made-on-both");
+        for (owner, page) in [(true, &pages[0]), (false, &pages[1])] {
+            pair.create(owner, page, "made on both devices", &line)
+                .await;
+        }
+        let page = EntityUri::block("page-below-the-line");
+        let text = |s: &str| holon_api::Value::String(s.to_string());
+        let mut fields = holon_api::StorageEntity::new();
+        fields.insert("id".into(), text(page.as_str()));
+        fields.insert("content".into(), text("Below"));
+        fields.insert("parent_id".into(), text(line.as_str()));
+        fields.insert(
+            "tags".into(),
+            holon_api::Value::Array(vec![text(holon_api::PAGE_TAG)]),
+        );
+        let block: holon_api::EntityName = "block".to_string().into();
+        let engine = pair.side(false).engine().expect("receiver engine");
+        engine
+            .execute_operation(&block, "create", fields, holon_api::OpOrigin::User)
+            .await
+            .unwrap_or_else(|e| panic!("the receiver refused to create {page}: {e:#}"));
+        converge_handle(pair.side(false), SETTLE).await;
+        let word = "a word on the page below";
+        pair.create(false, &page, word, &EntityUri::block("word-below"))
+            .await;
+        let before = files_with(&pair.handle, false, "made on both devices").await;
+
+        pair.sync().await;
+        for owner in [true, false] {
+            let side = side_name(owner);
+            let shows = files_with(&pair.handle, owner, "made on both devices").await;
+            let holds = files_with(&pair.handle, owner, word).await;
+            assert_eq!((shows.len(), holds.len()), (1, 1), "{side}: {holds:#?}");
+            assert_ne!(shows[0].0, before[0].0, "{side}: the owner's line stands");
+            let folder = std::path::Path::new(&shows[0].0).with_extension("");
+            assert_eq!(
+                std::path::Path::new(&holds[0].0),
+                folder.join("Below.org"),
+                "{side}: the file of the page below the line"
+            );
+        }
+    });
+}
+
 /// Part 1, drain arm (P1c). Both sides drain twin carriers and re-assert after
 /// every step: P1a, P1b and P1d hold at every step, no carrier goes, a second
 /// drain writes nothing, and an undo after a drain takes back the user's own

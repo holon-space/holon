@@ -65,14 +65,6 @@ impl FileStamp {
         Ok(Self::present(inode_of(meta), meta.len(), meta.modified()?))
     }
 
-    /// The inode of the file that was read, where the platform has one.
-    pub(crate) fn inode(&self) -> Option<u64> {
-        match self.0 {
-            Basis::Absent => None,
-            Basis::Present { inode, .. } => inode,
-        }
-    }
-
     /// The stamp of whatever `path` is now.
     fn current_blocking(path: &Path) -> std::io::Result<Self> {
         match std::fs::metadata(path) {
@@ -174,8 +166,8 @@ pub trait FileSystem: Send + Sync {
     /// is replaced, and a save stays there when the exchange fails.
     ///
     /// The text comes only from the file the exchange took off `path`, or from
-    /// a file with one name. Any other file there is an error
-    /// ([`is_slot_refused`]): `path` holds `contents`, and the file stays.
+    /// a file with one name. Any other file there is an error: `path` holds
+    /// `contents`, and the file stays.
     ///
     /// Errs with `ErrorKind::Unsupported` where the OS or the file system has
     /// no exchange; the caller then does not write the file at all.
@@ -890,12 +882,6 @@ impl std::fmt::Display for SlotRefused {
 }
 
 impl std::error::Error for SlotRefused {}
-
-/// Whether `e` is of a [`FileSystem::write_swapping`] that put its text at the
-/// path and then could not take the old text from the temp path.
-pub fn is_slot_refused(e: &std::io::Error) -> bool {
-    e.get_ref().is_some_and(|inner| inner.is::<SlotRefused>())
-}
 
 /// [`FileSystem::write_new`] on the real file system.
 fn create_via_temp(path: &Path, contents: &[u8]) -> std::io::Result<()> {

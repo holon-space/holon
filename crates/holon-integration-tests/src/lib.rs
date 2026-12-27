@@ -47,6 +47,8 @@ pub mod debug_pause;
 pub use holon_pbt_core::cap_transition;
 pub mod fake_mcp_module;
 pub mod faults;
+pub mod file_meter;
+pub mod held_watcher;
 pub mod libtest_list;
 /// `display_assertions` moved to `holon-layout-testing`. Re-exported here
 /// so call sites inside this crate can keep using
@@ -55,6 +57,7 @@ pub mod libtest_list;
 /// dep tree.
 #[cfg(feature = "pbt")]
 pub use holon_layout_testing::display_assertions;
+pub mod kept_copies;
 #[cfg(feature = "pbt")]
 pub mod mcp_user_driver;
 pub mod mutation_driver;
@@ -70,6 +73,7 @@ pub mod test_environment;
 #[cfg(feature = "otel-testing")]
 pub mod test_tracing;
 pub mod ui_driver;
+pub mod vault_files;
 #[cfg(all(feature = "web-arm", feature = "pbt"))]
 pub mod web_arm;
 #[cfg(feature = "web-arm")]

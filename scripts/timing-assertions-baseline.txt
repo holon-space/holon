@@ -12,12 +12,15 @@ crates/holon/src/sync/clock_scheduler.rs	liveness	tokio::time::Instant::now() < 
 crates/holon/src/sync/clock_scheduler.rs	liveness	tokio::time::Instant::now() < deadline,
 crates/holon/src/testing/database_stuck_guard.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-api/src/clock/tests.rs	lower-bound	assert!(SystemClock.now_millis() > 0);
+crates/holon-api/src/clock/tests.rs	lower-bound	assert!(clock.now() - before >= Duration::from_secs(2_000));
 crates/holon-api/src/latency_drain.rs	harness	window as f64 > floor_per_sec * slack.as_secs_f64() + 1.0,
 crates/holon-api/src/latency_drain.rs	harness	offer_every.as_secs_f64() < 1.0 / floor_per_sec,
 crates/holon-api/src/latency_slo/tests.rs	lower-bound	raw_p95 > SERVICE_TIME_SLO_MS,
 crates/holon-api/src/latency_slo.rs	lower-bound	drain.elapsed > Duration::ZERO,
-crates/holon-filesystem/src/file_sync_controller/post_write_command_tests.rs	liveness	std::time::Instant::now() < until,
-crates/holon-filesystem/src/file_sync_controller/post_write_command_tests.rs	liveness	started.elapsed() < Duration::from_secs(60),
+crates/holon-app/src/file_sync/post_write_command/tests.rs	liveness	std::time::Instant::now() < until,
+crates/holon-app/src/file_sync/post_write_command/tests.rs	liveness	started.elapsed() < Duration::from_secs(60),
+crates/holon-file-sync/src/moves/property.rs	timing	holon_api::duration_budget::DurationBudget::small(
+crates/holon-file-sync/src/net/tests/moves.rs	lower-bound	assert!(waited >= Duration::from_secs(LEFT), "{write}: {waited:?}");
 crates/holon-frontend/src/reactive_view.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-frontend/src/reactive_view.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/src/pbt/composed/invariants/settle_budget.rs	harness	assert!(SLO < Duration::from_secs(9));
@@ -76,6 +79,7 @@ crates/holon/tests/watch_context_membership_leak.rs	timing	holon_api::duration_b
 crates/holon-app/tests/a_long_start_ends_ready.rs	harness	while log.since(Instant::now() - 4 * SHORT, "start still runs") > 0 {
 crates/holon-app/tests/a_long_start_ends_ready.rs	liveness	began.elapsed() < 5 * HANGS_AFTER,
 crates/holon-app/tests/close_keeps_typed_text.rs	virtual-clock	quit.elapsed() <= QUIT_WITHIN,
+crates/holon-app/tests/created_line_deleted_then_quit.rs	liveness	start.elapsed() < Duration::from_secs(20),
 crates/holon-app/tests/database_open_disclosure.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-app/tests/database_open_disclosure.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-app/tests/deleted_vault_profile_releases_its_claim.rs	liveness	assert!(start.elapsed() < DEADLINE, "the profile never loaded");
@@ -85,6 +89,23 @@ crates/holon-app/tests/deleted_vault_profile_releases_its_claim.rs	liveness	star
 crates/holon-app/tests/deleted_vault_profile_releases_its_claim.rs	liveness	assert!(start.elapsed() < DEADLINE, "the edit was never refused");
 crates/holon-app/tests/deleted_vault_profile_releases_its_claim.rs	liveness	start.elapsed() < DEADLINE,
 crates/holon-app/tests/deleted_vault_profile_releases_its_claim.rs	liveness	start.elapsed() < DEADLINE,
+crates/holon-app/tests/file_sync_loop/a_closed_folder.rs	liveness	assert!(begin.elapsed() < HEARD, "nobody watches the vault");
+crates/holon-app/tests/file_sync_loop/a_closed_folder.rs	liveness	Instant::now() < end,
+crates/holon-app/tests/file_sync_loop/a_pasted_section_stays_whole.rs	liveness	goals.is_empty() || start.elapsed() < ALL_ARRIVE,
+crates/holon-app/tests/file_sync_loop/a_shared_page_loses_its_file.rs	liveness	assert!(Instant::now() < end, "no rest: {state:?}, told {told:?}");
+crates/holon-app/tests/file_sync_loop/a_shared_page_loses_its_file.rs	liveness	assert!(Instant::now() < end, "the owner does not know the guest");
+crates/holon-app/tests/file_sync_loop/page_and_file_both_go.rs	liveness	assert!(!broken && Instant::now() < end, "not {what}: {state:?}");
+crates/holon-app/tests/file_sync_loop/the_first_take_in_ends.rs	liveness	prop_assert!(Instant::now() < end, "NOT IN AFTER THE HANG: {store:?}");
+crates/holon-app/tests/file_sync_loop.rs	liveness	prop_assert!(Instant::now() < end, "the feed is not heard");
+crates/holon-app/tests/file_sync_loop.rs	liveness	prop_assert!(Instant::now() < end, "told {told:?}, {:?}", self.lacking());
+crates/holon-app/tests/file_sync_loop.rs	liveness	Instant::now() < end,
+crates/holon-app/tests/file_sync_loop.rs	liveness	assert!(Instant::now() < end, "{n} copies: {:?}", self.kept());
+crates/holon-app/tests/file_sync_loop.rs	liveness	Instant::now() < end,
+crates/holon-app/tests/file_sync_loop.rs	liveness	assert!(Instant::now() < end, "Holon does not want to write");
+crates/holon-app/tests/file_sync_loop.rs	liveness	assert!(Instant::now() < end, "Holon does not want to write");
+crates/holon-app/tests/file_sync_loop.rs	liveness	Instant::now() < end,
+crates/holon-app/tests/first_start_shows_home.rs	liveness	ended.is_none_or(|ended| ended.elapsed() < HOME_LATE),
+crates/holon-app/tests/first_start_shows_home.rs	liveness	began.elapsed() < Duration::from_secs(100),
 crates/holon-app/tests/home_profile_lookup_latency.rs	timing	holon_api::duration_budget::DurationBudget::small("derived home lookup p95", SLO_P95)
 crates/holon-app/tests/integration_set_field_op.rs	timing	holon_api::duration_budget::DurationBudget::small(
 crates/holon-app/tests/integration_state_projection.rs	liveness	assert!(Instant::now() < deadline, "never happened: {what}");
@@ -99,9 +120,21 @@ crates/holon-app/tests/refused_profile_boots_degraded.rs	liveness	start.elapsed(
 crates/holon-app/tests/settings_ics_calendar_url_credential.rs	lower-bound	call.ics_window.back.duration().as_secs() > 0,
 crates/holon-app/tests/settings_ics_calendar_url_credential.rs	lower-bound	call.ics_window.forward.duration().as_secs() > 0,
 crates/holon-app/tests/stale_type_table_boots.rs	liveness	tokio::time::Instant::now() < deadline,
+crates/holon-app/tests/the_vault_folder_changes.rs	liveness	began.elapsed() < limit,
+crates/holon-app/tests/the_vault_folder_changes.rs	liveness	ended.elapsed() < ARRIVES,
+crates/holon-app/tests/the_vault_folder_changes.rs	liveness	began.elapsed() < Duration::from_secs(60),
+crates/holon-app/tests/the_vault_folder_changes.rs	liveness	assert!(began.elapsed() < Duration::from_secs(120), "told {told:#?}");
 crates/holon-app/tests/vault_file_delete_after_ingest.rs	liveness	assert!(start.elapsed() < DEADLINE, "the file was never ingested");
+crates/holon-app/tests/vault_folder_empty.rs	liveness	assert!(began.elapsed() < DEADLINE, "Holon asks about no page");
 crates/holon-app/tests/waiting_notices_pbt.rs	liveness	start.elapsed() < DEADLINE,
 crates/holon-app/tests/waiting_notices_pbt.rs	liveness	start.elapsed() < DEADLINE,
+crates/holon-app/tests/waiting_notices_pbt.rs	liveness	start.elapsed() < DEADLINE,
+crates/holon-app/tests/waiting_notices_pbt.rs	liveness	start.elapsed() < DEADLINE,
+crates/holon-app/tests/waiting_notices_pbt.rs	liveness	start.elapsed() < DEADLINE,
+crates/holon-file-sync/tests/world/files/cases.rs	virtual-clock	assert!(bad.0 <= alone.0 + 6 && bad.1 <= alone.1 + Duration::from_secs(1));
+crates/holon-file-sync/tests/world/files/copies.rs	virtual-clock	assert!(took <= Duration::from_secs(20), "{case}: {took:?}");
+crates/holon-file-sync/tests/world/files/new_names.rs	virtual-clock	assert!(waited < Duration::from_secs(2), "{order:?}: {waited:?}");
+crates/holon-file-sync-ports/tests/loro_store/a_line_moves_between_two_documents.rs	liveness	assert!(start.elapsed().as_secs() < 60, "hang guard: no apply");
 crates/holon-frontend/tests/authored_builder_input_draws_error.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-frontend/tests/drawn_order_matches_store.rs	liveness	start.elapsed() <= GUARD,
 crates/holon-frontend/tests/drawn_order_matches_store.rs	liveness	start.elapsed() < GUARD,
@@ -109,16 +142,19 @@ crates/holon-frontend/tests/driver_settle_schedule.rs	liveness	Instant::now() < 
 crates/holon-frontend/tests/row_notice.rs	liveness	start.elapsed() < DEADLINE,
 crates/holon-frontend/tests/row_notice.rs	liveness	assert!(start.elapsed() < DEADLINE, "no notice was raised");
 crates/holon-integration-tests/tests/boot_suite/a_file_moved_outside_loses_no_text.rs	liveness	assert!(tokio::time::Instant::now() < late, "edit in Holon: {e:#}");
+crates/holon-integration-tests/tests/boot_suite/a_file_that_is_not_taken_in_keeps_no_layout_away.rs	liveness	assert!(std::time::Instant::now() < end, "NOT IN AFTER THE REFUSAL");
 crates/holon-integration-tests/tests/boot_suite/boot_seed_outcome.rs	liveness	tokio::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/boot_suite/failed_ingest_disclosed_across_restarts.rs	liveness	started.elapsed() < holon_app::session::WRITEBACK_SETTLE_BUDGET,
 crates/holon-integration-tests/tests/boot_suite/journals_restart_survival.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/boot_suite/junction_survives_reboot_repro.rs	liveness	std::time::Instant::now() < deadline,
-crates/holon-integration-tests/tests/boot_suite/junction_survives_reboot_repro.rs	liveness	std::time::Instant::now() < deadline,
+crates/holon-integration-tests/tests/boot_suite/todays_file_while_holon_runs.rs	liveness	begin.elapsed() < Duration::from_secs(30),
 crates/holon-integration-tests/tests/catalog_suite/pn_catalog_truthfulness_probe.rs	liveness	Instant::now() < deadline,
 crates/holon-integration-tests/tests/catalog_suite/task_vocabulary_reaches_the_store.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/cook_vault_ingest.rs	liveness	if std::time::Instant::now() >= deadline {
 crates/holon-integration-tests/tests/cook_vault_ingest.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/cook_vault_ingest.rs	liveness	std::time::Instant::now() < deadline,
+crates/holon-integration-tests/tests/cook_vault_ingest.rs	liveness	std::time::Instant::now() < deadline,
+crates/holon-integration-tests/tests/cook_vault_ingest.rs	liveness	assert!(std::time::Instant::now() < deadline, "the edit never came");
 crates/holon-integration-tests/tests/cook_vault_ingest.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/cook_vault_ingest.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/cook_vault_ingest.rs	liveness	std::time::Instant::now() < deadline,
@@ -147,6 +183,7 @@ crates/holon-integration-tests/tests/frontend_suite/integration_state_section_re
 crates/holon-integration-tests/tests/frontend_suite/integrations_section_renders_every_row.rs	liveness	Instant::now() < deadline,
 crates/holon-integration-tests/tests/frontend_suite/local_ui_state_precedence.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/frontend_suite/page_title_survives_a_never_task_block.rs	liveness	Instant::now() < deadline,
+crates/holon-integration-tests/tests/frontend_suite/panels_keep_the_order_of_their_file.rs	liveness	start.elapsed() < ARRIVES,
 crates/holon-integration-tests/tests/frontend_suite/perspective_slot_resolution.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/frontend_suite/perspective_slot_resolution.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/frontend_suite/sidebar_modifier_click_open_tab_probe.rs	liveness	Instant::now() < deadline,
@@ -183,6 +220,7 @@ crates/holon-integration-tests/tests/loro_suite/loro_unseeded_vault_split.rs	liv
 crates/holon-integration-tests/tests/loro_suite/loro_unseeded_vault_split.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/loro_suite/loro_unseeded_vault_split.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/loro_suite/loro_writes_on_unheld_blocks.rs	liveness	std::time::Instant::now() < deadline,
+crates/holon-integration-tests/tests/loro_suite/loro_writes_on_unheld_blocks.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/org_suite/bidirectional_sync.rs	harness	if tokio::time::Instant::now() > deadline {
 crates/holon-integration-tests/tests/org_suite/bidirectional_sync.rs	harness	if tokio::time::Instant::now() > deadline {
 crates/holon-integration-tests/tests/org_suite/bidirectional_sync.rs	harness	if tokio::time::Instant::now() > deadline {
@@ -200,16 +238,8 @@ crates/holon-integration-tests/tests/org_suite/outside_edit_keeps_unsaved_edit.r
 crates/holon-integration-tests/tests/org_suite/outside_edit_keeps_unsaved_edit.rs	liveness	assert!(std::time::Instant::now() < deadline, "{case:?}: no row");
 crates/holon-integration-tests/tests/org_suite/reparent_clears_removed_values.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/org_suite/reparent_clears_removed_values.rs	liveness	std::time::Instant::now() < deadline,
-crates/holon-integration-tests/tests/org_suite/writeback_stale_cross_doc_prune.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/org_suite/writeback_stale_cross_doc_prune.rs	liveness	assert!(std::time::Instant::now() < deadline, "{id} never landed");
 crates/holon-integration-tests/tests/org_suite/writeback_stale_cross_doc_prune.rs	liveness	std::time::Instant::now() < deadline,
-crates/holon-integration-tests/tests/org_suite/writeback_stale_cross_doc_prune.rs	liveness	std::time::Instant::now() < deadline,
-crates/holon-integration-tests/tests/org_suite/writeback_stale_cross_doc_prune.rs	liveness	std::time::Instant::now() < deadline,
-crates/holon-integration-tests/tests/org_suite/writeback_stale_cross_doc_prune.rs	liveness	std::time::Instant::now() < deadline,
-crates/holon-integration-tests/tests/org_suite/writeback_stale_cross_doc_prune.rs	liveness	std::time::Instant::now() < deadline,
-crates/holon-integration-tests/tests/org_suite/writeback_stale_cross_doc_prune.rs	liveness	std::time::Instant::now() < deadline,
-crates/holon-integration-tests/tests/org_suite/writeback_stale_cross_doc_prune.rs	liveness	tokio::time::Instant::now() < deadline,
-crates/holon-integration-tests/tests/org_suite/writeback_stale_cross_doc_prune.rs	liveness	tokio::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/sidebar_bind_latency_probe.rs	liveness	Instant::now() < deadline,
 crates/holon-integration-tests/tests/single_large_document_scale.rs	timing	holon_api::duration_budget::DurationBudget::small(
 crates/holon-integration-tests/tests/span_capture_suite/cell_edit_trace.rs	liveness	Instant::now() < deadline,
@@ -248,14 +278,6 @@ crates/holon-net-shell/tests/shell_pid_file_held_write.rs	timing	holon_api::dura
 crates/holon-netd/tests/netd_start_pid_file.rs	timing	if let Err(e) = holon_api::duration_budget::DurationBudget::small(
 crates/holon-org-format/tests/deep_authored_text_never_aborts.rs	timing	if let Err(e) = holon_api::duration_budget::DurationBudget::small(
 crates/holon-org-format/tests/deep_authored_text_never_aborts.rs	timing	if let Err(e) = holon_api::duration_budget::DurationBudget::small(
-crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole/pages_between_lines.rs	liveness	since.elapsed() < Duration::from_secs(5),
-crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole.rs	liveness	started.elapsed() < Duration::from_secs(20),
-crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole.rs	liveness	began.elapsed() < Duration::from_secs(10),
-crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole.rs	liveness	began.elapsed() < Duration::from_secs(10),
-crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole.rs	liveness	waited.elapsed() < Duration::from_secs(20),
-crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole.rs	liveness	waited.elapsed() < Duration::from_secs(20),
-crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole.rs	liveness	waited.elapsed() < Duration::from_secs(20),
-crates/holon-orgmode/tests/a_change_in_holon_reaches_its_files_whole.rs	liveness	waited.elapsed() < Duration::from_secs(20),
 crates/holon-plugin-host/tests/vault_scan_latency.rs	timing	holon_api::duration_budget::DurationBudget::small(
 crates/holon-rows/tests/mapper_bounds.rs	timing	holon_api::duration_budget::DurationBudget::small("refusal of 500 000 digits", CEILING)
 crates/holon-turso/tests/stuck_actor_watch.rs	liveness	Instant::now() < deadline,

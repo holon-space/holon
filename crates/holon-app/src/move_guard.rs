@@ -35,7 +35,6 @@ use holon_capability::ProfileRegistry;
 use holon_capability::profile_of;
 use holon_core::Result;
 use holon_core::WriteAuthorityReads;
-use holon_core::block_ordering::BlockOrdering;
 use holon_filesystem::BlockReader;
 use holon_orgmode::home_authority::BlockHomeAuthority;
 use holon_orgmode::home_authority::DocHome;
@@ -62,7 +61,6 @@ struct Subject {
 
 pub struct MoveGuard {
     reader: Arc<dyn BlockReader>,
-    ordering: Arc<dyn BlockOrdering>,
     /// Late: the resolver reads the catalog of the dispatcher this guard is a
     /// part of.
     profiles: LateRef<dyn ProfileResolving>,
@@ -75,7 +73,6 @@ impl MoveGuard {
     pub async fn new(injector: &Injector, registry: Arc<ProfileRegistry>) -> Self {
         Self {
             reader: injector.resolve_async::<dyn BlockReader>().await,
-            ordering: injector.resolve_async::<dyn BlockOrdering>().await,
             profiles: injector
                 .resolve::<LateService<dyn ProfileResolving>>()
                 .reference(),
@@ -89,7 +86,7 @@ impl MoveGuard {
     }
 
     fn authority(&self) -> BlockHomeAuthority {
-        BlockHomeAuthority::new(self.reader.clone(), self.ordering.clone())
+        BlockHomeAuthority::new(self.reader.clone())
     }
 
     /// The subject's block, or `None` when the store does not hold it yet.

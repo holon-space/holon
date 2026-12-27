@@ -52,7 +52,7 @@ READS = {
     "check-dioxus-web-wasm": set(), "check-worker-wasm": set(), "arch-validate": set(), "featuremap": REGISTER,
     "guests-verify": set(), "extra-nextest": REGISTER, "windowed-gate": {LIST}, "keystone-smoke": {LIST},
     "check-release-shape": set(), "check-frontend-wasm": set(), "loro-suite": set(), "analyze-arch": set(),
-    "keystone-tour": {LIST}, "test-blit-linuxfb-armv7": set(),
+    "keystone-tour": {LIST}, "test-blit-linuxfb-armv7": set(), "file-sync-core": set(),
 }
 RECIPE = {"cargo-free-checks": "featuremap", "pbt": "keystone-smoke", "keystone-smoke-shape": "keystone-smoke"}
 JUDGES_BY_LIST = {"hand-authored", "extra-nextest", "windowed-gate"}

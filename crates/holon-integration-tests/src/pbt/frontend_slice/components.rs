@@ -61,7 +61,6 @@ use holon_pbt_core::capabilities::SutExpandedRender;
 use holon_pbt_core::capabilities::SutFocus;
 use holon_pbt_core::capabilities::SutFocusWrite;
 use holon_pbt_core::capabilities::SutFsWrites;
-use holon_pbt_core::capabilities::SutFullSync;
 use holon_pbt_core::capabilities::SutHistory;
 use holon_pbt_core::capabilities::SutHistoryWrite;
 use holon_pbt_core::capabilities::SutHomeProfile;
@@ -100,6 +99,7 @@ use crate::pbt::transitions::toggle_state::cycle_click_count;
 use crate::pbt::types::MutationApply;
 use crate::pbt::vm_snapshot::view_model_to_snapshot;
 use crate::test_tracing::harness_probe;
+use crate::vault_files::VaultFiles;
 
 /// How long the headless component's FIRST layout render may take.
 ///
@@ -111,6 +111,10 @@ use crate::test_tracing::harness_probe;
 /// once, and this phase must NOT be the thing that fails under load. It is
 /// separate from — never added to — the 5s budget for one row's wiring.
 const LAYOUT_BOOT_BUDGET: Duration = Duration::from_secs(30);
+
+/// The longest rest of the file sync: between two listings of the vault, and
+/// between two tries of a write that the disk refused.
+const LISTING_EVERY: Duration = Duration::from_secs(300);
 
 /// Raise a fixed test deadline to the scale-soak settle budget
 /// (`HOLON_SOAK_SETTLE_MS`) when the soak is on. The frontend component's
@@ -184,17 +188,16 @@ pub fn keystone_boot_journal_id() -> EntityUri {
 }
 
 /// The on-disk vault a boot runs over: the Turso file (`<temp>/test.db`), the
-/// org root, and the in-memory FS holding the org files. Outlives any single
+/// org root, and the org files in it. Outlives any single
 /// boot, so a reboot re-opens the SAME store rather than a fresh one — that
 /// difference is the whole point of `SutAppLifecycle::reboot`. A restore
 /// builds one from a clone of a [`StoreSnapshot`]: a store a first boot
 /// filled and shut down.
 pub struct HeadlessStore {
     temp: TempDir,
-    /// The temp dir itself, or a dir under it when the vault must start
-    /// apart from the config and database (a missing-vault boot).
+    /// Apart from the config and the database.
     vault_root: PathBuf,
-    org_fs: Arc<holon_filesystem::InMemoryFileSystem>,
+    org_fs: Arc<VaultFiles>,
     org_emitted: crate::pbt::convergence::EmittedChanges,
     org_root: PathBuf,
     /// Tracked user-doc org files. `soak-*` load files are deliberately absent
@@ -216,112 +219,33 @@ impl HeadlessStore {
     }
 }
 
-/// The vault dir of a missing-vault boot, under the temp dir, named as the
-/// mobile entries name it.
-const MISSING_VAULT_DIR: &str = "holon-pkm";
+/// The vault dir under the temp dir, named as the mobile entries name it.
+const VAULT_DIR: &str = "holon-pkm";
 
 /// A [`HeadlessStore`] after a clean shutdown, which any number of
 /// components boot over copies of. Its own files are never booted.
 pub struct StoreSnapshot {
     dir: TempDir,
-    org_fs: holon_filesystem::InMemoryFileSystem,
+    org_fs: VaultFiles,
     org_root: PathBuf,
     /// Relative to `org_root`.
     org_paths: Vec<PathBuf>,
 }
 
 impl StoreSnapshot {
-    /// The directory a restore clones the database, Loro and config files
-    /// from.
+    /// The directory that a restore clones.
     pub fn dir(&self) -> &Path {
         self.dir.path()
     }
 
-    /// The vault files a restore copies, under [`Self::org_root`].
-    pub fn org_fs(&self) -> &holon_filesystem::InMemoryFileSystem {
+    /// The files under [`Self::org_root`].
+    pub fn org_fs(&self) -> &VaultFiles {
         &self.org_fs
     }
 
     pub fn org_root(&self) -> &Path {
         &self.org_root
     }
-
-    /// Panics naming every vault file whose `file` row hash is not the hash
-    /// of its bytes: a restore of such a store re-ingests that file.
-    pub async fn assert_file_hashes_match(
-        &self,
-        consolidator: holon_api::capability::Consolidator,
-    ) {
-        assert_file_rows_hash_their_bytes(
-            &self.dir.path().join("test.db"),
-            &self.org_fs,
-            &self.org_root,
-            consolidator,
-            "the template's quit",
-        )
-        .await;
-    }
-}
-
-/// Panics naming every vault file whose `file` row hash is not the hash of its
-/// bytes. A row with no vault file is left alone: the next boot's sync deletes
-/// it. Holds after a clean shutdown: the
-/// stamp at quit records the bytes of every write-back, so the next boot skips
-/// every file no one changed. Exempt: the empty hash and a missing row, which
-/// arm no skip (a file holding a copy keeps it on purpose; a file naming no
-/// document never gets a projection row), and a row naming an ingest refusal,
-/// whose file every boot reads again to disclose it.
-pub(crate) async fn assert_file_rows_hash_their_bytes(
-    db_path: &Path,
-    org_fs: &holon_filesystem::InMemoryFileSystem,
-    org_root: &Path,
-    consolidator: holon_api::capability::Consolidator,
-    after: &str,
-) {
-    use holon_filesystem::FileSystem;
-    let db = holon::storage::turso::TursoBackend::open_database(db_path)
-        .unwrap_or_else(|e| panic!("[file rows] open {}: {e}", db_path.display()));
-    let conn = db
-        .connect(holon::storage::turso::ConnectOpts::new())
-        .unwrap_or_else(|e| panic!("[file rows] connect to {}: {e}", db_path.display()));
-    let sql = "SELECT id, content_hash FROM file WHERE ingest_refusal IS NULL";
-    let rows: std::collections::BTreeMap<String, String> = conn
-        .prepare(sql)
-        .and_then(|mut stmt| stmt.run_collect_rows())
-        .unwrap_or_else(|e| panic!("[file rows] {sql}: {e}"))
-        .into_iter()
-        .map(|row| match row.as_slice() {
-            [id, hash] => (id.to_string(), hash.to_string()),
-            other => panic!("[file rows] {sql} gave {other:?}"),
-        })
-        .collect();
-    let scanned = FileSystem::scan_directory(org_fs, org_root)
-        .await
-        .expect("[file rows] scan the vault");
-    let mut stale = Vec::new();
-    for path in scanned.files {
-        let rel = path
-            .strip_prefix(org_root)
-            .expect("a scanned file lies under the org root");
-        let id = EntityUri::file(&rel.to_string_lossy()).to_string();
-        let bytes = FileSystem::read_to_string(org_fs, &path)
-            .await
-            .unwrap_or_else(|e| panic!("[file rows] read {}: {e}", path.display()));
-        let disk = holon_filesystem::base_sidecar::BaseSidecars::hash(&format!(
-            "{}\0{consolidator:?}\0{bytes}",
-            holon_filesystem::RENDERER_VERSION
-        ));
-        match rows.get(&id) {
-            Some(row) if *row == disk || row.is_empty() => {}
-            None => {}
-            row => stale.push(format!("{}: row {row:?}, bytes {disk}", path.display())),
-        }
-    }
-    assert!(
-        stale.is_empty(),
-        "[file rows] after {after}, file rows disagree with their bytes:\n{}",
-        stale.join("\n")
-    );
 }
 
 /// Clones every file of `from` into the existing directory `to` as APFS
@@ -354,6 +278,16 @@ struct BootedSession {
     session: Arc<FrontendSession>,
     injector: fluxdi::Injector,
     org_scanned_through: u64,
+}
+
+impl Drop for BootedSession {
+    fn drop(&mut self) {
+        crate::test_environment::end_dropped_session(
+            &self
+                .injector
+                .resolve::<holon_api::lifecycle::SessionShutdown>(),
+        );
+    }
 }
 
 /// The boot inputs a reboot must reproduce exactly. Held so the second boot
@@ -488,6 +422,11 @@ pub struct HeadlessFrontendComponent {
     /// `SwitchView` PBT transition's effect so the view-selection oracle
     /// observes it on the composed path.
     current_view: Mutex<String>,
+    /// What the user read in each standing question about an emptied file, by
+    /// the subject of its condition. The answer carries this text.
+    questions_read: Mutex<HashMap<String, String>>,
+    /// The watcher loses the event of the next external write.
+    next_event_lost: std::sync::atomic::AtomicBool,
     /// Shared oracle-synthetic → SUT-real id map (the same [`IdResolver`] the
     /// composed [`OpDispatchWriter`] accumulates split reconciliations into).
     /// Set by the composed builder so the id-taking nav/focus caps
@@ -522,9 +461,8 @@ pub struct HeadlessFrontendComponent {
     /// [`Self::snapshot_read_only_ingest`]; the invariant reads it as the
     /// baseline the file — not the store — authored.
     read_only_ingest: Mutex<Option<Vec<(String, String)>>>,
-    /// The subtree the external editor last wrote as a pasted copy of a
-    /// block (bare id) into a vault file.
-    pasted_copies: Mutex<HashMap<(PathBuf, String), String>>,
+    /// The ids Holon wrote for the lines of every pasted copy, in file order.
+    ids_of_pasted_lines: Mutex<Vec<EntityUri>>,
     /// `(writes aimed at a read-only-homed block, writes the dispatcher
     /// refused)` since the current boot. Counted separately so a run that
     /// attempted nothing is distinguishable from a run whose refusals all
@@ -1058,17 +996,27 @@ impl HeadlessFrontendComponent {
         );
         let temp = TempDir::new().expect("temp dir");
         let canonical_temp = std::fs::canonicalize(temp.path()).expect("canonicalize temp dir");
-        let (vault_root, org_root) = match boot_fault {
-            holon_pbt_core::BootFault::MissingVaultDir => (
-                temp.path().join(MISSING_VAULT_DIR),
-                canonical_temp.join(MISSING_VAULT_DIR),
-            ),
-            _ => (temp.path().to_path_buf(), canonical_temp),
-        };
-        let org_fs = Arc::new(holon_filesystem::InMemoryFileSystem::with_path_case(
-            holon_filesystem::PathCase::Insensitive,
-        ));
-        org_fs.mkdir_all(&org_root);
+        let missing_vault = *boot_fault == holon_pbt_core::BootFault::MissingVaultDir;
+        let vault_root = temp.path().join(VAULT_DIR);
+        let org_root = canonical_temp.join(VAULT_DIR);
+        let org_fs = Arc::new(VaultFiles::default());
+        if missing_vault {
+            // Only an existing folder holds the seed files, so the app's own
+            // vault step comes before them.
+            assert!(
+                !vault_root.exists(),
+                "a missing-vault boot starts without its vault"
+            );
+            holon_app::vault_lock::ensure_vault_dir(&vault_root)
+                .unwrap_or_else(|e| panic!("the mobile entry's vault step failed: {e:#}"));
+        } else {
+            org_fs.mkdir_all(&org_root);
+        }
+        let in_vault: Vec<_> = std::fs::read_dir(&vault_root)
+            .expect("list the vault before the start")
+            .map(|entry| entry.expect("a vault entry").file_name())
+            .collect();
+        eprintln!("[vault before the start] fault {boot_fault:?}, files {in_vault:?}");
 
         let mut org_paths: Vec<PathBuf> = Vec::new();
         for (filename, content) in org_files {
@@ -1100,19 +1048,14 @@ impl HeadlessFrontendComponent {
         let store = Arc::new(HeadlessStore {
             temp,
             vault_root,
-            org_emitted: crate::pbt::convergence::EmittedChanges::watch(&org_fs),
+            org_emitted: crate::pbt::convergence::EmittedChanges::watch(
+                org_fs.as_ref(),
+                org_fs.last_change_seq(),
+            ),
             org_fs,
             org_root,
             org_paths,
         });
-        if *boot_fault == holon_pbt_core::BootFault::MissingVaultDir {
-            assert!(
-                !store.vault_root.exists(),
-                "a missing-vault boot starts without its vault"
-            );
-            holon_app::vault_lock::ensure_vault_dir(&store.vault_root)
-                .unwrap_or_else(|e| panic!("the mobile entry's vault step failed: {e:#}"));
-        }
         if let holon_pbt_core::BootFault::PriorCrash(prior) = boot_fault {
             holon_frontend::panic_record::PanicRecord {
                 message: prior.message.clone(),
@@ -1159,11 +1102,13 @@ impl HeadlessFrontendComponent {
             watches: Mutex::new(Vec::new()),
             documents: Mutex::new(documents),
             current_view: Mutex::new("all".to_string()),
+            questions_read: Mutex::default(),
+            next_event_lost: Default::default(),
             resolver: std::sync::OnceLock::new(),
             render_snapshot_cache: Mutex::new(None),
             render_cache_enabled: std::sync::atomic::AtomicBool::new(false),
             read_only_ingest: Mutex::new(None),
-            pasted_copies: Mutex::new(HashMap::new()),
+            ids_of_pasted_lines: Mutex::new(Vec::new()),
             read_only_attempts: Mutex::new((0, 0)),
             database_hold: Mutex::new(None),
             shape_edit_outcomes: Mutex::new(Vec::new()),
@@ -1220,9 +1165,11 @@ impl HeadlessFrontendComponent {
 
         let dir = TempDir::new().expect("snapshot temp dir");
         clone_dir(store.temp.path(), dir.path());
-        let org_root = std::fs::canonicalize(dir.path()).expect("canonicalize snapshot dir");
+        let org_root = std::fs::canonicalize(dir.path())
+            .expect("canonicalize snapshot dir")
+            .join(VAULT_DIR);
         StoreSnapshot {
-            org_fs: store.org_fs.copy_rebased(&store.org_root, &org_root),
+            org_fs: store.org_fs.for_a_copy(),
             org_paths: store
                 .org_paths
                 .iter()
@@ -1250,12 +1197,17 @@ impl HeadlessFrontendComponent {
     ) -> Self {
         let temp = TempDir::new().expect("temp dir");
         clone_dir(snapshot.dir.path(), temp.path());
-        let org_root = std::fs::canonicalize(temp.path()).expect("canonicalize temp dir");
-        let org_fs = Arc::new(snapshot.org_fs.copy_rebased(&snapshot.org_root, &org_root));
+        let org_root = std::fs::canonicalize(temp.path())
+            .expect("canonicalize temp dir")
+            .join(VAULT_DIR);
+        let org_fs = Arc::new(snapshot.org_fs.for_a_copy());
         let store = Arc::new(HeadlessStore {
-            vault_root: temp.path().to_path_buf(),
+            vault_root: temp.path().join(VAULT_DIR),
             temp,
-            org_emitted: crate::pbt::convergence::EmittedChanges::watch(&org_fs),
+            org_emitted: crate::pbt::convergence::EmittedChanges::watch(
+                org_fs.as_ref(),
+                org_fs.last_change_seq(),
+            ),
             org_fs,
             org_paths: snapshot
                 .org_paths
@@ -1278,13 +1230,16 @@ impl HeadlessFrontendComponent {
     }
 
     /// Panics naming every vault file a restored boot wrote. A directory it
-    /// creates holds no content, so it is no write.
+    /// creates holds no content, so it is no write, and the text that the sync
+    /// saw last is its own record.
     pub fn assert_restore_wrote_nothing(&self) {
         let fs = &self.store.org_fs;
+        let state = holon_filesystem::state_dir::VAULT_STATE_DIR;
+        let last_seen = self.store.org_root.join(state).join("bases");
         let written: Vec<PathBuf> = fs
             .write_targets()
             .into_iter()
-            .filter(|path| !fs.is_dir(path))
+            .filter(|path| !fs.is_dir(path) && !path.starts_with(&last_seen))
             .collect();
         assert!(
             written.is_empty(),
@@ -1350,7 +1305,7 @@ impl HeadlessFrontendComponent {
                 holon::testing::database_stuck_guard::report_database_stuck_in(injector);
                 crate::test_environment::install_headless_render_interpreter(
                     injector,
-                    &org_fs_for_di,
+                    Some(&org_fs_for_di),
                     &secret_namespace,
                     false,
                 );
@@ -1461,6 +1416,7 @@ impl HeadlessFrontendComponent {
         let driver = Arc::new(ReactiveEngineDriver::new(reactive.clone()));
 
         BootedSession {
+            org_scanned_through,
             engine,
             live_queries: super::live_query_rows::LiveQueryRows::new(reactive.clone()),
             reactive,
@@ -1470,7 +1426,6 @@ impl HeadlessFrontendComponent {
                 .get()
                 .expect("DI injector captured during build")
                 .clone(),
-            org_scanned_through,
         }
     }
 
@@ -1501,11 +1456,8 @@ impl HeadlessFrontendComponent {
     /// Converge a freshly-booted session's three projection signals
     /// (`convergence::converge_signals`) within `budget`, reporting whether the
     /// fixed point was reached. The doc-id caching a boot does next reads the
-    /// session-persisted `:ID:` drawers from disk, so the org drain must
-    /// complete first; the org idle signal (and the Loro handles) resolve on a
-    /// spawned `post_ready_work` task, so poll for the signal within the budget
-    /// — a config with no org file-sync never resolves it and pays the full
-    /// budget.
+    /// session-persisted `:ID:` drawers from disk, so the file sync must be at
+    /// rest first.
     async fn converge_boot(
         engine: &Arc<BackendEngine>,
         injector: &fluxdi::Injector,
@@ -1513,15 +1465,12 @@ impl HeadlessFrontendComponent {
         budget: Duration,
     ) -> bool {
         let deadline = tokio::time::Instant::now() + budget;
-        let mut org_idle = injector
-            .try_resolve::<holon_orgmode::OrgSyncIdleSignal>()
-            .ok(); // ALLOW(ok): optional DI service — absent when org sync is off
-        while org_idle.is_none() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            org_idle = injector
-                .try_resolve::<holon_orgmode::OrgSyncIdleSignal>()
-                .ok(); // ALLOW(ok): optional DI service — absent when org sync is off
-        }
+        let file_sync =
+            holon_core::resolve_if_bound_async::<holon_app::file_sync::FileSyncStarted>(
+                injector,
+                "[converge_boot] file sync",
+            )
+            .await;
         let sync = injector
             .try_resolve::<holon_loro::LoroSyncControllerHandle>()
             .ok(); // ALLOW(ok): optional DI service — absent when Loro/sync is off
@@ -1531,8 +1480,8 @@ impl HeadlessFrontendComponent {
                 engine: Some(engine),
                 sync,
                 shares: None,
-                org_idle,
                 org_files: Some(org_files),
+                file_sync,
                 block_feed: injector
                     .try_resolve::<holon_api::live_data::BlockFeed>()
                     .ok() // ALLOW(ok): optional DI service — absent without a block matview
@@ -1664,13 +1613,6 @@ impl HeadlessFrontendComponent {
     pub(crate) async fn reboot_through(&self, between: RebootGap) {
         let before = self.store_block_ids().await;
         let loro_enabled = self.loro_doc_store().is_some();
-        // A session booted while the database was held runs on memory and
-        // records no file row.
-        let on_memory = self
-            .database_hold
-            .lock()
-            .expect("database_hold poisoned")
-            .is_some();
         // Resolved while the session is up: the file and the store are only
         // readable through it.
         let headline_cut = match &between {
@@ -1721,53 +1663,28 @@ impl HeadlessFrontendComponent {
         // than a store yanked out from under a live session.
         let crashed = matches!(between, RebootGap::Crashed { .. });
         if let RebootGap::Crashed { doc, owed, .. } = &between {
-            let idle = old
-                .injector
-                .try_resolve::<holon_orgmode::OrgSyncIdleSignal>()
-                .expect("[reboot] a crash needs the org file sync, whose write-back it interrupts");
-            let unsettled = idle
-                .writeback_net()
-                .read(holon_filesystem::writeback_net::unsettled)
-                .contains(&doc.to_string());
-            assert!(
-                unsettled || !owed,
-                "[reboot] crash with {doc}'s write-back owed, but the write-back owes nothing"
-            );
-            assert!(
-                !unsettled || *owed,
-                "[reboot] crash with {doc}'s file equal to its store, but the write-back still \
-                 owes it"
-            );
-            // A crash ends the process where it stands: the orderly stop's
-            // hash stamp never runs, so every row the write-back left with
-            // the empty hash is still empty at the next boot.
-            holon_filesystem::crash_injection::arm("skip_written_hash_stamp");
+            {
+                let sync = holon_core::resolve_if_bound::<holon_app::file_sync::FileSyncStarted>(
+                    &old.injector,
+                    "[reboot] file sync",
+                )
+                .expect("[reboot] a crash needs the file sync, whose write it interrupts");
+                let state = sync.handle.state().borrow().clone();
+                assert_eq!(state.stage, holon_app::file_sync::Stage::Ready);
+                assert_eq!(
+                    !state.not_at_rest.is_empty(),
+                    *owed,
+                    "[reboot] crash of {doc}: the model says owed={owed}, the file sync says \
+                     {state:?}"
+                );
+            }
             holon_app::kill_session(&old.injector)
                 .await
                 .unwrap_or_else(|e| panic!("[reboot] the crash left the session running: {e:#}"));
-            assert_eq!(
-                holon_filesystem::crash_injection::armed(),
-                None,
-                "[reboot] the killed file sync never reached its hash stamp"
-            );
         } else {
             holon_app::shutdown_session(&old.injector)
                 .await
                 .unwrap_or_else(|e| panic!("[reboot] session shutdown failed: {e:#}"));
-            if !on_memory {
-                assert_file_rows_hash_their_bytes(
-                    &self.store.db_path(),
-                    &self.store.org_fs,
-                    &self.store.org_root,
-                    if loro_enabled {
-                        holon_api::capability::Consolidator::Upstream
-                    } else {
-                        holon_api::capability::Consolidator::Store
-                    },
-                    "a clean shutdown",
-                )
-                .await;
-            }
         }
         let dead = Arc::downgrade(&old);
         drop(old);
@@ -1859,33 +1776,23 @@ impl HeadlessFrontendComponent {
         // loud rather than tolerate.
         let wedge = crate::pbt::invariants::bodies::settle_budget::wedge_deadline();
         let booted = self.booted();
-        // The org idle signal counts only the watch loop's passes, and the
-        // initial scan runs before that loop: without this wait the projections
-        // look settled while a file changed during the gap is not yet ingested.
-        if let Ok(scanned) = booted
-            .injector
-            .try_resolve::<holon_orgmode::FileWatcherReadySignal>()
-        {
-            // Inside the harness's own reboot wedge, so a held backlog that
-            // parks the boot fails with this targeted message first.
-            let ready_budget = if backlog_held { wedge / 2 } else { wedge };
-            tokio::time::timeout(ready_budget, scanned.wait_ready())
-                .await
-                .unwrap_or_else(|_| {
-                    assert!(
-                        !backlog_held,
-                        "[reboot] the writable phase did not report ready within {ready_budget:?} while \
-                         the read-only backlog is held: the org scan waits for the read-only files"
-                    );
-                    panic!("[reboot] the second boot's org initial scan did not finish within {wedge:?}")
-                })
-                .unwrap_or_else(|e| panic!("[reboot] the second boot's org initial scan failed: {e:#}"));
+        if backlog_held {
+            let sync = self
+                .file_sync()
+                .expect("[reboot] held reads need the file sync");
+            tokio::time::timeout(
+                wedge,
+                sync.handle
+                    .state()
+                    .wait_for(|state| state.stage == holon_app::file_sync::Stage::Ready),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("[reboot] no first look at each file within {wedge:?}"))
+            .expect("[reboot] the file sync ended");
         }
-        if !backlog_held {
-            Self::await_vault_backlog(&booted.injector, wedge).await;
-        }
-        let converged =
-            Self::converge_boot(&booted.engine, &booted.injector, self.org_files(), wedge).await;
+        // A held file is owed until `release_backlog`, which settles.
+        let converged = backlog_held
+            || Self::converge_boot(&booted.engine, &booted.injector, self.org_files(), wedge).await;
         drop(booted);
         assert!(
             converged,
@@ -1942,18 +1849,6 @@ impl HeadlessFrontendComponent {
             after.difference(&expected).collect::<Vec<_>>(),
             expected.difference(&after).collect::<Vec<_>>()
         );
-    }
-
-    /// The ready signal means the writable files are in; a boot is judged once
-    /// its read-only backlog is in too.
-    pub(crate) async fn await_vault_backlog(injector: &fluxdi::Injector, budget: Duration) {
-        let drained = injector.resolve::<holon_orgmode::VaultBacklogDrained>();
-        tokio::time::timeout(budget, drained.wait_drained())
-            .await
-            .unwrap_or_else(|_| {
-                panic!("[boot] the read-only backlog did not end within {budget:?}")
-            })
-            .unwrap_or_else(|e| panic!("[boot] the read-only backlog failed: {e:#}"));
     }
 
     /// `block_id`'s section cut out of `doc`'s file as an editor saves it, and
@@ -2028,7 +1923,7 @@ impl HeadlessFrontendComponent {
             .expect("[booted] read while no boot is installed — only `reboot` empties the cell")
     }
 
-    pub fn org_fs(&self) -> &Arc<holon_filesystem::InMemoryFileSystem> {
+    pub fn org_fs(&self) -> &Arc<VaultFiles> {
         &self.store.org_fs
     }
 
@@ -2240,17 +2135,9 @@ impl HeadlessFrontendComponent {
             .ok() // ALLOW(ok): optional DI service — absent when Loro/sync is disabled
     }
 
-    /// The file-sync controller's [`OrgSyncIdleSignal`]: the org stages a
-    /// settle waits for. `None`
-    /// when this build has no org file-sync wired. Resolved lazily (like
-    /// [`Self::loro_sync_handle`]): the controller is started on a
-    /// spawned `post_ready_work` task, so callers that settle after a write get
-    /// the resolved signal by then. Mirrors `TestEnvironment`'s
-    /// `org_sync_idle` latch.
-    pub fn org_idle_signal(&self) -> Option<Arc<holon_orgmode::OrgSyncIdleSignal>> {
-        self.injector()
-            .try_resolve::<holon_orgmode::OrgSyncIdleSignal>()
-            .ok() // ALLOW(ok): optional DI service — absent when org file-sync is disabled
+    /// The file sync of the session, `None` when the container binds none.
+    pub fn file_sync(&self) -> Option<Arc<holon_app::file_sync::FileSyncStarted>> {
+        holon_core::resolve_if_bound(&self.injector(), "[frontend slice] file sync")
     }
 
     /// The shared `block` matview mirror the org write-back feed reads.
@@ -3647,9 +3534,30 @@ impl SutOrgRead for HeadlessFrontendComponent {
         copies: &holon_pbt_core::capabilities::CopiesByFile,
         held: &holon_pbt_core::capabilities::WriteHeld,
     ) -> Vec<Block> {
+        use holon_api::types::ContentType;
         use holon_filesystem::FileSystem;
         use holon_orgmode::parser::parse_org_file;
 
+        // An image line holds no id in the file: the store gives it one.
+        let mut images: Vec<(String, String, String)> = self
+            .engine()
+            .db_handle()
+            .query(
+                "SELECT id, parent_id, content FROM block_raw WHERE content_type = 'image' \
+                 ORDER BY sort_key, id",
+                std::collections::HashMap::new(),
+            )
+            .await
+            .expect("SutOrgRead: image rows")
+            .iter()
+            .map(|row| {
+                let text = |column: &str| {
+                    let value = row.get(column).and_then(|value| value.as_string());
+                    value.expect("SutOrgRead: image column").to_string()
+                };
+                (text("id"), text("parent_id"), text("content"))
+            })
+            .collect();
         let mut all_blocks = Vec::new();
         for (_, path) in &self.page_files().await {
             if held.holds(path) {
@@ -3658,8 +3566,17 @@ impl SutOrgRead for HeadlessFrontendComponent {
             let raw = FileSystem::read_to_string(self.org_fs().as_ref(), path)
                 .await
                 .expect("SutOrgRead: read org file");
-            let result = parse_org_file(path, &raw, &EntityUri::no_parent(), self.org_root())
+            let mut result = parse_org_file(path, &raw, &EntityUri::no_parent(), self.org_root())
                 .expect("SutOrgRead: parse org file");
+            let lines = result.blocks.iter_mut();
+            for line in lines.filter(|block| block.content_type == ContentType::Image) {
+                let stored = images.iter().position(|(_, parent, content)| {
+                    *parent == line.parent_id.as_str() && *content == line.content
+                });
+                if let Some(at) = stored {
+                    line.id = EntityUri::parse(&images.remove(at).0).expect("a stored id");
+                }
+            }
             all_blocks.extend(crate::pbt::copies_model::without_copy_blocks(
                 path,
                 result.blocks,
@@ -4731,19 +4648,6 @@ impl SutEntityTypeRegister for HeadlessFrontendComponent {
     }
 }
 
-/// `SutFullSync` (the `FullSync` transition): `*::full_sync` through the MCP
-/// `execute_operation` tool, the entry point an agent uses.
-#[async_trait::async_trait(?Send)]
-impl SutFullSync for HeadlessFrontendComponent {
-    async fn full_sync(&self) {
-        self.call_mcp_tool(
-            "execute_operation",
-            serde_json::json!({ "entity_name": "*", "operation": "full_sync", "params": {} }),
-        )
-        .await;
-    }
-}
-
 /// `SutRebuildViews` (the `RebuildViews` transition): `*::rebuild_views`
 /// through the MCP `execute_operation` tool.
 #[async_trait::async_trait(?Send)]
@@ -4926,27 +4830,44 @@ impl SutHistory for HeadlessFrontendComponent {
     }
 }
 
+fn assert_history_step(
+    label: &str,
+    result: &anyhow::Result<holon_api::UndoOutcome>,
+    refused: bool,
+) {
+    static REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let as_expected = match result {
+        Ok(holon_api::UndoOutcome::Applied) => !refused,
+        Ok(holon_api::UndoOutcome::StaleDropped { reason }) => {
+            refused && reason.starts_with("state changed under undo: ")
+        }
+        _ => false,
+    };
+    assert!(
+        as_expected,
+        "{label} failed: {result:?} (the model expects a refusal: {refused})"
+    );
+    if refused {
+        let count = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        eprintln!("[reach] refused-history-step: {count} in this run, now {label}");
+    }
+}
+
 /// `SutHistoryWrite` (the `UndoLastMutation` / `Redo` transitions): undo/redo
 /// the last committed mutation through the production `BackendEngine` undo
 /// stack.
 #[async_trait::async_trait(?Send)]
 impl SutHistoryWrite for HeadlessFrontendComponent {
-    async fn undo_last_mutation(&self) {
+    async fn undo_last_mutation(&self, refused: bool) {
         tracing::trace!("[apply] UndoLastMutation");
         let result = self.engine().undo().await;
-        assert!(
-            matches!(result, Ok(holon_api::UndoOutcome::Applied)),
-            "undo failed: {result:?}"
-        );
+        assert_history_step("undo", &result, refused);
     }
 
-    async fn redo(&self) {
+    async fn redo(&self, refused: bool) {
         tracing::trace!("[apply] Redo");
         let result = self.engine().redo().await;
-        assert!(
-            matches!(result, Ok(holon_api::UndoOutcome::Applied)),
-            "redo failed: {result:?}"
-        );
+        assert_history_step("redo", &result, refused);
     }
 }
 
@@ -5209,7 +5130,7 @@ impl HeadlessFrontendComponent {
     /// up with every file change already broadcast. Anchored on writes that
     /// already happened, so it returns as soon as they landed instead of after
     /// a quiet period.
-    async fn converge(&self, budget: Duration, site: &str) {
+    pub(crate) async fn converge(&self, budget: Duration, site: &str) {
         self.converge_until(
             crate::pbt::convergence::Patience::Budget(
                 budget.max(crate::pbt::composed::wide_e2e::CONVERGE_BUDGET),
@@ -5225,8 +5146,8 @@ impl HeadlessFrontendComponent {
             engine: Some(&engine),
             sync: self.loro_sync_handle(),
             shares: None,
-            org_idle: self.org_idle_signal(),
             org_files: Some(self.org_files()),
+            file_sync: self.file_sync(),
             block_feed: self.block_feed(),
         };
         if let Err(gave_up) = crate::pbt::convergence::converge_signals(signals, patience).await {
@@ -5563,57 +5484,11 @@ impl SutSeamMutate for HeadlessFrontendComponent {
         let section = holon_orgmode::subtree::relevel(&section, 1);
         let target = self.read_vault_file(&target_path, SEAM).await;
         let pasted = holon_orgmode::subtree::prepend_subtree(&target, &section);
-        self.pasted_copies
-            .lock()
-            .expect("pasted_copies lock")
-            .insert((target_path.clone(), bare), section);
         self.write_org_file_and_await_ingest(&target_path, &pasted, SEAM)
             .await;
-        self.settle_projections("paste_block_copy").await;
-    }
-
-    async fn finish_cut_paste(
-        &self,
-        block_id: &EntityUri,
-        source_doc: &EntityUri,
-        target_doc: &EntityUri,
-        finish: holon_pbt_core::types::CutPasteFinish,
-    ) {
-        use holon_pbt_core::types::CutPasteFinish;
-        const SEAM: &str = "finish_cut_paste";
-        let bare = self.resolve_id(block_id).id().to_string();
-        let path = match finish {
-            CutPasteFinish::SourceSaved => self.doc_file(source_doc, SEAM).await,
-            CutPasteFinish::CopyDeletedFromTarget => self.doc_file(target_doc, SEAM).await,
-        };
-        let disk = self.read_vault_file(&path, SEAM).await;
-        let (without, _) = holon_orgmode::subtree::cut_subtree(&disk, &bare)
-            .unwrap_or_else(|| panic!("[{SEAM}] {path:?} does not hold {bare}:\n{disk}"));
-        if finish == CutPasteFinish::CopyDeletedFromTarget {
-            self.pasted_copies
-                .lock()
-                .expect("pasted_copies lock")
-                .remove(&(path.clone(), bare.clone()));
-        }
-        self.write_org_file_and_await_ingest(&path, &without, SEAM)
+        self.await_ids_of_paste(&target_path, &section, &pasted, SEAM)
             .await;
-        self.settle_projections("finish_cut_paste").await;
-        if finish == CutPasteFinish::SourceSaved {
-            let back = holon_orgmode::subtree::cut_subtree(
-                &self.read_vault_file(&path, SEAM).await,
-                &bare,
-            )
-            .is_some();
-            // Default runs log no INFO, so the reach report reads this line.
-            eprintln!(
-                "[copies-reach] {bare}: {}",
-                if back {
-                    "kept by its owner"
-                } else {
-                    "adopted by its copy"
-                }
-            );
-        }
+        self.settle_projections("paste_block_copy").await;
     }
 
     async fn edit_block_copy(
@@ -5641,37 +5516,25 @@ impl SutSeamMutate for HeadlessFrontendComponent {
         let edited =
             holon_orgmode::subtree::set_headline_keyword(&disk, &bare, state.keyword(), &keywords)
                 .unwrap_or_else(|| panic!("[{SEAM}] {path:?} does not hold {bare}:\n{disk}"));
-        let (_, section) = holon_orgmode::subtree::cut_subtree(&edited, &bare)
-            .expect("the edit keeps the subtree");
-        self.pasted_copies
-            .lock()
-            .expect("pasted_copies lock")
-            .insert(
-                (path.clone(), bare),
-                holon_orgmode::subtree::relevel(&section, 1),
-            );
         self.write_org_file_and_await_ingest(&path, &edited, SEAM)
             .await;
         self.settle_projections("edit_block_copy").await;
     }
 
-    async fn delete_line_from_file(&self, block_id: &EntityUri, root: &EntityUri, doc: &EntityUri) {
+    async fn ids_of_pasted_lines(&self) -> Vec<EntityUri> {
+        self.ids_of_pasted_lines
+            .lock()
+            .expect("ids_of_pasted_lines lock")
+            .clone()
+    }
+
+    async fn delete_line_from_file(&self, block_id: &EntityUri, doc: &EntityUri) {
         const SEAM: &str = "delete_line_from_file";
         let bare = self.resolve_id(block_id).id().to_string();
-        let root_bare = self.resolve_id(root).id().to_string();
         let path = self.doc_file(doc, SEAM).await;
         let disk = self.read_vault_file(&path, SEAM).await;
         let (without, _) = holon_orgmode::subtree::cut_subtree(&disk, &bare)
             .unwrap_or_else(|| panic!("[{SEAM}] {path:?} does not hold {bare}:\n{disk}"));
-        {
-            let key = (path.clone(), root_bare.clone());
-            let mut pasted = self.pasted_copies.lock().expect("pasted_copies lock");
-            if pasted.contains_key(&key) {
-                let (_, section) = holon_orgmode::subtree::cut_subtree(&without, &root_bare)
-                    .unwrap_or_else(|| panic!("[{SEAM}] {path:?} lost the copy of {root_bare}"));
-                pasted.insert(key, holon_orgmode::subtree::relevel(&section, 1));
-            }
-        }
         self.write_org_file_and_await_ingest(&path, &without, SEAM)
             .await;
         self.settle_projections("delete_line_from_file").await;
@@ -5720,6 +5583,38 @@ struct CutPaste {
 }
 
 impl HeadlessFrontendComponent {
+    /// Waits until each line of `section`, pasted into the file at `path` with
+    /// the text `pasted`, has an id of its own there.
+    async fn await_ids_of_paste(&self, path: &Path, section: &str, pasted: &str, seam: &str) {
+        self.clock().jump(Duration::from_secs(30));
+        let pasted_ids = ids_in(section);
+        let known = ids_in(pasted);
+        let new_ids = crate::polling::wait_until(
+            &format!("[{seam}] {path:?} has new ids for {pasted_ids:?}"),
+            soak_deadline(Duration::from_secs(10)),
+            || async {
+                let disk = self.read_vault_file(path, seam).await;
+                let ids = ids_in(&disk);
+                let new: Vec<String> = ids
+                    .iter()
+                    .filter(|id| !known.contains(id))
+                    .cloned()
+                    .collect();
+                if new.len() == pasted_ids.len() && !pasted_ids.iter().any(|id| ids.contains(id)) {
+                    crate::polling::Probe::Reached(new)
+                } else {
+                    crate::polling::Probe::NotYet(disk)
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
+        self.ids_of_pasted_lines
+            .lock()
+            .expect("ids_of_pasted_lines lock")
+            .extend(new_ids.iter().map(|id| EntityUri::block(id)));
+    }
+
     async fn doc_file(&self, doc: &EntityUri, seam: &str) -> PathBuf {
         let doc = self.resolve_id(doc);
         self.resolve_doc_file_path(&doc)
@@ -5802,47 +5697,112 @@ impl HeadlessFrontendComponent {
     /// included.
     async fn write_org_file_and_await_ingest(&self, path: &Path, org: &str, seam: &str) {
         self.write_org_file(path, org, seam).await;
+        if self
+            .next_event_lost
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.clock().jump(LISTING_EVERY);
+        }
         self.await_ingest(path, seam).await;
     }
 
-    /// Dispatches `op` for `doc` as the user, asserts the write-back net
-    /// accepted it, and awaits its outcome.
+    /// The standing questions about an emptied file: subject and `saw`.
+    fn emptied_questions(&self) -> HashMap<String, String> {
+        self.degraded_bus()
+            .into_iter()
+            .flat_map(|bus| bus.current())
+            .filter_map(|c| match c.reason {
+                holon_conditions::ConditionKind::FileSync(holon_conditions::FileSyncNotice {
+                    question: Some(question),
+                    ..
+                }) if question
+                    .choices
+                    .contains(&holon_conditions::FileSyncChoice::AcceptRemoval) =>
+                {
+                    Some((c.subject, question.saw))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The user reads each new question; one that changed later stays unread.
+    fn read_new_questions(&self) {
+        let standing = self.emptied_questions();
+        let mut read = self.questions_read.lock().expect("questions_read poisoned");
+        read.retain(|subject, _| standing.contains_key(subject));
+        for (subject, saw) in standing {
+            read.entry(subject).or_insert(saw);
+        }
+    }
+
+    /// Dispatches `op` for `doc` as the user, with the question as the user
+    /// read it, and settles. Holon refuses the answer when the question changed
+    /// since then; the user reads it again.
     async fn fire_file_remedy(
         &self,
         doc: &EntityUri,
         op: holon_conditions::condition_profile::OpId,
     ) {
         let seam = op.op();
+        let path = self.doc_file(doc, seam).await;
+        let subject = path
+            .strip_prefix(self.org_root())
+            .unwrap_or_else(|e| panic!("[{seam}] {path:?} is not in the vault: {e}"))
+            .to_string_lossy()
+            .into_owned();
+        let standing = self.emptied_questions();
+        let now = standing
+            .get(&subject)
+            .unwrap_or_else(|| panic!("[{seam}] no question about {subject}: {standing:?}"));
+        let read = self
+            .questions_read
+            .lock()
+            .expect("questions_read poisoned")
+            .remove(&subject)
+            .unwrap_or_else(|| panic!("[{seam}] the user read no question about {subject}"));
+        let changed = read != *now;
         let result = self
             .engine()
             .execute_operation(
                 &holon_api::EntityName::new(op.entity()),
                 op.op(),
-                HashMap::from([("doc".into(), holon_api::Value::String(doc.to_string()))]),
+                HashMap::from([
+                    ("subject".into(), holon_api::Value::String(subject.clone())),
+                    ("saw".into(), holon_api::Value::String(read)),
+                ]),
                 holon_api::OpOrigin::User,
             )
-            .await
-            .unwrap_or_else(|e| panic!("[{seam}] dispatch for {doc}: {e:#}"));
-        let occurrence = result
-            .response
-            .as_ref()
-            .and_then(|r| r.as_object())
-            .and_then(|r| r.get("accepted"))
-            .and_then(|o| o.as_string())
-            .unwrap_or_else(|| panic!("[{seam}] {doc}: not ACCEPTED, response {result:?}"))
-            .to_string();
-        let idle = self
-            .org_idle_signal()
-            .unwrap_or_else(|| panic!("[{seam}] this draw wires no org file-sync"));
-        let settled = tokio::time::timeout(
-            Duration::from_secs(10),
-            idle.writeback_net()
-                .settled(&holon_net::exec::OccurrenceId::caller(&occurrence)),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("[{seam}] {doc}: occurrence {occurrence} never settled"))
-        .unwrap_or_else(|e| panic!("[{seam}] {doc}: occurrence {occurrence}: {e:?}"));
-        tracing::info!("[{seam}] {doc}: occurrence {occurrence} settled {settled:?}");
+            .await;
+        eprintln!("[{seam}] {doc}: question changed since read: {changed}, answer: {result:?}");
+        assert_eq!(
+            result.is_err(),
+            changed,
+            "[{seam}] {doc}: Holon takes an answer exactly when its question is the one that was read"
+        );
+        self.converge(Duration::from_secs(10), seam).await;
+        for told in self
+            .degraded_bus()
+            .into_iter()
+            .flat_map(|bus| bus.current())
+        {
+            eprintln!("[{seam}] {doc}: told {}: {:?}", told.subject, told.reason);
+        }
+        if let Err(refused) = result {
+            let told = format!("{refused:#}");
+            assert!(
+                told.contains(&format!(
+                    "the notice about {subject} changed or ended after you read it"
+                )),
+                "[{seam}] the refusal does not tell the user why: {told}"
+            );
+            assert_eq!(
+                self.emptied_questions().get(&subject),
+                Some(now),
+                "[{seam}] a refused answer leaves the changed question about {subject}"
+            );
+        }
+        self.read_new_questions();
     }
 
     /// Wait until `id`'s stored headline (first line) is `text`, then for the
@@ -5873,19 +5833,43 @@ impl HeadlessFrontendComponent {
         self.converge(timeout, seam).await;
     }
 
-    /// Wait until the file-sync controller has processed every change up to
-    /// the latest one, `path`'s.
+    /// Waits until `path` has the headline of each stored block of `doc`, then
+    /// for the projections' fixed point.
+    async fn await_store_text_in_file(&self, doc: &EntityUri, path: &Path, seam: &str) {
+        let timeout = soak_deadline(Duration::from_secs(10));
+        let doc = self.resolve_id(doc);
+        crate::polling::wait_until(
+            &format!("[{seam}] {path:?} has the text of the store"),
+            timeout,
+            || async {
+                let stored = self.live_block_snapshot().await;
+                let grouped = holon_api::blocks_by_document(&stored);
+                let disk = self.read_vault_file(path, seam).await;
+                let missing: Vec<&str> = doc_blocks_of(&grouped, &doc, seam)
+                    .into_iter()
+                    .filter_map(|b| b.content.lines().next())
+                    .filter(|line| !disk.contains(line))
+                    .collect();
+                if missing.is_empty() {
+                    crate::polling::Probe::Reached(())
+                } else {
+                    crate::polling::Probe::NotYet(format!("{missing:?} not in {disk}"))
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
+        self.converge(timeout, seam).await;
+    }
+
+    /// Settles after a change of `path` by another program.
     async fn await_ingest(&self, path: &Path, seam: &str) {
-        let seq = self.org_fs().last_change_seq();
-        let idle = self
-            .org_idle_signal()
-            .unwrap_or_else(|| panic!("[{seam}] this draw wires no org file-sync"));
-        assert!(
-            idle.wait_for_change_seq(seq, Duration::from_secs(10)).await,
-            "[{seam}] the ingest of {path:?} (change seq {seq}) never completed; processed up \
-             to {}",
-            idle.processed_change_seq(),
-        );
+        self.converge(
+            Duration::from_secs(10),
+            &format!("{seam}: the take-in of {path:?}"),
+        )
+        .await;
+        self.read_new_questions();
     }
 }
 
@@ -5904,31 +5888,12 @@ impl holon_pbt_core::capabilities::SutWriteFaults for HeadlessFrontendComponent 
     async fn disarm_write_churn(&self, doc: &EntityUri) {
         let path = self.doc_file(doc, "disarm_write_churn").await;
         self.org_fs().clear_write_faults(&path);
-        let net = self
-            .org_idle_signal()
-            .expect("[disarm_write_churn] this draw wires no org file-sync")
-            .writeback_net()
-            .clone();
-        let subject = doc.to_string();
-        let mut wake = net.subscribe();
-        let settled = tokio::time::timeout(Duration::from_secs(10), async {
-            while net
-                .read(holon_filesystem::writeback_net::unsettled)
-                .contains(&subject)
-            {
-                wake.changed()
-                    .await
-                    .expect("the write-back net outlives its session");
-            }
-        })
-        .await;
-        assert!(
-            settled.is_ok(),
-            "[disarm_write_churn] {doc} still behind its store 10s after the faults cleared: \
-             {:?}, {:?}",
-            net.read(|exec| holon_filesystem::writeback_net::converged(exec, &subject)),
-            net.read(holon_filesystem::writeback_net::failed_writebacks)
-        );
+        self.converge(Duration::from_secs(10), "disarm_write_churn")
+            .await;
+        // A refused write comes again after a rest, at most as long as this.
+        self.clock().jump(LISTING_EVERY);
+        self.await_store_text_in_file(doc, &path, "disarm_write_churn")
+            .await;
     }
 
     async fn touch_file(&self, doc: &EntityUri) {
@@ -5940,12 +5905,46 @@ impl holon_pbt_core::capabilities::SutWriteFaults for HeadlessFrontendComponent 
         self.await_ingest(&path, SEAM).await;
     }
 
-    async fn accept_removal(&self, doc: &EntityUri) {
+    async fn accept_removal(&self, doc: &EntityUri, keeps_edit: bool) {
         self.fire_file_remedy(
             doc,
             holon_conditions::condition_profile::OpId::AcceptRemoval,
         )
         .await;
+        if !keeps_edit {
+            return;
+        }
+        // The file sync says "at rest" until its loop takes the answer.
+        crate::polling::wait_until(
+            &format!("[accept_removal] {doc}: a notice tells that a line edited in Holon stays"),
+            soak_deadline(Duration::from_secs(10)),
+            || async {
+                let told: Vec<_> = self
+                    .degraded_bus()
+                    .into_iter()
+                    .flat_map(|bus| bus.current())
+                    .map(|c| c.reason)
+                    .collect();
+                let put_back = told.iter().any(|reason| {
+                    matches!(
+                        reason,
+                        holon_conditions::ConditionKind::FileSync(
+                            holon_conditions::FileSyncNotice {
+                                kind: holon_conditions::FileSyncKind::PutBack,
+                                ..
+                            }
+                        )
+                    )
+                });
+                if put_back {
+                    crate::polling::Probe::Reached(())
+                } else {
+                    crate::polling::Probe::NotYet(format!("the notices are {told:?}"))
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
     }
 
     async fn rewrite_from_store(&self, doc: &EntityUri) {
@@ -5959,6 +5958,8 @@ impl holon_pbt_core::capabilities::SutWriteFaults for HeadlessFrontendComponent 
     async fn drop_next_watcher_event(&self, doc: &EntityUri) {
         let path = self.doc_file(doc, "drop_next_watcher_event").await;
         self.org_fs().lose_next_change(&path);
+        self.next_event_lost
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     async fn external_file_edit(
@@ -6060,186 +6061,112 @@ impl holon_pbt_core::capabilities::SutWriteFaults for HeadlessFrontendComponent 
 }
 
 impl HeadlessFrontendComponent {
-    /// Pastes `foreign`, a block of another document, into the file of the
-    /// shared `page`, so Holon holds the file. `end`, the end of the share,
-    /// must be refused and leave the file, the page's rows and the hold as they
-    /// are. Then the user leaves the hold by `exit`. "Publish it here" gives
-    /// the pasted block a fresh id and leaves the rest of the held text; the
-    /// other exits put the file back as it was before the paste.
-    pub async fn refuse_end_while_file_is_held(
-        &self,
-        page: &EntityUri,
-        foreign: &EntityUri,
-        exit: holon_pbt_core::types::HeldFileExit,
-        end: impl std::future::Future<Output = anyhow::Result<holon_api::OpOutcome>>,
-    ) {
-        use holon_conditions::ConditionKind;
-        use holon_conditions::condition_profile::OpId;
-        use holon_pbt_core::types::HeldFileExit;
-        use holon_pbt_core::types::PASTED_TITLE;
-        const SEAM: &str = "refuse_end_while_file_is_held";
-        let path = self.doc_file(page, SEAM).await;
-        let bus = self
-            .degraded_bus()
-            .unwrap_or_else(|| panic!("[{SEAM}] a session that shares pages has a condition bus"));
-        let subject = holon_core::CanonicalPath::new(&path).display().to_string();
-        let notices = || -> Vec<ConditionKind> {
-            bus.current()
-                .into_iter()
-                .filter(|c| c.subject == subject)
-                .map(|c| c.reason)
-                .collect()
-        };
-        let is_held = || {
-            notices()
-                .iter()
-                .any(|n| matches!(n, ConditionKind::ShareFileHeld { .. }))
-        };
-
-        let before = self.read_vault_file(&path, SEAM).await;
-        let rows = subtree_ids(&self.all_blocks().await, &self.resolve_id(page));
-        let mut held = before.clone();
-        if !held.is_empty() && !held.ends_with('\n') {
-            held.push('\n');
-        }
-        let kept = held.len();
-        let pasted = |id: &str| format!("* {PASTED_TITLE}\n:PROPERTIES:\n:ID: {id}\n:END:\n");
-        held.push_str(&pasted(self.resolve_id(foreign).id()));
-        self.write_org_file_and_await_ingest(&path, &held, SEAM)
-            .await;
-        assert!(
-            is_held(),
-            "[{SEAM}] {path:?} declares {foreign} of another document and no notice says it is \
-             held: {:?}",
-            notices()
-        );
-
-        let refusal = match end.await {
-            Ok(outcome) => {
-                panic!("[{SEAM}] the share of {page} ended while {path:?} is held: {outcome:?}")
-            }
-            Err(e) => format!("{e:#}"),
-        };
-        assert!(
-            refusal.contains("its file is held"),
-            "[{SEAM}] the end of the share of {page} failed, but not for the hold: {refusal}"
-        );
-        assert_eq!(
-            self.read_vault_file(&path, SEAM).await,
-            held,
-            "[{SEAM}] the refused end changed {path:?}"
-        );
-        assert_eq!(
-            subtree_ids(&self.all_blocks().await, &self.resolve_id(page)),
-            rows,
-            "[{SEAM}] the refused end changed the rows of {page}"
-        );
-        assert!(
-            is_held(),
-            "[{SEAM}] the refused end took the notice of the hold of {path:?} away: {:?}",
-            notices()
-        );
-
-        let remedy = match exit {
-            HeldFileExit::KeepCopy => OpId::KeepFileCopy,
-            HeldFileExit::Discard => OpId::DiscardFileEdit,
-            HeldFileExit::PublishHere => OpId::PublishHere,
-        };
-        self.fire_file_remedy(&self.resolve_id(page), remedy).await;
-        self.await_ingest(&path, SEAM).await;
-        self.settle_projections(SEAM).await;
-        let after = notices();
-        assert!(
-            !is_held(),
-            "[{SEAM}] {path:?} is still held after {exit:?}: {after:?}"
-        );
-        let now = self.read_vault_file(&path, SEAM).await;
-        if exit == HeldFileExit::PublishHere {
-            let page_now = subtree_ids(&self.all_blocks().await, &self.resolve_id(page));
-            let new: Vec<_> = page_now.difference(&rows).collect();
-            let [published] = new[..] else {
-                panic!("[{SEAM}] {exit:?} made not one new row of {page}: {new:?}");
-            };
-            assert!(
-                rows.is_subset(&page_now),
-                "[{SEAM}] {exit:?} took rows of {page}: {rows:?}, now {page_now:?}"
-            );
-            assert_eq!(
-                without_share_mark(&now),
-                without_share_mark(&format!("{}{}", &held[..kept], pasted(published.id()))),
-                "[{SEAM}] {path:?} after {exit:?}, against the held text with a fresh id"
-            );
-            return;
-        }
-        assert_eq!(
-            now, before,
-            "[{SEAM}] {path:?} after {exit:?}, against its text before the paste"
-        );
-        if exit == HeldFileExit::KeepCopy {
-            let copies: Vec<String> = after
-                .into_iter()
-                .filter_map(|n| match n {
-                    ConditionKind::FileCopyKept { copies, .. } => Some(copies),
-                    _ => None,
-                })
-                .flatten()
-                .collect();
-            let mut texts = Vec::new();
-            for copy in &copies {
-                texts.push(self.read_vault_file(Path::new(copy), SEAM).await);
-            }
-            assert!(
-                texts.contains(&held),
-                "[{SEAM}] no kept copy of {path:?} has the held text; copies {copies:?}"
-            );
-        }
-    }
-
     /// Runs `end`, the end of the share of `page`, with the page's file in the
     /// state `file`, and looks at the page all the while: at each look the file
-    /// exists and reads as before but for the lines of the mark, and every row
-    /// of the page is in the store. Afterwards the file carries no mark.
+    /// has the bytes of the editor and every row of the page is in the store.
+    /// Afterwards the owner has the text of the editor, each line once.
     pub async fn end_share_of_file(
         &self,
         page: &EntityUri,
         file: &holon_pbt_core::types::FileAtShareEnd,
         end: impl std::future::Future<Output = ()>,
     ) {
+        use holon_pbt_core::types::EditAtShareEnd;
         use holon_pbt_core::types::FileAtShareEnd;
         const SEAM: &str = "end_share_of_file";
         let path = self.doc_file(page, SEAM).await;
         let disk = self.read_vault_file(&path, SEAM).await;
-        assert_ne!(
-            without_share_mark(&disk),
-            disk,
-            "[{SEAM}] {path:?} carries no share mark while {page} is shared"
-        );
-        let rows = subtree_ids(&self.all_blocks().await, &self.resolve_id(page));
-        let at_end = match file {
-            FileAtShareEnd::InStep | FileAtShareEnd::Held { .. } => disk,
+        let blocks = self.all_blocks().await;
+        let rows = subtree_ids(&blocks, &self.resolve_id(page));
+        let mut end = std::pin::pin!(end);
+        // The bytes in the file while the share ends, the text that the editor
+        // leaves at last, and the subtree that it pasted.
+        let (bytes, want, section) = match file {
+            FileAtShareEnd::InStep => (disk.clone().into_bytes(), disk, None),
             FileAtShareEnd::Edited {
                 block,
                 disk_text,
                 text,
-                watcher_sees,
+                when,
             } => {
-                let edited = headline_retitled(&disk, &self.resolve_id(block), disk_text, text);
-                if !watcher_sees {
-                    self.org_fs().lose_next_change(&path);
+                let block = self.resolve_id(block);
+                let edited = headline_retitled(&disk, &block, disk_text, text);
+                let mut bytes = edited.clone().into_bytes();
+                let mut gap = None;
+                match when {
+                    EditAtShareEnd::Seen => {}
+                    EditAtShareEnd::Unseen => self.org_fs().lose_next_change(&path),
+                    EditAtShareEnd::Unreadable => bytes.insert(0, 0xff),
+                    EditAtShareEnd::DuringEnd => {
+                        gap = Some(self.poll_end_until_lines_are_home(page, end.as_mut()).await);
+                    }
                 }
-                self.write_org_file(&path, &edited, SEAM).await;
-                edited
+                self.write_vault_bytes(&path, &bytes, SEAM).await;
+                if *when == EditAtShareEnd::Unreadable {
+                    self.await_unreadable(&path, SEAM).await;
+                }
+                if let Some((share, backend)) = gap {
+                    // The end waits here, so the file sync can take the edit in
+                    // before the share is deleted. It need not.
+                    let takes_in = async {
+                        while !self.all_blocks().await.iter().any(|b| {
+                            b.id == block && b.content.lines().next() == Some(text.as_str())
+                        }) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    };
+                    let taken = tokio::time::timeout(Duration::from_secs(2), takes_in).await;
+                    eprintln!("[{SEAM}] taken in during the end: {}", taken.is_ok());
+                    assert!(
+                        backend.snapshot_store().exists(&share),
+                        "[{SEAM}] the share of {page} was deleted before the edit"
+                    );
+                }
+                (bytes, edited, None)
+            }
+            FileAtShareEnd::Pasted { foreign, cut } => {
+                let foreign = self.resolve_id(foreign);
+                // `blocks` has no tags, so it does not know which row is a
+                // page.
+                let tagged = self.live_block_snapshot().await;
+                let source = tagged
+                    .iter()
+                    .find(|b| b.id == foreign)
+                    .unwrap_or_else(|| panic!("[{SEAM}] no row {foreign}"));
+                let mut page_of = source;
+                while !page_of.is_page() {
+                    page_of = tagged
+                        .iter()
+                        .find(|b| b.id == page_of.parent_id)
+                        .unwrap_or_else(|| panic!("[{SEAM}] {foreign} is on no page"));
+                }
+                let source_path = self.doc_file(&page_of.id, SEAM).await;
+                let (rest, section) = holon_orgmode::subtree::cut_subtree(
+                    &self.read_vault_file(&source_path, SEAM).await,
+                    foreign.id(),
+                )
+                .unwrap_or_else(|| panic!("[{SEAM}] {foreign} is not in {source_path:?}"));
+                let section = holon_orgmode::subtree::relevel(&section, 1);
+                let pasted = holon_orgmode::subtree::prepend_subtree(&disk, &section);
+                if *cut {
+                    self.org_fs().lose_next_change(&source_path);
+                    self.write_org_file(&source_path, &rest, SEAM).await;
+                }
+                self.org_fs().lose_next_change(&path);
+                self.write_org_file(&path, &pasted, SEAM).await;
+                (pasted.clone().into_bytes(), pasted, Some(section))
             }
         };
-        let want = without_share_mark(&at_end);
 
         let look = || async {
-            let now = self.read_vault_file(&path, SEAM).await;
+            use holon_filesystem::FileSystem;
+            let now = FileSystem::read(self.org_fs().as_ref(), &path)
+                .await
+                .unwrap_or_else(|e| panic!("[{SEAM}] read {path:?}: {e}"));
             assert_eq!(
-                without_share_mark(&now),
-                want,
-                "[{SEAM}] {path:?} changed by more than the share mark while the share of {page} \
-                 ended"
+                String::from_utf8_lossy(&now),
+                String::from_utf8_lossy(&bytes),
+                "[{SEAM}] {path:?} changed while the share of {page} ended"
             );
             let held = self.all_blocks().await;
             let gone: Vec<_> = rows
@@ -6252,44 +6179,178 @@ impl HeadlessFrontendComponent {
             );
         };
         let mut looks = 0;
-        {
-            let mut end = std::pin::pin!(end);
-            loop {
-                tokio::select! {
-                    () = &mut end => break,
-                    () = async {
-                        look().await;
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    } => looks += 1,
-                }
+        loop {
+            tokio::select! {
+                () = &mut end => break,
+                () = async {
+                    look().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                } => looks += 1,
             }
         }
         look().await;
         eprintln!("[{SEAM}] {looks} look(s) while the share of {page} ended, file {file:?}");
 
+        if let FileAtShareEnd::Edited {
+            when: EditAtShareEnd::Unreadable,
+            ..
+        } = file
+        {
+            self.await_unreadable(&path, SEAM).await;
+            self.write_org_file(&path, &want, SEAM).await;
+        }
+        if let FileAtShareEnd::Pasted { .. }
+        | FileAtShareEnd::Edited {
+            when: EditAtShareEnd::Unseen,
+            ..
+        } = file
+        {
+            // A change without an event is found by the next listing.
+            self.clock().jump(LISTING_EVERY);
+        }
         self.await_ingest(&path, SEAM).await;
         self.settle_projections(SEAM).await;
-        if let FileAtShareEnd::Edited { block, text, .. } = file {
-            self.await_block_headline(&self.resolve_id(block), text, SEAM)
-                .await;
+        match file {
+            FileAtShareEnd::InStep => {}
+            FileAtShareEnd::Edited { block, text, .. } => {
+                self.await_block_headline(&self.resolve_id(block), text, SEAM)
+                    .await;
+            }
+            FileAtShareEnd::Pasted { foreign, cut } => {
+                let foreign = self.resolve_id(foreign);
+                let copied = section.expect("a pasted line has a section");
+                if !cut {
+                    self.await_ids_of_paste(&path, &copied, &want, SEAM).await;
+                    self.settle_projections(SEAM).await;
+                }
+                let text = |blocks: &[Block]| {
+                    let line = blocks.iter().find(|b| b.id == foreign);
+                    line.unwrap_or_else(|| panic!("[{SEAM}] no row {foreign}"))
+                        .content
+                        .clone()
+                };
+                let title = text(&blocks);
+                let now = self.all_blocks().await;
+                let times = |blocks: &[Block]| blocks.iter().filter(|b| b.content == title).count();
+                assert_eq!(
+                    times(&now),
+                    times(&blocks) + usize::from(!cut),
+                    "[{SEAM}] rows with the text {title:?} after a paste, cut: {cut}"
+                );
+                let page = self.resolve_id(page);
+                let in_page = |b: &&Block| b.parent_id == page && !rows.contains(&b.id);
+                let new: Vec<_> = now.iter().filter(in_page).collect();
+                assert!(
+                    matches!(new[..], [line] if line.content == title && (line.id == foreign) == *cut),
+                    "[{SEAM}] the new lines of {page} after a paste of {foreign}, cut: {cut}: {new:?}"
+                );
+            }
         }
-        assert_eq!(
-            self.read_vault_file(&path, SEAM).await,
-            want,
-            "[{SEAM}] {path:?} after the share of {page} ended"
-        );
+        let now = self.read_vault_file(&path, SEAM).await;
+        if let FileAtShareEnd::Pasted { cut: false, .. } = file {
+            // The pasted line got an id of its own, at its place.
+            let texts = |org: &str| -> Vec<String> {
+                org.lines()
+                    .filter(|line| !line.starts_with(":ID:"))
+                    .map(str::to_string)
+                    .collect()
+            };
+            assert_eq!(texts(&now), texts(&want), "[{SEAM}] {path:?} at last");
+            assert_eq!(
+                ids_in(&now)[1..],
+                ids_in(&want)[1..],
+                "[{SEAM}] {path:?} at last"
+            );
+        } else {
+            assert_eq!(now, want, "[{SEAM}] {path:?} at last");
+        }
     }
-}
 
-/// `disk` without the drawer lines a share stamps on its blocks.
-fn without_share_mark(disk: &str) -> String {
-    let marks = [
-        format!(":{}:", holon_api::share_props::SHARED_TREE_ID_PROPERTY),
-        format!(":{}:", holon_api::share_props::SHARE_ROLE_PROPERTY),
-    ];
-    disk.split_inclusive('\n')
-        .filter(|line| !marks.iter().any(|mark| line.trim_start().starts_with(mark)))
-        .collect()
+    async fn write_vault_bytes(&self, path: &Path, bytes: &[u8], seam: &str) {
+        use holon_filesystem::FileSystem;
+        FileSystem::write(self.org_fs().as_ref(), path, bytes)
+            .await
+            .unwrap_or_else(|e| panic!("[{seam}] write {path:?} failed: {e:#}"));
+    }
+
+    /// Until a notice says that Holon cannot read the file at `path`.
+    async fn await_unreadable(&self, path: &Path, seam: &str) {
+        let bus = self
+            .degraded_bus()
+            .unwrap_or_else(|| panic!("[{seam}] a session that shares pages has a condition bus"));
+        let name = path.file_name().expect("a file").to_string_lossy();
+        crate::polling::wait_until(
+            &format!("[{seam}] a notice that {name} cannot be read"),
+            soak_deadline(Duration::from_secs(10)),
+            || async {
+                let told = bus.current();
+                let unreadable = told.iter().any(|c| {
+                    matches!(
+                        &c.reason,
+                        holon_conditions::ConditionKind::FileSync(notice)
+                            if notice.kind == holon_conditions::FileSyncKind::CannotRead
+                    ) && format!("{c:?}").contains(&*name)
+                });
+                if unreadable {
+                    crate::polling::Probe::Reached(())
+                } else {
+                    crate::polling::Probe::NotYet(format!("{told:?}"))
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|hung| panic!("{hung}"));
+    }
+
+    /// The id of the share of `page`, and the backend that ends it.
+    async fn share_of(
+        &self,
+        page: &EntityUri,
+    ) -> (
+        holon_loro::shared_tree::SharedTreeId,
+        Arc<holon_loro::loro_share_backend::LoroShareBackend>,
+    ) {
+        let page = self.resolve_id(page);
+        let blocks = self.all_blocks().await;
+        let row = blocks
+            .iter()
+            .find(|b| b.id == page)
+            .unwrap_or_else(|| panic!("no row {page}"));
+        let share = row
+            .get_property_str(holon_api::share_props::SHARED_TREE_ID_PROPERTY)
+            .unwrap_or_else(|| panic!("{page} has no share: {row:?}"));
+        let backend = self.share_backend().await.expect("the share machinery");
+        let share = holon_loro::shared_tree::SharedTreeId::try_from(share)
+            .unwrap_or_else(|e| panic!("the share of {page}: {e:#}"));
+        (share, backend)
+    }
+
+    /// Polls `end` until the lines of `page` are in the main document again,
+    /// and answers the share. `end` goes on only when it is polled,
+    /// so it stands between that step and the delete of what the device holds
+    /// of the share.
+    async fn poll_end_until_lines_are_home(
+        &self,
+        page: &EntityUri,
+        mut end: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    ) -> (
+        holon_loro::shared_tree::SharedTreeId,
+        Arc<holon_loro::loro_share_backend::LoroShareBackend>,
+    ) {
+        let (share, backend) = self.share_of(page).await;
+        let shares = backend.manager_for_test();
+        assert!(shares.get_doc(&share).is_some(), "{page} is not shared");
+        loop {
+            let ended =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(end.as_mut().poll(cx).is_ready()))
+                    .await;
+            assert!(!ended, "the end of the share of {page} left no gap");
+            if shares.get_doc(&share).is_none() {
+                return (share, backend);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
 }
 
 /// `root` and every block below it in `blocks`.
@@ -6318,6 +6379,14 @@ fn headline_retitled(disk: &str, block: &EntityUri, disk_text: &str, text: &str)
         edited.push('\n');
     }
     edited
+}
+
+/// The ids of the lines of an org text, in order.
+fn ids_in(org: &str) -> Vec<String> {
+    org.lines()
+        .filter_map(|line| line.trim().strip_prefix(":ID:"))
+        .map(|id| id.trim().to_string())
+        .collect()
 }
 
 fn is_headline(line: &str) -> bool {
@@ -6363,20 +6432,9 @@ impl holon_pbt_core::capabilities::SutEditorSaves for HeadlessFrontendComponent 
         }
     }
 
-    async fn pasted_copy(&self, doc: &EntityUri, block_bare: &str) -> Option<String> {
-        let path = self.doc_file(doc, "SutEditorSaves").await;
-        self.pasted_copies
-            .lock()
-            .expect("pasted_copies lock")
-            .get(&(path, block_bare.to_string()))
-            .cloned()
-    }
-
     async fn conflict_copies(&self) -> Vec<(String, String)> {
-        self.disk_org_contents()
-            .await
+        crate::kept_copies::kept_copies(self.org_root())
             .into_iter()
-            .filter(|(path, _)| holon_core::conflict_copy::is_conflict_copy(path))
             .map(|(path, text)| {
                 let name = path
                     .file_name()
@@ -6760,8 +6818,8 @@ impl SutAppLifecycle for HeadlessFrontendComponent {
         // through the bare fs port — the harness analog of the user deleting
         // the file OUTSIDE Holon (the scenario the prod bug was observed in) —
         // and the in-memory fs emitted a `Remove` change, so the production
-        // `FileSyncController::on_file_deleted` cascade ran for the vanished
-        // path. Fail loud on timeout — it means that cascade regressed and
+        // file sync takes the blocks of the vanished path out of the store.
+        // Fail loud on timeout — it means that this regressed and
         // blocks linger after an external deletion.
         let stem = std::path::Path::new(file_name)
             .file_stem()
@@ -6784,7 +6842,7 @@ impl SutAppLifecycle for HeadlessFrontendComponent {
                 "[SutAppLifecycle::delete_document] timeout: the doc block (title {stem:?}) is \
                  still in the block set 5s after removing {file_name} — prod is not deleting \
                  blocks when an org file is deleted outside Holon (regression of \
-                 FileSyncController::on_file_deleted's cascade)"
+                 the file sync)"
             );
             self.converge(timeout, "SutAppLifecycle::delete_document")
                 .await;
@@ -6919,7 +6977,7 @@ impl SutAppLifecycle for HeadlessFrontendComponent {
     async fn release_backlog(&self) {
         self.org_fs().release_reads_with_extension("cook");
         let wedge = crate::pbt::invariants::bodies::settle_budget::wedge_deadline();
-        Self::await_vault_backlog(&self.booted().injector, wedge).await;
+        self.converge(wedge, "release_backlog").await;
     }
 
     async fn assert_epoch_flip_rejected(&self) {
@@ -8657,8 +8715,7 @@ mod tests {
             );
         }
 
-        // Pick a Text, non-doc block (content_type text + has a parent that
-        // isn't no_parent).
+        // The block that the seeded heading became.
         let pinnable: Option<String> = rows
             .iter()
             .filter(|r| {
@@ -8667,8 +8724,12 @@ mod tests {
                     .map(|ct| ct.eq_ignore_ascii_case("text"))
                     .unwrap_or(false)
             })
-            .filter_map(|r| r.get("id").and_then(|v| v.as_string()).map(str::to_string))
-            .find(|id| !id.contains("journals") && !id.contains("ref-doc-0"));
+            .filter(|r| {
+                r.get("content")
+                    .and_then(|v| v.as_string())
+                    .is_some_and(|content| content.starts_with("Heading zero"))
+            })
+            .find_map(|r| r.get("id").and_then(|v| v.as_string()).map(str::to_string));
         eprintln!("[pin-probe] chosen pinnable id = {pinnable:?}");
 
         let pin_id = pinnable.expect(
@@ -9616,6 +9677,32 @@ impl HeadlessFrontendComponent {
     }
 }
 
+/// The files that a notice about texts that are no page names, and how many it
+/// counts. `None` for each other notice.
+fn files_that_are_no_page(notice: &holon_conditions::FileSyncNotice) -> Option<(Vec<&str>, usize)> {
+    let headline = &notice.detail.headline;
+    let no_page = headline
+        .split_once("cannot read the text of ")
+        .and_then(|(_, of)| of.split_once(" as a page"));
+    let unreadable = || {
+        let (_, of) = headline.split_once("Holon cannot read ")?;
+        of.split_once(". All other pages go on")
+    };
+    let (first, _) = no_page.or_else(unreadable)?;
+    let body = &notice.detail.body;
+    assert!(!body[0].trim().is_empty(), "no reason in {notice:?}");
+    let Some((at, count)) = body.iter().enumerate().find_map(|(at, line)| {
+        let count = line.strip_suffix(" notices of this kind stand:")?;
+        Some((at, count.parse().expect("the notice counts its files")))
+    }) else {
+        return Some((vec![first], 1));
+    };
+    let named = body[at + 1..]
+        .iter()
+        .filter_map(|line| line.split_once(": "));
+    Some((named.map(|(file, _)| file).collect(), count))
+}
+
 /// The final path components of the files `kind` names, in its order.
 fn named_file_names(kind: &holon_conditions::ConditionKind) -> Vec<String> {
     let name = |path: &str| {
@@ -9642,6 +9729,10 @@ fn named_file_names(kind: &holon_conditions::ConditionKind) -> Vec<String> {
         | holon_conditions::ConditionKind::DeletedBlockChangedInHolon { file }
         | holon_conditions::ConditionKind::FileEditOverruled { file, .. }
         | holon_conditions::ConditionKind::HolonEditOverruled { file, .. } => vec![name(file)],
+        holon_conditions::ConditionKind::FileSync(notice) => files_that_are_no_page(notice)
+            .map_or_else(Vec::new, |(files, _)| {
+                files.into_iter().map(&name).collect()
+            }),
         holon_conditions::ConditionKind::VaultIngestFailed(refusals) => refusals
             .examples()
             .iter()
@@ -9676,6 +9767,9 @@ impl holon_pbt_core::capabilities::SutConditions for HeadlessFrontendComponent {
                 count: match &c.reason {
                     holon_conditions::ConditionKind::VaultIngestFailed(refusals) => {
                         Some(refusals.count().get())
+                    }
+                    holon_conditions::ConditionKind::FileSync(notice) => {
+                        files_that_are_no_page(notice).map(|(_, count)| count)
                     }
                     _ => None,
                 },

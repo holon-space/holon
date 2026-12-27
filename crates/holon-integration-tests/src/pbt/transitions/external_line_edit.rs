@@ -101,7 +101,7 @@ pub(super) fn open_docs(state: &ReferenceState) -> Vec<EntityUri> {
 fn still_docs(state: &ReferenceState) -> Vec<EntityUri> {
     open_docs(state)
         .into_iter()
-        .filter(|doc| !state.files.write_churn.contains(doc))
+        .filter(|doc| !state.files.has_write_fault(doc))
         .collect()
 }
 
@@ -224,17 +224,8 @@ impl TransitionRef<ReferenceState> for ExternalLineEdit {
                 state.ids_missing_from_held_file(&self.doc);
                 state.files.ingest_origin_blocks.insert(id);
             }
-            ExternalFileEdit::Empty { whitespace } => {
-                let rows = state.doc_rows(&self.doc);
-                state.files.refused.insert(self.doc.clone(), rows);
-                let name = crate::pbt::copies_model::file_name_of(state, &self.doc);
-                state.conditions.raise_with_message(
-                    name,
-                    holon_conditions::ConditionKind::VAULT_FILE_EMPTIED,
-                    holon_filesystem::base_sidecar::BaseSidecars::hash(
-                        ExternalFileEdit::emptied_text(*whitespace),
-                    ),
-                );
+            ExternalFileEdit::Empty { .. } => {
+                state.refuse_emptied_file(&self.doc);
             }
         }
     }

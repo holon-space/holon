@@ -69,6 +69,9 @@ struct Case {
     blocks: Vec<(usize, String)>,
     state: DbState,
     owned_row: bool,
+    /// The first session of [`DbState::PreviousFormatRecord`] ends before the
+    /// file sync is at rest.
+    ends_early: bool,
 }
 
 fn vault_org(blocks: &[(usize, String)]) -> String {
@@ -96,11 +99,14 @@ fn case_strategy(state: impl Strategy<Value = DbState>) -> impl Strategy<Value =
             blocks
         },
     );
-    (blocks, state, any::<bool>()).prop_map(|(blocks, state, owned_row)| Case {
-        blocks,
-        state,
-        owned_row,
-    })
+    (blocks, state, any::<bool>(), any::<bool>()).prop_map(
+        |(blocks, state, owned_row, ends_early)| Case {
+            blocks,
+            state,
+            owned_row,
+            ends_early,
+        },
+    )
 }
 
 struct Booted {
@@ -141,8 +147,22 @@ async fn boot(dir: &Path, db_file: &str) -> Booted {
     }
 }
 
-/// The vault's blocks as the `block` and `block_with_path` views hold them.
+/// The vault's blocks as the `block` and `block_with_path` views hold them
+/// after the file sync's first look at each file.
 async fn vault_blocks(booted: &Booted) -> Vec<Vec<String>> {
+    let sync = booted
+        .injector
+        .try_resolve_async::<holon_app::file_sync::FileSyncStarted>()
+        .await
+        .expect("the file sync starts");
+    sync.handle
+        .wait_at_rest()
+        .await
+        .expect("the file sync comes to rest");
+    blocks_now(booted).await
+}
+
+async fn blocks_now(booted: &Booted) -> Vec<Vec<String>> {
     let sql = "SELECT b.id, b.parent_id, b.content, p.path FROM block b \
                JOIN block_with_path p ON p.id = b.id \
                WHERE b.id LIKE 'block:pbt-%' ORDER BY b.id";
@@ -269,6 +289,16 @@ fn tables_of(conn: &Arc<turso_core::Connection>) -> Vec<Table> {
         .collect()
 }
 
+/// The file sync writes its rows again at each boot, so not their bytes but
+/// [`GONE_WHILE_OFF`] says that a rebuild keeps them.
+fn is_of_the_file_sync(table: &str) -> bool {
+    table.starts_with("file_")
+}
+
+/// A line that the first session reads and that the file no longer has at the
+/// next boot. It stays deleted, or a notice says that it is back.
+const GONE_WHILE_OFF: &str = "* gone while off\n:PROPERTIES:\n:ID: pbt-gone-while-off\n:END:\n";
+
 /// Each table a rebuild keeps: the SQL that reads its rows, and the rows.
 type KeptRows = BTreeMap<String, (String, Vec<String>)>;
 
@@ -277,7 +307,7 @@ fn kept_rows_in(path: &Path) -> KeptRows {
     let conn = bare_open(path);
     tables_of(&conn)
         .into_iter()
-        .filter(|table| table.kept)
+        .filter(|table| table.kept && !is_of_the_file_sync(&table.name))
         .map(|table| {
             let sql = table.rows_sql();
             let rows = bare_texts(&conn, &sql);
@@ -388,6 +418,7 @@ fn plant_rows(path: &Path, stale: bool) -> Vec<StaleRow> {
                 insert(&table, &[("anchor_id", STALE_BLOCK), lesson]);
                 insert(&table, &[("anchor_id", "block:pbt-gone"), lesson]);
             }
+            (Some(Class::Lost(_)), name) if is_of_the_file_sync(name) => {}
             (Some(Class::Lost(_)), _) => {
                 let row = insert(&table, &[]);
                 if stale && !table.kept {
@@ -445,15 +476,17 @@ const OWNED_STATE_LOST: &str = "database-owned-state-lost";
 
 /// The rendered notices of the boot's database-open kinds, as (kind, text).
 fn open_notices(booted: &Booted) -> Vec<(String, String)> {
+    notices_of(booted, &[MOVED_ASIDE, OWNED_STATE_KEPT, OWNED_STATE_LOST])
+}
+
+fn notices_of(booted: &Booted, kinds: &[&str]) -> Vec<(String, String)> {
     booted
         .injector
         .resolve::<Arc<holon_conditions::ConditionBus>>()
         .subscribe()
         .current
         .iter()
-        .filter(|c| {
-            [MOVED_ASIDE, OWNED_STATE_KEPT, OWNED_STATE_LOST].contains(&c.condition_key().kind)
-        })
+        .filter(|c| kinds.contains(&c.condition_key().kind))
         .map(|c| {
             let detail = c.reason.detail(&c.subject);
             (
@@ -482,10 +515,19 @@ async fn plant_owned_row(booted: &Booted) {
 }
 
 /// Boots once on `DB_FILE`, then copies its files to `LATER_DB_FILE`.
-/// Returns the first session's blocks: a fresh ingest of the vault.
-async fn a_file_this_build_wrote(dir: &Path, owned_row: bool) -> Vec<Vec<String>> {
+/// Returns the first session's blocks: a fresh ingest of the vault. A session
+/// that `ends_early` does not wait for the file sync.
+async fn a_file_this_build_wrote(
+    dir: &Path,
+    owned_row: bool,
+    ends_early: bool,
+) -> Vec<Vec<String>> {
     let first = boot(dir, DB_FILE).await;
-    let fresh = vault_blocks(&first).await;
+    let fresh = if ends_early {
+        blocks_now(&first).await
+    } else {
+        vault_blocks(&first).await
+    };
     if owned_row {
         plant_owned_row(&first).await;
     }
@@ -550,12 +592,23 @@ async fn prepare(dir: &Path, org: &str, case: &Case) -> Prepared {
     match case.state {
         DbState::Fresh => prepared(None, vec![], None),
         DbState::Current => {
-            let fresh = a_file_this_build_wrote(dir, case.owned_row).await;
+            let fresh = a_file_this_build_wrote(dir, case.owned_row, false).await;
             plant_rows(&later, false);
             prepared(Some(kept_rows_in(&later)), vec![], Some(fresh))
         }
         DbState::PreviousFormatRecord => {
-            let fresh = a_file_this_build_wrote(dir, case.owned_row).await;
+            let page = dir.join("pbt.org");
+            std::fs::write(&page, format!("{org}{GONE_WHILE_OFF}")).expect("write the vault");
+            let first = a_file_this_build_wrote(dir, case.owned_row, case.ends_early).await;
+            assert_eq!(
+                first.len(),
+                case.blocks.len() + 1,
+                "the first session holds {first:?}"
+            );
+            let text = std::fs::read_to_string(&page).expect("read the page");
+            assert!(text.contains(GONE_WHILE_OFF), "the page is:\n{text}");
+            std::fs::write(&page, text.replace(GONE_WHILE_OFF, "")).expect("delete the line");
+            let fresh = fresh_ingest(org).await;
             let stale = plant_rows(&later, true);
             record_previous_format(&later);
             prepared(Some(kept_rows_in(&later)), stale, Some(fresh))
@@ -596,7 +649,24 @@ async fn check(case: Case) -> Result<(), TestCaseError> {
     let before = std::fs::read(dir.path().join(db_file)).ok();
     let booted = boot(dir.path(), db_file).await;
 
-    let blocks = vault_blocks(&booted).await;
+    let mut blocks = vault_blocks(&booted).await;
+    let held = blocks.len();
+    blocks.retain(|row| row[0] != "block:pbt-gone-while-off");
+    let is_back = blocks.len() < held;
+    let page = std::fs::read_to_string(dir.path().join("pbt.org")).expect("read the page");
+    prop_assert_eq!(
+        page.contains(GONE_WHILE_OFF),
+        is_back,
+        "the page is:\n{}",
+        page
+    );
+    let told = notices_of(&booted, &["file-sync-lines-stay"]);
+    prop_assert!(
+        !is_back
+            || matches!(told.as_slice(), [(_, text)] if text.contains("1 line of the page “pbt”")),
+        "the deleted line is back, and the notices are {:?}",
+        told
+    );
     prop_assert_eq!(
         blocks.len(),
         case.blocks.len(),
@@ -723,11 +793,13 @@ fn every_case_on(state: DbState) {
         blocks: vec![(0, "a page".to_string()), (1, "a child".to_string())],
         state,
         owned_row,
+        ends_early: owned_row,
     });
     let single_block = Case {
         blocks: vec![(0, "aa".to_string())],
         state,
         owned_row: true,
+        ends_early: false,
     };
     let fixed = fixed.into_iter().chain(match state {
         DbState::Current => Some(single_block),

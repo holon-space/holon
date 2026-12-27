@@ -84,6 +84,10 @@ pub fn block_sql_write_provider(
     ))
 }
 
+/// Holds the projection loop of an everyday start, whose store has all that
+/// the database got from it. Any other store waits for the `SyncGate`.
+pub struct ProjectionGate(pub holon_core::SyncGate);
+
 /// Configuration for standalone Loro CRDT support
 #[derive(Clone, Debug)]
 pub struct LoroConfig {
@@ -516,6 +520,11 @@ impl Module for LoroModule {
                 .resolve_async::<holon_loro::loro_sync_controller::LoroProjection>()
                 .await;
             tracing::info!("[LoroModule] STAGE 3e: shared projection resolved");
+            // Asked before the watermark moves to the loaded doc below.
+            let synced_before = projection.last_synced_value().iter().next().is_some();
+            let behind = holon_core::DownstreamProjection::consolidator_behind_sink(&*projection)
+                .await
+                .expect("[LoroModule] compare the store with the last sync");
 
             let doc_store_arc = Arc::new(RwLock::new((*doc_store).clone()));
             tracing::info!("[LoroModule] STAGE 3f: doc_store_arc built");
@@ -607,14 +616,16 @@ impl Module for LoroModule {
                 .0
                 .clone();
 
-            // Boot ordering: hold the reconcile loop until the org initial
-            // scan has released the write path. `SyncGate` is opened by
-            // `post_ready` on EVERY scan-completion path (success, per-file
-            // degradation, fail-loud stall), so the loop always eventually
-            // runs. Required, not optional: the only wiring that registers
-            // LoroModule registers the gate alongside it, so a missing gate is
-            // a wiring bug and must not degrade into an ungated projector.
-            let gate = resolver.resolve::<holon_core::SyncGate>();
+            // Boot ordering: hold the reconcile loop until `post_ready` opens
+            // its gate, which it does on EVERY path. A store that lacks what
+            // the database has must wait for the org initial scan: the first
+            // pass deletes each row that the store lacks. Required, not
+            // optional: a missing gate is a wiring bug.
+            let gate = if synced_before && !behind {
+                resolver.resolve::<ProjectionGate>().0.clone()
+            } else {
+                (*resolver.resolve::<holon_core::SyncGate>()).clone()
+            };
 
             let shutdown = resolver
                 .resolve_async::<holon_api::lifecycle::SessionShutdown>()

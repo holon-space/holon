@@ -32,6 +32,7 @@ use holon_core::block_ordering::ORDER_REKEYS_PARAM;
 use holon_core::storage::types::StorageEntity;
 use holon_core::type_write_rule::ScopeReplacement;
 use holon_core::type_write_rule::WriteSchema;
+use holon_turso::planned_transaction::TxReads;
 
 use crate::core::merge_blocks_plan;
 use crate::core::properties_bag_write::BagEntry;
@@ -39,6 +40,12 @@ use crate::core::properties_bag_write::bag_and_kinds_set_clause;
 use crate::storage::schema_module::EdgeFieldDescriptor;
 use crate::storage::sql_utils::value_to_sql_literal;
 use crate::storage::turso::DbHandle;
+
+type Statement = (String, Vec<turso::Value>);
+
+fn unbound(statements: impl IntoIterator<Item = String>) -> Vec<Statement> {
+    statements.into_iter().map(|sql| (sql, vec![])).collect()
+}
 
 pub(crate) fn value_to_json(
     v: &Value,
@@ -273,13 +280,34 @@ impl StagedParents {
 /// parent chain cyclic; real outlines nest far shallower.
 const MAX_ANCESTRY_DEPTH: i64 = 1000;
 
+/// What a write of `content` does to the marks.
+enum MarksWrite {
+    Keep,
+    Set(Value),
+    /// The marks of a text that a person typed.
+    OfTypedText(Vec<holon_api::MarkSpan>),
+}
+
+fn marks_of_column(column: &Value) -> Result<Vec<holon_api::MarkSpan>> {
+    match column {
+        Value::Null => Ok(Vec::new()),
+        Value::String(s) | Value::Json(s) if s.is_empty() => Ok(Vec::new()),
+        Value::String(s) | Value::Json(s) => Ok(holon_api::marks_from_json(s)?),
+        other => Err(format!("marks must be JSON text or Null, got {other:?}").into()),
+    }
+}
+
 /// SQL-based operation provider that writes directly to a Turso table.
 ///
 /// Uses the DbHandle actor to execute SQL, ensuring all writes go through
 /// the connection that has CDC callbacks registered. This is critical for
 /// materialized view change detection and real-time UI updates.
+#[derive(Clone)]
 pub struct SqlOperationProvider {
     db_handle: DbHandle,
+    /// The open transaction that the reads of this copy belong to; see
+    /// [`planned`](Self::planned).
+    tx: Option<TxReads>,
     table_name: String,
     entity_name: String,
     entity_short_name: String,
@@ -382,6 +410,7 @@ impl SqlOperationProvider {
             .collect();
         Self {
             db_handle,
+            tx: None,
             table_name,
             entity_name,
             entity_short_name,
@@ -390,6 +419,39 @@ impl SqlOperationProvider {
             clock,
             shared_pages: None,
         }
+    }
+
+    async fn read(
+        &self,
+        sql: &str,
+        params: HashMap<String, Value>,
+    ) -> holon_core::storage::Result<Vec<StorageEntity>> {
+        match &self.tx {
+            Some(tx) => tx.query(sql, params).await,
+            None => self.db_handle.query(sql, params).await,
+        }
+    }
+
+    /// Runs `plan` and the statements it gives in one transaction. The copy of
+    /// the provider that `plan` gets reads inside it, through
+    /// [`read`](Self::read); a plan must not touch `db_handle`.
+    async fn planned<T, F>(
+        &self,
+        plan: impl FnOnce(Self) -> F,
+    ) -> holon_core::storage::Result<Result<(T, u64)>>
+    where
+        F: Future<Output = Result<(Vec<Statement>, T)>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let this = self.clone();
+        self.db_handle
+            .transaction_planned(move |tx| {
+                plan(Self {
+                    tx: Some(tx),
+                    ..this
+                })
+            })
+            .await
     }
 
     /// Let `merge_blocks` tell the shared pages, which it must never merge
@@ -660,8 +722,7 @@ impl SqlOperationProvider {
             .collect::<Vec<_>>()
             .join(", ");
         let rows = self
-            .db_handle
-            .query(
+            .read(
                 &format!(
                     "SELECT id, parent_id FROM {} WHERE id IN ({in_list})",
                     self.table_name
@@ -723,44 +784,54 @@ impl SqlOperationProvider {
         parent_id: &str,
         position: MintedPosition,
     ) -> Result<OperationResult> {
-        // A stored parent cycle detaches the subtree from every root and sends
-        // Turso's recursive IVM views into an unbounded fixpoint at COMMIT.
-        if id == parent_id || self.is_ancestor_of(id, parent_id).await? {
-            return Err(ApiError::CyclicMove {
-                id: id.to_string(),
-                target_parent: parent_id.to_string(),
-            }
-            .into());
-        }
+        let (block, parent) = (id.to_string(), parent_id.to_string());
         let (sort_key, rekeys) = position.into_parts();
-        let sort_key = sort_key.as_str();
-        self.prove_rekeys_are_siblings(&rekeys, Some(parent_id))
-            .await?;
-        let old_parent = self.read_field_old_value(id, "parent_id").await?;
-        let old_sort_key = self.read_field_old_value(id, "sort_key").await?;
-
-        let mut stmts: Vec<(String, Vec<turso::Value>)> = rekeys
-            .iter()
-            .map(|(sib, key)| (self.column_update_sql(sib, "sort_key", key), vec![]))
-            .collect();
-        stmts.push((self.column_update_sql(id, "parent_id", parent_id), vec![]));
-        stmts.push((self.column_update_sql(id, "sort_key", sort_key), vec![]));
-
-        if let Err(e) = self.db_handle.transaction(stmts).await {
-            let msg = e.to_string();
-            // This transaction writes `parent_id`, `sort_key` and sibling
-            // `sort_key`s — of which only `parent_id` carries an FK, so an FK
-            // failure here is unambiguously the parent (unlike the multi-FK
-            // create path).
-            if Self::is_fk_violation(&msg) {
-                return Err(Self::parent_not_found(id, parent_id));
+        let (key, rekey_count) = (sort_key.clone(), rekeys.len());
+        let placed = self
+            .planned(move |this| async move {
+                // A stored parent cycle detaches the subtree from every root
+                // and sends Turso's recursive IVM views into an unbounded
+                // fixpoint at COMMIT.
+                if block == parent || this.is_ancestor_of(&block, &parent).await? {
+                    return Err(ApiError::CyclicMove {
+                        id: block,
+                        target_parent: parent,
+                    }
+                    .into());
+                }
+                this.prove_rekeys_are_siblings(&rekeys, Some(&parent))
+                    .await?;
+                let old = (
+                    this.read_field_old_value(&block, "parent_id").await?,
+                    this.read_field_old_value(&block, "sort_key").await?,
+                );
+                let mut stmts: Vec<String> = rekeys
+                    .iter()
+                    .map(|(sib, key)| this.column_update_sql(sib, "sort_key", key))
+                    .collect();
+                stmts.push(this.column_update_sql(&block, "parent_id", &parent));
+                stmts.push(this.column_update_sql(&block, "sort_key", &key));
+                Ok((unbound(stmts), old))
+            })
+            .await;
+        let ((old_parent, old_sort_key), _) = match placed {
+            Ok(planned) => planned?,
+            Err(e) => {
+                let msg = e.to_string();
+                // This transaction writes `parent_id`, `sort_key` and sibling
+                // `sort_key`s — of which only `parent_id` carries an FK, so an
+                // FK failure here is unambiguously the parent (unlike the
+                // multi-FK create path).
+                if Self::is_fk_violation(&msg) {
+                    return Err(Self::parent_not_found(id, parent_id));
+                }
+                return Err(format!(
+                    "place {id} under {parent_id} at {sort_key} ({rekey_count} sibling \
+                     re-key(s)): {msg}"
+                )
+                .into());
             }
-            return Err(format!(
-                "place {id} under {parent_id} at {sort_key} ({} sibling re-key(s)): {msg}",
-                rekeys.len()
-            )
-            .into());
-        }
+        };
 
         // Undo restores the parent; the key follows from wherever the block
         // then sits. Same shape the two-`set_field` placement produced.
@@ -776,7 +847,7 @@ impl SqlOperationProvider {
                 id.to_string(),
                 "sort_key".to_string(),
                 old_sort_key,
-                Value::String(sort_key.to_string()),
+                Value::String(sort_key),
             ),
         ];
         Ok(OperationResult::new(changes, inverse))
@@ -892,7 +963,7 @@ impl SqlOperationProvider {
         let mut link_statements: Vec<String> = Vec::new();
         if self.entity_name == "block" {
             if let Some(marks) = params.get("marks") {
-                link_statements.extend(self.block_link_statements(&id, marks).await?);
+                link_statements.extend(Self::block_link_statements(&id, marks)?);
             }
             if Self::params_tag_page(&params)
                 && let Some(content) = params.get("content").and_then(|v| v.as_string())
@@ -1136,8 +1207,7 @@ impl SqlOperationProvider {
             id.replace('\'', "''"),
         );
         Ok(!self
-            .db_handle
-            .query(&sql, HashMap::new())
+            .read(&sql, HashMap::new())
             .await
             .map_err(|e| format!("block_row_exists({id}): {e}"))?
             .is_empty())
@@ -1328,8 +1398,7 @@ impl SqlOperationProvider {
             id.replace('\'', "''")
         );
         let Some(held) = self
-            .db_handle
-            .query(&sql, HashMap::new())
+            .read(&sql, HashMap::new())
             .await
             .map_err(|e| format!("create recognition: reading the holder of {id}: {e}"))?
             .into_iter()
@@ -1592,8 +1661,7 @@ impl SqlOperationProvider {
                 id.replace('\'', "''")
             );
             let rows = self
-                .db_handle
-                .query(&select_props_sql, HashMap::new())
+                .read(&select_props_sql, HashMap::new())
                 .await
                 .map_err(|e| {
                     format!("prepare_update: read existing properties for {}: {}", id, e)
@@ -1691,8 +1759,7 @@ impl SqlOperationProvider {
                     id.replace('\'', "''")
                 );
                 let rows = self
-                    .db_handle
-                    .query(&select_sql, HashMap::new())
+                    .read(&select_sql, HashMap::new())
                     .await
                     .map_err(|e| format!("prepare_update: diff read for {}: {}", id, e))?;
                 if let Some(old_row) = rows.into_iter().next() {
@@ -1740,6 +1807,47 @@ impl SqlOperationProvider {
             edge_statements,
             removed_ids: Vec::new(),
         }))
+    }
+
+    /// Everything an `update` writes, rows before edges.
+    async fn update_statements(&self, params: &StorageEntity) -> Result<Vec<String>> {
+        let mut prepared = self.prepare_update(params).await?;
+        // block_links junction (links increment 2): a marks-carrying
+        // update replaces the source's rows (idempotent DELETE+INSERT
+        // — a same-value rewrite is a net-zero IVM delta); a
+        // Page-tagged update re-resolves dangling links it satisfies.
+        if self.entity_name == "block" {
+            let id = params
+                .get("id")
+                .and_then(|v| v.as_string())
+                .ok_or_else(|| "Missing 'id' parameter".to_string())?;
+            let mut link_statements: Vec<String> = Vec::new();
+            if let Some(marks) = params.get("marks") {
+                link_statements.extend(Self::block_link_statements(id, marks)?);
+            }
+            if Self::params_tag_page(params)
+                && let Some(content) = params.get("content").and_then(|v| v.as_string())
+            {
+                link_statements.extend(Self::page_reresolve_statements(id, content));
+            }
+            if let Some(merged_from) = params.get(merge_blocks_plan::MERGED_FROM_FIELD) {
+                link_statements.extend(Self::block_redirect_statements(id, merged_from)?);
+            }
+            if !link_statements.is_empty() {
+                let mut p = prepared.unwrap_or(PreparedOp {
+                    row_statements: Vec::new(),
+                    edge_statements: Vec::new(),
+                    removed_ids: Vec::new(),
+                });
+                p.edge_statements.extend(link_statements);
+                prepared = Some(p);
+            }
+        }
+        Ok(prepared
+            .map(|p| p.row_statements.into_iter().chain(p.edge_statements))
+            .into_iter()
+            .flatten()
+            .collect())
     }
 
     /// What a `delete` does to the row, from the type's own declaration. Every
@@ -1792,11 +1900,15 @@ impl SqlOperationProvider {
         if changed > 0 {
             return Ok(());
         }
-        Err(format!(
+        Err(self.no_such_row(id, field))
+    }
+
+    fn no_such_row(&self, id: &str, field: &str) -> Box<dyn std::error::Error + Send + Sync> {
+        format!(
             "set_field('{field}') on '{id}' matched no row in `{}`: the subject does not exist",
             self.table_name
         )
-        .into())
+        .into()
     }
 
     /// Postcondition of a batch: every row it UPDATEd, and did not itself
@@ -1983,8 +2095,7 @@ impl SqlOperationProvider {
                 parent.replace('\'', "''")
             );
             let children: Vec<String> = self
-                .db_handle
-                .query(&children_sql, HashMap::new())
+                .read(&children_sql, HashMap::new())
                 .await
                 .map_err(|e| format!("Failed to query children: {}", e))?
                 .into_iter()
@@ -2062,43 +2173,21 @@ impl SqlOperationProvider {
 
     /// Statement set replacing `source_id`'s `block_links` rows with the
     /// links derived from the `marks` param (JSON string; Null = no marks).
-    /// Name-form (`kind='page'`) targets are resolved NOW against existing
-    /// Page-tagged blocks; unresolved targets stay dangling.
-    async fn block_link_statements(
-        &self,
-        source_id: &str,
-        marks_value: &Value,
-    ) -> Result<Vec<String>> {
-        let marks: Vec<holon_api::MarkSpan> = match marks_value {
-            Value::Null => Vec::new(),
-            Value::Json(s) | Value::String(s) => {
-                if s.is_empty() {
-                    Vec::new()
-                } else {
-                    holon_api::marks_from_json(s).map_err(|e| {
-                        format!("block_links: 'marks' param holds invalid JSON {s:?}: {e}")
-                    })?
-                }
-            }
-            other => {
-                return Err(format!(
-                    "block_links: 'marks' param must be a JSON string or Null, got {other:?}"
-                )
-                .into());
-            }
-        };
+    /// Name-form (`kind='page'`) targets are resolved when the statement runs,
+    /// so a page that the same transaction wrote or deleted before it counts;
+    /// unresolved targets stay dangling.
+    fn block_link_statements(source_id: &str, marks_value: &Value) -> Result<Vec<String>> {
+        let marks = marks_of_column(marks_value)
+            .map_err(|e| format!("block_links: the 'marks' param {marks_value:?}: {e}"))?;
         let sid = source_id.replace('\'', "''");
         let mut stmts = vec![format!(
             "DELETE FROM block_links WHERE source_block_id = '{sid}'"
         )];
         for link in holon_api::derive_block_links(&marks) {
-            let resolved = match &link.resolved {
-                Some(id) => Some(id.as_str().to_string()),
-                None => self.resolve_page_name(&link.target).await?,
-            };
-            let resolved_sql = match resolved {
-                Some(r) => format!("'{}'", r.replace('\'', "''")),
-                None => "NULL".to_string(),
+            let resolved_sql = match &link.resolved {
+                Some(id) => format!("'{}'", id.as_str().replace('\'', "''")),
+                None => Self::page_by_name_sql(&link.target)
+                    .map_or("NULL".to_string(), |page| format!("({page})")),
             };
             stmts.push(format!(
                 "INSERT OR REPLACE INTO block_links (source_block_id, target, kind, resolved_id) \
@@ -2119,14 +2208,30 @@ impl SqlOperationProvider {
     /// link-target rule, not the page-position rule: the leaf matches exactly
     /// (case- and space-sensitive) under any parent.
     async fn resolve_page_name(&self, target: &str) -> Result<Option<String>> {
+        let Some(sql) = Self::page_by_name_sql(target) else {
+            return Ok(None);
+        };
+        let rows = self
+            .read(&sql, HashMap::new())
+            .await
+            .map_err(|e| format!("block_links page resolution query failed: {e}"))?;
+        Ok(rows.into_iter().next().and_then(|r| {
+            r.get("id")
+                .and_then(|v| v.as_string())
+                .map(|s| s.to_string())
+        }))
+    }
+
+    /// The query of [`Self::resolve_page_name`]; `None` for an empty name.
+    fn page_by_name_sql(target: &str) -> Option<String> {
         let mut segs = target.rsplit('/');
         let leaf = segs.next().unwrap_or(target).trim();
         if leaf.is_empty() {
-            return Ok(None);
+            return None;
         }
         let parent_hint = segs.next().map(|s| s.trim().to_string());
         let leaf_sql = leaf.replace('\'', "''");
-        let sql = match &parent_hint {
+        Some(match &parent_hint {
             Some(hint) => format!(
                 "SELECT b.id FROM block_raw b JOIN block_tags t ON t.block_id = b.id AND t.tag = \
                  'Page' LEFT JOIN block_raw p ON p.id = b.parent_id WHERE b.content = \
@@ -2137,17 +2242,7 @@ impl SqlOperationProvider {
                 "SELECT b.id FROM block_raw b JOIN block_tags t ON t.block_id = b.id AND t.tag = \
                  'Page' WHERE b.content = '{leaf_sql}' ORDER BY b.id LIMIT 1"
             ),
-        };
-        let rows = self
-            .db_handle
-            .query(&sql, HashMap::new())
-            .await
-            .map_err(|e| format!("block_links page resolution query failed: {e}"))?;
-        Ok(rows.into_iter().next().and_then(|r| {
-            r.get("id")
-                .and_then(|v| v.as_string())
-                .map(|s| s.to_string())
-        }))
+        })
     }
 
     /// The origin's DIRECT children in the SAME order the tree presents them
@@ -2730,7 +2825,8 @@ impl SqlOperationProvider {
     /// loud.
     async fn is_ancestor_of(&self, ancestor: &str, descendant: &str) -> Result<bool> {
         let sql = format!(
-            "WITH RECURSIVE chain(id, depth) AS ( \
+            "SELECT hit, depth FROM ( \
+             WITH RECURSIVE chain(id, depth) AS ( \
                SELECT parent_id, 1 FROM {table} WHERE id = $descendant \
                UNION ALL \
                SELECT b.parent_id, chain.depth + 1 FROM {table} b JOIN chain ON b.id = chain.id \
@@ -2738,7 +2834,7 @@ impl SqlOperationProvider {
                  AND chain.depth < {MAX_ANCESTRY_DEPTH} \
              ) \
              SELECT COALESCE(MAX(id = $ancestor), 0) AS hit, COALESCE(MAX(depth), 0) AS depth \
-             FROM chain",
+             FROM chain)",
             table = self.table_name,
         );
         let params = HashMap::from([
@@ -2749,8 +2845,7 @@ impl SqlOperationProvider {
             ),
         ]);
         let rows = self
-            .db_handle
-            .query(&sql, params)
+            .read(&sql, params)
             .await
             .map_err(|e| format!("ancestor walk {ancestor}/{descendant}: {e}"))?;
         let [row] = rows.as_slice() else {
@@ -2818,8 +2913,7 @@ impl SqlOperationProvider {
                 id = id.replace('\'', "''"),
             );
             let rows = self
-                .db_handle
-                .query(&sql, HashMap::new())
+                .read(&sql, HashMap::new())
                 .await
                 .map_err(|e| format!("read_field_old_value({field}): {e}"))?;
             let stored = rows
@@ -2844,8 +2938,7 @@ impl SqlOperationProvider {
             id = id.replace('\'', "''"),
         );
         let rows = self
-            .db_handle
-            .query(&sql, HashMap::new())
+            .read(&sql, HashMap::new())
             .await
             .map_err(|e| format!("read_field_old_value({field}): {e}"))?;
         let Some(row) = rows.into_iter().next() else {
@@ -2862,31 +2955,28 @@ impl SqlOperationProvider {
     /// them as two or three point SELECTs of the same row was pure redundancy
     /// (task #15).
     ///
-    /// A missing row reads back as `(false, Null, Null)` — the same sentinel
-    /// [`read_field_old_value`](Self::read_field_old_value) returns, which the
-    /// inverse `set_field` uses to REMOVE the field.
-    async fn read_content_row(&self, id: &str) -> Result<(bool, Value, Value)> {
+    /// `None`: no such row.
+    async fn read_content_row(&self, id: &str) -> Result<Option<(bool, Value, Value)>> {
         let sql = format!(
             "SELECT content_type, content, marks FROM {table} WHERE id = '{id}'",
             table = self.table_name,
             id = id.replace('\'', "''"),
         );
         let row = self
-            .db_handle
-            .query(&sql, HashMap::new())
+            .read(&sql, HashMap::new())
             .await
             .map_err(|e| format!("read_content_row({id}): {e}"))?
             .into_iter()
             .next();
         let Some(mut row) = row else {
-            return Ok((false, Value::Null, Value::Null));
+            return Ok(None);
         };
         let is_source = row.get("content_type").and_then(|v| v.as_string()) == Some("source");
-        Ok((
+        Ok(Some((
             is_source,
             row.remove("content").unwrap_or(Value::Null),
             row.remove("marks").unwrap_or(Value::Null),
-        ))
+        )))
     }
 
     /// Build the inverse `set_field` [`Operation`] that restores `field` to
@@ -2940,13 +3030,9 @@ impl SqlOperationProvider {
         }
     }
 
-    /// Rich `content` write: text AND marks as ONE atomic value (the SQL mirror
-    /// of the Loro `content=Object` path). Writes both columns, re-derives the
-    /// `block_links` junction from the marks, and returns an inverse that
-    /// restores the exact prior (content, marks) pair. Reached only via
-    /// undo/redo replay of a rich inverse — interactive SqlOnly content edits
-    /// arrive as String values and are split into a content write plus a
-    /// dispatcher-derived `marks` follow-up.
+    /// Rich `content` write: text AND marks as ONE value (the SQL mirror of the
+    /// Loro `content=Object` path). Reached only via undo/redo replay of a rich
+    /// inverse.
     async fn set_field_content_rich(
         &self,
         id: &str,
@@ -2970,78 +3056,92 @@ impl SqlOperationProvider {
             }
         }
 
-        // Trim per content_type (source blocks preserve first-line whitespace),
-        // and capture prior (content, marks) BEFORE the write — the marks
-        // column still holds the prior set here (the interactive path's `marks`
-        // follow-up runs AFTER this returns), so this is the true predecessor.
-        let (is_source, prior_content, prior_marks) = self.read_content_row(id).await?;
-        let trimmed = match Self::trimmed_content(&Value::String(text), is_source) {
-            Value::String(s) => s,
-            other => unreachable!("trimmed_content(String) yields String, got {other:?}"),
-        };
-
-        let content_sql = Self::value_to_sql(&Value::String(trimmed.clone()))?;
-        let marks_sql = match &marks_val {
-            Value::String(s) | Value::Json(s) if !s.is_empty() && s != "[]" => {
-                Self::value_to_sql(&Value::String(s.clone()))?
-            }
-            _ => "NULL".to_string(),
-        };
-        let sql = format!(
-            "UPDATE {} SET {} = {}, {} = {} WHERE id = '{}'",
-            self.table_name,
-            Self::quote_identifier("content"),
-            content_sql,
-            Self::quote_identifier("marks"),
-            marks_sql,
-            id.replace('\'', "''"),
-        );
-        let changed = self
-            .db_handle
-            .execute(&sql, vec![])
+        self.write_content(id, Value::String(text), MarksWrite::Set(marks_val), None)
             .await
-            .map_err(|e| format!("set_field(content rich) UPDATE failed: {e}"))?;
-        self.assert_row_matched(changed, id, "content")?;
+    }
 
-        // Re-derive the `block_links` junction from the restored marks (the
-        // String path gets this from its separate `marks` follow-up; the Object
-        // path owns it because no follow-up fires).
-        if self.entity_name == "block" {
-            let stmts: Vec<(String, Vec<turso::Value>)> = self
-                .block_link_statements(id, &marks_val)
-                .await?
-                .into_iter()
-                .map(|s| (s, vec![]))
-                .collect();
-            self.db_handle
-                .transaction(stmts)
-                .await
-                .map_err(|e| format!("set_field(content rich) block_links update failed: {e}"))?;
-        }
+    /// Writes a text, its marks and the `block_links` rows of these marks in
+    /// one transaction with the reads that decide them. The inverse restores
+    /// the exact prior (content, marks) pair, stating prior marks also when
+    /// there were none.
+    async fn write_content(
+        &self,
+        id: &str,
+        text: Value,
+        marks: MarksWrite,
+        write_seq: Option<i64>,
+    ) -> Result<OperationResult> {
+        let block = id.to_string();
+        let ((old_content, old_marks, new_content), _) = self
+            .planned(move |this| async move {
+                let id = block.as_str();
+                let Some((is_source, old_content, old_marks)) = this.read_content_row(id).await?
+                else {
+                    return Err(this.no_such_row(id, "content"));
+                };
+                let content = this
+                    .write_schema
+                    .typed("content", &Self::trimmed_content(&text, is_source))?;
+                let mut set = vec![("content", Self::value_to_sql(&content)?)];
+                if let Some(seq) = write_seq {
+                    set.push(("write_seq", seq.to_string()));
+                }
+                let marks = match marks {
+                    MarksWrite::Keep => None,
+                    MarksWrite::Set(marks) => Some(marks),
+                    MarksWrite::OfTypedText(typed) => {
+                        let stored = marks_of_column(&old_marks)
+                            .map_err(|e| format!("stored marks of {id}: {e}"))?;
+                        // An editor that commits the shown label again sends no
+                        // markup: the marks stay.
+                        let label_again = typed.is_empty() && text == old_content;
+                        (typed != stored && !label_again)
+                            .then(|| Value::String(holon_api::marks_to_json(&typed)))
+                    }
+                };
+                let mut links = Vec::new();
+                if let Some(marks) = &marks {
+                    let column = match marks {
+                        Value::String(s) | Value::Json(s) if !s.is_empty() && s != "[]" => {
+                            Self::value_to_sql(&Value::String(s.clone()))?
+                        }
+                        _ => "NULL".to_string(),
+                    };
+                    set.push(("marks", column));
+                    if this.entity_name == "block" {
+                        links = Self::block_link_statements(id, marks)?;
+                    }
+                }
+                let set: Vec<String> = set
+                    .into_iter()
+                    .map(|(column, sql)| format!("{} = {sql}", Self::quote_identifier(column)))
+                    .collect();
+                let update = format!(
+                    "UPDATE {} SET {} WHERE id = '{}'",
+                    this.table_name,
+                    set.join(", "),
+                    id.replace('\'', "''"),
+                );
+                Ok((
+                    unbound(std::iter::once(update).chain(links)),
+                    (old_content, old_marks, content),
+                ))
+            })
+            .await
+            .map_err(|e| format!("set_field(content) on {id}: {e}"))??;
 
-        // Inverse restores the prior pair as one rich Object, so undo↔redo
-        // across this write is symmetric whether or not the predecessor
-        // carried marks.
-        let prior_text = match &prior_content {
-            Value::String(s) => s.clone(),
-            _ => String::new(),
-        };
         let inverse = self.set_field_inverse(
             id,
             "content",
-            Self::rich_content_value(&prior_text, &prior_marks),
+            Self::rich_content_value(old_content.as_string().unwrap_or_default(), &old_marks),
         );
-
-        // Report the `content` delta ALWAYS, exactly as the String path does —
-        // the UPDATE above writes the column either way. An identical-value
-        // delta is how `OperationEngine::changes_are_vacuous` PROVES a replay
-        // was a no-op; reporting nothing instead reads as "changed" and turns a
-        // vacuous undo into `Applied`.
-        let new_content = Value::String(trimmed);
+        // Reported also when the value is the same: this is how
+        // `OperationEngine::changes_are_vacuous` proves that a replay changed
+        // nothing.
         let changes = vec![FieldDelta::new(
             id.to_string(),
             "content",
-            prior_content,
+            old_content,
             new_content,
         )];
         Ok(OperationResult::new(changes, inverse))
@@ -3558,7 +3658,9 @@ impl OperationProvider for SqlOperationProvider {
     /// reads back as `Ok(None)` (unknown → the caller fails safe), matching
     /// the "never null on unknown" contract on the trait method.
     async fn read_block_content_marks(&self, id: &str) -> Result<Option<(String, Value)>> {
-        let (_, content, marks) = self.read_content_row(id).await?;
+        let Some((_, content, marks)) = self.read_content_row(id).await? else {
+            return Ok(None);
+        };
         match content {
             Value::String(s) => Ok(Some((s, marks))),
             Value::Null => Ok(None),
@@ -3620,36 +3722,18 @@ impl OriginTaggedWrites for SqlOperationProvider {
 
                 // Rich content write (text + marks as one Object) — the SQL
                 // mirror of the Loro `content=Object` path. Reached via
-                // undo/redo replay of a rich inverse; restores the exact
-                // (content, marks) pair atomically. Interactive content edits
-                // arrive as Strings and fall through to the split content +
-                // derived-marks path.
+                // undo/redo replay of a rich inverse.
                 if field == "content"
                     && let Value::Object(obj) = raw_value
                 {
                     return self.set_field_content_rich(id, obj).await;
                 }
 
-                // For set_field, params only carries {id, field, value} — no
-                // content_type. The row read here answers BOTH the trimming
-                // question (source blocks preserve first-line whitespace
-                // verbatim) and, further down, the inverse's old value: no
-                // write to this row happens in between, so one read serves
-                // both.
-                let content_row = if field == "content" {
-                    Some(self.read_content_row(id).await?)
-                } else {
-                    None
-                };
-                let value = match &content_row {
-                    Some((is_source, _, _)) => Self::trimmed_content(raw_value, *is_source),
-                    None => raw_value.clone(),
-                };
-
                 // `set_field` does not route through `partition_params`, so it
                 // carries the same refusals itself.
                 raw_value.reject_reserved_marker(field)?;
                 raw_value.reject_non_finite_float(field)?;
+                let value = raw_value.clone();
 
                 // A COLUMN has no "absent" state to return to: clearing one is
                 // `SET col = NULL`, which `Value::Null` already spells.
@@ -3670,6 +3754,23 @@ impl OriginTaggedWrites for SqlOperationProvider {
                         .with_canonical_json()
                         .map_err(|e| format!("set_field('{field}'): no JSON document: {e}"))?
                 };
+                let write_seq = params.get("write_seq").and_then(|v| v.as_i64());
+                let typed_marks = params.get(holon_api::TYPED_MARKS_PARAM);
+                if field == "content" {
+                    let marks = match typed_marks {
+                        Some(marks) => MarksWrite::OfTypedText(marks_of_column(marks)?),
+                        None => MarksWrite::Keep,
+                    };
+                    return self.write_content(id, value, marks, write_seq).await;
+                }
+                // The dispatcher sends the marks of a typed text after the
+                // text; `write_content` wrote them with it.
+                if field == "marks" && typed_marks.is_some() {
+                    return Ok(OperationResult::declared_irreversible(
+                        Vec::new(),
+                        "the marks went with their text",
+                    ));
+                }
                 // Deferred: a removal has no SQL literal at all, and the
                 // `json_remove` branch below never asks for one.
                 let sql_value = || Self::value_to_sql(&value).map_err(|e| e.under(field));
@@ -3734,14 +3835,7 @@ impl OriginTaggedWrites for SqlOperationProvider {
                     return Ok(OperationResult::new(Vec::new(), inverse));
                 }
 
-                // `prior_marks` is the SAME read that answered `old_value`: the
-                // UPDATE below touches `content`/`write_seq` only, and the
-                // `marks` junction arm cannot run for `field == "content"`, so
-                // the column still holds what `read_content_row` saw.
-                let (old_value, prior_marks) = match content_row {
-                    Some((_, old_content, old_marks)) => (old_content, Some(old_marks)),
-                    None => (self.read_field_old_value(id, field).await?, None),
-                };
+                let old_value = self.read_field_old_value(id, field).await?;
 
                 // Editor echo-suppression ordering token. The gpui editor
                 // stamps `write_seq` on each content keystroke
@@ -3752,9 +3846,7 @@ impl OriginTaggedWrites for SqlOperationProvider {
                 // writers) → the column keeps its prior value, so those
                 // writers' echoes carry `seq == last_local` and still converge
                 // (they change `content`, not `write_seq`).
-                let write_seq_pair = params
-                    .get("write_seq")
-                    .and_then(|v| v.as_i64())
+                let write_seq_pair = write_seq
                     .map(|seq| format!(", {} = {}", Self::quote_identifier("write_seq"), seq));
 
                 let sql = if self.write_schema.is_column(field) {
@@ -3813,7 +3905,24 @@ impl OriginTaggedWrites for SqlOperationProvider {
                 // reparent ROLLS BACK (autocommit would leave the bad parent_id
                 // written despite the raised error). Other columns keep the
                 // cheaper autocommit path — none carry an FK.
-                let exec_res = if field == "parent_id" {
+                //
+                // A marks write replaces the block's derived link rows with it.
+                let exec_res = if field == "marks" && self.entity_name == "block" {
+                    let (update, marks, block) = (sql.clone(), value.clone(), id.to_string());
+                    let written = self
+                        .planned(move |this| async move {
+                            if !this.block_row_exists(&block).await? {
+                                return Err(this.no_such_row(&block, "marks"));
+                            }
+                            let links = Self::block_link_statements(&block, &marks)?;
+                            Ok((unbound(std::iter::once(update).chain(links)), ()))
+                        })
+                        .await;
+                    match written {
+                        Ok(planned) => Ok(planned?.1),
+                        Err(e) => Err(e),
+                    }
+                } else if field == "parent_id" {
                     self.db_handle
                         .transaction_changes(vec![(sql.clone(), vec![])])
                         .await
@@ -3837,21 +3946,6 @@ impl OriginTaggedWrites for SqlOperationProvider {
                 };
                 self.assert_row_matched(changed, id, field)?;
 
-                // block_links junction (links increment 2): a marks write
-                // replaces the source's derived link rows.
-                if field == "marks" && self.entity_name == "block" {
-                    let stmts: Vec<(String, Vec<turso::Value>)> = self
-                        .block_link_statements(id, raw_value)
-                        .await?
-                        .into_iter()
-                        .map(|s| (s, vec![]))
-                        .collect();
-                    self.db_handle
-                        .transaction(stmts)
-                        .await
-                        .map_err(|e| format!("set_field(marks) block_links update failed: {e}"))?;
-                }
-
                 // block_redirects junction (merge_blocks): `merged_from` is the
                 // replicated record of which ids this block absorbed, so its
                 // redirect rows are re-derived here — including the undo, whose
@@ -3865,35 +3959,6 @@ impl OriginTaggedWrites for SqlOperationProvider {
                     self.db_handle.transaction(stmts).await.map_err(|e| {
                         format!("set_field(merged_from) block_redirects update failed: {e}")
                     })?;
-                }
-
-                // Read-back probe for the content write. Its ONLY consumer is
-                // the trace event, so it is gated on TRACE actually being
-                // enabled — unconditionally it was a third same-row SELECT per
-                // content write, paid in full at every log level.
-                if field == "content" && tracing::enabled!(tracing::Level::TRACE) {
-                    let verify_sql = format!(
-                        "SELECT content FROM {} WHERE id = '{}'",
-                        self.table_name,
-                        id.replace('\'', "''")
-                    );
-                    let rows = self
-                        .db_handle
-                        .query(&verify_sql, HashMap::new())
-                        .await
-                        .unwrap_or_default();
-                    let after_content = rows
-                        .first()
-                        .and_then(|r| r.get("content"))
-                        .and_then(|v| v.as_string())
-                        .unwrap_or("")
-                        .to_string();
-                    tracing::trace!(
-                        "[SET_FIELD_TRACE] id={} post-UPDATE content={:?} (wrote={:?})",
-                        id,
-                        after_content,
-                        value.as_string().unwrap_or("")
-                    );
                 }
 
                 // Inverse = set_field back to the pre-write value. Of the
@@ -3914,28 +3979,7 @@ impl OriginTaggedWrites for SqlOperationProvider {
                 } else {
                     Vec::new()
                 };
-                // A content write must restore BOTH columns on undo: the
-                // dispatcher folds the derived `marks` write into this same
-                // undoable step (no undo entry of its own), so a content-only
-                // inverse would leave the successor's marks over the restored
-                // text. Capture the prior marks (the column still holds them
-                // here — the `marks` follow-up runs after this returns) and
-                // always build the rich Object inverse, which states the prior
-                // marks EXPLICITLY, including their absence.
-                let inverse = if field == "content" {
-                    let prior_marks = match prior_marks {
-                        Some(marks) => marks,
-                        None => self.read_field_old_value(id, "marks").await?,
-                    };
-                    let prior_text = old_value.as_string().unwrap_or_default().to_string();
-                    self.set_field_inverse(
-                        id,
-                        "content",
-                        Self::rich_content_value(&prior_text, &prior_marks),
-                    )
-                } else {
-                    self.set_field_inverse(id, field, old_value)
-                };
+                let inverse = self.set_field_inverse(id, field, old_value);
                 Ok(OperationResult::new(changes, inverse))
             }
             // One placement, one transaction. `OrderedBlockCrud` now reaches
@@ -3959,59 +4003,13 @@ impl OriginTaggedWrites for SqlOperationProvider {
             "create" => self.create_row(params, None).await,
             ScopeReplacement::OP => self.replace_scope(&params).await,
             "update" => {
-                let mut prepared = self.prepare_update(&params).await?;
-                // block_links junction (links increment 2): a marks-carrying
-                // update replaces the source's rows (idempotent DELETE+INSERT
-                // — a same-value rewrite is a net-zero IVM delta); a
-                // Page-tagged update re-resolves dangling links it satisfies.
-                if self.entity_name == "block" {
-                    let id = params
-                        .get("id")
-                        .and_then(|v| v.as_string())
-                        .ok_or_else(|| "Missing 'id' parameter".to_string())?;
-                    let mut link_statements: Vec<String> = Vec::new();
-                    if let Some(marks) = params.get("marks") {
-                        link_statements.extend(self.block_link_statements(id, marks).await?);
-                    }
-                    if Self::params_tag_page(&params)
-                        && let Some(content) = params.get("content").and_then(|v| v.as_string())
-                    {
-                        link_statements.extend(Self::page_reresolve_statements(id, content));
-                    }
-                    if let Some(merged_from) = params.get(merge_blocks_plan::MERGED_FROM_FIELD) {
-                        link_statements.extend(Self::block_redirect_statements(id, merged_from)?);
-                    }
-                    if !link_statements.is_empty() {
-                        let mut p = prepared.unwrap_or(PreparedOp {
-                            row_statements: Vec::new(),
-                            edge_statements: Vec::new(),
-                            removed_ids: Vec::new(),
-                        });
-                        p.edge_statements.extend(link_statements);
-                        prepared = Some(p);
-                    }
-                }
-                if let Some(prepared) = prepared {
-                    // Atomicity: an edge-field write is DELETE-then-INSERT
-                    // (per-block replace). In AUTOCOMMIT the Turso fork's
-                    // deferred-FK check fails loud but does NOT roll back the
-                    // partial DELETE, so a rejected INSERT would leave the
-                    // junction half-cleared. Run row
-                    // + edge statements in ONE transaction — mirrors the create
-                    //   path
-                    // — so any failure rolls the whole update back instead of
-                    // leaving a torn edge set.
-                    let stmts: Vec<(String, Vec<turso::Value>)> = prepared
-                        .row_statements
-                        .iter()
-                        .chain(&prepared.edge_statements)
-                        .map(|s| (s.clone(), vec![]))
-                        .collect();
-                    self.db_handle
-                        .transaction(stmts)
-                        .await
-                        .map_err(|e| format!("Failed to execute update transaction: {}", e))?;
-                }
+                // An edge-field write is DELETE-then-INSERT; a rejected INSERT
+                // in autocommit would leave the junction half-cleared.
+                self.planned(move |this| async move {
+                    Ok((unbound(this.update_statements(&params).await?), ()))
+                })
+                .await
+                .map_err(|e| format!("Failed to execute update transaction: {e}"))??;
                 Ok(OperationResult::irreversible(Vec::new()))
             }
             "delete" | "purge" => {
@@ -4804,172 +4802,176 @@ impl OriginTaggedWrites for SqlOperationProvider {
             })
             .collect();
 
-        // Phase 1: Prepare all operations (may involve async DB reads for
-        // delete cascade), collecting block_raw ROW statements separately from
-        // EDGE (junction) statements.
-        let mut row_sql: Vec<String> = Vec::new();
-        let mut edge_sql: Vec<String> = Vec::new();
-        let mut staged = StagedParents::default();
-        // Every id this batch UPDATEs and does not itself create or delete. An
-        // UPDATE whose row is missing changes nothing and reports nothing, so
-        // without this the sink can silently fall behind the projection's
-        // authority forever — the only way that state ends is a reseed, and
-        // nothing asks for one.
-        let mut updated_ids: Vec<String> = Vec::new();
-        let mut created_ids: HashSet<String> = HashSet::new();
-        // Every id a delete in this batch removes, its cascaded descendants
-        // included. Collected across the WHOLE batch so the diagnosis does not
-        // depend on where the delete sits in the op vec.
-        let mut removed_ids: HashSet<String> = HashSet::new();
-
-        for op in operations {
-            let BatchOp {
-                op_name,
-                mut params,
-                position,
-            } = op;
-            // The op's TYPED position (Some only for a placement the projection
-            // or ingest minted) injects the `sort_key` and returns the sibling
-            // re-key UPDATEs, into this batch's single transaction (D1).
-            // Re-keys NEVER arrive as a `params` map key — a peer property
-            // cannot become one (Ruling B). Collected before the prepare so a
-            // no-op `update` cannot drop them.
-            //
-            // A batched create is recognized FIRST (task #8): bulk org ingest
-            // and the Loro→SQL projection both re-derive create-vs-update from
-            // a cache/snapshot that a cold boot leaves empty, so an existing
-            // row routinely arrives here as a "create". Recognizing it keeps
-            // that re-observation from re-stamping the row, and drops the
-            // minted key it never earned (its sibling re-keys stay — the
-            // per-parent cursor of later ops is expressed against them).
-            let held = if op_name == "create" {
-                self.recognize_create(&params).await?
-            } else {
-                None
-            };
-            // Provenance for the CDC hop: the reader side reassembles this into
-            // a `BatchTraceContext`, the only way a change can be tied back to
-            // the write that caused it once it crosses onto the Turso worker.
-            // Stamped here because `_change_origin` is written by the storage
-            // layer, never by intent (`BlockWriteField` rejects it). A held
-            // create is a re-observation of a row already present, so it is
-            // skipped along with everything else that would re-stamp the row.
-            if held.is_none() && self.write_schema.is_column(holon_api::CHANGE_ORIGIN_COLUMN) {
-                params.insert(
-                    holon_api::CHANGE_ORIGIN_COLUMN.into(),
-                    Value::String(holon_api::ChangeOrigin::local_with_current_span().to_json()),
-                );
-            }
-            let caller_sort_key = params.get("sort_key").cloned();
-            row_sql.extend(self.apply_position(&mut params, position).await?);
-            if held.is_some() {
-                match caller_sort_key {
-                    Some(k) => params.insert("sort_key".into(), k),
-                    None => params.remove("sort_key"),
-                };
-            }
-            let prepared = match op_name.as_str() {
-                "create" => self.prepare_create(&params, held.as_ref())?,
-                "update" => match self.prepare_update(&params).await? {
-                    Some(p) => p,
-                    None => continue,
-                },
-                "delete" | "purge" => {
-                    self.delete_statements(&self.delete_plan(&op_name)?, &params, &staged)
-                        .await?
-                }
-                other => return Err(format!("Unknown batch operation: {}", other).into()),
-            };
-            removed_ids.extend(prepared.removed_ids.iter().cloned());
-            if let Some(id) = params.get("id").and_then(|v| v.as_string()) {
-                match op_name.as_str() {
-                    "create" => {
-                        created_ids.insert(id.to_string());
-                    }
-                    "update" => updated_ids.push(id.to_string()),
-                    // An id the caller itself named in a `delete` is gone by
-                    // its own intent, whichever side of the update it sits on.
-                    // A row the cascade swept up is NOT: see
-                    // `assert_updated_rows_exist`.
-                    "delete" | "purge" => updated_ids.retain(|u| u.as_str() != id),
-                    _ => {}
-                }
-            }
-            staged.stage(&params);
-            row_sql.extend(prepared.row_statements);
-            edge_sql.extend(prepared.edge_statements);
-
-            // block_links junction (links increment 2): the single-op
-            // create/update paths derive it from the `marks` param via
-            // `block_link_statements`, but that call lives OUTSIDE `prepare_*`,
-            // so the batch path — the Loro→SQL projection sink
-            // (`execute_batch_with_origin`, the DEFAULT Loro/Upstream app
-            // wiring) — never populated the junction. Result (dogfood row 32):
-            // `block_raw.marks` written but `block_links` EMPTY, so wiki-links
-            // render as literal text and backlinks are impossible. Derive it
-            // here for the same block create/update ops the single-op paths do.
-            if self.entity_name == "block"
-                && matches!(op_name.as_str(), "create" | "update")
-                && let Some(id) = params.get("id").and_then(|v| v.as_string())
-            {
-                if let Some(marks) = params.get("marks") {
-                    edge_sql.extend(self.block_link_statements(id, marks).await?);
-                }
-                if Self::params_tag_page(&params)
-                    && let Some(content) = params.get("content").and_then(|v| v.as_string())
-                {
-                    edge_sql.extend(Self::page_reresolve_statements(id, content));
-                }
-                // Same reasoning for block_redirects: under Loro authority
-                // `merged_from` reaches SQL as a flattened property on this
-                // batch row, never through the single-op `set_field` seam.
-                if let Some(merged_from) = params.get(merge_blocks_plan::MERGED_FROM_FIELD) {
-                    edge_sql.extend(Self::block_redirect_statements(id, merged_from)?);
-                }
-            }
-        }
-
-        // Rows-then-edges: every `block_raw` row of the WHOLE batch is written
-        // before any junction row, so a junction's IMMEDIATE FK into
-        // `block_raw` always finds its target regardless of op-vec order. Row
-        // ordering among themselves is safe (deferred `parent_id` self-FK
-        // settles at COMMIT; junction cleanup on delete is `ON DELETE
-        // CASCADE`). This is the structural fix for the Face-A whole-batch
-        // rollback.
-        let all_sql: Vec<_> = row_sql
-            .into_iter()
-            .chain(edge_sql)
-            .map(|s| (s, vec![]))
-            .collect();
-
-        // Phase 2: Execute all SQL in a single transaction
-        tracing::debug!(
-            "[SqlOperationProvider] Executing batch: {} operations, {} SQL statements",
-            count,
-            all_sql.len()
-        );
         let _tx_t0 = std::time::Instant::now();
-        let _sql_count = all_sql.len();
-        self.db_handle.transaction(all_sql).await.map_err(|e| {
-            // Enrich with the op/id manifest (precomputed before the ops were
-            // consumed) — a deferred-FK failure only surfaces at COMMIT with no
-            // row context, which made the 2026-07-11 keystone FK RED
-            // undiagnosable from the log alone.
-            format!(
-                "Batch transaction failed: {} (ops[{}]: {})",
-                e,
-                count,
-                manifest.join(", ")
-            )
-        })?;
+        let planned = self
+            .planned(move |this| async move {
+                // Every read that a statement is decided on is in the
+                // transaction of the statements. Collect block_raw ROW
+                // statements separately from EDGE (junction) statements.
+                let mut row_sql: Vec<String> = Vec::new();
+                let mut edge_sql: Vec<String> = Vec::new();
+                let mut staged = StagedParents::default();
+                // Every id this batch UPDATEs and does not itself create or
+                // delete. An UPDATE whose row is missing changes nothing and
+                // reports nothing, so without this the sink can silently fall
+                // behind the projection's authority forever — the only way that
+                // state ends is a reseed, and nothing asks for one.
+                let mut updated_ids: Vec<String> = Vec::new();
+                let mut created_ids: HashSet<String> = HashSet::new();
+                // Every id a delete in this batch removes, its cascaded
+                // descendants included. Collected across the WHOLE batch so the
+                // diagnosis does not depend on where the delete sits in the op
+                // vec.
+                let mut removed_ids: HashSet<String> = HashSet::new();
+
+                for op in operations {
+                    let BatchOp {
+                        op_name,
+                        mut params,
+                        position,
+                    } = op;
+                    // The op's TYPED position (Some only for a placement the
+                    // projection or ingest minted) injects the `sort_key` and
+                    // returns the sibling re-key UPDATEs, into this batch's
+                    // single transaction (D1). Re-keys NEVER arrive as a
+                    // `params` map key — a peer property cannot become one
+                    // (Ruling B). Collected before the prepare so a
+                    // no-op `update` cannot drop them.
+                    //
+                    // A batched create is recognized FIRST (task #8): bulk org
+                    // ingest and the Loro→SQL projection both re-derive
+                    // create-vs-update from a cache/snapshot that a cold boot
+                    // leaves empty, so an existing row routinely arrives here
+                    // as a "create". Recognizing it keeps that re-observation
+                    // from re-stamping the row, and drops the minted key it
+                    // never earned (its sibling re-keys stay — the per-parent
+                    // cursor of later ops is expressed against them).
+                    let held = if op_name == "create" {
+                        this.recognize_create(&params).await?
+                    } else {
+                        None
+                    };
+                    // Provenance for the CDC hop: the reader side reassembles
+                    // this into a `BatchTraceContext`, the only way a change
+                    // can be tied back to the write that caused it once it
+                    // crosses onto the Turso worker. Stamped here because
+                    // `_change_origin` is written by the storage layer, never
+                    // by intent (`BlockWriteField` rejects it). A held
+                    // create is a re-observation of a row already present, so
+                    // it is skipped along with everything else that would
+                    // re-stamp the row.
+                    if held.is_none()
+                        && this.write_schema.is_column(holon_api::CHANGE_ORIGIN_COLUMN)
+                    {
+                        params.insert(
+                            holon_api::CHANGE_ORIGIN_COLUMN.into(),
+                            Value::String(
+                                holon_api::ChangeOrigin::local_with_current_span().to_json(),
+                            ),
+                        );
+                    }
+                    let caller_sort_key = params.get("sort_key").cloned();
+                    row_sql.extend(this.apply_position(&mut params, position).await?);
+                    if held.is_some() {
+                        match caller_sort_key {
+                            Some(k) => params.insert("sort_key".into(), k),
+                            None => params.remove("sort_key"),
+                        };
+                    }
+                    let prepared = match op_name.as_str() {
+                        "create" => this.prepare_create(&params, held.as_ref())?,
+                        "update" => match this.prepare_update(&params).await? {
+                            Some(p) => p,
+                            None => continue,
+                        },
+                        "delete" | "purge" => {
+                            this.delete_statements(&this.delete_plan(&op_name)?, &params, &staged)
+                                .await?
+                        }
+                        other => return Err(format!("Unknown batch operation: {}", other).into()),
+                    };
+                    removed_ids.extend(prepared.removed_ids.iter().cloned());
+                    if let Some(id) = params.get("id").and_then(|v| v.as_string()) {
+                        match op_name.as_str() {
+                            "create" => {
+                                created_ids.insert(id.to_string());
+                            }
+                            "update" => updated_ids.push(id.to_string()),
+                            // An id the caller itself named in a `delete` is
+                            // gone by its own intent, whichever side of the
+                            // update it sits on. A row the cascade swept up is
+                            // NOT: see `assert_updated_rows_exist`.
+                            "delete" | "purge" => updated_ids.retain(|u| u.as_str() != id),
+                            _ => {}
+                        }
+                    }
+                    staged.stage(&params);
+                    row_sql.extend(prepared.row_statements);
+                    edge_sql.extend(prepared.edge_statements);
+
+                    // block_links junction (links increment 2): the single-op
+                    // create/update paths derive it from the `marks` param via
+                    // `block_link_statements`, but that call lives OUTSIDE
+                    // `prepare_*`, so the batch path — the Loro→SQL projection
+                    // sink (`execute_batch_with_origin`, the DEFAULT
+                    // Loro/Upstream app wiring) — never populated the junction.
+                    // Result (dogfood row 32): `block_raw.marks` written but
+                    // `block_links` EMPTY, so wiki-links render as literal text
+                    // and backlinks are impossible. Derive it here for the same
+                    // block create/update ops the single-op paths do.
+                    if this.entity_name == "block"
+                        && matches!(op_name.as_str(), "create" | "update")
+                        && let Some(id) = params.get("id").and_then(|v| v.as_string())
+                    {
+                        if let Some(marks) = params.get("marks") {
+                            edge_sql.extend(Self::block_link_statements(id, marks)?);
+                        }
+                        if Self::params_tag_page(&params)
+                            && let Some(content) = params.get("content").and_then(|v| v.as_string())
+                        {
+                            edge_sql.extend(Self::page_reresolve_statements(id, content));
+                        }
+                        // Same reasoning for block_redirects: under Loro
+                        // authority `merged_from` reaches SQL as a flattened
+                        // property on this batch row, never through the
+                        // single-op `set_field` seam.
+                        if let Some(merged_from) = params.get(merge_blocks_plan::MERGED_FROM_FIELD)
+                        {
+                            edge_sql.extend(Self::block_redirect_statements(id, merged_from)?);
+                        }
+                    }
+                }
+
+                // Rows-then-edges: every `block_raw` row of the WHOLE batch is
+                // written before any junction row, so a junction's IMMEDIATE FK
+                // into `block_raw` always finds its target regardless of op-vec
+                // order. Row ordering among themselves is safe (deferred
+                // `parent_id` self-FK settles at COMMIT; junction cleanup on
+                // delete is `ON DELETE CASCADE`). This is the structural fix
+                // for the Face-A whole-batch rollback.
+                let all_sql = unbound(row_sql.into_iter().chain(edge_sql));
+                updated_ids.retain(|id| !created_ids.contains(id));
+                Ok((all_sql, (updated_ids, removed_ids)))
+            })
+            .await
+            // A deferred-FK failure only surfaces at COMMIT with no row
+            // context, so the error names the ops.
+            .map_err(|e| {
+                format!(
+                    "Batch transaction failed: {} (ops[{}]: {})",
+                    e,
+                    count,
+                    manifest.join(", ")
+                )
+            })?;
+        let ((updated_ids, removed_ids), changed) = planned?;
         tracing::debug!(
-            "[SqlOperationProvider] batch timing: {} ops, {} sql stmts → tx {}ms",
+            "[SqlOperationProvider] batch timing: {} ops, {} rows changed → tx {}ms",
             count,
-            _sql_count,
+            changed,
             _tx_t0.elapsed().as_millis(),
         );
 
-        updated_ids.retain(|id| !created_ids.contains(id));
         self.assert_updated_rows_exist(&updated_ids, &removed_ids)
             .await?;
 

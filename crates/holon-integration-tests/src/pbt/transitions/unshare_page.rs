@@ -4,11 +4,13 @@
 //! @pbt covers two-instance-page-share — `unshare` on the owner: the page, its
 //!   lines and its org file stay the owner's, the mark goes, and the receiver
 //!   keeps the copy it has. The file is in step at the end, or carries an
-//!   outside edit Holon has not read, or is held: then the end is refused until
-//!   the user leaves the hold.
+//!   outside edit or a pasted line Holon has not read, or cannot be read, or is
+//!   saved while the share ends. None of these refuses the end.
 //!
 //! The model applies the outside edit before the end, as `ExternalLineEdit`
 //! does: whichever of the two production does first, the owner keeps the edit.
+//! An edit that Holon can read only after the lines left the share does not
+//! reach the receiver.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -20,10 +22,9 @@ use holon_pbt_core::capabilities::RefBlockTree;
 use holon_pbt_core::capabilities::RefSharedView;
 use holon_pbt_core::capabilities::RefSharedViewMut;
 use holon_pbt_core::capabilities::SutTwoInstance;
+use holon_pbt_core::types::EditAtShareEnd;
 use holon_pbt_core::types::ExternalFileEdit;
 use holon_pbt_core::types::FileAtShareEnd;
-use holon_pbt_core::types::HeldFileExit;
-use holon_pbt_core::types::PASTED_TITLE;
 use holon_pbt_core::validation::Reason;
 use holon_pbt_core::validation::check;
 use proptest::prelude::*;
@@ -33,6 +34,9 @@ use validated::Validated;
 use super::external_line_edit::ExternalLineEdit;
 use super::external_line_edit::line_candidates;
 use super::external_line_edit::open_docs;
+use super::move_block_between_files::can_be_cut;
+use super::move_block_between_files::move_in_ref;
+use crate::pbt::block_state::Placement;
 use crate::pbt::reference_state::ReferenceState;
 #[cfg(feature = "otel-testing")]
 use crate::pbt::transition_budgets::ExpectedSql;
@@ -56,40 +60,42 @@ fn shared_pages(state: &ReferenceState) -> Vec<EntityUri> {
 }
 
 /// The end of the share of `page` in each state its file can have: in step,
-/// with an unread edit of each line an outside editor can retitle, and held for
-/// each such line of another document.
+/// with an edit of each line an outside editor can retitle, at each moment, and
+/// with each line of an unshared page pasted, copied or cut.
 fn ends_of(state: &ReferenceState, page: EntityUri) -> BoxedStrategy<UnsharePage> {
-    let (own, foreign): (Vec<_>, Vec<_>) = line_candidates(state)
+    let lines: Vec<(EntityUri, String)> = line_candidates(state)
         .into_iter()
-        .partition(|(doc, _, _)| *doc == page);
+        .filter(|(doc, _, _)| *doc == page)
+        .map(|(_, block, disk_text)| (block, disk_text))
+        .collect();
+    let foreign = pastes(state, &page);
     let mut files = vec![(1, Just(FileAtShareEnd::InStep).boxed())];
-    if !own.is_empty() {
-        let lines: Vec<(EntityUri, String)> = own
-            .into_iter()
-            .map(|(_, block, disk_text)| (block, disk_text))
-            .collect();
-        let edited = (prop::sample::select(lines), "[a-z]{3,8}", any::<bool>())
-            .prop_map(
-                |((block, disk_text), word, watcher_sees)| FileAtShareEnd::Edited {
-                    block,
-                    text: format!("{disk_text} {word}"),
-                    disk_text,
-                    watcher_sees,
-                },
-            )
+    if !lines.is_empty() {
+        let moments = vec![
+            EditAtShareEnd::Seen,
+            EditAtShareEnd::Unseen,
+            EditAtShareEnd::Unreadable,
+            EditAtShareEnd::DuringEnd,
+        ];
+        let edited = (
+            prop::sample::select(lines),
+            "[a-z]{3,8}",
+            prop::sample::select(moments),
+        )
+            .prop_map(|((block, disk_text), word, when)| FileAtShareEnd::Edited {
+                block,
+                text: format!("{disk_text} {word}"),
+                disk_text,
+                when,
+            })
             .boxed();
-        files.push((2, edited));
+        files.push((4, edited));
     }
     if !foreign.is_empty() {
-        let exits = vec![
-            HeldFileExit::KeepCopy,
-            HeldFileExit::Discard,
-            HeldFileExit::PublishHere,
-        ];
-        let held = (prop::sample::select(foreign), prop::sample::select(exits))
-            .prop_map(|((_, foreign, _), exit)| FileAtShareEnd::Held { foreign, exit })
+        let pasted = prop::sample::select(foreign)
+            .prop_map(|(foreign, cut)| FileAtShareEnd::Pasted { foreign, cut })
             .boxed();
-        files.push((2, held));
+        files.push((2, pasted));
     }
     prop::strategy::Union::new_weighted(files)
         .prop_map(move |file| UnsharePage {
@@ -97,6 +103,25 @@ fn ends_of(state: &ReferenceState, page: EntityUri) -> BoxedStrategy<UnsharePage
             file,
         })
         .boxed()
+}
+
+/// The lines of unshared pages that an editor can paste into `page`, and
+/// whether it cuts them. The last line of a page is not cut: that empties its
+/// file.
+fn pastes(state: &ReferenceState, page: &EntityUri) -> Vec<(EntityUri, bool)> {
+    line_candidates(state)
+        .into_iter()
+        .filter(|(doc, line, _)| doc != page && can_be_cut(state, line, doc))
+        .flat_map(|(doc, line, _)| {
+            let lines = state.doc_rows(&doc).iter().filter(|b| !b.is_page()).count();
+            let cuts = if lines > 1 {
+                vec![false, true]
+            } else {
+                vec![false]
+            };
+            cuts.into_iter().map(move |cut| (line.clone(), cut))
+        })
+        .collect()
 }
 
 fn copy_of(state: &ReferenceState, page: &EntityUri) -> BTreeMap<EntityUri, BTreeSet<String>> {
@@ -140,9 +165,9 @@ impl TransitionRef<ReferenceState> for UnsharePage {
             FileAtShareEnd::Edited { block, .. } => line_candidates(state)
                 .iter()
                 .any(|(doc, line, _)| *doc == self.page && line == block),
-            FileAtShareEnd::Held { foreign, .. } => line_candidates(state)
-                .iter()
-                .any(|(doc, line, _)| *doc != self.page && line == foreign),
+            FileAtShareEnd::Pasted { foreign, cut } => {
+                pastes(state, &self.page).contains(&(foreign.clone(), *cut))
+            }
         };
         check(
             shared_pages(state).contains(&self.page) && file_ok,
@@ -151,36 +176,37 @@ impl TransitionRef<ReferenceState> for UnsharePage {
     }
 
     fn apply_to_ref(&self, state: &mut ReferenceState) {
-        if let FileAtShareEnd::Held {
-            exit: HeldFileExit::PublishHere,
-            ..
-        } = &self.file
-        {
-            let id = state.ingest_external_write(&[], |state| {
-                state.create_block_under_outside_history(&self.page, PASTED_TITLE)
-            });
-            state.files.ingest_origin_blocks.insert(id);
-        }
         let mut copy = copy_of(state, &self.page);
-        if let FileAtShareEnd::Edited {
-            block,
-            disk_text,
-            text,
-            ..
-        } = &self.file
-        {
-            ExternalLineEdit {
-                doc: self.page.clone(),
-                edit: ExternalFileEdit::EditLine {
-                    block: block.clone(),
-                    disk_text: disk_text.clone(),
-                    text: text.clone(),
-                },
+        match &self.file {
+            FileAtShareEnd::InStep => {}
+            FileAtShareEnd::Edited {
+                block,
+                disk_text,
+                text,
+                when,
+            } => {
+                ExternalLineEdit {
+                    doc: self.page.clone(),
+                    edit: ExternalFileEdit::EditLine {
+                        block: block.clone(),
+                        disk_text: disk_text.clone(),
+                        text: text.clone(),
+                    },
+                }
+                .apply_to_ref(state);
+                if matches!(when, EditAtShareEnd::Seen | EditAtShareEnd::Unseen) {
+                    for (id, texts) in copy_of(state, &self.page) {
+                        copy.entry(id).or_default().extend(texts);
+                    }
+                }
             }
-            .apply_to_ref(state);
-            for (id, texts) in copy_of(state, &self.page) {
-                copy.entry(id).or_default().extend(texts);
+            FileAtShareEnd::Pasted { foreign, cut: true } => {
+                move_in_ref(state, foreign, &self.page, &Placement::First);
             }
+            FileAtShareEnd::Pasted {
+                foreign,
+                cut: false,
+            } => state.paste_copy(foreign, &self.page),
         }
         state.note_share_ended(&self.page, copy);
     }

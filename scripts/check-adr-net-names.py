@@ -4,7 +4,7 @@
 A whole code span of one PascalCase word (`DiskChanged`, `Base`) in the ADR names
 a transition or place, unless EXEMPT lists it. Each such name must equal the
 value of a `const NAME: &str = "Value";` in crates/holon-net/, crates/petri-workflow/ or
-crates/holon-filesystem/src/writeback_net.rs. An exemption must still occur in
+crates/holon-file-sync/src/net/. An exemption must still occur in
 the ADR and must not resolve, so the list does not outlive its reason.
 
   check-adr-net-names.py [ROOT]       default: the repo this script lives in
@@ -17,7 +17,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 ADR = Path("docs/adr/0032-petri-net-execution-semantics.md")
-NET_SOURCES = ["crates/holon-net/**/*.rs", "crates/petri-workflow/**/*.rs", "crates/holon-filesystem/src/writeback_net.rs"]
+NET_SOURCES = ["crates/holon-net/**/*.rs", "crates/petri-workflow/**/*.rs", "crates/holon-file-sync/src/net/**/*.rs"]
 
 NAME = re.compile(r"`([A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)*)`")
 CONST = re.compile(r'\bconst\s+[A-Z][A-Z0-9_]*\s*:\s*&str\s*=\s*"([A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)*)"')
@@ -26,15 +26,13 @@ EXEMPT = {
     # Rust items and values, not net names.
     "BoundaryEnforcer", "Definite", "Err", "FreeStanding", "GuardWorld", "Hierarchical",
     "None", "OperationDescriptor", "OperationDispatcher", "Page", "StorageVersion",
-    "Transition", "UndoStack", "UndoStore", "Unknown", "WriteSeq",
+    "Transition", "UndoStack", "UndoStore", "WriteSeq",
     # Net-file vocabulary: capacity kinds, delivery modes, settle reasons.
     "Keyed", "OverChangedInputs", "Register", "Single", "StateProbe",
-    # Derived states of the write-back net, not places.
-    "InSync",
     # Names of nets the ADR designs that no net source defines.
     "AcquireWriterLock", "MakeLoroReady", "MakeTursoReady", "NotWritten", "OpenDeviceStore",
     "OpenTurso", "PromoteStandby", "Recover", "Rekey", "Running", "SecondaryStorage",
-    "Storage", "StorageCandidate", "StorageRequest", "SwapStorage", "Tick", "WriterLock", "Writing",
+    "Storage", "StorageCandidate", "StorageRequest", "SwapStorage", "Tick", "WriterLock",
 }
 
 

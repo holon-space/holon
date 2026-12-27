@@ -9,6 +9,10 @@ use holon_pbt_core::capabilities::RefConditions;
 use crate::pbt::reference_state::ReferenceState;
 
 impl RefConditions for ReferenceState {
+    fn history_step_refused(&self) -> bool {
+        self.action.history_step_refused
+    }
+
     fn expected_conditions(&self) -> Vec<ExpectedDisclosure> {
         self.conditions
             .expected()
@@ -28,7 +32,18 @@ impl RefConditions for ReferenceState {
     /// expects none of it.
     fn governed_condition_kinds(&self) -> BTreeSet<&'static str> {
         let mut governed = self.conditions.governed().clone();
-        if self.files.write_churn_ran && !self.files.write_churn_armed() {
+        governed.extend(crate::pbt::copies_model::KINDS_OF_A_LINE_IN_TWO_FILES);
+        // A pasted copy is told in no notice; another step's own notice may
+        // stand.
+        if !self.files.copies.is_empty() {
+            governed.extend(
+                holon_conditions::FileSyncKind::ALL
+                    .iter()
+                    .filter(|kind| !self.files.told_by_right.contains(*kind))
+                    .map(|kind| kind.name()),
+            );
+        }
+        if self.files.write_fault_ran && !self.files.write_fault_armed() {
             governed.insert(holon_conditions::ConditionKind::WRITEBACK_DEGRADED);
         }
         governed
@@ -43,7 +58,7 @@ impl holon_pbt_core::capabilities::RefCopies for ReferenceState {
     fn write_held(&self) -> holon_pbt_core::capabilities::WriteHeld {
         let docs: BTreeSet<&EntityUri> = self
             .files
-            .churning_docs()
+            .held_docs()
             .chain(self.files.refused_docs())
             .collect();
         holon_pbt_core::capabilities::WriteHeld {

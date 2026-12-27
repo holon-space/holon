@@ -92,6 +92,7 @@ archlint/
 │   ├── order_minting.toml    # order_minting (fractional-index minting monopoly)
 │   ├── identity_minting.toml # identity_minting (entity-id minting monopoly)
 │   ├── physical_time.toml    # physical_time (clock reads outside the Clock port)
+│   ├── file_access.toml      # file_access (the file sync core opens no file)
 │   ├── keychain_grant.toml   # login_keychain_grant_callers
 │   ├── frontend_builders.toml # platform-builder smells
 │   └── pbt_transitions.toml  # PBT transition / SUT-handle discipline smells
@@ -263,6 +264,7 @@ definitions: `grep '^id = ' archlint/smells/*.toml`,
 | `loro_doc_escape` | smell | `loro_doc_escape` | Raw `LoroDocument::doc()` — use `with_read` / `with_write` |
 | `login_keychain_grant_callers` | smell | `login_keychain_grant_callers` | `grant_login_keychain` called outside a shipped entry point |
 | `physical_time` | smell | `physical_time` | A direct clock read or timer (`Instant::now`, `SystemTime::now`, `tokio::time::sleep`, `thread::sleep`, …) outside the `Clock` port in `holon-api/src/clock.rs`; product code only, test code excluded |
+| `file_access` | smell | `file_access` | `crates/holon-file-sync/src` opens a file (`std::fs`, `tokio::fs`, `File::open`, …) instead of returning an Effect for the shell's `FilePort`; test modules excluded. It reads text, not types: `Path::exists()` is not seen |
 | `pbt-transition-helper-concrete-ref` | smell | `pbt-transition-helper-concrete-ref` | PBT transition helpers binding to concrete `ReferenceState` instead of capability traits |
 | `pbt-slice-invariant-foreign-module` | smell | `pbt-slice-invariant-foreign-module` | Slice test importing `Inv*` from outside `invariants::bodies::` |
 | `pbt-transition-apply-intent` | smell | `pbt-transition-apply-intent` | PBT transition bodies calling `.apply_intent(...)` (bypasses user-input pipeline) |

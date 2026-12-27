@@ -49,9 +49,7 @@ async fn shutting_the_session_down_stops_its_watchers_before_the_store_closes() 
     // a second boot whose only purpose is to satisfy the assertion.
     let registered = booted.shutdown.registered();
     for expected in [
-        "supervisor:org-writeback",
-        "org-writeback-consumer",
-        "file-sync-controller",
+        "file-sync",
         "ui-watchers",
         "loro-outbound-reconcile",
         "action-discovery",

@@ -46,6 +46,7 @@ use std::time::Duration;
 use holon_api::EntityUri;
 use holon_api::TestClock;
 use holon_loro::DocScope;
+use holon_loro::LoroDocument;
 use holon_loro::sync_transport::StablePeerId;
 use holon_pbt_core::ComponentSet;
 use holon_pbt_core::TransitionImpl;
@@ -815,20 +816,12 @@ impl SutTwoInstance for TwoInstanceHandle {
         let real = self.resolve_owner_id(page);
         let mut params = holon_api::StorageEntity::new();
         params.insert("id".into(), holon_api::Value::String(real.to_string()));
-        let unshare = || dispatch_op(&self.owner, "owner", "tree", "unshare", params.clone());
         let owner = self
             .owner
             .frontend()
             .expect("the owner boots a frontend session");
-        if let holon_pbt_core::types::FileAtShareEnd::Held { foreign, exit } = file {
-            owner
-                .refuse_end_while_file_is_held(page, foreign, *exit, unshare())
-                .await;
-            // The model gives the receiver a published block too.
-            self.settle_shares().await;
-        }
         let end = async {
-            unshare()
+            dispatch_op(&self.owner, "owner", "tree", "unshare", params)
                 .await
                 .unwrap_or_else(|e| panic!("the owner could not end its share of {real}: {e:#}"));
         };
@@ -1155,26 +1148,68 @@ impl SutReceiverBackend for TwoInstanceHandle {
     async fn crdt_converged(&self) -> Option<bool> {
         let owner = self.owner.frontend()?.loro_doc_store()?;
         let receiver = self.receiver.frontend()?.loro_doc_store()?;
-        let a = owner.get_doc(DocScope::Global).await.ok()?.doc();
-        let b = receiver.get_doc(DocScope::Global).await.ok()?.doc();
+        let a = owner.get_doc(DocScope::Global).await.ok()?;
+        let b = receiver.get_doc(DocScope::Global).await.ok()?;
         // Pairwise fixed point over THROWAWAY forks: import each side's delta
         // into a fork of the other and compare. Forks, so the live documents
-        // the rest of the case reads stay untouched.
-        let fork_a = a.fork();
-        let fork_b = b.fork();
-        fork_a
-            .import(
-                &b.export(loro::ExportMode::updates(&fork_a.oplog_vv()))
-                    .ok()?,
-            )
-            .ok()?;
-        fork_b
-            .import(
-                &a.export(loro::ExportMode::updates(&fork_b.oplog_vv()))
-                    .ok()?,
-            )
-            .ok()?;
-        Some(fork_a.get_deep_value() == fork_b.get_deep_value())
+        // the rest of the case reads stay untouched. Under the read guard: a
+        // fork and an export commit what an open write has done so far.
+        let fork_a = a.with_read(|d| Ok(d.fork())).ok()?;
+        let fork_b = b.with_read(|d| Ok(d.fork())).ok()?;
+        let since = |doc: &LoroDocument, fork: &loro::LoroDoc| {
+            doc.with_read(|d| Ok(d.export(loro::ExportMode::updates(&fork.oplog_vv()))?))
+        };
+        fork_a.import(&since(&b, &fork_a).ok()?).ok()?;
+        fork_b.import(&since(&a, &fork_b).ok()?).ok()?;
+        let (a, b) = (a.doc(), b.doc());
+        let (value_a, value_b) = (fork_a.get_deep_value(), fork_b.get_deep_value());
+        if value_a != value_b {
+            eprintln!(
+                "[crdt_converged] owner {:?} -> {:?}, its fork {:?}; receiver {:?} -> {:?}, its \
+                 fork {:?}",
+                a.peer_id(),
+                a.oplog_vv(),
+                fork_a.oplog_vv(),
+                b.peer_id(),
+                b.oplog_vv(),
+                fork_b.oplog_vv(),
+            );
+            let mut out = Vec::new();
+            differences("", &value_a, &value_b, &mut out);
+            for line in out {
+                eprintln!("[crdt_converged] owner | receiver {line}");
+            }
+        }
+        Some(value_a == value_b)
+    }
+}
+
+/// The first places where two documents differ, each with both values.
+fn differences(at: &str, a: &loro::LoroValue, b: &loro::LoroValue, out: &mut Vec<String>) {
+    use loro::LoroValue;
+    if a == b || out.len() == 12 {
+        return;
+    }
+    match (a, b) {
+        (LoroValue::Map(x), LoroValue::Map(y)) => {
+            let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+            for key in keys {
+                match (x.get(key), y.get(key)) {
+                    (Some(x), Some(y)) => differences(&format!("{at}.{key}"), x, y, out),
+                    (x, y) => out.push(format!("{at}.{key}: {x:.200?} | {y:.200?}")),
+                }
+            }
+        }
+        (LoroValue::List(x), LoroValue::List(y)) if x.len() == y.len() => {
+            for (i, (x, y)) in x.iter().zip(y.iter()).enumerate() {
+                differences(&format!("{at}[{i}]"), x, y, out);
+            }
+        }
+        _ => out.push(format!(
+            "{at}: {} | {}",
+            format!("{a:?}").chars().take(300).collect::<String>(),
+            format!("{b:?}").chars().take(300).collect::<String>()
+        )),
     }
 }
 

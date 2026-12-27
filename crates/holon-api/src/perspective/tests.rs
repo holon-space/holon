@@ -27,10 +27,8 @@ fn parses_panels_with_queries() {
 
     let mut left = panel_block("tv-left", "tasks-view");
     left.set_property("region", "left_sidebar".to_string());
-    left.set_property("sequence", 0i64);
     let mut main = panel_block("tv-main", "tasks-view");
     main.set_property("region", "main".to_string());
-    main.set_property("sequence", 1i64);
 
     let blocks = vec![
         persp,

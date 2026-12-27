@@ -392,10 +392,9 @@ impl RequiredWiring {
 /// bool shrinks `true → false`). The bias is explicit, not incidental: a
 /// uniform subset would include Turso in ~half of all draws.
 ///
-/// **Floored by write-back reachability** (holder design §9.5/§10.2.7): a
-/// `BlockFeed` exists only under Turso, and without it the whole feed-driven
-/// org write-back path (the `group_by`/`home_by` resolver + the
-/// `FileSyncController` delta drain) never runs. This inclusion probability is
+/// **Floored by write-back reachability** : the file sync hears of
+/// a change in the store only under Turso, so without it no change in Holon is
+/// written to a file. This inclusion probability is
 /// therefore the keystone's coverage of that path and must keep the post-filter
 /// Turso share above [`MIN_QUERY_ADAPTER_DRAW_SHARE`] — see
 /// `query_adapter_draw_share_meets_writeback_floor`.
@@ -648,14 +647,13 @@ mod tests {
 
     use super::*;
 
-    /// Write-back reachability floor (holder design §9.5/§10.2.7). The
-    /// feed-driven org write-back path exists ONLY under a query-capable
-    /// (`BlockFeed`-bearing) storage adapter, so the share of accepted draws
-    /// that include one IS the keystone's coverage of that path. A generator
-    /// change that pushes it back under [`MIN_QUERY_ADAPTER_DRAW_SHARE`] would
-    /// silently return write-back to the near-untested state §9.5 found —
-    /// fixed-seed runner (`TestRunner::deterministic`), so this fails loudly
-    /// and reproducibly instead.
+    /// Write-back reachability floor. The file sync hears of a change in the
+    /// store ONLY under a query-capable storage adapter, so the share of
+    /// accepted draws that include one IS the keystone's coverage of that path.
+    /// A generator change that pushes it back under
+    /// [`MIN_QUERY_ADAPTER_DRAW_SHARE`] would silently leave write-back nearly
+    /// untested — fixed-seed runner (`TestRunner::deterministic`), so this
+    /// fails loudly and reproducibly instead.
     #[test]
     fn query_adapter_draw_share_meets_writeback_floor() {
         use proptest::strategy::ValueTree;
@@ -683,8 +681,7 @@ mod tests {
             share >= MIN_QUERY_ADAPTER_DRAW_SHARE,
             "write-back reachability floor: only {with_query}/{draws} ({share:.3}) accepted draws \
              include a query-capable storage adapter, below the {MIN_QUERY_ADAPTER_DRAW_SHARE:.3} \
-             floor — the feed-driven org write-back path (BlockFeed → group_by/home_by resolver → \
-             FileSyncController) would run in fewer keystone cases than the floor allows"
+             floor — the write-back of the file sync would run in fewer keystone cases than the floor allows"
         );
     }
 

@@ -1,5 +1,7 @@
 # ADR 0025: Op-Grounded Projections and the Two Intent-less Boundaries
 
+**Superseded in part by [ADR 0038](0038-file-sync-core.md):** what this page says about the write-back to files (`home_by`, `FileSyncController`, its guard against removals) is replaced; a line counts as deleted only by comparison with the last sync and a proof of the store.
+
 **Status:** RATIFIED (Martin, 2026-07-12) — ROOT ITEM IMPLEMENTED (2026-07-12): per-block
 `Remove` deltas are threaded feed→writeback end-to-end. The routing is
 `LiveData::home_by` (stateful: it keeps the owning document of each block), so `di.rs` delivers

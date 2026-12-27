@@ -1,5 +1,7 @@
 # ADR 0011: Abstract disk access behind a `FileSystem` port (+ `FileChangeSource` watch seam)
 
+**Superseded in part by [ADR 0038](0038-file-sync-core.md):** `FileSyncController` and the call sites named here are gone; the file sync reaches files through `FilePort`. `FileSystem` and `FileChangeSource` stay.
+
 Status: Accepted (with review amendments, see "Resolved design decisions")
 Date: 2026-06-10
 

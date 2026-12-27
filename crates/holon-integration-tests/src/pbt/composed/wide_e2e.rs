@@ -127,10 +127,10 @@ pub struct WideHandle {
     /// (`None` for a Loro-only draw).
     engine: Option<Arc<BackendEngine>>,
     /// The booted frontend component — the lazy accessor for the Loro sync
-    /// handle / doc-store (Loro quiescence) and the `OrgSyncIdleSignal`
-    /// (org re-render drain). `None` for a non-frontend (Loro-only) draw.
-    /// Queried at settle time, not at boot, because the sync controller
-    /// resolves on a spawned `post_ready_work` task.
+    /// handle / doc-store (Loro quiescence) and the file sync. `None` for a
+    /// non-frontend (Loro-only) draw. Queried at settle time, not at boot,
+    /// because the sync controller resolves on a spawned `post_ready_work`
+    /// task.
     frontend: Option<Arc<HeadlessFrontendComponent>>,
 }
 
@@ -194,8 +194,8 @@ impl WideHandle {
 ///    `block_raw` matview the block invariants query is CDC-fed).
 /// 2. **Loro** — the projection is settled (`is_settled`) at the heads of both
 ///    projected docs (a peer/merge write projects async).
-/// 3. **org** — the file-sync controller's `OrgSyncIdleSignal` goes quiescent
-///    (the org re-render `inv-blocks-match-ref/org` reads has drained).
+/// 3. **file sync** — it is at rest (the org re-render
+///    `inv-blocks-match-ref/org` reads has drained).
 ///
 /// A CDC-only signal (the reverted lever 2) under-settled — Loro/org lagged and
 /// the block/org invariants diverged; this covers all three. Signal-level core
@@ -306,7 +306,7 @@ async fn converge_projections(handle: &WideHandle, budget: Duration) {
 }
 
 /// The settle's signals of `handle`. The frontend accessors are queried at
-/// settle time, not at boot: the sync controller / idle signal resolve on a
+/// settle time, not at boot: the sync controller resolves on a
 /// spawned `post_ready_work` task.
 fn signals_of(handle: &WideHandle) -> crate::pbt::convergence::Signals<'_> {
     match &handle.frontend {
@@ -314,16 +314,16 @@ fn signals_of(handle: &WideHandle) -> crate::pbt::convergence::Signals<'_> {
             engine: handle.engine.as_ref(),
             sync: comp.loro_sync_handle(),
             shares: None,
-            org_idle: comp.org_idle_signal(),
             org_files: Some(comp.org_files()),
+            file_sync: comp.file_sync(),
             block_feed: comp.block_feed(),
         },
         None => crate::pbt::convergence::Signals {
             engine: handle.engine.as_ref(),
             sync: None,
             shares: None,
-            org_idle: None,
             org_files: None,
+            file_sync: None,
             block_feed: None,
         },
     }
@@ -359,14 +359,10 @@ pub fn engine_owed(
 }
 
 fn stages_owed(handle: WideHandle) -> crate::pbt::invariants::fixed_point::OwedProbe {
-    let poll_requested_for = std::rc::Rc::new(std::cell::Cell::new(0));
     std::rc::Rc::new(move || {
-        let (handle, poll_requested_for) = (handle.clone(), poll_requested_for.clone());
+        let handle = handle.clone();
         Box::pin(async move {
-            let mut requested_for = poll_requested_for.get();
-            let owing =
-                crate::pbt::convergence::owed_now(&signals_of(&handle), &mut requested_for).await;
-            poll_requested_for.set(requested_for);
+            let owing = crate::pbt::convergence::owed_now(&signals_of(&handle)).await;
             owing.iter().map(ToString::to_string).collect()
         })
     })
@@ -1610,13 +1606,9 @@ pub(crate) async fn finish_wide_boot(
     // that does not wait for the scan loses the journal rule to the
     // `Journals.org` delete pass.
     if let Some(frontend) = &handle.frontend {
-        let org_ready = frontend
-            .injector()
-            .resolve::<holon_orgmode::FileWatcherReadySignal>();
-        tokio::time::timeout(Duration::from_secs(30), org_ready.wait_ready())
-            .await
-            .expect("[boot seed] the org boot did not end within 30s")
-            .expect("[boot seed] the org boot failed");
+        frontend
+            .converge(Duration::from_secs(30), "boot seed")
+            .await;
         let present = sut_ids(&caps).await;
         let lost: Vec<EntityUri> = crate::pbt::journals_asset::blocks()
             .into_iter()
@@ -2252,7 +2244,6 @@ pub fn cap_ids_for_wiring(wiring: &Wiring) -> Vec<CapId> {
             SutFocus,
             SutQueryResults,
             SutSearch,
-            SutFullSync,
             SutRebuildViews,
             SutHistory,
             SutTypedEntity,
@@ -3375,14 +3366,110 @@ mod tests {
         shrink_walk_keeps_every_transition_hostable(seed);
     }
 
-    /// A seed whose shrink dropped the row a later remote-list change
-    /// addressed, while that change's precondition still let it through.
+    /// A change to a remote-list row stays only with the step that added the
+    /// row. The wiring is fixed, and each drawn case adds a row and then
+    /// changes one, so no case depends on what the whole alphabet draws.
     #[test]
     fn the_shrinker_keeps_no_remote_list_change_whose_row_it_dropped() {
-        shrink_walk_keeps_every_transition_hostable(REMOTE_LIST_ROW_DROPPED_SEED);
+        use holon_pbt_core::TransitionFactory;
+        use holon_pbt_core::capabilities::RemoteListMutation;
+        use proptest::strategy::Strategy;
+        use proptest::test_runner::Config;
+        use proptest::test_runner::TestCaseError;
+        use proptest::test_runner::TestError;
+        use proptest::test_runner::TestRunner;
+
+        use crate::pbt::transitions::RemoteListSync;
+
+        const TRIGGER: &str = "trigger: a case changes a row of the remote list";
+
+        fn mutation(transition: &E2ETransition) -> &RemoteListMutation {
+            match transition {
+                E2ETransition::RemoteListSync(sync) => &sync.mutation,
+                other => panic!("this walk draws only remote-list steps, got {other:?}"),
+            }
+        }
+        fn adds_a_row(mutation: &RemoteListMutation) -> bool {
+            matches!(
+                mutation,
+                RemoteListMutation::Add { .. } | RemoteListMutation::AuthorLocally { .. }
+            )
+        }
+        fn row(mutation: &RemoteListMutation) -> Vec<&(String, String)> {
+            let columns = mutation.columns().iter();
+            columns
+                .filter(|(name, _)| name == "name" || name == "cat")
+                .collect()
+        }
+
+        let initial = wide_e2e_ref_for(&Wiring::custom(
+            vec![
+                StorageAdapter::Org,
+                StorageAdapter::Loro,
+                StorageAdapter::Turso,
+            ],
+            vec![],
+            vec![],
+        ));
+        let walks = proptest_state_machine::Sequential::new(
+            (2..6usize).into(),
+            move || proptest::strategy::Just(initial.clone()),
+            <WideE2EMachine as ReferenceStateMachine>::preconditions,
+            |state: &ReferenceState| {
+                let list_is_empty = state.remote_list.existing_columns().is_empty();
+                let (_, steps) = RemoteListSync::weighted_generator(state)
+                    .expect("the seeded app always offers a remote-list step");
+                steps
+                    .prop_filter("a list with a row gets a change of a row", move |step| {
+                        list_is_empty || !adds_a_row(&step.mutation)
+                    })
+                    .prop_map(E2ETransition::RemoteListSync)
+                    .boxed()
+            },
+            <WideE2EMachine as ReferenceStateMachine>::apply,
+        );
+        let mut runner = TestRunner::new_with_rng(
+            Config {
+                failure_persistence: None,
+                ..Config::default()
+            },
+            TestRunner::deterministic().new_rng(),
+        );
+        for _ in 0..REMOTE_LIST_WALKS {
+            let outcome = runner.run(&walks, |(_, transitions, seen)| {
+                for (ix, transition) in transitions.iter().enumerate() {
+                    if let Some(seen) = seen.as_ref() {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let change = mutation(transition);
+                    assert!(
+                        adds_a_row(change)
+                            || transitions[..ix]
+                                .iter()
+                                .map(mutation)
+                                .any(|step| adds_a_row(step) && row(step) == row(change)),
+                        "the shrinker kept {change:?}, whose row it dropped"
+                    );
+                }
+                if transitions.iter().all(|t| adds_a_row(mutation(t))) {
+                    return Ok(());
+                }
+                Err(TestCaseError::fail(TRIGGER))
+            });
+            match outcome {
+                Err(TestError::Fail(reason, (_, transitions, _))) => {
+                    eprintln!("remote-list walk: minimal case {transitions:?}");
+                    assert!(
+                        reason.message().contains(TRIGGER),
+                        "the shrink must end on the trigger: {reason}"
+                    );
+                }
+                other => panic!("expected the trigger to fail the property, got {other:?}"),
+            }
+        }
     }
 
-    const REMOTE_LIST_ROW_DROPPED_SEED: u64 = 7;
+    const REMOTE_LIST_WALKS: usize = 32;
 
     fn shrink_walk_keeps_every_transition_hostable(seed: u64) {
         use proptest::test_runner::Config;
@@ -3476,17 +3563,9 @@ mod tests {
         }
     }
 
-    /// **Feed-driven write-back reachability** — the direct negation of the
-    /// holder design's §9.5 finding, which observed a keystone draw with ZERO
-    /// `[OrgMode]` / `FileSyncController` activity because `storage={Loro,
-    /// Org}` carries no `BlockFeed`.
-    ///
-    /// `org.on_block_feed` is entered ONLY from the `OrgRerender` drain, and
-    /// that drain's producer is spawned only inside `if let Some(feed) =
-    /// block_feed` (`holon-orgmode/src/di.rs`). So a non-zero count is
-    /// proof that a Turso-inclusive draw registers the `BlockFeed`, spawns
-    /// the write-back resolver, and actually delivers through it — the
-    /// layer Inc 2 makes the ONLY write-back path.
+    /// Under a draw with Turso the file sync writes a page out: only the file
+    /// sync opens the span `file_sync.write_out`, so without one the keystone
+    /// tests no write-back.
     #[test]
     fn turso_draw_reaches_the_feed_driven_writeback_path() {
         // Touch the collector BEFORE the SUT boots so the subscriber is
@@ -3507,33 +3586,30 @@ mod tests {
         let ref_state = wide_e2e_ref_for(&wiring);
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         builder.enable_all();
-        // `org.on_block_feed` fires on a runtime worker, and spans are charged
-        // to the scope owning the emitting thread — without this binding the
-        // span this test asserts on belongs to nobody.
+        // `file_sync.write_out` fires on a runtime worker, and spans are
+        // charged to the scope owning the emitting thread — without this
+        // binding the span this test asserts on belongs to nobody.
         crate::test_tracing::attach_scope_to_runtime(&mut builder, scope);
         let rt = builder.build().expect("build multi-thread runtime");
         rt.block_on(async {
             let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));
             let (_caps, _handle, _scaffold) = boot_and_seed_wide(&resolver, &ref_state).await;
-            // The resolver task drains asynchronously; poll rather than sleep a
-            // fixed amount so a fast machine doesn't pay for a slow one's
+            // The file sync writes on a task of its own; poll rather than sleep
+            // a fixed amount so a fast machine doesn't pay for a slow one's
             // margin.
             for _ in 0..100 {
-                if collector.count_spans("org.on_block_feed") > 0 {
+                if collector.count_spans("file_sync.write_out") > 0 {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         });
-        let seen = collector.count_spans("org.on_block_feed");
-        eprintln!("[writeback-reachability] org.on_block_feed spans: {seen}");
+        let seen = collector.count_spans("file_sync.write_out");
+        eprintln!("[writeback-reachability] file_sync.write_out spans: {seen}");
         assert!(
             seen > 0,
-            "a Turso-inclusive draw must reach the feed-driven org write-back path, but \
-             `org.on_block_feed` never ran — either no `BlockFeed` was registered (no \
-             EventInfraModule / block matview watch) or the resolver task never delivered. This \
-             is the §9.5 ENVIRONMENT gap: with no feed, the group_by/home_by resolver and the \
-             FileSyncController delta drain are inert and the keystone tests write-back NOWHERE"
+            "a draw with Turso must reach the write-back of the file sync, but no \
+             `file_sync.write_out` ran"
         );
     }
 

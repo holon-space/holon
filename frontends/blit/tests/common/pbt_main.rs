@@ -371,9 +371,13 @@ pub fn run(label: &'static str) {
 /// sync would while the page is open), so the page's rows change while focus
 /// stays put. The oracle seeds the filler rows without a document, so no drawn
 /// edit can target them.
+///
+/// Then paste a copy of the decision with its three options: the ids that
+/// Holon gives the options in that file do not sort in the order of the lines.
 const FIXED_PREFIX: &[&str] = &[
     r#"{"NavigateFocus": {"region": "main", "block_id": "block:archive"}}"#,
     r#"{"ExternalLineEdit": {"doc": "block:archive", "edit": {"DeleteLine": {"block": "block:archive-0", "disk_text": "archived 0"}}}}"#,
+    r#"{"PasteBlockCopy": {"block_id": "block:kd-1", "source_doc": "block:decision-page", "target_doc": "block:structural-page"}}"#,
 ];
 
 /// What the text-run step needs from the frame loop.

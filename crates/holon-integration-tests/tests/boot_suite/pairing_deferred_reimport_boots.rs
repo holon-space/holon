@@ -110,7 +110,7 @@ async fn seed_interrupted_pair(store_dir: &std::path::Path) -> PairingMarker {
 fn a_pair_whose_reimport_has_no_home_boots_and_raises_the_banner() {
     let rt = runtime();
     let env = TestEnvironment::new(rt.clone()).expect("a test environment");
-    let store_dir = env.temp_dir.path().join(".loro");
+    let store_dir = env.org_root().join(".loro");
     let marker = rt.block_on(async { seed_interrupted_pair(&store_dir).await });
 
     rt.block_on(async { env.start_app(true).await })

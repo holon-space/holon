@@ -98,7 +98,7 @@ fn arbitrary_mark() -> impl Strategy<Value = InlineMark> {
 ///   - Marks are non-crossing (single-word ranges, separated by spaces).
 ///   - Every mark boundary is at whitespace / start / end (parser-friendly).
 ///   - Multiple words can carry different marks; some words can be unmarked.
-fn paragraph_with_marks() -> impl Strategy<Value = (String, Vec<MarkSpan>)> {
+pub fn paragraph_with_marks() -> impl Strategy<Value = (String, Vec<MarkSpan>)> {
     // 1..=6 words; each word has 0 or 1 mark.
     prop::collection::vec(
         (word(1, 6), prop::option::weighted(0.6, arbitrary_mark())),

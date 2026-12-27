@@ -45,6 +45,9 @@ pub struct ActionActorState {
 
     /// The run of keystrokes that the next one can join, and its block.
     pub open_run: Option<(EntityUri, TypingRun)>,
+
+    /// The last transition was an undo or redo that the app must refuse.
+    pub history_step_refused: bool,
 }
 
 /// A run of typed edits that one undo takes back.
@@ -155,6 +158,26 @@ pub struct HistoryEntry {
     pub blocks: BlockState,
     pub typed: super::reference_state::TypedEntityRows,
     pub held_texts: HashMap<EntityUri, String>,
+    /// The text that the step left in each row whose text it changed and that
+    /// another writer wrote afterwards. Empty with Loro.
+    pub left: HashMap<EntityUri, String>,
+}
+
+/// Another writer replaced `overwritten` in row `id`: record it in each of
+/// `steps` that had changed that text. The step that made the row does not
+/// guard its text.
+pub fn note_left_text(steps: &mut [HistoryEntry], id: &EntityUri, overwritten: &str) {
+    let mut after = overwritten.to_string();
+    for step in steps.iter_mut().rev() {
+        let Some(row) = step.blocks.blocks.get(id) else {
+            break;
+        };
+        let before = row.content.clone();
+        if before != after {
+            step.left.entry(id.clone()).or_insert(after);
+        }
+        after = before;
+    }
 }
 
 impl ActionActorState {
@@ -167,6 +190,7 @@ impl ActionActorState {
             redo_stack: Vec::new(),
             held_texts: HashMap::new(),
             open_run: None,
+            history_step_refused: false,
         }
     }
 
