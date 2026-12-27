@@ -29,6 +29,7 @@ use holon_pbt_core::composition::CapMap;
 use holon_pbt_core::wiring::Actor;
 use holon_pbt_core::wiring::StorageAdapter;
 use holon_pbt_core::wiring::SyncAdapter;
+use tracing::Instrument as _;
 
 use crate::pbt::composed::builder::compose_sut_over_existing;
 use crate::pbt::composed::harness::ComposedSut;
@@ -602,7 +603,7 @@ impl ComposedSut<WideE2E> {
         );
         key.assert_restorable();
         let sut = Self::boot_restored(ref_state, &template.snapshot, &template.peer_ids);
-        let obs = observe(&sut);
+        let obs = tracing::info_span!("boot.observe").in_scope(|| observe(&sut));
         assert_obs_eq(
             template.obs.get_or_init(|| obs.clone()),
             &obs,
@@ -627,13 +628,12 @@ impl ComposedSut<WideE2E> {
     }
 }
 
-/// [`boot_and_seed_wide`](crate::pbt::composed::wide_e2e::boot_and_seed_wide)
-/// over a copy of `snapshot`.
-async fn restore_wide(
-    resolver: &IdResolver,
+/// The production session over a copy of `snapshot`, up to the end of its
+/// vault backlog: a start over an unchanged store.
+pub async fn restore_session(
     ref_state: &ReferenceState,
     snapshot: &StoreSnapshot,
-) -> (CapMap, WideHandle, BTreeSet<EntityUri>) {
+) -> Arc<HeadlessFrontendComponent> {
     let set = set_for_wiring(&ref_state.harness.wiring);
     let frontend = Arc::new(
         HeadlessFrontendComponent::new_from_snapshot(
@@ -647,10 +647,23 @@ async fn restore_wide(
         )
         .await,
     );
-    frontend.set_resolver(resolver.clone());
     frontend
         .converge(Duration::from_secs(60), "snapshot boot")
+        .instrument(tracing::info_span!("boot.wait_backlog"))
         .await;
+    frontend
+}
+
+/// [`boot_and_seed_wide`](crate::pbt::composed::wide_e2e::boot_and_seed_wide)
+/// over a copy of `snapshot`.
+async fn restore_wide(
+    resolver: &IdResolver,
+    ref_state: &ReferenceState,
+    snapshot: &StoreSnapshot,
+) -> (CapMap, WideHandle, BTreeSet<EntityUri>) {
+    let set = set_for_wiring(&ref_state.harness.wiring);
+    let frontend = restore_session(ref_state, snapshot).await;
+    frontend.set_resolver(resolver.clone());
     let bundle = compose_sut_over_existing(&set, resolver, frontend).await;
     let (mut caps, handle, scaffold) = finish_wide_boot(bundle, ref_state, true).await;
     align_initial_focus(&mut caps, &handle, ref_state).await;

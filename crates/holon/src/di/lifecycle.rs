@@ -14,6 +14,7 @@ use holon_turso::db_open::OpenFailed;
 use holon_turso::db_open::OpenOutcome;
 use holon_turso::db_open::WhenHeld;
 use tokio::sync::RwLock;
+use tracing::Instrument as _;
 
 use super::STARTUP_QUERIES;
 use super::registration::register_core_services_no_turso;
@@ -183,6 +184,7 @@ pub async fn preload_startup_views(
 /// connection, no schema/matview registration) and registers only the
 /// Turso-free core — the caller's `setup_fn` then registers the Loro adapter +
 /// its `BlockQuerySource`.
+#[tracing::instrument(skip_all, name = "di.open_and_register_core")]
 pub fn open_and_register_core(
     injector: &Injector,
     db_path: PathBuf,
@@ -354,7 +356,7 @@ where
         clock,
     )?;
 
-    setup_fn(&injector)?;
+    tracing::info_span!("di.setup").in_scope(|| setup_fn(&injector))?;
     super::guard_bindings::complete_guard_composition(&injector);
 
     tracing::debug!("[DI] Injector built successfully");
@@ -461,7 +463,9 @@ where
     tracing::debug!("[DI] Resolving BackendEngine...");
     let start = crate::util::MonotonicInstant::now();
 
-    let engine_result = injector.resolve_async::<BackendEngine>().await;
+    let engine_result = async { injector.resolve_async::<BackendEngine>().await }
+        .instrument(tracing::info_span!("di.resolve_engine"))
+        .await;
 
     tracing::debug!("[DI] Resolving extras...");
     let extra_result = extra_resolve(injector).await;

@@ -1253,6 +1253,7 @@ impl HeadlessFrontendComponent {
     /// two find the Turso file, the Loro files and the org files already
     /// populated, which is exactly the production cold-boot shape (persisted
     /// matview/DBSP state, `:ID:` drawers already on disk).
+    #[tracing::instrument(skip_all, name = "boot.session")]
     async fn boot_session(store: &HeadlessStore, params: &BootParams) -> BootedSession {
         use holon_frontend::HolonConfig;
         use holon_frontend::SessionConfig;
@@ -1440,6 +1441,7 @@ impl HeadlessFrontendComponent {
     /// from "already home" and writes nothing (holon-work#163). The engine's
     /// `LayoutSeed` is `Pending` from inside the session factory, so this
     /// cannot observe the pre-`begin` `Settled`.
+    #[tracing::instrument(skip_all, name = "boot.layout_seed")]
     async fn await_layout_seed(engine: &Arc<BackendEngine>) {
         use holon::api::layout_seed::LayoutSeedPhase;
 
@@ -1458,6 +1460,7 @@ impl HeadlessFrontendComponent {
     /// fixed point was reached. The doc-id caching a boot does next reads the
     /// session-persisted `:ID:` drawers from disk, so the file sync must be at
     /// rest first.
+    #[tracing::instrument(skip_all, name = "boot.converge")]
     async fn converge_boot(
         engine: &Arc<BackendEngine>,
         injector: &fluxdi::Injector,
