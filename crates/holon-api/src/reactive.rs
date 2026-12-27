@@ -441,10 +441,9 @@ where
 
     /// Apply a `Change<DataRow>` directly.
     pub fn apply_change(&mut self, change: crate::Change<HashMap<K, crate::Value>>) {
+        let partial = matches!(change, crate::Change::FieldsChanged { .. });
         let diff = Self::change_to_diff(change);
-        // FieldsChanged produces a partial Update — patch in-place if row
-        // exists
-        if let MapDiff::Update { ref key, ref value } = diff {
+        if partial && let MapDiff::Update { ref key, ref value } = diff {
             if let Some(existing) = self.state.get_mut(key) {
                 for (k, v) in value {
                     existing.insert(k.clone(), v.clone());
