@@ -1,16 +1,23 @@
-//! Prints the DDL statements of page changes in one session and after a
-//! restart. It judges nothing.
+//! Prints the DDL statements, views and watchers of page changes in one
+//! session and after a restart, and the cost of a typed letter beside many
+//! views. It judges nothing.
+
+use std::collections::HashMap;
 
 use holon_api::EntityUri;
 use holon_api::Region;
+use holon_integration_tests::pbt::composed::boot_phases::measure;
 use holon_integration_tests::pbt::composed::harness::ComposedSut;
 use holon_integration_tests::pbt::composed::wide_e2e::WideE2E;
 use holon_integration_tests::pbt::composed::wide_e2e::WideE2EMachine;
 use holon_integration_tests::pbt::composed::wide_e2e::wide_e2e_ref;
 use holon_integration_tests::pbt::reference_state::ReferenceState;
+use holon_integration_tests::pbt::transitions::CreateBlockUnderFocus;
 use holon_integration_tests::pbt::transitions::E2ETransition;
+use holon_integration_tests::pbt::transitions::FocusEditableText;
 use holon_integration_tests::pbt::transitions::NavigateFocus;
 use holon_integration_tests::pbt::transitions::Reboot;
+use holon_integration_tests::pbt::transitions::TypeChars;
 use holon_integration_tests::test_tracing::SpanCollector;
 use holon_pbt_core::capabilities::RefBlockTree;
 use proptest_state_machine::ReferenceStateMachine;
@@ -29,15 +36,58 @@ struct Session {
 }
 
 impl Session {
-    fn step(self, name: &str, step: E2ETransition) -> Self {
+    fn boot() -> Self {
+        let state = wide_e2e_ref();
+        let sut = <ComposedSut<WideE2E> as StateMachineTest>::init_test(&state);
+        Self { sut, state }
+    }
+
+    /// Views in the store (all, one for each watched block), views and leases
+    /// that the database actor owns, running watchers.
+    fn counts(&self) -> String {
+        let handle = self.sut.handle();
+        let db = handle.engine().expect("a Turso boot").db_handle();
+        let views = |filter: &str| {
+            self.sut
+                .runtime()
+                .block_on(db.query(
+                    &format!(
+                        "SELECT name FROM sqlite_master WHERE type='view' AND name LIKE \
+                         'watch_view_%' {filter}"
+                    ),
+                    HashMap::new(),
+                ))
+                .expect("list the views")
+                .len()
+        };
+        let owned = db.matview_stats();
+        format!(
+            "{}\t{}\t{}\t{}\t{}",
+            views(""),
+            views("AND sql LIKE '%OR parent_id = ''%'"),
+            owned.leased_views,
+            owned.active_leases,
+            handle
+                .reactive()
+                .expect("a frontend")
+                .active_watcher_count()
+        )
+    }
+
+    fn apply(self, step: E2ETransition) -> Self {
         assert!(
             WideE2EMachine::preconditions(&self.state, &step),
             "{step:?} is not allowed here"
         );
         let state = WideE2EMachine::apply(self.state, &step);
-        let collector = SpanCollector::global();
-        collector.reset();
+        SpanCollector::global().reset();
         let sut = <ComposedSut<WideE2E> as StateMachineTest>::apply(self.sut, &state, step);
+        Self { sut, state }
+    }
+
+    fn step(self, name: &str, step: E2ETransition) -> Self {
+        let session = self.apply(step);
+        let collector = SpanCollector::global();
         let sql = collector.sql_breakdown();
         let count = |statements: &[(String, usize)]| -> usize {
             statements.iter().map(|(_, count)| count).sum()
@@ -53,24 +103,25 @@ impl Session {
                 text.split_whitespace().collect::<Vec<_>>().join(" ")
             );
         }
-        Self { sut, state }
+        println!("[page]\tcounts\t{name}\t{}", session.counts());
+        session
     }
 }
 
 #[test]
 fn page_changes_and_a_restart() {
-    let state = wide_e2e_ref();
-    let sut = <ComposedSut<WideE2E> as StateMachineTest>::init_test(&state);
+    let mut session = Session::boot();
+    println!("[page]\tcounts\tstart\t{}", session.counts());
+    let state = &session.state;
     let pages: Vec<EntityUri> = state
         .all_block_ids()
         .into_iter()
         .filter(|id| state.is_page_block(id))
-        .filter(|id| WideE2EMachine::preconditions(&state, &go_to(id)))
+        .filter(|id| WideE2EMachine::preconditions(state, &go_to(id)))
         .collect();
     println!("[page]\tpages\t{pages:?}");
     assert!(pages.len() >= 4, "only {} pages to go to", pages.len());
 
-    let mut session = Session { sut, state };
     for (i, page) in pages.iter().take(4).enumerate() {
         session = session.step(&format!("page {} first time", i + 1), go_to(page));
     }
@@ -80,5 +131,55 @@ fn page_changes_and_a_restart() {
     session = session.step("restart", E2ETransition::Reboot(Reboot));
     for i in [0, 1] {
         session = session.step(&format!("page {} after restart", i + 1), go_to(&pages[i]));
+    }
+}
+
+#[test]
+fn one_letter_beside_many_views() {
+    let host = EntityUri::parse("block:many-views-host").expect("a block uri");
+    let mut session = Session::boot()
+        .step(
+            "create",
+            E2ETransition::CreateBlockUnderFocus(CreateBlockUnderFocus {
+                content: "host".to_string(),
+                id: Some(host.clone()),
+            }),
+        )
+        .step(
+            "focus",
+            E2ETransition::FocusEditableText(FocusEditableText { block_id: host }),
+        );
+    let letter = |text: &str| {
+        E2ETransition::TypeChars(TypeChars {
+            text: text.to_string(),
+        })
+    };
+    session = session.step("warm-up", letter("x"));
+
+    let mut held = Vec::new();
+    for views in [0, 100, 1000] {
+        let engine = session.sut.handle().engine().expect("a Turso boot").clone();
+        for i in held.len()..views {
+            // The text that `watch_ui` sends for one block.
+            let sql = format!(
+                "SELECT * FROM block WHERE id = 'block:absent-{i}' OR parent_id = \
+                 'block:absent-{i}'"
+            );
+            held.push(
+                session
+                    .sut
+                    .runtime()
+                    .block_on(engine.subscribe_sql(&sql))
+                    .expect("open a view"),
+            );
+        }
+        drop(engine);
+        for text in ["a", "b", "c", "d", "e"] {
+            let name = format!("letter beside {views}");
+            let (after, costs) = measure(|| session.apply(letter(text)));
+            session = after;
+            print!("{}", costs.lines(&name));
+        }
+        println!("[page]\tcounts\tbeside {views}\t{}", session.counts());
     }
 }
