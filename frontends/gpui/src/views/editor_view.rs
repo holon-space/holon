@@ -247,19 +247,9 @@ impl EditorView {
                                 "Copy block ID",
                             ))
                             .on_click(move |_, _window, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    bare_for_copy.clone(),
-                                ));
-                                crate::share_ui::DegradedToastSink::push(
-                                    crate::share_ui::DegradedToast {
-                                        kind: crate::share_ui::ToastKind::Local(
-                                            crate::share_ui::LocalToastKind::Info,
-                                        ),
-                                        subject: bare_for_copy.clone(),
-                                        detail: format!("Copied block ID {bare_for_copy}").into(),
-                                        condition: None,
-                                        refusals: None,
-                                    },
+                                let copied = crate::clipboard::copy(bare_for_copy.clone(), cx);
+                                crate::clipboard::say(
+                                    copied.map(|()| format!("Copied block ID {bare_for_copy}")),
                                     cx,
                                 );
                             }),

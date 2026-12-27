@@ -23,6 +23,7 @@ pub mod boot_error_view;
 pub mod breadcrumb;
 #[cfg(feature = "pbt")]
 pub mod bridge_hold;
+pub mod clipboard;
 pub mod di;
 pub mod entity_view_registry;
 pub mod geometry;
@@ -3825,6 +3826,9 @@ fn launch_holon_window_impl(
     if let (Some(debug), Some(bus)) = (debug.as_ref(), degraded_bus.as_ref()) {
         let _ = debug.conditions.set(bus.clone());
     }
+
+    #[cfg(target_os = "android")]
+    clipboard::show_refusals(cx);
 
     if let Some(bus) = degraded_bus {
         let async_cx = cx.to_async();

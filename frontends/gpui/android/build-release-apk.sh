@@ -61,15 +61,12 @@ mkdir -p "$BUILD/lib/arm64-v8a"
 stage_release_so "$SO" "$BUILD/lib/arm64-v8a"
 cp "$LIBCXX" "$BUILD/lib/arm64-v8a/"
 
-# Compile the vendored soft-keyboard host class (dev.gpui.mobile.GpuiTextInputView)
+# Compile the vendored classes, among them the soft-keyboard host (GpuiTextInputView),
 # to classes.dex. The GPUI Android runtime looks this class up via find_app_class +
 # JNI to raise the platform IME, and the manifest declares hasCode="true" — an APK
 # without the dex ships a keyboard that can never surface. Small and
 # self-contained (imports only android.*) — always rebuilt.
-JAVA_SRCS=(
-    "$SCRIPT_DIR/java/dev/gpui/mobile/GpuiTextInputView.java"
-    "$SCRIPT_DIR/java/dev/gpui/mobile/GpuiNativeActivity.java"
-)
+JAVA_SRCS=("$SCRIPT_DIR"/java/dev/gpui/mobile/*.java)
 mkdir -p "$BUILD/classes" "$BUILD/dex"
 javac -source 8 -target 8 -cp "$PLATFORM" -d "$BUILD/classes" "${JAVA_SRCS[@]}"
 "$SCRIPT_DIR/check-natives.sh" "$BUILD/classes" "$SO" \

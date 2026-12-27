@@ -57,6 +57,8 @@ use holon_frontend::dispatch_journal::DispatchJournal;
 use holon_frontend::reactive::BuilderServices;
 use holon_frontend::reactive::ReactiveEngine;
 
+use crate::clipboard;
+
 /// Threat-model sentences from `docs/Reference/SUBTREE_SHARING.md` (lines
 /// 34–35). Quoted verbatim — users of the share UI must see the exact wording
 /// so there's no doubt this is a bearer capability.
@@ -1509,17 +1511,8 @@ pub(crate) fn copy_button(
             .cursor_pointer()
             .child(COPY_LABEL)
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                DegradedToastSink::push(
-                    DegradedToast {
-                        kind: ToastKind::Local(LocalToastKind::Info),
-                        subject: "ui".into(),
-                        detail: "Copied to clipboard".into(),
-                        condition: None,
-                        refusals: None,
-                    },
-                    cx,
-                );
+                let copied = clipboard::copy(text.clone(), cx);
+                clipboard::say(copied.map(|()| "Copied to clipboard".into()), cx);
                 cx.stop_propagation();
             })
             .into_any_element(),
@@ -1993,7 +1986,6 @@ fn render_share_modal(
 
     let close_a = share_state.clone();
     let close_b = share_state.clone();
-    let copy_state = share_state.clone();
 
     overlay_backdrop("share-modal")
         .child(
@@ -2083,20 +2075,12 @@ fn render_share_modal(
                                 .hover(|s| s.bg(gpui::rgba(0x1d4ed8ff)))
                                 .child("Copy ticket")
                                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        ticket_for_copy.clone(),
-                                    ));
-                                    copy_state.update(cx, |s, cx| {
-                                        s.push_toast(DegradedToast {
-                                            kind: ToastKind::Local(LocalToastKind::Info),
-                                            subject: "ui".into(),
-                                            detail: "Ticket copied to clipboard".into(),
-                                            condition: None,
-                                            refusals: None,
-                                        });
-                                        cx.emit(NotifyShareUi);
-                                        cx.notify();
-                                    });
+                                    let copied =
+                                        clipboard::copy_secret(ticket_for_copy.clone(), cx);
+                                    clipboard::say(
+                                        copied.map(|()| "Ticket copied to clipboard".into()),
+                                        cx,
+                                    );
                                 }),
                         )
                         .child(
@@ -2208,45 +2192,31 @@ fn render_accept_modal(
                                 .hover(|s| s.bg(gpui::rgba(0x1d4ed8ff)))
                                 .child("Paste & accept")
                                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    let clip = cx
-                                        .read_from_clipboard()
-                                        .and_then(|c| c.text().map(|s| s.to_string()))
-                                        .unwrap_or_default();
-                                    let focused = engine
-                                        .focused_block()
-                                        .map(|u| u.as_str().to_string())
-                                        .unwrap_or_default();
-                                    if clip.trim().is_empty() {
-                                        paste_state.update(cx, |s, cx| {
-                                            s.accept_error = Some(
-                                                "clipboard is empty; copy a ticket first".into(),
-                                            );
+                                    let ticket =
+                                        clipboard::paste(cx).and_then(|text| match text.trim() {
+                                            "" => Err("Nothing pasted: copy a ticket first".into()),
+                                            ticket => Ok(ticket.to_string()),
+                                        });
+                                    let parent = engine.focused_block().ok_or_else(|| {
+                                        "no focused block; click a parent block first".to_string()
+                                    });
+                                    match ticket.and_then(|ticket| Ok((ticket, parent?))) {
+                                        Ok((ticket, parent)) => dispatch_accept(
+                                            session.clone(),
+                                            rt_handle.clone(),
+                                            engine.ui_watermark().clone(),
+                                            paste_state.clone(),
+                                            window_handle,
+                                            &async_cx,
+                                            parent.as_str().to_string(),
+                                            ticket,
+                                        ),
+                                        Err(reason) => paste_state.update(cx, |s, cx| {
+                                            s.accept_error = Some(reason);
                                             cx.emit(NotifyShareUi);
                                             cx.notify();
-                                        });
-                                        return;
+                                        }),
                                     }
-                                    if focused.is_empty() {
-                                        paste_state.update(cx, |s, cx| {
-                                            s.accept_error = Some(
-                                                "no focused block; click a parent block first"
-                                                    .into(),
-                                            );
-                                            cx.emit(NotifyShareUi);
-                                            cx.notify();
-                                        });
-                                        return;
-                                    }
-                                    dispatch_accept(
-                                        session.clone(),
-                                        rt_handle.clone(),
-                                        engine.ui_watermark().clone(),
-                                        paste_state.clone(),
-                                        window_handle,
-                                        &async_cx,
-                                        focused,
-                                        clip.trim().to_string(),
-                                    );
                                 }),
                         )
                         .child(

@@ -116,6 +116,9 @@ enum Step {
     /// Clipboard holds the drawn invite; Paste fills the field and asks to
     /// confirm when the field is not blank.
     Paste(Drawn, Input),
+    /// The clipboard holds a picture and no text. Paste says so and leaves the
+    /// field as it is.
+    PasteNoText(Input),
     /// The drawn invite entered into the field from the keyboard; its last
     /// [`TYPED_CHARS`] key by key, what is before them with the paste shortcut.
     /// First the given number of Backspace presses erase the old text's end.
@@ -123,10 +126,18 @@ enum Step {
     /// The drawn invite entered key by key to its last char, after
     /// Backspace has erased the old text char by char.
     TypeWhole(Drawn),
+    /// Select the whole text of the field and copy it, or cut it.
+    TakeFromField(Take),
     Join(Input),
     ConfirmAdopt(Input),
     Dismiss(Input),
     Reopen(Input),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Take {
+    Copy,
+    Cut,
 }
 
 fn input() -> impl Strategy<Value = Input> {
@@ -169,6 +180,8 @@ fn step() -> impl Strategy<Value = Step> {
         2 => input().prop_map(Step::CopyInvite),
         2 => input().prop_map(Step::Cancel),
         3 => (drawn(), input()).prop_map(|(d, i)| Step::Paste(d, i)),
+        1 => input().prop_map(Step::PasteNoText),
+        1 => prop_oneof![Just(Take::Copy), Just(Take::Cut)].prop_map(Step::TakeFromField),
         2 => typed(),
         2 => input().prop_map(Step::Join),
         3 => input().prop_map(Step::ConfirmAdopt),
@@ -183,7 +196,7 @@ fn static_examples() -> Vec<Vec<Step>> {
     vec![
         // A second Offer while one is live: the refusal is painted.
         vec![Step::Offer(Tap), Step::Offer(Click), Step::Cancel(Tap)],
-        // An empty paste: the Pre refuses before any dispatch.
+        // An empty paste: nothing comes into the field, nothing is dispatched.
         vec![Step::Paste(Drawn::Empty, Tap), Step::ConfirmAdopt(Tap)],
         vec![Step::Paste(Drawn::Whitespace, Click), Step::Dismiss(Click)],
         vec![
@@ -202,6 +215,21 @@ fn static_examples() -> Vec<Vec<Step>> {
         vec![
             Step::Paste(Drawn::ClosedOffer, Tap),
             Step::ConfirmAdopt(Tap),
+        ],
+        // No text to paste: over an empty field, and over an invite that waits
+        // for its confirm.
+        vec![
+            Step::PasteNoText(Tap),
+            Step::Paste(Drawn::Garbage, Tap),
+            Step::PasteNoText(Click),
+            Step::ConfirmAdopt(Tap),
+        ],
+        // An invite leaves the field again.
+        vec![
+            Step::Paste(Drawn::ClosedOffer, Tap),
+            Step::TakeFromField(Take::Copy),
+            Step::TakeFromField(Take::Cut),
+            Step::TakeFromField(Take::Copy),
         ],
         // Keyboard only: every control reached by Tab and pressed by Enter,
         // and invites typed into the field.
@@ -533,11 +561,32 @@ impl Booted {
             .update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_string())));
     }
 
-    fn clipboard(&self) -> Option<String> {
+    fn set_clipboard_picture(&self) {
+        let picture = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![0x89, b'P', b'N', b'G']);
         self.app
             .borrow_mut()
+            .update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_image(&picture)));
+    }
+
+    /// The clipboard holds `text`, marked as sensitive.
+    fn expect_secret_copy(&self, text: &str, what: &str) -> Result<(), String> {
+        let item = self
+            .app
+            .borrow_mut()
             .update(|cx| cx.read_from_clipboard())
-            .and_then(|item| item.text())
+            .ok_or_else(|| format!("{what} left an empty clipboard"))?;
+        let got = item.text().unwrap_or_default();
+        if got != text {
+            return Err(format!(
+                "{what} left {} chars on the clipboard, not {}",
+                got.len(),
+                text.len()
+            ));
+        }
+        if item.metadata().map(String::as_str) != Some("sensitive") {
+            return Err(format!("{what} did not mark the invite as sensitive"));
+        }
+        Ok(())
     }
 
     fn shutdown(self) {
@@ -732,14 +781,7 @@ fn apply(booted: &Booted, fx: &mut Fixture, step: Step) -> Result<(), String> {
             booted.set_clipboard("clipboard before the copy");
             booted.press(COPY_INVITE, input)?;
             booted.settle(OP_SETTLE);
-            let got = booted.clipboard();
-            if got.as_deref() != Some(shown.as_str()) {
-                return Err(format!(
-                    "Copy invite left {} chars on the clipboard, not the {} painted",
-                    got.map_or(0, |g| g.len()),
-                    shown.len()
-                ));
-            }
+            booted.expect_secret_copy(&shown, "Copy invite")?;
         }
         Step::Cancel(input) => {
             if booted.text(INVITE).is_none() {
@@ -751,11 +793,19 @@ fn apply(booted: &Booted, fx: &mut Fixture, step: Step) -> Result<(), String> {
                 return Err("Cancel left the offer live".into());
             }
         }
+        Step::Paste(Drawn::Empty, input) => {
+            booted.set_clipboard("");
+            paste_without_text(booted, input)?;
+        }
         Step::Paste(kind, input) => {
             let text = drawn_text(fx, kind, " \n\t ");
             booted.set_clipboard(&text);
             fx.field = Some(kind);
             ask_to_confirm(booted, fx, PASTE, input, &text)?;
+        }
+        Step::PasteNoText(input) => {
+            booted.set_clipboard_picture();
+            paste_without_text(booted, input)?;
         }
         Step::Type(kind, _) | Step::TypeWhole(kind) => {
             let text = drawn_text(fx, kind, "   ");
@@ -777,6 +827,37 @@ fn apply(booted: &Booted, fx: &mut Fixture, step: Step) -> Result<(), String> {
                 CONFIRM_ADOPT,
                 "the field changed after the last ask",
             )?;
+        }
+        Step::TakeFromField(take) => {
+            let held = booted.text(FIELD).unwrap_or_default();
+            booted.set_clipboard("clipboard before the copy");
+            booted.focus_by_tab(FIELD)?;
+            booted.shortcut("a");
+            booted.shortcut(match take {
+                Take::Copy => "c",
+                Take::Cut => "x",
+            });
+            booted.settle(OP_SETTLE);
+            if !held.is_empty() {
+                booted.expect_secret_copy(&held, "a copy from the field")?;
+            }
+            let left = booted.text(FIELD).unwrap_or_default();
+            let wanted = match take {
+                Take::Copy => held.as_str(),
+                Take::Cut => "",
+            };
+            if left != wanted {
+                return Err(format!(
+                    "{take:?} left {} chars in the field, not {}",
+                    left.len(),
+                    wanted.len()
+                ));
+            }
+            if matches!(take, Take::Cut) && !held.is_empty() {
+                fx.field = Some(Drawn::Empty);
+                fx.pasted = None;
+                absent(booted, CONFIRM_ADOPT, "the field was cut")?;
+            }
         }
         Step::Join(input) => {
             let text = booted.text(FIELD).unwrap_or_default();
@@ -820,6 +901,23 @@ fn drawn_text(fx: &Fixture, kind: Drawn, whitespace: &str) -> String {
         Drawn::UnknownContainer => fx.unknown_container.clone(),
         Drawn::ClosedOffer => fx.closed.clone(),
     }
+}
+
+/// Paste says that there is no text, and the field keeps what it holds.
+fn paste_without_text(booted: &Booted, input: Input) -> Result<(), String> {
+    let held = booted.text(FIELD);
+    booted.press(PASTE, input)?;
+    booted.settle(OP_SETTLE);
+    expect_refusal(booted, "the clipboard holds no text", "a paste of no text")?;
+    let holds = booted.text(FIELD);
+    if holds != held {
+        return Err(format!(
+            "a paste of no text changed the field from {} to {} chars",
+            held.map_or(0, |t| t.len()),
+            holds.map_or(0, |t| t.len())
+        ));
+    }
+    Ok(())
 }
 
 /// Press Paste or Join: a blank field is refused by the Pre with no dispatch,

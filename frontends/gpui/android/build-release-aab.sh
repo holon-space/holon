@@ -67,15 +67,12 @@ mkdir -p "$BUILD/module/lib/arm64-v8a" "$BUILD/module/manifest" "$BUILD/module/d
 stage_release_so "$SO" "$BUILD/module/lib/arm64-v8a"
 cp "$LIBCXX" "$BUILD/module/lib/arm64-v8a/"
 
-# Compile the vendored soft-keyboard host class (dev.gpui.mobile.GpuiTextInputView)
+# Compile the vendored classes, among them the soft-keyboard host (GpuiTextInputView),
 # to classes.dex. This app is NO LONGER a pure no-dex NativeActivity: the GPUI
 # runtime looks this class up via find_app_class + JNI to raise the platform IME,
 # so the dex is REQUIRED in the base module (manifest hasCode="true"). Small and
 # self-contained (imports only android.*) — always rebuilt.
-JAVA_SRCS=(
-    "$SCRIPT_DIR/java/dev/gpui/mobile/GpuiTextInputView.java"
-    "$SCRIPT_DIR/java/dev/gpui/mobile/GpuiNativeActivity.java"
-)
+JAVA_SRCS=("$SCRIPT_DIR"/java/dev/gpui/mobile/*.java)
 javac -source 8 -target 8 -cp "$PLATFORM" -d "$BUILD/classes" "${JAVA_SRCS[@]}"
 "$SCRIPT_DIR/check-natives.sh" "$BUILD/classes" "$SO" \
     "$NDK/toolchains/llvm/prebuilt/$NDK_HOST/bin/llvm-nm"

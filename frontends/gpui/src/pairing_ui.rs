@@ -15,6 +15,8 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::FocusTrapElement;
+use gpui_component::input::Copy;
+use gpui_component::input::Cut;
 use gpui_component::input::Input;
 use gpui_component::input::InputEvent;
 use gpui_component::input::InputState;
@@ -24,6 +26,7 @@ use holon_api::Value;
 use holon_frontend::FrontendSession;
 use holon_frontend::render_epoch::UiWatermark;
 
+use crate::clipboard;
 use crate::geometry::BoundsRegistry;
 use crate::geometry::TransparentTracker;
 use crate::share_ui::DegradedToast;
@@ -228,12 +231,14 @@ impl PairingUiState {
                     .invite
                     .clone()
                     .expect("Copy invite is painted only while an invite is shown");
-                cx.write_to_clipboard(ClipboardItem::new_string(invite));
-                toast(
-                    LocalToastKind::Info,
-                    "Invite copied to the clipboard".into(),
-                    cx,
-                );
+                match clipboard::copy_secret(invite, cx) {
+                    Ok(()) => toast(
+                        LocalToastKind::Info,
+                        "Invite copied to the clipboard".into(),
+                        cx,
+                    ),
+                    Err(reason) => self.fail(reason, cx),
+                }
             }
             Control::Cancel => {
                 self.status = None;
@@ -249,10 +254,10 @@ impl PairingUiState {
             }
             Control::Field => {}
             Control::Paste => {
-                let text = cx
-                    .read_from_clipboard()
-                    .and_then(|item| item.text())
-                    .unwrap_or_default();
+                let text = match clipboard::paste(cx) {
+                    Ok(text) => text,
+                    Err(reason) => return self.fail(reason, cx),
+                };
                 // The field is one line; gpui refuses to shape a line break.
                 let text = text.trim().lines().collect::<Vec<_>>().join(" ");
                 self.field
@@ -430,6 +435,35 @@ fn toast(kind: LocalToastKind, detail: String, cx: &mut App) {
     );
 }
 
+/// The field, whose own copy and cut would put the invite on the clipboard as a
+/// text that the system may show.
+fn invite_field(field: &Entity<InputState>) -> Div {
+    fn copy(field: &Entity<InputState>, cx: &mut App) -> bool {
+        cx.stop_propagation();
+        let selected = field.read(cx).selected_value().to_string();
+        if selected.is_empty() {
+            return false;
+        }
+        let copied = clipboard::copy_secret(selected, cx);
+        let done = copied.is_ok();
+        if let Err(reason) = copied {
+            clipboard::say(Err(reason), cx);
+        }
+        done
+    }
+    let (copied, cut) = (field.clone(), field.clone());
+    div()
+        .capture_action(move |_: &Copy, _, cx| {
+            copy(&copied, cx);
+        })
+        .capture_action(move |_: &Cut, window, cx| {
+            if copy(&cut, cx) {
+                cut.update(cx, |field, cx| field.replace("", window, cx));
+            }
+        })
+        .child(Input::new(field))
+}
+
 /// The section, for the Settings modal.
 pub fn render_devices_section(
     state: &Entity<PairingUiState>,
@@ -524,7 +558,7 @@ pub fn render_devices_section(
                 PAIRING_INVITE_FIELD.to_string(),
                 "pairing_invite_field",
                 bounds.clone(),
-                div().child(Input::new(&s.field)).into_any_element(),
+                invite_field(&s.field).into_any_element(),
             )
             .with_displayed_text(field_value)
             .with_focused(field_focused)
