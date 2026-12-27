@@ -958,8 +958,8 @@ impl OwnedShare {
 
 // ---- The property ----
 
-/// What the runs of one property drew, so that a kind that never came up is a
-/// failure of the generator and not a green.
+/// What the fixed and the drawn cases of one property had, so that a kind that
+/// no case has is a failure and not a green.
 #[derive(Default)]
 struct Tally(std::sync::Mutex<BTreeMap<String, usize>>);
 
@@ -1077,9 +1077,9 @@ impl Tally {
 
     fn assert_every_kind_was_drawn(&self) {
         let drawn = self.0.lock().unwrap();
-        println!("drawn: {drawn:?}");
+        println!("cases had: {drawn:?}");
         for kind in Self::KINDS {
-            assert!(drawn.contains_key(kind), "no case drew {kind}: {drawn:?}");
+            assert!(drawn.contains_key(kind), "no case has {kind}: {drawn:?}");
         }
     }
 }
@@ -1548,6 +1548,81 @@ fn an_owner_who_unshares_keeps_the_page() {
         rt.block_on(keeps_the_page(life, &tally))
             .unwrap_or_else(|e| panic!("{kind:?} share that ends at once: {e}"));
     }
+    // Each kind that the cases above do not have: 48 drawn cases can miss one.
+    let source = |code: &str| {
+        BlockContent::Source(SourceBlock {
+            language: Some("python".into()),
+            source: format!("{code}\n  print(1)"),
+            name: None,
+            header_args: HashMap::new(),
+        })
+    };
+    let link = InlineMark::Link {
+        target: holon_api::inline_mark::EntityRef::External {
+            url: "https://example.invalid/salt".into(),
+        },
+        label: "salt".into(),
+    };
+    let word = |text: &str, mark| marked(text.into(), Pick(0), Pick(1), mark);
+    let other = || vec![EntityUri::block("other")];
+    let full = DrawnLine {
+        properties: HashMap::from([
+            (
+                "_drawer_order".to_string(),
+                Value::String("effort,note".into()),
+            ),
+            ("empty".to_string(), Value::String(String::new())),
+            ("note".to_string(), Value::String("one\ntwo".into())),
+        ]),
+        edges: BlockEdges {
+            requires: other(),
+            advice_suppressed: other(),
+            contributes_to: other(),
+            ..BlockEdges::default()
+        },
+        lists: true,
+        marked_as_shared: true,
+        ..plain_line(text("Crème 🍳"))
+    };
+    let life = SharedLife {
+        page: DrawnPage {
+            lines: vec![
+                plain_line(source("a = 1")),
+                plain_line(word("Butter", InlineMark::Bold)),
+                plain_line(word("Salt", link)),
+                plain_line(BlockContent::Image {
+                    path: "attachments/cake.png".into(),
+                }),
+                full,
+            ],
+            under_plain_block: true,
+            ..page(SharedKind::Block)
+        },
+        edits: vec![
+            (
+                Who::Owner,
+                Edit::Write {
+                    line: Pick(0),
+                    content: source("a = 2"),
+                },
+            ),
+            (
+                Who::Owner,
+                Edit::Move {
+                    line: Pick(1),
+                    parent: Pick(1),
+                    after: None,
+                },
+            ),
+            (Who::Owner, Edit::PlacePage { after: None }),
+            (Who::Owner, Edit::AddBrother { after: None }),
+        ],
+        ends_at_once: false,
+        role_recorded: true,
+        failed_end: None,
+    };
+    rt.block_on(keeps_the_page(life, &tally))
+        .unwrap_or_else(|e| panic!("a share with a line of each kind: {e}"));
     let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
         cases: 48,
         failure_persistence: None,
