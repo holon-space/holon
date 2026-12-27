@@ -1410,6 +1410,10 @@ pub(crate) mod holds {
     use loro::LoroDoc;
     use tokio::sync::watch;
 
+    use crate::doc_lock::DocKey;
+    use crate::doc_lock::doc_key;
+    use crate::loro_document::LoroDocument;
+
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
     pub(crate) enum Hold {
         Handshake,
@@ -1514,8 +1518,8 @@ pub(crate) mod holds {
     /// before they ask the shares, once.
     static SHARE_LOOKUP: DocHolds = Mutex::new(Vec::new());
 
-    fn is_doc(armed: &Weak<LoroDoc>, doc: &Arc<LoroDoc>) -> bool {
-        std::ptr::eq(armed.as_ptr(), Arc::as_ptr(doc))
+    fn is_doc(armed: &Weak<LoroDoc>, doc: DocKey) -> bool {
+        armed.as_ptr() as DocKey == doc
     }
 
     pub(crate) fn arm_import(doc: &Arc<LoroDoc>) -> Arc<HoldPoint> {
@@ -1528,11 +1532,12 @@ pub(crate) mod holds {
 
     fn arm_in(holds: &DocHolds, doc: &Arc<LoroDoc>) -> Arc<HoldPoint> {
         let point = HoldPoint::new();
+        let key = doc_key(doc);
         let armed_twice = {
             let mut armed = holds.lock().unwrap();
             armed
-                .retain(|(d, p)| d.strong_count() > 0 && !(is_doc(d, doc) && *p.released.borrow()));
-            let armed_twice = armed.iter().any(|(d, _)| is_doc(d, doc));
+                .retain(|(d, p)| d.strong_count() > 0 && !(is_doc(d, key) && *p.released.borrow()));
+            let armed_twice = armed.iter().any(|(d, _)| is_doc(d, key));
             armed.push((Arc::downgrade(doc), point.clone()));
             armed_twice
         };
@@ -1543,7 +1548,7 @@ pub(crate) mod holds {
         point
     }
 
-    fn take_from(holds: &DocHolds, doc: &Arc<LoroDoc>) -> Option<Arc<HoldPoint>> {
+    fn take_from(holds: &DocHolds, doc: DocKey) -> Option<Arc<HoldPoint>> {
         let mut armed = holds.lock().unwrap();
         armed
             .iter()
@@ -1552,13 +1557,13 @@ pub(crate) mod holds {
     }
 
     pub(crate) async fn at_import(doc: &Arc<LoroDoc>) {
-        if let Some(point) = take_from(&IMPORT, doc) {
+        if let Some(point) = take_from(&IMPORT, doc_key(doc)) {
             point.pass().await;
         }
     }
 
-    pub(crate) fn at_share_lookup(main: &Arc<LoroDoc>) {
-        if let Some(point) = take_from(&SHARE_LOOKUP, main) {
+    pub(crate) fn at_share_lookup(main: &LoroDocument) {
+        if let Some(point) = take_from(&SHARE_LOOKUP, main.key()) {
             futures::executor::block_on(point.pass());
         }
     }

@@ -1715,8 +1715,7 @@ impl LoroProjection {
         // is registered and its doc written before its projection writes a row.
         let sql_rows = self.read_sql_snapshot().await?;
         #[cfg(test)]
-        // ALLOW(loro_doc_escape): the hold is keyed by the document.
-        crate::iroh_advertiser::holds::at_share_lookup(&collab.doc());
+        crate::iroh_advertiser::holds::at_share_lookup(&collab);
         share_rows.extend(
             collab.with_read(|doc| registered_share_rows(doc, self.shared_trees.as_deref()))?,
         );

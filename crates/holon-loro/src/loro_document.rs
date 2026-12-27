@@ -176,6 +176,12 @@ impl LoroDocument {
         &self.doc_id
     }
 
+    /// Names the inner document. Takes no lock, because it reads no content.
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> crate::doc_lock::DocKey {
+        crate::doc_lock::doc_key(&self.doc)
+    }
+
     /// Wrap an already-constructed `Arc<LoroDoc>` into a `LoroDocument`.
     /// Used by tests and `BlockCellRegistry::with_loro_doc` (test helper)
     /// to share a doc that was set up directly via the loro crate.

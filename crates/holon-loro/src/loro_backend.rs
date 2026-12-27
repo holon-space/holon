@@ -3007,8 +3007,7 @@ impl LoroBackend {
             return Ok(None);
         };
         #[cfg(test)]
-        // ALLOW(loro_doc_escape): the hold is keyed by the document.
-        crate::iroh_advertiser::holds::at_share_lookup(&self.collab_doc.doc());
+        crate::iroh_advertiser::holds::at_share_lookup(&self.collab_doc);
         // ALLOW(entity_uri_from_raw): backend string-id resolve surface
         // (accepts both id formats)
         let uri = EntityUri::from_raw(id);
@@ -5807,8 +5806,7 @@ impl CoreOperations for LoroBackend {
             result.extend(self.layout_blocks(&traversal)?);
 
             #[cfg(test)]
-            // ALLOW(loro_doc_escape): the hold is keyed by the document.
-            crate::iroh_advertiser::holds::at_share_lookup(&self.collab_doc.doc());
+            crate::iroh_advertiser::holds::at_share_lookup(&self.collab_doc);
             // Follow mount nodes into shared trees
             if let Some(store) = &shared_trees {
                 for (mount_info, mount_parent, mount_depth) in &mounts {

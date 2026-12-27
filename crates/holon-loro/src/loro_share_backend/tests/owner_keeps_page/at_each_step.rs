@@ -117,7 +117,7 @@ fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
 struct BeforeTheEnd {
     share: OwnedShare,
     kind: SharedKind,
-    main: LoroDocument,
+    main: Arc<LoroDocument>,
     main_before: Vec<RawLine>,
     /// The document of the share, as an open editor holds it.
     old: LoroDocument,
@@ -144,9 +144,7 @@ impl BeforeTheEnd {
             .save_all()
             .await
             .map_err(|e| format!("save the main document: {e:#}"))?;
-        let global = owner.global_doc().await.map_err(|e| e.to_string())?;
-        // ALLOW(loro_doc_escape): the rig wraps the document again at once.
-        let main = LoroDocument::from_existing(global.doc(), "main".to_string());
+        let main = owner.global_doc().await.map_err(|e| e.to_string())?;
         // A second share keeps the endpoint of the owner open, so a dial for
         // the ended share gets its refusal and no timeout.
         owner
@@ -636,7 +634,7 @@ async fn a_pass_is_half_way(page: DrawnPage, tally: &Tally) -> CaseResult {
 async fn typed_without_a_pause(page: DrawnPage, tally: &Tally) -> CaseResult {
     let case = BeforeTheEnd::start(&page, false).await?;
     let old = LoroDocument::from_existing(case.old_doc.clone(), case.share.id.to_string());
-    let main = LoroDocument::from_existing(case.main.doc(), "main".to_string());
+    let main = case.main.clone();
     let before = text_of(&case.old, WRITTEN).chars().count();
     let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = ended.clone();

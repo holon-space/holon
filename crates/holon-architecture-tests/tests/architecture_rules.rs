@@ -623,6 +623,22 @@ fn latency_target_is_suppressed_by_every_filter_builder() {
 /// per file, so a `txn.doc()` anywhere else still counts as an escape.
 const WRITE_TXN_DOC_SITES: &[(&str, usize)] = &[
     ("crates/holon-loro/src/loro_share_backend.rs", 5),
+    // The batch that brings a share's lines home: the mount's place, and the
+    // mount's delete.
+    (
+        "crates/holon-loro/src/loro_share_backend/owner_unshare.rs",
+        2,
+    ),
+    // The target of the copy, which takes the open batch as its argument.
+    ("crates/holon-loro/src/subtree_copy.rs", 1),
+    (
+        "crates/holon-loro/src/loro_share_backend/tests/owner_keeps_page.rs",
+        2,
+    ),
+    (
+        "crates/holon-loro/src/loro_share_backend/tests/owner_keeps_page/at_each_step.rs",
+        5,
+    ),
     // The drain's tree move and delete of a node under a deleted carrier.
     (
         "crates/holon-integration-tests/src/pbt/composed/two_instance.rs",
@@ -761,6 +777,16 @@ const DOC_ESCAPES: &[(&str, usize)] = &[
     // +1: a test planting a page's `#+TODO` vocabulary, as org ingest stores
     // it.
     ("crates/holon-loro/src/loro_share_backend.rs", 21),
+    // The tests that arm a hold at the lookup of the shares: the hold keeps a
+    // `Weak` of the document, and one test also names the document's lock.
+    (
+        "crates/holon-loro/src/loro_share_backend/tests/owner_keeps_page/at_each_step.rs",
+        2,
+    ),
+    (
+        "crates/holon-loro/src/loro_share_backend/tests/owner_keeps_page/beside_the_owners_end.rs",
+        1,
+    ),
     // +1: the layout doc's `subscribe_root` registration, same rationale as the
     // global doc's.
     ("crates/holon-loro/src/loro_sync_controller.rs", 2),
