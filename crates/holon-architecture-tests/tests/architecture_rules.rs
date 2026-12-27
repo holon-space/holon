@@ -709,6 +709,11 @@ const DOC_ESCAPES: &[(&str, usize)] = &[
         "crates/holon-integration-tests/src/pbt/loro_sync/stub_sut.rs",
         4,
     ),
+    // A root subscription that records what each commit of a step leaves.
+    (
+        "crates/holon-integration-tests/tests/editing_suite/undo_takes_back_own_step.rs",
+        1,
+    ),
     // A writer's subscription that records each commit's stamp.
     (
         "crates/holon-integration-tests/tests/loro_suite/loro_engine_versions_equal_the_authority.rs",

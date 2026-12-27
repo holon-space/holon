@@ -325,10 +325,10 @@ async fn partial_commits(
     let document = document.expect("global doc");
     let commits = Arc::new(Mutex::new(Vec::new()));
     // ALLOW(loro_doc_escape): the callback only reads what a commit left.
-    let doc = document.doc().clone();
+    let doc = document.doc();
     let name = name.to_string();
-    let subscription = document.doc().subscribe_root(Arc::new({
-        let commits = commits.clone();
+    let subscription = doc.subscribe_root(Arc::new({
+        let (doc, commits) = (doc.clone(), commits.clone());
         move |_| commits.lock().unwrap().push(nodes(&doc, &name))
     }));
     step.await;
@@ -379,10 +379,6 @@ fn a_split_its_undo_and_its_redo_are_one_commit_each_with_loro() {
 #[test]
 fn a_join_with_lines_below_is_one_commit_with_loro() {
     let (runtime, app) = session();
-    let store = app.loro_doc_store().expect("a Loro session").clone();
-    let document = runtime
-        .block_on(async { store.read().await.get_doc(DocScope::Global).await })
-        .expect("global doc");
     let number = std::cell::Cell::new(0);
     let config = ProptestConfig {
         cases: 16,
@@ -396,19 +392,11 @@ fn a_join_with_lines_below_is_one_commit_with_loro() {
             let page = case.write(app.engine(), "block:journals", number.get(), read).await;
             let root = page.before[0][0].id.clone();
             let name = format!("{}-line", root.id());
-            let commits = Arc::new(Mutex::new(Vec::new()));
-            // ALLOW(loro_doc_escape): the callback only reads what a commit left.
-            let doc = document.doc().clone();
-            let subscription = document.doc().subscribe_root(Arc::new({
-                let commits = commits.clone();
-                move |_| commits.lock().unwrap().push(nodes(&doc, &name))
-            }));
-            page.join(app.engine()).await.expect("a join");
+            let parts = partial_commits(&app, &name, async {
+                page.join(app.engine()).await.expect("a join");
+            })
+            .await;
             page.is_joined(&read(&root).await)?;
-            drop(subscription);
-            let commits = commits.lock().unwrap();
-            let joined = commits.last().expect("the join commits");
-            let parts = commits.iter().filter(|left| *left != joined).count();
             prop_assert_eq!(parts, 0, "commits that leave a part of the join");
             Ok(())
         })?;
