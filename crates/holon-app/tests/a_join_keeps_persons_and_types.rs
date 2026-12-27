@@ -296,6 +296,25 @@ impl Device {
         );
     }
 
+    /// Every column of one person's row that holds something.
+    async fn whole_person(&self, id: &str) -> BTreeMap<String, String> {
+        let sql = format!("SELECT * FROM person WHERE id = '{id}'");
+        let rows = self
+            .engine
+            .db_handle()
+            .query(&sql, Default::default())
+            .await
+            .expect("reading a person");
+        assert_eq!(rows.len(), 1, "{id}");
+        rows[0]
+            .iter()
+            .map(|(column, value)| (column.to_string(), value))
+            .filter(|(_, value)| !value.is_null())
+            .map(|(column, value)| (column, format!("{value:?}")))
+            .filter(|(_, text)| !text.ends_with("(\"{}\")") && !text.ends_with("({})"))
+            .collect()
+    }
+
     async fn stop(self) {
         holon_app::shutdown_session(&self.injector)
             .await
@@ -334,10 +353,25 @@ async fn join(own: bool, owner_type: bool) {
     }
 
     let joiner = boot(own_dir.path()).await;
+    let mut stored_list = None;
+    let mut open_list = None;
     joiner.page("own-page").await;
     if own {
         joiner.person("person:pj", "pj@example.org").await;
-        joiner.person("person:both", "joiner@example.org").await;
+        joiner
+            .run(
+                "person",
+                "create",
+                &[
+                    ("id", "person:both".into()),
+                    ("email", "joiner@example.org".into()),
+                    ("phone", "+49 30 1".into()),
+                    ("role", "Painter".into()),
+                    ("nickname", "Bo".into()),
+                ],
+            )
+            .await
+            .expect("create a person with more fields");
         joiner.declare("gen_own", &["title"]).await;
         joiner.row("gen_own", "gen-own:r1", "j1").await;
         joiner
@@ -347,6 +381,14 @@ async fn join(own: bool, owner_type: bool) {
         if owner_type {
             joiner.declare("gen_both", &["title", "weight"]).await;
             joiner.row("gen_both", "gen-both:joiner", "jb").await;
+            let sql = "SELECT id, title FROM gen_both";
+            let list = joiner.engine.matview_manager().ensure_view(sql).await;
+            stored_list = Some(list.expect("a stored list of the type"));
+            let open = joiner
+                .engine
+                .query_and_watch(sql.to_string(), Default::default(), None)
+                .await;
+            open_list = Some(open.expect("an open list of the type"));
         }
     }
 
@@ -371,12 +413,28 @@ async fn join(own: bool, owner_type: bool) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     joiner.stop().await;
+    drop(open_list);
 
     let joiner = boot(own_dir.path()).await;
     joiner
         .comes_to_hold("the first start after the join", &wanted)
         .await;
     assert!(joiner.session.boot_report().failed().is_empty());
+    assert_eq!(
+        joiner.whole_person("person:both").await,
+        owner.whole_person("person:both").await,
+        "a person that both hold is the owner's, whole"
+    );
+    if let Some(list) = &stored_list {
+        let shown = joiner
+            .engine
+            .matview_manager()
+            .query_view(list)
+            .await
+            .expect("the stored list stands again");
+        let ids: Vec<_> = shown.iter().map(|row| row["id"].as_string()).collect();
+        assert_eq!(ids, [Some("gen-both:owner")]);
+    }
     if own {
         joiner.notice_names(owner_type);
         for (entity, id, field) in [
@@ -446,4 +504,39 @@ fn a_join_to_an_owner_with_own_types_keeps_own_persons_and_types() {
 #[test]
 fn a_fresh_device_shows_the_owners_persons_and_types() {
     on_a_runtime(false, true);
+}
+
+/// Fixed case: one removal of one property, on a real session.
+#[test]
+fn a_property_removed_in_the_document_leaves_the_database() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let device = boot(dir.path()).await;
+        device.person("person:pj", "pj@example.org").await;
+        let created = rows(&[&[("person:pj", "pj@example.org")]]);
+        device.comes_to_hold("after the create", &created).await;
+        let bare = device.whole_person("person:pj").await;
+        for (value, stays) in [(Value::from("Bo"), true), (Value::REMOVED, false)] {
+            let params = [
+                ("id", "person:pj".into()),
+                ("field", "nickname".into()),
+                ("value", value),
+            ];
+            (device.run("person", "set_field", &params).await).expect("set a property");
+            let mut shown = BTreeMap::new();
+            for _ in 0..100 {
+                shown = device.whole_person("person:pj").await;
+                if (shown != bare) == stays {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(shown != bare, stays, "{shown:?}");
+        }
+        device.stop().await;
+    });
 }
