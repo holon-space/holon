@@ -95,7 +95,16 @@ impl SutTypedEntityLoro for LoroTypedEntityReader {
         let mut rows: Vec<Vec<String>> = self
             .doc
             .with_read(|doc| {
-                let root = doc.get_map(format!("entity:{}", scheme.as_str()));
+                let name = format!("entity:{}", scheme.as_str());
+                // `get_map` registers a missing root in this peer's state alone,
+                // and the two-device check compares whole states.
+                if doc
+                    .get_by_path(&[loro::Index::Key(name.as_str().into())])
+                    .is_none()
+                {
+                    return Ok(Vec::new());
+                }
+                let root = doc.get_map(name);
                 let entities = match root.get_deep_value() {
                     LoroValue::Map(m) => m,
                     other => panic!("the type root map read as {other:?}"),
