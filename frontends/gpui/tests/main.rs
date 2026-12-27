@@ -60,6 +60,8 @@ mod layout_matrix;
 mod layout_scroll;
 mod layout_smoke;
 mod left_sidebar_scroll;
+#[cfg(feature = "pbt")]
+mod list_keeps_its_place_windowed_pbt;
 mod list_max_scroll_reaches_tail;
 mod list_scroll_spike;
 mod live_block_id_windowed;

@@ -304,13 +304,30 @@ impl ReactiveShell {
                 reactive_view.children_signal_vec().to_stream(),
             )
         };
+        #[cfg(feature = "pbt")]
+        let list_key = reactive_view.stable_cache_key();
         cx.spawn(async move |this, cx| {
             use futures::StreamExt;
             while let Some(diff) = stream.next().await {
                 #[cfg(feature = "pbt")]
                 crate::bridge_hold::wait_while_diff_held(&diff).await;
+                #[cfg(feature = "pbt")]
+                let (diffs, mut held) =
+                    crate::bridge_hold::gather_while_list_held(list_key, diff, &mut stream).await;
+                #[cfg(not(feature = "pbt"))]
+                let diffs = [diff];
                 let _ = this.update(cx, |view, cx| {
-                    view.apply_diff(diff, cx);
+                    for diff in diffs {
+                        #[cfg(feature = "pbt")]
+                        if let Some(held) = held.as_mut() {
+                            held.before_change();
+                        }
+                        view.apply_diff(diff, cx);
+                    }
+                    #[cfg(feature = "pbt")]
+                    if let Some(held) = held {
+                        held.after_last_change();
+                    }
                 });
             }
         })
@@ -940,11 +957,13 @@ impl Render for ReactiveShell {
             );
         }
 
-        let variant = self
+        let reactive_view = self
             .reactive_view
             .as_ref()
-            .expect("collection-mode render path requires reactive_view")
-            .layout();
+            .expect("collection-mode render path requires reactive_view");
+        #[cfg(feature = "pbt")]
+        crate::bridge_hold::note_list_drawing(reactive_view.stable_cache_key());
+        let variant = reactive_view.layout();
         let row_gap_px: Pixels =
             px(variant.map_or(2.0, |l| l.gap_at(window_width(&*self.services))));
 
