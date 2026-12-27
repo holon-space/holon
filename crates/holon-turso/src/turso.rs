@@ -3714,11 +3714,7 @@ impl TursoBackend {
             .collect()
     }
 
-    pub(crate) async fn handle_ddl(
-        conn: &turso::Connection,
-        state: &ActorState,
-        sql: &str,
-    ) -> Result<()> {
+    async fn handle_ddl(conn: &turso::Connection, state: &ActorState, sql: &str) -> Result<()> {
         trace_sql("actor_ddl", sql);
         // Latency stage (matview/read-path maintenance): a `CREATE MATERIALIZED
         // VIEW watch_view_*` cold-materializes here on page navigation and can
