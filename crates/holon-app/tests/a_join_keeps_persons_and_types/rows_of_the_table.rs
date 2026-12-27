@@ -1,5 +1,6 @@
 //! Rows of an own type that only the table has, from before the document held
 //! typed rows: a join shows them, or keeps them in a table that a notice names.
+//! The type takes rows after it, and a second join leaves the kept table alone.
 //!
 //! @pbt kind harness
 //! @pbt covers rows-of-the-table-outlive-a-join — for each drawn set of own
@@ -12,16 +13,24 @@ use super::*;
 /// One type that both devices declare.
 #[derive(Debug, Clone)]
 struct OwnType {
-    /// The owner declares one more field.
+    /// Each owner declares one more field than the one before.
     differs: bool,
     /// Rows of this device in its document and its table.
     in_document: usize,
-    /// Rows of this device in its table only.
+    /// Rows of this device in its table only, before each join.
     in_table: usize,
     /// One more row in the table only, with the id of the owner's row.
     owners_id: bool,
     /// The database holds the table that an earlier join would have left.
     left_before: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Case {
+    types: Vec<OwnType>,
+    /// The process of the start that joins dies as soon as the new table of one
+    /// type has its rows. Its notice dies with it.
+    dies: bool,
 }
 
 const LEFT_BEFORE: &str = "a row from before";
@@ -41,17 +50,63 @@ fn own_type() -> impl Strategy<Value = OwnType> {
     )
 }
 
+fn case() -> impl Strategy<Value = Case> {
+    let dies = proptest::bool::weighted(if CAN_DIE { 0.25 } else { 0.0 });
+    (proptest::collection::vec(own_type(), 1..6), dies)
+        .prop_map(|(types, dies)| Case { types, dies })
+}
+
+const CAN_DIE: bool = cfg!(all(unix, feature = "crash-injection"));
+/// The folder of [`a_start_that_dies`].
+const DYING_DIR: &str = "HOLON_TEST_DYING_START_DIR";
+
+/// Not a check of its own: the start that dies, in its own process.
+#[cfg(all(unix, feature = "crash-injection"))]
+#[test]
+fn a_start_that_dies() {
+    let Ok(dir) = std::env::var(DYING_DIR) else {
+        return;
+    };
+    holon_filesystem::crash_injection::arm("typed_rows_written");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(boot(Path::new(&dir)));
+}
+
+fn die_in_a_start(dir: &Path) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_join_keeps_persons_and_types::rows_of_the_table::a_start_that_dies",
+            "--nocapture",
+        ])
+        .env(DYING_DIR, dir)
+        .output()
+        .expect("a process");
+    assert_eq!(
+        out.status.code(),
+        None,
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn id(name: &str, row: &str) -> String {
     format!("{}:{row}", name.replace('_', "-"))
 }
 
 impl OwnType {
-    fn only_in_table(&self, name: &str) -> BTreeMap<String, String> {
+    fn only_in_table(&self, name: &str, join: usize) -> BTreeMap<String, String> {
         let mut rows: BTreeMap<_, _> = (0..self.in_table)
-            .map(|n| (id(name, &format!("t{n}")), format!("table {n}")))
+            .map(|n| {
+                (
+                    id(name, &format!("t{join}{n}")),
+                    format!("table {join} {n}"),
+                )
+            })
             .collect();
         if self.owners_id {
-            rows.insert(id(name, "owner"), "table owner".to_string());
+            rows.insert(id(name, &format!("owner{join}")), "table owner".to_string());
         }
         rows
     }
@@ -61,6 +116,15 @@ impl OwnType {
             .map(|n| (id(name, &format!("d{n}")), format!("document {n}")))
             .collect()
     }
+}
+
+/// What this device must show and keep of one type.
+struct Expected<'a> {
+    name: String,
+    of: &'a OwnType,
+    shown: BTreeMap<String, String>,
+    /// The rows of each table that a join set aside, as first read.
+    kept: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Device {
@@ -110,6 +174,17 @@ impl Device {
         Some(format!("{table} shows {shown:?}, wanted {wanted:?}"))
     }
 
+    async fn indexes(&self, table: &str) -> usize {
+        let sql = format!(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL \
+             AND tbl_name = '{table}'"
+        );
+        let rows = (self.engine.db_handle())
+            .query(&sql, Default::default())
+            .await;
+        rows.expect("the indexes").len()
+    }
+
     fn notices_of(&self, name: &str) -> Vec<String> {
         (self.bus.current().iter())
             .filter(|c| c.subject == name)
@@ -118,40 +193,38 @@ impl Device {
     }
 }
 
-/// Every difference between what this device held and what it has after the
-/// join.
-async fn differences(types: &[OwnType]) -> Vec<String> {
-    let (own_dir, owner_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let owner = boot(owner_dir.path()).await;
-    let joiner = boot(own_dir.path()).await;
-    let named: Vec<(String, &OwnType)> = (types.iter().enumerate())
-        .map(|(n, of)| (format!("gen_t{n}"), of))
+/// The fields that the owner of each join declares for a type that differs.
+const OWNERS_FIELDS: [&[&str]; 2] = [&["title", "colour"], &["title", "colour", "weight"]];
+const STARTS: [&str; 3] = ["the start that joins", "one more start", "a third start"];
+
+/// Every difference between what this device held and what it has after each of
+/// two joins.
+async fn differences(case: &Case) -> Vec<String> {
+    let own_dir = tempfile::tempdir().unwrap();
+    let mut joiner = boot(own_dir.path()).await;
+    let mut expected: Vec<Expected> = (case.types.iter().enumerate())
+        .map(|(n, of)| {
+            let name = format!("gen_t{n}");
+            let shown = of.in_document(&name);
+            let kept = BTreeMap::new();
+            Expected {
+                name,
+                of,
+                shown,
+                kept,
+            }
+        })
         .collect();
-    owner.page("owner-page").await;
-    for (name, of) in &named {
-        let theirs: &[&str] = if of.differs {
-            &["title", "colour"]
-        } else {
-            &["title"]
-        };
-        owner.declare(name, theirs).await;
-        owner.row(name, &id(name, "owner"), "owner").await;
+    for Expected {
+        name, of, shown, ..
+    } in &mut expected
+    {
         joiner.declare(name, &["title"]).await;
-        for (id, title) in of.in_document(name) {
-            joiner.row(name, &id, &title).await;
-        }
-        let raw = format!("{name}_raw");
-        let reached = joiner.comes_to_show(&raw, &of.in_document(name)).await;
-        assert_eq!(reached, None, "before the join");
-        for (id, title) in of.only_in_table(name) {
-            joiner
-                .sql(&format!(
-                    "INSERT INTO {raw} (id, title) VALUES ('{id}', '{title}')"
-                ))
-                .await;
+        for (id, title) in &*shown {
+            joiner.row(name, id, title).await;
         }
         if of.left_before {
-            let left = format!("{raw}__quarantined");
+            let left = format!("{name}_raw__quarantined");
             joiner
                 .sql(&format!("CREATE TABLE {left} (id TEXT, title TEXT)"))
                 .await;
@@ -163,73 +236,151 @@ async fn differences(types: &[OwnType]) -> Vec<String> {
                 .await;
         }
     }
-    copy_from(&joiner, &owner).await;
-    let before = joiner.tables().await;
-    joiner.stop().await;
 
     let mut red = Vec::new();
-    for start in ["the start that joins", "one more start"] {
-        let joiner = boot(own_dir.path()).await;
-        let failed = joiner.session.boot_report().failed();
-        if !failed.is_empty() {
-            red.push(format!("{start}: failed steps {failed:?}"));
-        }
-        let tables = joiner.tables().await;
-        for (name, of) in &named {
-            let only_in_table = of.only_in_table(name);
-            let mut wanted = rows(&[&[(id(name, "owner").as_str(), "owner")]]);
-            if !of.differs {
-                wanted.extend(of.in_document(name));
-                wanted.extend(only_in_table.clone());
-            }
-            let shown = joiner.comes_to_show(name, &wanted).await;
-            red.extend(shown.map(|shown| format!("{start}: {shown}")));
-
+    for (join, owners_fields) in OWNERS_FIELDS.into_iter().enumerate() {
+        let owner_dir = tempfile::tempdir().unwrap();
+        let owner = boot(owner_dir.path()).await;
+        owner.page(&format!("owner-page-{join}")).await;
+        for Expected {
+            name, of, shown, ..
+        } in &mut expected
+        {
+            let theirs: &[&str] = if of.differs {
+                owners_fields
+            } else {
+                &["title"]
+            };
+            let owners_row = id(name, &format!("owner{join}"));
+            owner.declare(name, theirs).await;
+            owner.row(name, &owners_row, "owner").await;
             let raw = format!("{name}_raw");
-            let new: Vec<&String> = (tables.iter())
-                .filter(|table| table.starts_with(&raw) && !before.contains(table))
-                .collect();
-            let notices = joiner.notices_of(name);
-            let kept = of.differs && !only_in_table.is_empty();
-            match new.as_slice() {
-                [] if !kept => {}
-                [place] if kept => {
-                    let held = joiner.titles(place).await;
-                    if !only_in_table
-                        .iter()
-                        .all(|(id, title)| held.get(id) == Some(title))
-                    {
-                        red.push(format!(
-                            "{start}: {place} holds {held:?}, not {only_in_table:?}"
-                        ));
-                    }
-                    let count = format!("{} row", only_in_table.len());
-                    let told = (notices.iter())
-                        .filter(|n| [name.as_str(), &count, place].iter().all(|t| n.contains(t)))
-                        .count();
-                    if told != usize::from(start == "the start that joins") {
-                        red.push(format!("{start}: {count} in {place}, told: {notices:?}"));
-                    }
-                }
-                new => red.push(format!(
-                    "{start}: {only_in_table:?} of {name} are in no table that is shown; new \
-                     tables {new:?}"
-                )),
+            let reached = joiner.comes_to_show(&raw, shown).await;
+            assert_eq!(reached, None, "before join {join}");
+            for (id, title) in of.only_in_table(name, join) {
+                joiner
+                    .sql(&format!(
+                        "INSERT INTO {raw} (id, title) VALUES ('{id}', '{title}')"
+                    ))
+                    .await;
             }
-            if !kept && !notices.is_empty() {
-                red.push(format!("{start}: nothing to tell of {name}: {notices:?}"));
+            if of.differs {
+                shown.clear();
+            } else {
+                shown.extend(of.only_in_table(name, join));
             }
-            if of.left_before {
-                let left = joiner.titles(&format!("{raw}__quarantined")).await;
-                if left != rows(&[&[(id(name, "left").as_str(), LEFT_BEFORE)]]) {
-                    red.push(format!("{start}: the table from before holds {left:?}"));
-                }
+            shown.insert(owners_row, "owner".to_string());
+        }
+        if join > 0 {
+            // Holon refuses to pair a device again while it holds this record.
+            let record = joiner.store_dir().join(pairing_swap::RECORD_NAME);
+            std::fs::remove_file(record).expect("the record of the join before");
+        }
+        copy_from(&joiner, &owner).await;
+        let before = joiner.tables().await;
+        for (n, start) in STARTS.into_iter().enumerate() {
+            joiner.stop().await;
+            let dies = case.dies && n == 0;
+            if dies {
+                die_in_a_start(own_dir.path());
+            }
+            joiner = boot(own_dir.path()).await;
+            let at = format!("join {join}, {start}");
+            let failed = joiner.session.boot_report().failed();
+            if !failed.is_empty() {
+                red.push(format!("{at}: failed steps {failed:?}"));
+            }
+            let tables = joiner.tables().await;
+            for of_type in &mut expected {
+                red.extend(
+                    (of_type
+                        .differences(&joiner, join, n == 0 && !dies, &before, &tables)
+                        .await)
+                        .into_iter()
+                        .map(|difference| format!("{at}: {difference}")),
+                );
+                let Expected { name, shown, .. } = of_type;
+                let new = id(name, &format!("new{join}{n}"));
+                joiner.row(name, &new, "new").await;
+                shown.insert(new, "new".to_string());
+                let missing = joiner.comes_to_show(name, shown).await;
+                red.extend(missing.map(|missing| format!("{at}, a new row: {missing}")));
             }
         }
-        joiner.stop().await;
+        owner.stop().await;
     }
-    owner.stop().await;
+    joiner.stop().await;
     red
+}
+
+impl Expected<'_> {
+    /// `tells`: this start tells of the rows. Its notice is dismissed here.
+    async fn differences(
+        &mut self,
+        joiner: &Device,
+        join: usize,
+        tells: bool,
+        before: &[String],
+        tables: &[String],
+    ) -> Vec<String> {
+        let (name, of) = (&self.name, self.of);
+        let mut red = Vec::new();
+        red.extend(joiner.comes_to_show(name, &self.shown).await);
+        let raw = format!("{name}_raw");
+        // The one field that is indexed is the title.
+        let indexes = joiner.indexes(&raw).await;
+        if indexes != 1 {
+            red.push(format!("{raw} has {indexes} indexes, wanted 1"));
+        }
+        let only_in_table = of.only_in_table(name, join);
+        let sets_aside = of.differs && !only_in_table.is_empty();
+        let new: Vec<&String> = (tables.iter())
+            .filter(|table| table.starts_with(&raw) && !before.contains(table))
+            .collect();
+        let notices = joiner.notices_of(name);
+        match new.as_slice() {
+            [] if !sets_aside => {}
+            [place] if sets_aside => {
+                let held = joiner.titles(place).await;
+                if !(only_in_table.iter()).all(|(id, title)| held.get(id) == Some(title)) {
+                    red.push(format!("{place} holds {held:?}, not {only_in_table:?}"));
+                }
+                self.kept.entry(place.to_string()).or_insert(held);
+                if tells {
+                    let count = format!("{} row", only_in_table.len());
+                    let told =
+                        |n: &String| [name.as_str(), &count, place].iter().all(|t| n.contains(t));
+                    if !matches!(notices.as_slice(), [only] if told(only)) {
+                        red.push(format!("{count} in {place}, told: {notices:?}"));
+                    }
+                }
+            }
+            new => red.push(format!(
+                "{only_in_table:?} of {name} are in no table that is shown; new tables {new:?}"
+            )),
+        }
+        if !(tells && sets_aside) && !notices.is_empty() {
+            red.push(format!("nothing to tell of {name}: {notices:?}"));
+        }
+        for condition in joiner.bus.current() {
+            if condition.subject == *name {
+                joiner.bus.clear(&condition.condition_key());
+            }
+        }
+        for (place, rows) in &self.kept {
+            let held = joiner.titles(place).await;
+            if held != *rows {
+                red.push(format!("{place} holds {held:?}, before {rows:?}"));
+            }
+        }
+        if of.left_before {
+            let left = joiner.titles(&format!("{raw}__quarantined")).await;
+            if left != rows(&[&[(id(name, "left").as_str(), LEFT_BEFORE)]]) {
+                red.push(format!("the table from before holds {left:?}"));
+            }
+        }
+        red
+    }
 }
 
 #[test]
@@ -242,12 +393,16 @@ fn a_join_loses_no_row_that_only_the_table_has() {
         owners_id,
         left_before,
     };
-    let fixed = [vec![
+    let types = vec![
         of(true, 1, 2, false, false),
         of(true, 0, 0, true, true),
         of(true, 2, 0, false, false),
         of(false, 1, 2, false, false),
-    ]];
+    ];
+    let fixed = [false, CAN_DIE].map(|dies| Case {
+        types: types.clone(),
+        dies,
+    });
     let mut red = Vec::new();
     for case in &fixed {
         for difference in runtime.block_on(differences(case)) {
@@ -260,9 +415,8 @@ fn a_join_loses_no_row_that_only_the_table_has() {
         max_shrink_iters: 8,
         ..proptest::test_runner::Config::with_cases(4)
     };
-    let types = proptest::collection::vec(own_type(), 1..6);
-    let result = proptest::test_runner::TestRunner::new(config).run(&types, |types| {
-        let red = runtime.block_on(differences(&types));
+    let result = proptest::test_runner::TestRunner::new(config).run(&case(), |case| {
+        let red = runtime.block_on(differences(&case));
         prop_assert!(red.is_empty(), "{}", red.join("\n"));
         Ok(())
     });

@@ -77,11 +77,10 @@ fn runtime_type(name: &str, fields: &[&str]) -> TypeDefinition {
     TypeDefinition::new(
         name,
         std::iter::once(FieldSchema::new("id", "TEXT").primary_key())
-            .chain(
-                fields
-                    .iter()
-                    .map(|field| FieldSchema::new(*field, "TEXT").nullable()),
-            )
+            .chain(fields.iter().map(|field| {
+                let of = FieldSchema::new(*field, "TEXT").nullable();
+                if *field == "title" { of.indexed() } else { of }
+            }))
             .chain(FieldSchema::overflow_pair())
             .collect(),
     )
