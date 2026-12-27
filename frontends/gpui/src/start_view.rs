@@ -172,16 +172,16 @@ pub fn open_start_window<T: Send + Sync + 'static>(
         let starting = starting.clone();
         move || boot(starting)
     });
+    let opened = cx.open_window(WindowOptions::default(), |_, cx| {
+        cx.new(|cx| StartView::new(&starting, process, bounds, top_inset, cx))
+    });
+    let window = match opened {
+        Ok(window) => window,
+        Err(e) => return on_failure(no_window(e), &mut |_| anyhow::bail!("no window")),
+    };
     cx.spawn(async move |cx| {
         let joined = joined.await;
         cx.update(|cx| {
-            let opened = cx.open_window(WindowOptions::default(), |_, cx| {
-                cx.new(|cx| StartView::new(&starting, process, bounds, top_inset, cx))
-            });
-            let window = match opened {
-                Ok(window) => window,
-                Err(e) => return on_failure(no_window(e), &mut |_| anyhow::bail!("no window")),
-            };
             if let Err(e) = joined.and_then(|started| open_pages(cx, window.into(), &started)) {
                 on_failure(e, &mut |text| {
                     window.update(cx, |view, _, cx| view.fail(text, cx))

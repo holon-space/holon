@@ -38,6 +38,8 @@ use holon_frontend::platform::PlatformCapabilities;
 use holon_frontend::preferences::PrefKey;
 use holon_frontend::preferences::{self};
 use holon_frontend::render_services::register_render_services;
+#[cfg(not(target_arch = "wasm32"))]
+use holon_frontend::starting::StartStep;
 use holon_frontend::theme;
 use holon_loro::LoroBlockOperations;
 use holon_loro::PublishErrorTracker;
@@ -287,6 +289,15 @@ impl FrontendInjectorExt for Injector {
                 &[&turso_state, &loro_state],
             )?;
             disclosure.performed(BootStep::ConsolidatorEpochGuard);
+            // The join itself discloses a marker that cannot be read.
+            if loro_enabled
+                && matches!(
+                    holon_loro::pairing_swap::read_marker(&loro_dir),
+                    Ok(Some(_))
+                )
+            {
+                session_config.starting.runs(StartStep::Joining);
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         let mcp_integrations_dir = holon_config.resolve_mcp_integrations_dir(&config_dir);
@@ -530,9 +541,13 @@ impl FrontendInjectorExt for Injector {
         // FrontendSession factory — resolves all dependencies from DI
         #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
         let wait_for_ready = session_config.wait_for_ready;
+        #[cfg(not(target_arch = "wasm32"))]
+        let starting = session_config.starting.clone();
         let disclosure = disclosure.clone();
         self.provide::<FrontendSession>(Provider::root_async(move |resolver| {
             let disclosure = disclosure.clone();
+            #[cfg(not(target_arch = "wasm32"))]
+            let starting = starting.clone();
             let session_secret_store = session_secret_store.clone();
             use tracing::Instrument;
             async move {
@@ -894,6 +909,10 @@ impl FrontendInjectorExt for Injector {
                     let seed_step = disclosure.in_background(BootStep::SeedDefaultLayout);
                     let post_ready_step = disclosure.in_background(BootStep::PostReady);
                     let seed_running = engine.layout_seed().begin();
+                    // The seed waits until the scan has read the whole vault.
+                    if vault_wired {
+                        starting.runs(StartStep::ReadingFiles);
+                    }
                     let post_ready_work = async move {
                         match boot_seed(&resolver_bg, &engine_bg)
                             .instrument(tracing::info_span!(
