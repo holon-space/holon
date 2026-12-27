@@ -235,6 +235,11 @@ struct Running {
 }
 
 impl Running {
+    /// A listing or a look at a slot can run while the core is at rest.
+    fn keeps_from_rest(&self) -> bool {
+        !matches!(self.work, Work::Scan { .. } | Work::LookSlot { .. })
+    }
+
     /// The job can give a page without a file its file.
     fn first_write(&self) -> bool {
         self.key == self.subject
@@ -2824,7 +2829,7 @@ impl FileSync {
     }
 
     fn text_of(&self, place: &str, subject: &str, name: &str) -> Option<String> {
-        self.token(place, subject).map(|c| field(&c, name))
+        (self.exec.tokens().token(place, subject)).map(|t| field(t.record(), name))
     }
 
     fn num_of(&self, place: &str, subject: &str, name: &str) -> Option<i64> {
