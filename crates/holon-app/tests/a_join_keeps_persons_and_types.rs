@@ -1048,12 +1048,54 @@ enum Database {
     Older,
 }
 
+/// What another version of Holon stored that this one cannot show.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Foreign {
+    NoRow,
+    PersonOfUnknownShape,
+    PersonThatTheDatabaseRefuses,
+    TypeWithoutName,
+}
+
+impl Foreign {
+    const ALL: [Foreign; 4] = [
+        Foreign::NoRow,
+        Foreign::PersonOfUnknownShape,
+        Foreign::PersonThatTheDatabaseRefuses,
+        Foreign::TypeWithoutName,
+    ];
+
+    fn store(self, txn: &holon_loro::WriteTxn) -> anyhow::Result<()> {
+        let persons = txn.get_map("entity:person");
+        match self {
+            Foreign::NoRow => {}
+            Foreign::PersonOfUnknownShape => persons.insert("foreign", "a text and no map")?,
+            Foreign::PersonThatTheDatabaseRefuses => persons
+                .ensure_mergeable_map("foreign")?
+                .insert("task_state", "a state without its category")?,
+            Foreign::TypeWithoutName => txn
+                .get_map("entity:no name")
+                .ensure_mergeable_map("foreign")?
+                .insert("email", "foreign@example.org")?,
+        }
+        Ok(())
+    }
+
+    fn named_as(self) -> Option<&'static str> {
+        match self {
+            Foreign::NoRow => None,
+            Foreign::PersonOfUnknownShape => Some("person/foreign"),
+            Foreign::PersonThatTheDatabaseRefuses => Some("person:foreign"),
+            Foreign::TypeWithoutName => Some("entity:no name"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Life {
     types: Vec<OwnType>,
     database: Database,
-    /// Another version of Holon also stored a person that this one cannot read.
-    has_unknown_row: bool,
+    foreign: Foreign,
 }
 
 fn life() -> impl Strategy<Value = Life> {
@@ -1082,12 +1124,12 @@ fn life() -> impl Strategy<Value = Life> {
     (
         proptest::collection::vec(own_type, 0..3),
         database,
-        any::<bool>(),
+        proptest::sample::select(Foreign::ALL.to_vec()),
     )
-        .prop_map(|(types, database, has_unknown_row)| Life {
+        .prop_map(|(types, database, foreign)| Life {
             types,
             database,
-            has_unknown_row,
+            foreign,
         })
 }
 
@@ -1202,16 +1244,13 @@ async fn check_life(life: Life) {
     }
 
     let device = boot(dir.path()).await;
-    if life.has_unknown_row {
-        device
-            .global_document()
-            .await
-            .with_write(holon_loro::WriteOrigin::BlockOps, |txn| {
-                let persons = txn.get_map("entity:person");
-                Ok(persons.insert("unknown", "a text and no map")?)
-            })
-            .expect("a row of an unknown shape");
-    }
+    device
+        .global_document()
+        .await
+        .with_write(holon_loro::WriteOrigin::BlockOps, |txn| {
+            life.foreign.store(txn)
+        })
+        .expect("the entry of another version");
     for (of, own) in life.types.iter().enumerate() {
         for (n, (_, later)) in own.rows.iter().enumerate() {
             let id = format!("gen-{of}:{n}");
@@ -1256,18 +1295,20 @@ async fn check_life(life: Life) {
     let device = boot(dir.path()).await;
     device.comes_to_show("the last start", &life, &wanted).await;
     let failed = format!("{:?}", device.session.boot_report().failed());
-    assert_eq!(
-        failed.contains("person/unknown"),
-        life.has_unknown_row,
-        "the start tells of the row that it does not show: {failed}"
-    );
-    assert!(life.has_unknown_row || failed == "[]", "{failed}");
+    match life.foreign.named_as() {
+        Some(name) => assert_eq!(
+            failed.matches(name).count(),
+            1,
+            "the start names the entry that it does not show, once: {failed}"
+        ),
+        None => assert_eq!(failed, "[]"),
+    }
     device.shows_page("after-the-rows").await;
     device.stop().await;
 }
 
 /// The person made a row again with less, and the database is from before that.
-fn a_row_made_again_with_less() -> Life {
+fn a_row_made_again_with_less(foreign: Foreign) -> Life {
     let columns = Column::ALL.to_vec();
     let all = vec![true; columns.len()];
     let none = vec![false; columns.len()];
@@ -1277,7 +1318,7 @@ fn a_row_made_again_with_less() -> Life {
             rows: vec![((all, true), Later::IsMadeAgain((none, false)))],
         }],
         database: Database::Older,
-        has_unknown_row: false,
+        foreign,
     }
 }
 
@@ -1292,7 +1333,9 @@ fn each_start_shows_the_typed_rows_of_the_document() {
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(check_life(a_row_made_again_with_less()));
+    for foreign in Foreign::ALL {
+        runtime.block_on(check_life(a_row_made_again_with_less(foreign)));
+    }
     let result = proptest::test_runner::TestRunner::new(config).run(&life(), |life| {
         runtime.block_on(check_life(life));
         Ok(())
