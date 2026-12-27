@@ -144,7 +144,6 @@ pub fn cmd_fingerprint(cmd: &DbCommand) -> (&'static str, Option<&str>) {
         DbCommand::ExecuteDdl { sql, .. } => ("ExecuteDdl", Some(sql.as_str())),
         DbCommand::ExecuteDdlUnscreened { sql, .. } => ("ExecuteDdlUnscreened", Some(sql.as_str())),
         DbCommand::ExecuteDdlWithDeps { sql, .. } => ("ExecuteDdlWithDeps", Some(sql.as_str())),
-        DbCommand::ExecuteDdlAuto { sql, .. } => ("ExecuteDdlAuto", Some(sql.as_str())),
         DbCommand::MarkAvailable { .. } => ("MarkAvailable", None),
         DbCommand::ResourceExists { .. } => ("ResourceExists", None),
         DbCommand::Transaction { .. } => ("Transaction", None),

@@ -201,13 +201,6 @@ pub enum DbCommand {
         response: oneshot::Sender<Result<()>>,
     },
 
-    /// Execute DDL with auto-inferred dependencies
-    ExecuteDdlAuto {
-        sql: String,
-        priority: u32,
-        response: oneshot::Sender<Result<()>>,
-    },
-
     /// Mark resources as available (for bootstrapping existing schemas)
     MarkAvailable { resources: Vec<Resource> },
 
@@ -1378,60 +1371,6 @@ impl DbHandle {
             &needed,
         )
         .await
-    }
-
-    /// Execute DDL with auto-inferred dependencies.
-    ///
-    /// Dependencies are extracted from the SQL using sqlparser.
-    pub async fn execute_ddl_auto(&self, sql: &str, priority: u32) -> Result<()> {
-        use std::time::Duration;
-
-        let sql_preview: String = redact_sql_for_logs(sql).chars().take(80).collect();
-
-        let (response_tx, response_rx) = oneshot::channel();
-        self.tx
-            .send(DbCommand::ExecuteDdlAuto {
-                sql: sql.to_string(),
-                priority,
-                response: response_tx,
-            })
-            .await
-            .map_err(|_| StorageError::ActorGone)?;
-
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        {
-            const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(120);
-            match tokio::time::timeout(DEPENDENCY_TIMEOUT, response_rx).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err(StorageError::OutcomeUnknown {
-                    request: "ExecuteDdlAuto".to_string(),
-                }),
-                Err(_elapsed) => {
-                    let inferred_deps = parse_sql(sql)
-                        .map(|stmts| extract_table_refs(&stmts))
-                        .unwrap_or_default();
-                    let missing_resources: Vec<String> =
-                        inferred_deps.iter().map(|r| r.name().to_string()).collect();
-
-                    Err(StorageError::DatabaseError(format!(
-                        "DDL timed out after {:?} waiting for dependencies.\nSQL: {}...\nInferred \
-                         required: {:?}\n\nCall mark_available() for resources created outside \
-                         the actor.",
-                        DEPENDENCY_TIMEOUT, sql_preview, missing_resources
-                    )))
-                }
-            }
-        }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        {
-            let _ = sql_preview;
-            match response_rx.await {
-                Ok(result) => result,
-                Err(_) => Err(StorageError::OutcomeUnknown {
-                    request: "ExecuteDdlAuto".to_string(),
-                }),
-            }
-        }
     }
 
     /// Mark resources as available (for bootstrapping existing schemas).
@@ -3218,29 +3157,6 @@ impl TursoBackend {
                 priority,
                 response,
             } => {
-                Self::handle_ddl_with_deps_internal(
-                    conn,
-                    state,
-                    sql,
-                    provides,
-                    requires,
-                    priority,
-                    DdlCompletion::Caller(response),
-                )
-                .await;
-            }
-
-            DbCommand::ExecuteDdlAuto {
-                sql,
-                priority,
-                response,
-            } => {
-                let stmts = parse_sql(&sql).unwrap_or_default();
-                let provides = extract_created_tables(&stmts);
-                let mut requires = extract_table_refs(&stmts);
-                for provided in &provides {
-                    requires.retain(|r| r != provided);
-                }
                 Self::handle_ddl_with_deps_internal(
                     conn,
                     state,
