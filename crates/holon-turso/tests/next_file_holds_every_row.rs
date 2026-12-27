@@ -1,6 +1,10 @@
 //! The new file built beside a stored database holds every row of it, and its
 //! views hold what views made over all rows hold.
 
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use holon_turso::db_open::OpenOutcome;
@@ -8,9 +12,11 @@ use holon_turso::db_open::next_file;
 use holon_turso::scalar_fns;
 use holon_turso::schema_modules::fixed_views;
 use holon_turso::turso::TursoBackend;
+use tokio::sync::OnceCell;
 use tokio::sync::broadcast;
 use turso_core::ConnectOpts;
 use turso_core::Connection;
+use turso_core::Database;
 use turso_core::Value;
 
 use crate::warm_reboot_keeps_matviews::ensure_all;
@@ -20,6 +26,19 @@ const LINES: usize = 450;
 
 /// The one table a new file gets its own content for.
 const BUILD_RECORD: &str = "holon_db_fn_set";
+
+/// The tables the fixed views read.
+const FIXED_VIEW_TABLES: [&str; 9] = [
+    "block_raw",
+    "block_requires",
+    "block_tags",
+    "advice_suppressed",
+    "block_contributes_to",
+    "block_links",
+    "navigation_history",
+    "navigation_cursor",
+    "block_history",
+];
 
 fn exec(conn: &Arc<Connection>, sql: &str) {
     conn.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -91,7 +110,6 @@ fn fill(conn: &Arc<Connection>, table: &str) {
 }
 
 fn store(conn: &Arc<Connection>) {
-    exec(conn, "PRAGMA foreign_keys = OFF");
     // The declaration of stores whose targets still carry a foreign key.
     for view in fixed_views().iter().rev() {
         exec(conn, &format!("DROP VIEW {}", view.name));
@@ -168,18 +186,161 @@ fn store(conn: &Arc<Connection>) {
     }
 }
 
+/// A stored database, open, in a folder of its own.
+struct Old {
+    folder: tempfile::TempDir,
+    path: PathBuf,
+    db: Arc<Database>,
+    conn: Arc<Connection>,
+}
+
+/// A database after its first boot, with nothing in the log.
+async fn booted() -> Old {
+    static FILE: OnceCell<Vec<u8>> = OnceCell::const_new();
+    let file = FILE
+        .get_or_init(async || {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("holon.db");
+            let db = TursoBackend::open_database(&path).unwrap();
+            let (backend, handle) =
+                TursoBackend::new(db.clone(), broadcast::channel(64).0).unwrap();
+            ensure_all(&handle).await;
+            handle.shutdown().await.unwrap();
+            drop(backend);
+            let conn = db.connect(ConnectOpts::new()).unwrap();
+            exec(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+            std::fs::read(&path).unwrap()
+        })
+        .await;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("holon.db");
+    std::fs::write(&path, file).unwrap();
+    let db = TursoBackend::open_database(&path).unwrap();
+    let conn = db.connect(ConnectOpts::new()).unwrap();
+    exec(&conn, "PRAGMA foreign_keys = OFF");
+    Old {
+        folder,
+        path,
+        db,
+        conn,
+    }
+}
+
+/// The files beside the database and itself: name, length, and the bytes up to
+/// a limit no store of these tests reaches.
+fn files(folder: &Path) -> Vec<(OsString, u64, Vec<u8>)> {
+    let mut found: Vec<_> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let file = std::fs::File::open(entry.path()).unwrap();
+            let mut bytes = Vec::new();
+            file.take(1 << 26).read_to_end(&mut bytes).unwrap();
+            (entry.file_name(), entry.metadata().unwrap().len(), bytes)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Builds the new file, which must fail, and returns the message. `at_end` runs
+/// when the last row is copied. The files must be the ones `at_end` left.
+fn refused(old: &Old, at_end: &dyn Fn()) -> String {
+    let mut before = files(old.folder.path());
+    let error = next_file::build(&old.db, &old.path, scalar_fns::ALL, &mut |done, all| {
+        if done == all {
+            at_end();
+            before = files(old.folder.path());
+            before.retain(|(name, ..)| !name.to_string_lossy().contains(".next"));
+        }
+    })
+    .expect_err("the new file must be refused")
+    .to_string();
+    assert!(
+        before == files(old.folder.path()),
+        "the files changed after: {error}"
+    );
+    error
+}
+
+/// Example-based: the input is one number, the free space.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_next_file_that_does_not_fit_the_disk_is_refused() {
+    let old = booted().await;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&old.path)
+        .unwrap();
+    // A hole: it counts in the length and takes no space.
+    let needed = 1u64 << 43;
+    file.set_len(needed).unwrap();
+
+    let error = refused(&old, &|| {});
+
+    assert!(error.contains(&format!("needs {needed} bytes")), "{error}");
+    assert!(error.contains("bytes are free"), "{error}");
+}
+
+/// Not drawn: it goes through every table the fixed views read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_shape_that_would_lose_values_is_refused() {
+    for table in FIXED_VIEW_TABLES {
+        let old = booted().await;
+        for view in fixed_views().iter().rev() {
+            exec(&old.conn, &format!("DROP VIEW {}", view.name));
+        }
+        let column = &texts(&old.conn, &format!("PRAGMA table_info({table})"), 1)[1];
+        exec(
+            &old.conn,
+            &format!("ALTER TABLE {table} RENAME COLUMN {column} TO renamed"),
+        );
+
+        let error = refused(&old, &|| {});
+
+        assert!(
+            error.contains(table) && error.contains("renamed"),
+            "{table}: {error}"
+        );
+    }
+}
+
+/// Not drawn: it goes through every table with rows. Only the check inside
+/// `build` can see a row that changes after it was copied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_that_differs_from_its_copy_is_refused() {
+    let old = booted().await;
+    store(&old.conn);
+    exec(&old.conn, "DELETE FROM block_raw WHERE id > 'b1'");
+    for table in tables(&old.conn) {
+        let last = format!("rowid = (SELECT max(rowid) FROM \"{table}\")");
+        for change in [
+            format!("UPDATE \"{table}\" SET {{column}} = 77 WHERE {last}"),
+            format!("DELETE FROM \"{table}\" WHERE {last}"),
+        ] {
+            let info = format!("PRAGMA table_info(\"{table}\")");
+            let column = texts(&old.conn, &info, 1).pop().unwrap();
+            let change = change.replace("{column}", &format!("\"{column}\""));
+
+            let error = refused(&old, &|| exec(&old.conn, &change));
+
+            assert!(
+                error.contains(&format!("table {table} of the new file differs")),
+                "{change}: {error}"
+            );
+        }
+    }
+}
+
 /// Example-based: the first fixed case of the copy, with every table a store
 /// has at boot; the drawn stores run the same comparison.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_store_with_every_kind_of_table_is_copied_whole() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("holon.db");
-    let old_db = TursoBackend::open_database(&path).unwrap();
-    let (backend, handle) = TursoBackend::new(old_db.clone(), broadcast::channel(64).0).unwrap();
-    ensure_all(&handle).await;
-    handle.shutdown().await.unwrap();
-    drop(backend);
-    let old = old_db.connect(ConnectOpts::new()).unwrap();
+    let Old {
+        folder,
+        path,
+        db: old_db,
+        conn: old,
+    } = booted().await;
     store(&old);
     let log = std::fs::metadata(folder.path().join("holon.db-wal")).unwrap();
     assert!(log.len() > 0, "the last rows must still be in the log");

@@ -193,7 +193,8 @@ fn create_tables(old: &Arc<Connection>, new: &Arc<Connection>, tables: &[String]
         let diff = ShapeDiff::between(&schema(sql)?.shape(), &declared.shape());
         if !diff.is_lossless() {
             return Err(invalid(format!(
-                "the rows of a stored table do not fit its declaration: {diff}"
+                "the rows of stored table {} do not fit its declaration: {diff}",
+                declared.table()
             )));
         }
         for added in &diff.added {
