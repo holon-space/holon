@@ -595,6 +595,18 @@ impl Booted {
         Ok(f32::from(at.x) < scrim.x)
     }
 
+    /// The part of the sidebar that scrolls; a strip on both sides does not.
+    fn on_sidebar_column(&self, at: Point<Pixels>) -> Result<bool, String> {
+        let scrim = self.element(holon_frontend::geometry::OVERLAY_SCRIM_ID)?;
+        let (_, column) = self
+            .bounds
+            .all_elements()
+            .into_iter()
+            .find(|(_, i)| i.widget_type.as_ref() == "column" && i.x + i.width <= scrim.x)
+            .ok_or("the open sidebar paints no column")?;
+        Ok((column.x..=column.x + column.width).contains(&f32::from(at.x)))
+    }
+
     /// Draws the window again, for a page that still owes a paint.
     fn repaint(&mut self) {
         let window = self.rebind.window();
@@ -848,7 +860,9 @@ fn act(booted: &mut Booted, act: Act, cursor: Option<&str>) -> Result<(), String
     }
     same(&bare, booted, "after the layer closed")?;
 
-    if let Some(uri) = cursor {
+    // A page that the sidebar moved can stand at another place, with the row
+    // out of sight.
+    if let Some(uri) = cursor.filter(|uri| bare.painted.contains_key(*uri)) {
         booted.type_letter("z");
         let now = booted.page()?;
         let letters = |page: &PageState| page.blocks[uri].matches('z').count();
@@ -873,6 +887,7 @@ fn gesture_on_the_sidebar(
     bare: &PageState,
 ) -> Result<(), String> {
     let on_sidebar = booted.on_sidebar(at)?;
+    let on_column = booted.on_sidebar_column(at)?;
     let before = booted.sidebar_places();
     booted.gesture(gesture, at);
     let after = booted.sidebar_places();
@@ -889,7 +904,7 @@ fn gesture_on_the_sidebar(
         Gesture::DragDown | Gesture::WheelUp => !before.contains_key(&0),
         _ => false,
     };
-    if on_sidebar && more && before == after {
+    if on_column && more && before == after {
         return Err(format!(
             "after the gesture at {at:?} the sidebar did not scroll: {before:?}"
         ));
