@@ -10,7 +10,6 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::PathBuf;
 
 use rustix::fs::FlockOperation;
 use rustix::fs::RenameFlags;
@@ -336,6 +335,8 @@ fn file_error(doing: &str, file: impl AsRef<Path>, e: std::io::Error) -> Storage
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
     use std::sync::LazyLock;
 
     use proptest::prelude::*;
@@ -403,7 +404,9 @@ mod tests {
         let conn = connect(db).unwrap();
         let mut tables = user_tables(&conn).unwrap();
         tables.retain(|table| table != FN_SET_TABLE);
-        tables.push("sqlite_sequence".to_string());
+        if has_table(&conn, "sqlite_sequence").unwrap() {
+            tables.push("sqlite_sequence".to_string());
+        }
         tables
             .into_iter()
             .map(|table| {
@@ -440,7 +443,7 @@ mod tests {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let (backend, handle) =
                 TursoBackend::new(db.clone(), tokio::sync::broadcast::channel(64).0).unwrap();
-            let modules: [&dyn SchemaModule; 17] = [
+            let mut pending: Vec<&dyn SchemaModule> = vec![
                 &CoreSchemaModule,
                 &BlockSchemaModule,
                 &BlockRequirementEdgesSchemaModule,
@@ -459,9 +462,16 @@ mod tests {
                 &JournalFeedSchemaModule,
                 &IdentitySchemaModule,
             ];
-            for module in modules {
+            let mut ready = HashSet::new();
+            while !pending.is_empty() {
+                let next = pending
+                    .iter()
+                    .position(|module| module.requires().iter().all(|r| ready.contains(r)))
+                    .expect("a schema module whose requirements are met");
+                let module = pending.remove(next);
                 module.ensure_schema(&handle).await.unwrap();
                 module.initialize_data(&handle).await.unwrap();
+                ready.extend(module.provides());
             }
             handle.shutdown().await.unwrap();
             drop(backend);
@@ -491,6 +501,7 @@ mod tests {
             );
         }
         let held = dump(&db);
+        assert!(held.contains_key("sqlite_sequence"));
         for (table, rows) in &held {
             assert!(!rows.is_empty(), "{table} has no row to lose");
         }
@@ -590,7 +601,10 @@ mod tests {
                 for end in [".next", ".next-wal", ".next-tshm", ".ready", ".before-wal"] {
                     assert!(!self.has(end), "{end} is left");
                 }
-                assert!(!self.stale || self.has(BEFORE));
+                assert!(
+                    !self.stale || self.has(BEFORE) || self.has(BEFORE_STARTED),
+                    "the replaced file is gone at the first start with the new one"
+                );
             }
             if outcome.0.iter().any(refused) {
                 make_views(&db);
