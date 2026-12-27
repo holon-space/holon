@@ -2,11 +2,13 @@
 //! A keystone case booted from its key's template must be indistinguishable
 //! from a fresh boot, whatever ran in the process before it.
 
+use holon_integration_tests::pbt::composed::boot_phases::measure;
 use holon_integration_tests::pbt::composed::harness::ComposedSut;
 use holon_integration_tests::pbt::composed::snapshot_boot::BootKey;
 use holon_integration_tests::pbt::composed::snapshot_boot::BootTemplate;
 use holon_integration_tests::pbt::composed::snapshot_boot::assert_obs_eq;
 use holon_integration_tests::pbt::composed::snapshot_boot::observe;
+use holon_integration_tests::pbt::composed::snapshot_boot::restore_session;
 use holon_integration_tests::pbt::composed::snapshot_boot::template_for;
 use holon_integration_tests::pbt::composed::snapshot_boot::why_not_restorable;
 use holon_integration_tests::pbt::composed::wide_e2e::WideE2E;
@@ -451,4 +453,30 @@ fn a_template_boot_that_logs_an_error_is_refused() {
             && message.contains("planted error in the template boot"),
         "{message}"
     );
+}
+
+/// Prints what each phase of a start costs, for a new store, an unchanged
+/// store and the restore of a test case. `HOLON_SOAK_SEED_BLOCKS` sets the
+/// size of the vault.
+#[test]
+#[ignore = "a measurement: run it alone, on a machine with nothing beside it"]
+fn boot_phase_costs() {
+    holon_integration_tests::test_tracing::SpanCollector::global();
+    let state = wide_e2e_ref();
+    for start in ["new store, first of the process", "new store"] {
+        let (sut, costs) = measure(|| ComposedSut::<WideE2E>::init_test(&state));
+        eprint!("{}", costs.lines(start));
+        drop(sut);
+    }
+
+    let template = BootTemplate::build(&state);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (session, costs) =
+        measure(|| runtime.block_on(restore_session(&state, template.snapshot())));
+    eprint!("{}", costs.lines("unchanged store"));
+    runtime.block_on(session.shut_down_to_snapshot());
+
+    let (sut, costs) = measure(|| ComposedSut::<WideE2E>::init_restored(&template, &state));
+    eprint!("{}", costs.lines("restored case"));
+    drop(sut);
 }

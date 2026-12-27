@@ -131,6 +131,10 @@ pub mod subsystem_seed;
 #[cfg(any(test, feature = "pbt"))]
 pub mod seed_primitives;
 
+/// What each phase of a start costs. Its tracing layer is wired in
+/// [`crate::test_tracing`] beside the latency one.
+pub mod boot_phases;
+
 /// Boots a keystone case from a restored copy of a finished first boot.
 pub mod snapshot_boot;
 /// Fixed keystone cases run through the generator's own filter before the

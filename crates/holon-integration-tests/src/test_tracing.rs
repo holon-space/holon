@@ -829,6 +829,12 @@ impl SpanCollector {
                 ),
             );
 
+            #[cfg(feature = "pbt")]
+            let registry = registry.with(
+                crate::pbt::composed::boot_phases::BootPhaseLayer
+                    .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+            );
+
             // tokio-console async-wait profiler. `spawn()` starts the gRPC
             // aggregator on its own background thread+runtime (no ambient
             // runtime required) so the `tokio-console` TUI can attach. Only

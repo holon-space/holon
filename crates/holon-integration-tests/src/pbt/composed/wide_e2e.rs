@@ -1536,6 +1536,7 @@ fn last_observed_boot_state() -> String {
 /// The part of [`boot_and_seed_wide`] after the builder booted the SUT: the
 /// boot's waits, the read caps and the scaffold ids. A restored boot runs it
 /// unchanged.
+#[tracing::instrument(skip_all, name = "boot.finish")]
 pub(crate) async fn finish_wide_boot(
     bundle: crate::pbt::composed::builder::ComposedSut,
     ref_state: &ReferenceState,
@@ -1783,6 +1784,7 @@ pub(crate) async fn finish_wide_boot(
 /// `SutFocusWrite` cap (no ViewModel/nav), and its focus/nav invariants
 /// deselect, so there is nothing to align; driving `NavigateFocus` there
 /// would hit an absent cap.
+#[tracing::instrument(skip_all, name = "boot.align_focus")]
 pub(crate) async fn align_initial_focus(
     caps: &mut CapMap,
     handle: &WideHandle,

@@ -309,6 +309,7 @@ pub async fn compose_sut_seeded_with_peer_id(
 /// The keystone's boot: [`compose_sut_seeded`] with an optional pinned Loro
 /// peer id and the drawn moment the session's integration peer starts
 /// answering.
+#[tracing::instrument(skip_all, name = "boot.compose")]
 pub async fn compose_sut_keystone(
     set: &ComponentSet,
     resolver: &IdResolver,
@@ -345,6 +346,7 @@ pub async fn compose_sut_keystone(
 /// makes a stale handle unrepresentable: `CapMap` is insert-only, so a cap that
 /// captured the old `BackendEngine`/`ReactiveEngine`/driver could not be
 /// overridden and the "reboot" would be a lie no assertion catches.
+#[tracing::instrument(skip_all, name = "boot.compose")]
 pub async fn compose_sut_over_existing(
     set: &ComponentSet,
     resolver: &IdResolver,
