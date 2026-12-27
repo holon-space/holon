@@ -68,3 +68,4 @@ mod undo_under_lag;
 mod vault_scale_interaction_latency;
 mod web_arm_keystone;
 mod web_arm_spike;
+mod writer_pauses;
