@@ -7,8 +7,9 @@
 //! duplicate/split-identity hazard) is allowed.
 //!
 //! The file is the one production derives from the reference's titles: a page
-//! whose title changed has a renamed file, and its child pages' files lie in
-//! the renamed folder.
+//! that got another title has a renamed file, and its child pages' files lie in
+//! the renamed folder. Titles are compared by `PageTitleKey`: a file or folder
+//! that keeps another spelling of the same title is accepted.
 //!
 //! The converse holds too: every file on disk roots a block the reference
 //! holds. A deleted page leaves no file behind, neither one that still carries
@@ -49,7 +50,9 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::path::PathBuf;
 
+use holon_api::PageTitleKey;
 use holon_pbt_core::capabilities::EntityUri;
 use holon_pbt_core::capabilities::RefBlockTree;
 use holon_pbt_core::capabilities::RefCopies;
@@ -142,6 +145,29 @@ where
     }
 }
 
+/// Whether `file` is the page file of `chain` below `vault_root`, with each
+/// title in any spelling that has its [`PageTitleKey`].
+/// shortcut: accepts a file that keeps the old spelling, until the product
+/// renames a file whose title gets another spelling.
+fn spells_titles(vault_root: &Path, chain: &[String], file: &str) -> bool {
+    let Some(stem) = Path::new(file)
+        .strip_prefix(vault_root)
+        .ok()
+        .and_then(|below| below.to_str()?.strip_suffix(".org"))
+    else {
+        return false;
+    };
+    let key = |part: &Path| PageTitleKey::of(part.to_str().expect("a part of a string"));
+    let mut segments = Path::new(stem).components();
+    // A title that holds `/` names several segments and is compared as one
+    // title.
+    chain.iter().all(|title| {
+        let title: PathBuf = Path::new(title).components().collect();
+        let held: PathBuf = segments.by_ref().take(title.components().count()).collect();
+        key(&held) == key(&title)
+    }) && segments.next().is_none()
+}
+
 /// What is wrong with the path of the file of a page whose titles from the
 /// vault root down are `chain`.
 pub fn misnamed_page_file(
@@ -152,7 +178,7 @@ pub fn misnamed_page_file(
 ) -> Option<String> {
     let expected = holon_filesystem::VaultPath::page_file_from_name_chain(vault_root, chain)
         .unwrap_or_else(|e| panic!("the titles of page `{bare}` name no file: {e:#}"));
-    (Path::new(file) != expected.as_path()).then(|| {
+    (!spells_titles(vault_root, chain, file)).then(|| {
         format!(
             "page `{bare}` is in the file `{file}`, but its titles name `{}`",
             expected.as_path().display()
@@ -326,27 +352,38 @@ mod tests {
         }
     }
 
-    /// The file that the product names for a page is right, and the file that
-    /// it named before the parent page got its new title is not.
-    fn judged_like_the_product(title: &'static str, old_parent: &str) -> Result<(), String> {
-        let file = |parent: &str| {
-            holon_filesystem::VaultPath::page_file_from_name_chain(
+    /// The file that the product names for a page is right, also with another
+    /// spelling of the page's or the parent's title. The file of `old_title`,
+    /// and the one in the folder of `old_parent`, are not.
+    fn judged_like_the_product(
+        title: &'static str,
+        old_title: &str,
+        old_parent: &str,
+    ) -> Result<(), String> {
+        let respelled = holon_api::spelling::another_spelling(title);
+        let respelled_parent = holon_api::spelling::another_spelling("Parent");
+        let pages = [("p", "Parent"), ("c", title)];
+        for (parent, held, right) in [
+            ("Parent", title, true),
+            ("Parent", &respelled, true),
+            (&respelled_parent, title, true),
+            ("Parent", old_title, false),
+            (old_parent, title, false),
+        ] {
+            let child = holon_filesystem::VaultPath::page_file_from_name_chain(
                 std::path::Path::new("/v"),
-                &[parent.to_string(), title.to_string()],
+                &[parent.to_string(), held.to_string()],
             )
             .expect("the product names a file")
             .as_path()
             .to_string_lossy()
-            .to_string()
-        };
-        let pages = [("p", "Parent"), ("c", title)];
-        for (parent, right) in [("Parent", true), (old_parent, false)] {
-            let child = file(parent);
+            .to_string();
             let files = [
                 ("/v/Parent.org", "#+ID: p\n"),
                 (child.as_str(), "#+ID: c\n"),
             ];
-            let r = tokio::runtime::Runtime::new()
+            let r = tokio::runtime::Builder::new_current_thread()
+                .build()
                 .unwrap()
                 .block_on(check(&pages, &files));
             if matches!(r, InvariantResult::Ok) != right {
@@ -359,13 +396,26 @@ mod tests {
     #[test]
     fn a_page_file_is_judged_like_the_product_names_it() {
         use proptest::prelude::*;
-        let mut wrong: Vec<String> = [("plain", "Old"), ("read/write", "Old")]
-            .into_iter()
-            .filter_map(|(t, old)| judged_like_the_product(t, old).err())
-            .collect();
+        let mut wrong: Vec<String> = [
+            ("plain", "plane", "Old"),
+            ("read/write", "read", "Old"),
+            ("read/write", "read /write", "Old"),
+            ("read.write v1.2", "read.write v1", "Old"),
+            ("MOVED", "MOVE D", "Old"),
+            ("Caf\u{e9}", "Cafe", "Old"),
+            ("Stra\u{df}e", "Strase", "Old"),
+        ]
+        .into_iter()
+        .filter_map(|(t, old, old_parent)| judged_like_the_product(t, old, old_parent).err())
+        .collect();
+        let titles = "[a-z]{1,4}(/[a-z]{1,4}){0,2}";
         let drawn = proptest::test_runner::TestRunner::default().run(
-            &("[a-z]{1,4}(/[a-z]{1,4}){0,2}", "[A-O][a-z]{1,4}"),
-            |(title, old)| judged_like_the_product(title.leak(), &old).map_err(TestCaseError::fail),
+            &(titles, titles, "[A-O][a-z]{1,4}"),
+            |(title, old_title, old_parent)| {
+                prop_assume!(title != old_title);
+                judged_like_the_product(title.leak(), &old_title, &old_parent)
+                    .map_err(TestCaseError::fail)
+            },
         );
         wrong.extend(drawn.err().map(|e| e.to_string()));
         assert!(wrong.is_empty(), "{wrong:#?}");

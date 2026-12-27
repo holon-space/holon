@@ -60,7 +60,7 @@ pub struct RenamePage {
 /// and a fold that changes length. A page is also renamed to another spelling
 /// of its own title (`holon_api::spelling::another_spelling`), and
 /// `CreatePageAtFreedPath` links to such spellings of existing pages.
-const TITLE_POOL: [&str; 6] = [
+pub const TITLE_POOL: [&str; 6] = [
     "Renamed",
     "Retitled",
     "Moved",

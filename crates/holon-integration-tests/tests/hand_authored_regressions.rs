@@ -711,3 +711,80 @@ fn v_page_slash() {
 fn v_page_dot() {
     v_page_from("read.write v1.2");
 }
+
+/// Turns a block `title` into a page below the structural page and gives the
+/// page the other spelling of its title that `RenamePage` offers.
+fn respelled_page_is_judged_right(title: &str) {
+    let id = holon_api::link_parser::PageId::for_page_under("structural-page", title).unwrap();
+    let id = id.as_str();
+    let id = if id.starts_with("block:") {
+        id.to_string()
+    } else {
+        format!("block:{id}")
+    };
+    let other = holon_api::spelling::another_spelling(title);
+    let line = format!(
+        r#"{{"name": "y", "transitions": [{{"CreateBlockUnderFocus": {{"content": "{title}", "id": "block:pgorigin"}}}}, {{"BlockToPage": {{"origin_id": "block:pgorigin"}}}}, {{"RenamePage": {{"page_id": "{id}", "new_title": "{other}"}}}}]}}"#
+    );
+    let case: HandAuthoredCase = serde_json::from_str(&line).expect("parses");
+    ComposedSut::<WideE2E>::test_sequential(
+        Config {
+            verbose: 1,
+            ..Config::default()
+        },
+        wide_e2e_ref(),
+        case.transitions,
+        None,
+    );
+}
+/// Assures that a file that keeps the old spelling of its title is accepted.
+#[test]
+fn a_page_that_gets_another_spelling_of_its_title_is_no_red() {
+    respelled_page_is_judged_right("pagea");
+    proptest::test_runner::TestRunner::new(Config {
+        cases: 3,
+        max_shrink_iters: 0,
+        ..Config::default()
+    })
+    .run(&"[a-z]{3,6}", |title| {
+        respelled_page_is_judged_right(&title);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Assures that each kind of title that `RenamePage` offers is judged right,
+/// one rename after the other on one page: the titles of the pool, each with
+/// its other spelling, and then a space at the end and two spaces in a row.
+#[test]
+fn every_title_kind_of_a_rename_is_no_red() {
+    use holon_api::spelling::another_spelling;
+    use holon_integration_tests::pbt::transitions::TITLE_POOL;
+    let mut titles: Vec<String> = TITLE_POOL
+        .iter()
+        .flat_map(|t| [t.to_string(), another_spelling(t)])
+        .collect();
+    for _ in 0..2 {
+        titles.push(another_spelling(titles.last().unwrap()));
+    }
+    let id = holon_api::link_parser::PageId::for_page_under("structural-page", "pagea").unwrap();
+    let mut steps = vec![
+        serde_json::json!({"CreateBlockUnderFocus": {"content": "pagea", "id": "block:pgorigin"}}),
+        serde_json::json!({"BlockToPage": {"origin_id": "block:pgorigin"}}),
+    ];
+    steps.extend(titles.iter().map(
+        |title| serde_json::json!({"RenamePage": {"page_id": id.as_str(), "new_title": title}}),
+    ));
+    let case: HandAuthoredCase =
+        serde_json::from_value(serde_json::json!({"name": "title-kinds", "transitions": steps}))
+            .expect("parses");
+    ComposedSut::<WideE2E>::test_sequential(
+        Config {
+            verbose: 1,
+            ..Config::default()
+        },
+        wide_e2e_ref(),
+        case.transitions,
+        None,
+    );
+}

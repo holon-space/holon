@@ -1124,7 +1124,7 @@ async fn judge_typed(
 }
 
 /// The file of each page has the path that the titles of the page and of the
-/// pages above it name.
+/// pages above it name, each in any spelling.
 async fn judge_page_file_names(side: &str, caps: &CapMap, state: &TreeState) {
     let sut = caps.expect::<dyn SutOrgRender>();
     let files = sut.snapshot_org_render_pairs(&Default::default()).await;

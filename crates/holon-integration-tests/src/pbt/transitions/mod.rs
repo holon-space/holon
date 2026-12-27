@@ -342,6 +342,7 @@ pub use remote_list_sync::RemoteListSync;
 pub use remove_watch::RemoveWatch;
 pub use rename_document::RenameDocument;
 pub use rename_page::RenamePage;
+pub use rename_page::TITLE_POOL;
 pub use rename_refused_recipe::RenameRefusedRecipe;
 pub use rewrite_from_store::RewriteFromStore;
 pub use save_refused_recipe::SaveRefusedRecipe;
