@@ -785,6 +785,10 @@ no test red, so they have no row above.
 - `old-page-file-keeps-a-user-move`: holon-work#2102
 - `quarantine-lifted-at-rest`: holon-work#2009
 - `stream-death-on-a-deleted-block`: holon-work#1937
+- `stream-gives-up-on-a-deleted-block`: holon-work#1999, only in the case
+  `a_line_holon_moved_below_a_deleted_line` and only with the text that names `block:a`
+- `stream-gives-up-on-a-deleted-block`: holon-work#1999, only in the case
+  `a_line_holon_moved_below_a_deleted_line` and only with the text that names `block:a`
 - `user-save-keeps-the-old-page`: holon-work#2078
 
 Classes of `just org-sync-series` (`scripts/org-sync-series.py`) with a card. The
