@@ -4,8 +4,12 @@
 
 use std::collections::HashMap;
 
+use holon_api::EntityName;
 use holon_api::EntityUri;
+use holon_api::OpOrigin;
+use holon_api::OperationEngine;
 use holon_api::Region;
+use holon_api::Value;
 use holon_integration_tests::pbt::composed::boot_phases::measure;
 use holon_integration_tests::pbt::composed::harness::ComposedSut;
 use holon_integration_tests::pbt::composed::wide_e2e::WideE2E;
@@ -217,5 +221,79 @@ fn one_letter_beside_many_views() {
             print!("{}", costs.lines(&name));
         }
         println!("[page]\tcounts\tbeside {views}\t{}", session.counts());
+    }
+}
+
+/// Time of the view that a watcher opens, over blocks that exist.
+fn new_views_in_a_vault_of(blocks: usize) {
+    // One process for each test: nothing else reads the variable.
+    unsafe { std::env::set_var("HOLON_BOOT_FILLER_BLOCKS", blocks.to_string()) };
+    let session = Session::boot();
+    session.sut.settle_projections();
+    let engine = session.sut.handle().engine().expect("a Turso boot").clone();
+    let mut held = Vec::new();
+    for i in 0..10 {
+        let sql = format!(
+            "SELECT * FROM block WHERE id = 'block:archive-{i}' OR parent_id = 'block:archive-{i}'"
+        );
+        let (stream, costs) = measure(|| {
+            session
+                .sut
+                .runtime()
+                .block_on(engine.subscribe_sql(&sql))
+                .expect("open a view")
+        });
+        held.push(stream);
+        print!("{}", costs.lines(&format!("new view in {blocks}")));
+    }
+}
+
+#[test]
+fn new_views_in_a_vault_of_500() {
+    new_views_in_a_vault_of(500);
+}
+
+#[test]
+fn new_views_in_a_vault_of_2000() {
+    new_views_in_a_vault_of(2000);
+}
+
+#[test]
+fn new_views_in_a_vault_of_5000() {
+    new_views_in_a_vault_of(5000);
+}
+
+#[test]
+fn one_visit_to_a_page_with_many_parts() {
+    // One process for each test: nothing else reads the variable.
+    unsafe { std::env::set_var("HOLON_MANY_PARTS", "1") };
+    let session = Session::boot();
+    session.sut.settle_projections();
+    println!("[page]\tcounts\tparts: start\t{}", session.counts());
+    let engine = session.sut.handle().engine().expect("a Turso boot").clone();
+    for page in ["many-parts", "archive", "many-parts"] {
+        SpanCollector::global().reset();
+        let params = HashMap::from([
+            ("region".into(), Value::String("main".to_string())),
+            ("block_id".into(), Value::String(format!("block:{page}"))),
+        ]);
+        session
+            .sut
+            .runtime()
+            .block_on(engine.execute_operation(
+                &EntityName::new("navigation"),
+                "focus",
+                params,
+                OpOrigin::User,
+            ))
+            .expect("open the page");
+        session.sut.settle_projections();
+        for (text, count) in &SpanCollector::global().sql_breakdown().ddl {
+            println!(
+                "[page]\tddl\tparts: {page}\t{count}\t{}",
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            );
+        }
+        println!("[page]\tcounts\tparts: {page}\t{}", session.counts());
     }
 }
