@@ -988,6 +988,9 @@ pub struct LoroProjection {
     /// The commit spans this pass's reads took: the pass runs under them.
     pass_spans: StdMutex<Vec<tracing::Span>>,
     entity_sink: Option<Arc<dyn crate::loro_entity_operations::TypedEntitySink>>,
+    /// The typed rows that the start found in the database, and that the Global
+    /// doc has not had since.
+    only_in_database: StdMutex<std::collections::BTreeSet<String>>,
     #[cfg(any(test, feature = "test-helpers"))]
     read_seam: StdMutex<Option<ReadSeam>>,
 }
@@ -1063,6 +1066,7 @@ impl LoroProjection {
             commit_spans: Default::default(),
             pass_spans: StdMutex::new(Vec::new()),
             entity_sink: None,
+            only_in_database: Default::default(),
             #[cfg(any(test, feature = "test-helpers"))]
             read_seam: StdMutex::new(None),
         }
@@ -2003,7 +2007,7 @@ impl LoroProjection {
         };
         anyhow::ensure!(
             left_out.is_empty(),
-            "typed rows that the document and the database do not share: {}",
+            "stored rows that the database does not show: {}",
             left_out.join("; ")
         );
         let path = self.typed_rows_owed_path();
@@ -2015,8 +2019,30 @@ impl LoroProjection {
         }
     }
 
-    /// Lands the rows of `changed`; returns what differs after it: why a row is
-    /// left out, and with [`Read::Tables`] each row that only the table has.
+    /// Keeps the notice about the rows that only the database has: `known` are
+    /// ids of the Global doc, `unnamed` are ids that a table has beside them.
+    fn notice_only_in_database(&self, known: &HashSet<String>, unnamed: Vec<String>) {
+        let mut only = self.only_in_database.lock().unwrap();
+        let before = only.clone();
+        only.extend(unnamed);
+        only.retain(|id| !known.contains(id));
+        if *only == before {
+            return;
+        }
+        let notice = holon_conditions::condition_bus::Condition {
+            subject: holon_conditions::condition_bus::TYPED_ENTRIES_SUBJECT.to_string(),
+            reason: holon_conditions::condition_bus::ConditionKind::EntriesOnlyInDatabase {
+                ids: only.iter().cloned().collect(),
+            },
+        };
+        if only.is_empty() {
+            self.degraded.clear(&notice.condition_key());
+        } else {
+            self.degraded.emit(notice);
+        }
+    }
+
+    /// Lands the rows of `changed`; returns why the others are left out.
     async fn project_entity_rows(
         &self,
         collab: &LoroDocument,
@@ -2046,7 +2072,7 @@ impl LoroProjection {
         if holon_filesystem::crash_injection::fires("typed_rows_saved") {
             std::process::abort();
         }
-        let mut failed = Vec::new();
+        let (mut failed, mut only_in_database) = (Vec::new(), Vec::new());
         for (entity, rows) in rows {
             if !sink.has_table(&entity).await? {
                 left_out.push(format!("the type '{entity}' has no table in this session"));
@@ -2064,15 +2090,7 @@ impl LoroProjection {
                     left_out.extend(
                         (refused.iter()).map(|id| format!("the database refuses the row '{id}'")),
                     );
-                    let root = crate::loro_entity_operations::entity_root_name(&entity);
-                    let is_known = |id: &str| {
-                        let key = id.split_once(':').map_or(id, |(_, key)| key);
-                        changed.contains(&(root.clone(), key.to_string()))
-                    };
-                    // It can be the only copy of an entry, so it stays.
-                    left_out.extend((unnamed.iter()).filter(|id| !is_known(id)).map(|id| {
-                        format!("the row '{id}' is only in the database, no other device gets it")
-                    }));
+                    only_in_database.extend(unnamed);
                 }
                 Err(e) => failed.push(format!("typed entity '{entity}': {e:#}")),
             }
@@ -2083,6 +2101,13 @@ impl LoroProjection {
             #[cfg(feature = "crash-injection")]
             holon_filesystem::crash_injection::place();
         }
+        let known = (changed.iter())
+            .map(|(root, key)| {
+                let entity = root.strip_prefix(crate::loro_entity_operations::ENTITY_ROOT_PREFIX);
+                format!("{}:{key}", entity.expect("a type root"))
+            })
+            .collect();
+        self.notice_only_in_database(&known, only_in_database);
         anyhow::ensure!(
             failed.is_empty(),
             "[LoroProjection] projecting {}",

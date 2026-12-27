@@ -1113,7 +1113,8 @@ pub trait TypedEntitySink: Send + Sync {
 pub struct Filled {
     /// The ids of the rows that the table refuses.
     pub refused: Vec<String>,
-    /// The ids that the table has and `rows` does not name.
+    /// The ids that the table has and `rows` does not name. A row can be the
+    /// only copy of an entry.
     pub unnamed: Vec<String>,
 }
 
