@@ -63,7 +63,7 @@ pub enum ConditionPlacement {
 pub enum OpId {
     PairRetryReimport,
     /// Takes the refused type's name as `type`.
-    DropRefusedTypeTable,
+    RebuildRefusedTypeTable,
     /// Takes the condition's `subject` and the `saw` of its question.
     AcceptRemoval,
     /// Takes the condition's `subject` and the `saw` of its question.
@@ -79,7 +79,7 @@ impl OpId {
     pub const fn entity(self) -> &'static str {
         match self {
             Self::PairRetryReimport | Self::CreateDeviceKey | Self::LoadDeviceKey => "device",
-            Self::DropRefusedTypeTable => "type_table",
+            Self::RebuildRefusedTypeTable => "type_table",
             Self::AcceptRemoval | Self::RewriteFromStore | Self::CloseNotice => "writeback",
         }
     }
@@ -87,7 +87,7 @@ impl OpId {
     pub const fn op(self) -> &'static str {
         match self {
             Self::PairRetryReimport => "pair_retry_reimport",
-            Self::DropRefusedTypeTable => "drop_refused_table",
+            Self::RebuildRefusedTypeTable => "rebuild_refused_table",
             Self::AcceptRemoval => "accept_removal",
             Self::RewriteFromStore => "rewrite_from_store",
             Self::CloseNotice => "close_notice",
@@ -1090,7 +1090,7 @@ const TYPE_TABLE_REFUSED: ConditionProfile = ConditionProfile::new(
     icons::BLOCKED,
     ConditionPlacement::Banner,
     AllClear::RemedyApplied,
-    &[RemedySlot::Retry(OpId::DropRefusedTypeTable)],
+    &[RemedySlot::Retry(OpId::RebuildRefusedTypeTable)],
 );
 
 const TYPE_ROWS_SET_ASIDE: ConditionProfile = ConditionProfile::new(

@@ -6,13 +6,13 @@
 //! difference refuses only that type: the rest of Holon works, a condition
 //! names the type, the table, the difference and the row count, the table is
 //! quarantined so no read path finds it, writes to the type fail naming that
-//! condition, and no row is deleted until the user runs the condition's
-//! remedy.
+//! condition, and the condition's remedy builds the table again from the
+//! document. No entry is deleted.
 //!
 //! @pbt kind harness
 //! @pbt covers stale-type-table-boots — a stored type table that drifted from
 //! its declaration is adapted (added column) or refused alone (anything else),
-//! disclosed on the condition bus, with a drop-table remedy
+//! disclosed on the condition bus, with a remedy that keeps every entry
 //! @pbt overlaps general_e2e_composed_pbt — kept: the keystone never changes a
 //! type declaration between boots
 
@@ -476,7 +476,7 @@ async fn assert_no_read_serves_the_refused_rows(booted: &Booted) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_changed_column_type_refuses_only_that_type_until_the_user_drops_the_table() {
+async fn a_changed_column_type_refuses_only_that_type_until_the_table_is_built_again() {
     let dir = tempfile::tempdir().expect("tempdir");
     let stored = seed_refused_pantry(dir.path()).await;
 
@@ -531,7 +531,7 @@ async fn a_changed_column_type_refuses_only_that_type_until_the_user_drops_the_t
     op(
         &later,
         "type_table",
-        "drop_refused_table",
+        "rebuild_refused_table",
         params(&[("type", Value::String("pantry_item".into()))]),
     )
     .await
@@ -546,13 +546,12 @@ async fn a_changed_column_type_refuses_only_that_type_until_the_user_drops_the_t
     assert_eq!(
         tables_named(&later, QUARANTINED).await,
         0,
-        "the remedy drops the quarantined rows, as its label says"
+        "the document holds each row of the old table, so that table goes"
     );
-    assert!(
-        sql(&later, "SELECT id FROM pantry_item_raw")
-            .await
-            .is_empty(),
-        "the type is served from a new empty table"
+    assert_eq!(
+        pantry_ids(&later).await,
+        ["pantry-item:flour", "pantry-item:salt"],
+        "the type is served from a table built from the entries"
     );
     stock(
         &later,
@@ -565,6 +564,9 @@ async fn a_changed_column_type_refuses_only_that_type_until_the_user_drops_the_t
     let sugar = engine_read(&later, "from pantry_item")
         .await
         .expect("after the remedy the type reads again");
+    let sugar: Vec<_> = (sugar.iter())
+        .filter(|r| r.get("id") == Some(&Value::String("pantry-item:sugar".into())))
+        .collect();
     assert_eq!(
         sugar.first().and_then(|r| r.get("quantity")),
         Some(&Value::Float(1.0)),
@@ -583,7 +585,11 @@ async fn a_changed_column_type_refuses_only_that_type_until_the_user_drops_the_t
     .await
     .expect("the operations the type adds beside create come back with it");
     settled(&later).await;
-    let consumed = sql(&later, "SELECT quantity FROM pantry_item").await;
+    let consumed = sql(
+        &later,
+        "SELECT quantity FROM pantry_item WHERE id = 'pantry-item:sugar'",
+    )
+    .await;
     assert_eq!(
         consumed.first().and_then(|r| r.get("quantity")),
         Some(&Value::Float(0.75)),
@@ -620,7 +626,7 @@ async fn a_refused_type_stays_quarantined_across_boots_until_the_remedy() {
     op(
         &second,
         "type_table",
-        "drop_refused_table",
+        "rebuild_refused_table",
         params(&[("type", Value::String("pantry_item".into()))]),
     )
     .await
@@ -643,15 +649,195 @@ async fn a_refused_type_stays_quarantined_across_boots_until_the_remedy() {
                 || c.starts_with("[schema-module-failed]")),
         "a boot after the remedy refuses nothing: {shown:#?}"
     );
-    let rows = engine_read(&third, "from pantry_item")
-        .await
-        .expect("a boot after the remedy reads the type");
-    let ids: Vec<Option<&Value>> = rows.iter().map(|r| r.get("id")).collect();
     assert_eq!(
-        ids,
-        vec![Some(&Value::String("pantry-item:sugar".into()))],
-        "the row written after the remedy survives the reboot"
+        pantry_ids(&third).await,
+        ["pantry-item:flour", "pantry-item:salt", "pantry-item:sugar"],
+        "the entries from before the refusal and the one after the remedy"
     );
+}
+
+/// The ids that the served type shows, in order.
+async fn pantry_ids(booted: &Booted) -> Vec<String> {
+    let rows = engine_read(booted, "from pantry_item")
+        .await
+        .expect("the type is served");
+    let mut ids: Vec<String> = (rows.iter())
+        .map(|row| match row.get("id") {
+            Some(Value::String(id)) => id.clone(),
+            other => panic!("id {other:?}"),
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// An entry beside the two of the seed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Entry {
+    /// Another device adds it while the type is refused.
+    Fits,
+    /// The same, without the name that the type demands.
+    DoesNotFit,
+    /// Only the refused table has it, not the document.
+    OnlyInTheTable,
+}
+
+/// While the type is refused, a person adds a person; then the remedy runs, and
+/// Holon starts twice more.
+async fn check_remedy(entries: &[Entry]) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    seed_refused_pantry(dir.path()).await;
+    let ids_of = |kind: Entry| -> Vec<String> {
+        (entries.iter().enumerate())
+            .filter(|(_, entry)| **entry == kind)
+            .map(|(n, _)| format!("pantry-item:drawn-{n}"))
+            .collect()
+    };
+    let only_in_table = ids_of(Entry::OnlyInTheTable);
+    let inserts: Vec<String> = (only_in_table.iter())
+        .map(|id| {
+            format!("INSERT INTO pantry_item_raw (id, name, quantity) VALUES ('{id}', 'n', '1')")
+        })
+        .collect();
+    between_sessions(
+        dir.path(),
+        &inserts.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+
+    let refusing = boot(dir.path(), LATER_DB).await;
+    let refused = |booted: &Booted| -> Vec<String> {
+        (described(&conditions(&booted.bus)).into_iter())
+            .filter(|c| c.starts_with("[type-table-refused]"))
+            .collect()
+    };
+    let words = refused(&refusing).join("");
+    let doc = (refusing.injector)
+        .try_resolve::<holon_loro::LoroDocumentStore>()
+        .expect("a LoroDocumentStore")
+        .get_doc(holon_loro::DocScope::Global)
+        .await
+        .expect("the Global doc");
+    doc.with_write(holon_loro::WriteOrigin::BlockOps, |txn| {
+        let root =
+            holon_loro::loro_entity_operations::entity_root_name(&EntityName::new("pantry_item"));
+        let store = txn.get_map(root.as_str());
+        for (n, entry) in entries.iter().enumerate() {
+            if *entry == Entry::OnlyInTheTable {
+                continue;
+            }
+            let row = store.ensure_mergeable_map(&format!("drawn-{n}"))?;
+            row.insert("quantity", 1.0)?;
+            if *entry == Entry::Fits {
+                row.insert("name", "of another device")?;
+            }
+        }
+        Ok(())
+    })
+    .expect("the entries of another device");
+    let person = [
+        ("id", Value::String("person:bo".into())),
+        ("email", Value::String("bo@x.y".into())),
+    ];
+    op(&refusing, "person", "create", params(&person))
+        .await
+        .expect("a person");
+    for wait in 0.. {
+        let bo = sql(&refusing, "SELECT id FROM person WHERE id = 'person:bo'").await;
+        if bo.len() == 1 {
+            break;
+        }
+        assert!(wait < 100, "a refused type holds no other entry back");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    settled(&refusing).await;
+
+    op(
+        &refusing,
+        "type_table",
+        "rebuild_refused_table",
+        params(&[("type", Value::String("pantry_item".into()))]),
+    )
+    .await
+    .expect("the remedy runs");
+    let mut wanted = ids_of(Entry::Fits);
+    wanted.extend(["pantry-item:flour", "pantry-item:salt"].map(String::from));
+    wanted.sort();
+    let notices: Vec<String> = (described(&conditions(&refusing.bus)).into_iter())
+        .filter(|c| c.contains("type pantry_item"))
+        .collect();
+    assert_eq!(pantry_ids(&refusing).await, wanted, "{notices:#?}");
+    let unfit = ids_of(Entry::DoesNotFit);
+    for id in &unfit {
+        let named = notices.join("").matches(&format!("'{id}'")).count();
+        assert_eq!(named, 1, "the notice names {id} once: {notices:#?}");
+    }
+    assert_eq!(
+        quarantine_tables(&refusing).await.len(),
+        usize::from(!only_in_table.is_empty()),
+        "the old table stays only for rows that the document does not have"
+    );
+    if !only_in_table.is_empty() {
+        assert!(notices.join("").contains(QUARANTINED), "{notices:#?}");
+        let list = only_in_table.join("', '");
+        let kept = format!("SELECT id FROM {QUARANTINED} WHERE id IN ('{list}')");
+        assert_eq!(sql(&refusing, &kept).await.len(), only_in_table.len());
+    }
+    assert_eq!(
+        notices.is_empty(),
+        unfit.is_empty() && only_in_table.is_empty(),
+        "{notices:#?}"
+    );
+    assert_eq!(refused(&refusing), Vec::<String>::new());
+    holon_app::shutdown_session(&refusing.injector)
+        .await
+        .expect("a stop");
+    drop(refusing);
+
+    for start in ["the first start after", "the second start after"] {
+        let booted = boot(dir.path(), LATER_DB).await;
+        assert_eq!(refused(&booted), Vec::<String>::new(), "{start}");
+        assert_eq!(pantry_ids(&booted).await, wanted, "{start}");
+        let failed = format!("{:?}", booted._session.boot_report().failed());
+        for id in &unfit {
+            let named = failed.matches(id.as_str()).count();
+            assert_eq!(named, 1, "{start} names {id}, which stays stored: {failed}");
+        }
+        assert_eq!(failed == "[]", unfit.is_empty(), "{start}: {failed}");
+        holon_app::shutdown_session(&booted.injector)
+            .await
+            .expect("a stop");
+    }
+    assert!(
+        words.contains("The table is built again from your entries. No entry is deleted."),
+        "{words}"
+    );
+}
+
+#[test]
+fn the_remedy_loses_and_hides_no_entry() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(check_remedy(&[
+        Entry::Fits,
+        Entry::DoesNotFit,
+        Entry::OnlyInTheTable,
+    ]));
+    let config = proptest::test_runner::Config {
+        failure_persistence: None,
+        max_shrink_iters: 8,
+        ..proptest::test_runner::Config::with_cases(6)
+    };
+    let kinds = vec![Entry::Fits, Entry::DoesNotFit, Entry::OnlyInTheTable];
+    let entries = proptest::collection::vec(proptest::sample::select(kinds), 0..5);
+    let result = proptest::test_runner::TestRunner::new(config).run(&entries, |entries| {
+        runtime.block_on(check_remedy(&entries));
+        Ok(())
+    });
+    if let Err(red) = result {
+        panic!("{red}");
+    }
 }
 
 /// Run `statements` on the database between two sessions.
@@ -723,7 +909,7 @@ async fn run_remedy_then_write(booted: &Booted, foreign: &[&str]) {
     op(
         booted,
         "type_table",
-        "drop_refused_table",
+        "rebuild_refused_table",
         params(&[("type", Value::String("pantry_item".into()))]),
     )
     .await
@@ -737,7 +923,7 @@ async fn run_remedy_then_write(booted: &Booted, foreign: &[&str]) {
     assert_eq!(
         quarantine_tables(booted).await,
         foreign.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
-        "the remedy drops every table its condition named, and no other"
+        "no table that Holon quarantined is left, and every other one is"
     );
     for (table, rows) in foreign.iter().zip(kept) {
         assert_eq!(
@@ -750,13 +936,11 @@ async fn run_remedy_then_write(booted: &Booted, foreign: &[&str]) {
         .await
         .expect("after the remedy the type must be writable");
     settled(booted).await;
-    let rows = engine_read(booted, "from pantry_item")
-        .await
-        .expect("after the remedy the type reads again");
+    let ids = pantry_ids(booted).await;
     assert_eq!(
-        rows.len(),
-        1,
-        "only the row written after the remedy: {rows:?}"
+        ids,
+        ["pantry-item:flour", "pantry-item:salt", "pantry-item:sugar"],
+        "the entries from before the refusal and the one after the remedy: {ids:?}"
     );
 }
 
@@ -863,13 +1047,13 @@ async fn assert_healthy_type_served_beside(booted: &Booted, foreign: &str, forei
     let remedy = op(
         booted,
         "type_table",
-        "drop_refused_table",
+        "rebuild_refused_table",
         params(&[("type", Value::String("pantry_item".into()))]),
     )
     .await;
     assert!(
         remedy.is_err(),
-        "a served type has nothing to drop: {remedy:?}"
+        "a served type has no table to build again: {remedy:?}"
     );
     assert_eq!(
         sql(booted, &format!("SELECT * FROM {foreign}")).await.len(),

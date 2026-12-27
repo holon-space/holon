@@ -26,9 +26,9 @@ use holon_core::storage::types::StorageEntity;
 use holon_profiles::TypeRegistry;
 use holon_turso::turso_adapter::TursoAdapter;
 
-const OP: OpId = OpId::DropRefusedTypeTable;
+const OP: OpId = OpId::RebuildRefusedTypeTable;
 
-pub fn drop_refused_table_descriptor() -> OperationDescriptor {
+pub fn rebuild_refused_table_descriptor() -> OperationDescriptor {
     OperationDescriptor {
         entity_name: OP.entity().into(),
         entity_short_name: OP.entity().to_string(),
@@ -63,7 +63,7 @@ pub fn drop_refused_table_descriptor() -> OperationDescriptor {
     }
 }
 
-/// Serves [`drop_refused_table_descriptor`].
+/// Serves [`rebuild_refused_table_descriptor`].
 pub struct TypeTableRemedyProvider {
     unserved: Arc<UnservedTypes>,
     types: Arc<TypeRegistry>,
@@ -92,7 +92,7 @@ impl TypeTableRemedyProvider {
 #[async_trait::async_trait]
 impl OperationProvider for TypeTableRemedyProvider {
     fn operations(&self) -> Vec<OperationDescriptor> {
-        vec![drop_refused_table_descriptor()]
+        vec![rebuild_refused_table_descriptor()]
     }
 
     async fn execute_operation(

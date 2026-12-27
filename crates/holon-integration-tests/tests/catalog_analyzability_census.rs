@@ -56,7 +56,7 @@ const EXPECTED_ANALYZABLE: &[&str] = &[
     "op:block.split_block",
     "op:device.create_device_key",
     "op:device.load_device_key",
-    "op:type-table.drop_refused_table",
+    "op:type-table.rebuild_refused_table",
     "op:type.declare_type",
     "op:writeback.accept_removal",
     "op:writeback.close_notice",
