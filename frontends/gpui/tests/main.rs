@@ -88,6 +88,7 @@ mod nested_page_chevron_gate;
 mod nested_page_real_engine;
 mod outside_edit_paints_windowed;
 mod overlay_sidebar_dismisses_windowed;
+mod page_stays_when_the_view_changes_windowed;
 mod pairing_conflict_badge_windowed;
 mod pairing_copy_line_windowed;
 mod pairing_deferred_reimport_windowed;

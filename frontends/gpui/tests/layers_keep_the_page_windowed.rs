@@ -29,18 +29,15 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-use gpui::AssetSource;
 use gpui::HeadlessAppContext;
 use gpui::InputEvent;
 use gpui::Pixels;
 use gpui::Point;
-use holon_api::EntityUri;
 use holon_frontend::FrontendSession;
 use holon_frontend::geometry::ElementInfo;
 use holon_frontend::geometry::GeometryProvider;
@@ -48,29 +45,21 @@ use holon_frontend::reactive::BuilderServices;
 use holon_frontend::reactive::ReactiveEngine;
 use holon_gpui::RebindHandle;
 use holon_gpui::geometry::BoundsRegistry;
-use holon_gpui::launch_holon_window_rebindable_with_share;
-use holon_gpui::navigation_state::NavigationState;
 use holon_integration_tests::pbt::composed::builder::ComposedSut;
-use holon_integration_tests::pbt::composed::builder::compose_sut_windowed_base_seeded;
 use holon_integration_tests::pbt::composed::case_budget::cases_or;
-use holon_integration_tests::pbt::op_write_cap::IdResolver;
-use holon_pbt_core::ComponentSet;
-use holon_pbt_core::EditorLeg;
-use holon_pbt_core::capabilities::CapRegion;
-use holon_pbt_core::capabilities::SutFocusWrite;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestCaseError;
 use proptest::test_runner::TestRunner;
 
+use crate::pbt_harness::real_window::RealWindow;
+use crate::pbt_harness::real_window::boot_real_window;
 use crate::pbt_harness::settle::HANG_DEADLINE;
 use crate::pbt_harness::settle::settle_window;
-use crate::pbt_harness::settle::settle_window_until;
 use crate::pbt_harness::settle::wait_until;
 use crate::pbt_harness::touch::touch_drag;
 use crate::pbt_harness::touch::touch_long_press;
 use crate::pbt_harness::touch::touch_tap;
-use crate::pbt_harness::windowed_wide::real_text_system;
 
 const PAGE: &str = "layers-page";
 const OTHER_PAGE: &str = "layers-other";
@@ -947,16 +936,25 @@ impl Booted {
 
     fn shutdown(self) {
         let Booted {
-            mut app,
+            app,
             bundle,
+            session,
+            engine,
+            bounds,
             rebind,
+            runtime,
             ..
         } = self;
-        drop(rebind);
-        app.update(|cx| cx.shutdown());
-        app.run_until_parked();
-        std::mem::forget(app);
-        std::mem::forget(bundle);
+        RealWindow {
+            app,
+            bundle,
+            session,
+            engine,
+            bounds,
+            rebind,
+            runtime,
+        }
+        .shutdown();
     }
 }
 
@@ -998,63 +996,31 @@ fn inside(spot: Spot, x: std::ops::Range<f32>, y: std::ops::Range<f32>) -> Point
 }
 
 fn boot(case: &Case) -> Booted {
-    let (width, height) = case.shape.size();
-    // SAFETY: single-threaded test setup, before any window or runtime thread
-    // reads the environment.
-    unsafe { std::env::set_var("HOLON_INITIAL_WINDOW_SIZE", format!("{width}x{height}")) };
-    let assets: Arc<dyn AssetSource> = Arc::new(());
-    let mut app = HeadlessAppContext::with_platform(real_text_system(), assets, || {
-        gpui_platform::current_headless_renderer()
-    });
-    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-    let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));
-    let mut set = ComponentSet::full_headless();
-    // As the app saves typed text; the set implies the per-letter cell.
-    set.wiring.editor_leg = EditorLeg::Dispatch;
-    let org = page_org(case.shape, &case.kinds);
-    let mut files = vec![("layers-page.org".to_string(), org)];
+    let mut files = vec![(
+        "layers-page.org".to_string(),
+        page_org(case.shape, &case.kinds),
+    )];
     files.extend((0..SIDEBAR_PAGES).map(|place| {
         let page = sidebar_page(place);
         (format!("{page}.org"), format!("#+ID: {page}\n"))
     }));
     files.push((format!("{OTHER_PAGE}.org"), other_page_org()));
-    let seed: Vec<_> = files
-        .iter()
-        .map(|(name, org)| (name.as_str(), org.as_str()))
-        .collect();
-    let bundle = runtime
-        .block_on(async { compose_sut_windowed_base_seeded(&set, &resolver, &seed, &[]).await });
-    let session = bundle.session.clone().expect("booted FrontendSession");
-    let engine = bundle.reactive.clone().expect("booted ReactiveEngine");
-    let frontend = bundle.frontend.clone().expect("booted frontend component");
-    let bus = frontend.degraded_bus().expect("the session's degraded bus");
-    let share_backend = runtime
-        .block_on(frontend.share_backend())
-        .expect("the session's share backend");
-    runtime.block_on(async {
-        frontend
-            .apply_navigate_focus(CapRegion::Main, &EntityUri::block(PAGE))
-            .await;
-    });
-
-    let bounds = BoundsRegistry::new();
-    let rebind = app
-        .update(|cx| {
-            launch_holon_window_rebindable_with_share(
-                session.clone(),
-                engine.clone(),
-                runtime.handle().clone(),
-                NavigationState::new(),
-                bounds.clone(),
-                None,
-                bus.clone(),
-                share_backend,
-                "Holon-LayersKeepThePage-Windowed",
-                cx,
-            )
-        })
-        .expect("window opened over the booted session");
-    let booted = Booted {
+    let RealWindow {
+        app,
+        bundle,
+        session,
+        engine,
+        bounds,
+        rebind,
+        runtime,
+    } = boot_real_window(
+        case.shape.size(),
+        &files,
+        PAGE,
+        "Holon-LayersKeepThePage-Windowed",
+        &|bounds| !painted_rows(bounds).is_empty(),
+    );
+    Booted {
         app,
         bundle,
         session,
@@ -1063,16 +1029,7 @@ fn boot(case: &Case) -> Booted {
         rebind,
         runtime,
         shape: case.shape,
-    };
-    settle_window_until(
-        &booted.app,
-        &booted.bounds,
-        booted.engine.ui_watermark(),
-        &|bounds| !painted_rows(bounds).is_empty(),
-        HANG_DEADLINE,
-    )
-    .unwrap_or_else(|e| panic!("the page shows its rows: {e}"));
-    booted
+    }
 }
 
 /// The row at `place` from the top of the window, and a point on its text. The

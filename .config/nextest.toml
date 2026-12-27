@@ -32,6 +32,12 @@ slow-timeout = { period = "60s", terminate-after = 5 }  # 5 min hard cap
 filter = "binary_id(holon-gpui::main) & test(/^editor_present_row_windowed/)"
 slow-timeout = { period = "60s", terminate-after = 8 }  # 8 min hard cap
 
+# Boots a session and a real window per case, 3-18 s each, and shrinks a red
+# drawn case for at most 5 min.
+[[profile.default.overrides]]
+filter = "binary_id(holon-gpui::main) & test(/^page_stays_when_the_view_changes_windowed::/)"
+slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
+
 # The blit twin of that loop: one composed SUT per case behind a blit window,
 # 45 s in a loaded sweep and ~30 s per step at load ~58.
 [[profile.default.overrides]]
