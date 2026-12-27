@@ -853,22 +853,26 @@ pub type ChangedRows = HashMap<EntityName, Vec<(String, Option<StorageEntity>)>>
 
 /// The current row of each changed entity, per type: `None` when the store
 /// holds it no longer (purged, or under the store's own tombstone). The second
-/// part says which rows have an unknown shape: a peer wrote them, and they do
-/// not keep the others back. A peer names the type roots too, and a root that
-/// names no entity refuses the batch.
+/// part says which rows cannot be read, by their shape or by the name of their
+/// type: a peer wrote them, and they do not keep the others back.
 pub fn read_changed_rows(
     doc: &LoroDoc,
     changed: &BTreeSet<(String, String)>,
-) -> anyhow::Result<(ChangedRows, Vec<String>)> {
+) -> (ChangedRows, Vec<String>) {
     let mut out = ChangedRows::new();
-    let mut unreadable = Vec::new();
+    let mut unreadable = BTreeSet::new();
     let mut stores: HashMap<&str, Option<LoroMap>> = HashMap::new();
     for (root, key) in changed {
         let raw = root
             .strip_prefix(ENTITY_ROOT_PREFIX)
             .expect("changed_entities yields type roots only");
-        let entity = EntityName::parse_named(raw)
-            .map_err(|e| anyhow::anyhow!("typed-entity root `{root}`: {e}"))?;
+        let entity = match EntityName::parse_named(raw) {
+            Ok(entity) => entity,
+            Err(e) => {
+                unreadable.insert(format!("typed-entity root `{root}`: {e}"));
+                continue;
+            }
+        };
         let store = stores
             .entry(root.as_str())
             .or_insert_with(|| held_root(doc, root));
@@ -881,14 +885,14 @@ pub fn read_changed_rows(
                 .filter(|stored| stored.live)
                 .map(|stored| stored.fields),
             Err(e) => {
-                unreadable.push(format!("{e:#}"));
+                unreadable.insert(format!("{e:#}"));
                 continue;
             }
         };
         let uri = format!("{}:{key}", entity.as_str());
         out.entry(entity).or_default().push((uri, row));
     }
-    Ok((out, unreadable))
+    (out, unreadable.into_iter().collect())
 }
 
 /// Each entity key the Global doc holds, as [`changed_entities`] names them.
@@ -1077,12 +1081,13 @@ pub trait TypedEntitySink: Send + Sync {
     fn declares(&self, entity: &EntityName) -> bool;
 
     /// Make `entity`'s table hold exactly `rows` for these ids: a row upserts,
-    /// `None` removes it. Idempotent.
+    /// `None` removes it. Idempotent. Returns the ids of the rows that the
+    /// table refuses; the others land.
     async fn project(
         &self,
         entity: &EntityName,
         rows: Vec<(String, Option<StorageEntity>)>,
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<Vec<String>>;
 }
 
 #[cfg(test)]
@@ -1090,14 +1095,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_root_that_names_no_entity_refuses_the_batch() {
+    fn a_root_that_names_no_entity_yields_no_row_and_says_so() {
         let changed = BTreeSet::from([(format!("{ENTITY_ROOT_PREFIX}bad name"), "k".to_string())]);
-        let err = read_changed_rows(&LoroDoc::new(), &changed).unwrap_err();
-        assert!(err.to_string().contains("`entity:bad name`"), "{err}");
-        assert!(
-            err.to_string().contains("is not a valid entity name"),
-            "{err}"
-        );
+        let (rows, unreadable) = read_changed_rows(&LoroDoc::new(), &changed);
+        assert!(rows.is_empty(), "{rows:?}");
+        let [why] = unreadable.as_slice() else {
+            panic!("{unreadable:?}")
+        };
+        assert!(why.contains("`entity:bad name`"), "{why}");
+        assert!(why.contains("is not a valid entity name"), "{why}");
     }
 
     use std::sync::Mutex;
@@ -1225,7 +1231,7 @@ mod tests {
         let deep_before = local.get_deep_value();
         let version_before = local.oplog_vv();
 
-        let (rows, unreadable) = read_changed_rows(&local, &changed).unwrap();
+        let (rows, unreadable) = read_changed_rows(&local, &changed);
         assert!(unreadable.is_empty(), "{unreadable:?}");
         let entity = EntityName::parse_named("gen_t").unwrap();
         assert_eq!(entity_root_name(&entity), ROOT);

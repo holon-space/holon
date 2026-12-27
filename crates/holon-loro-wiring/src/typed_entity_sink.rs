@@ -1,6 +1,7 @@
 //! The Turso leg of the Loro typed-entity store: the projector lands the
 //! changed entities' rows of one pass in their type's raw table through that
-//! type's SQL provider, as ONE batch transaction, tagged `EventOrigin::Loro` so
+//! type's SQL provider, as ONE batch transaction (row by row when the table
+//! refuses one of them), tagged `EventOrigin::Loro` so
 //! nothing echoes it back.
 
 use std::collections::HashMap;
@@ -139,7 +140,7 @@ impl TypedEntitySink for SqlTypedEntitySink {
         &self,
         entity: &EntityName,
         rows: Vec<(String, Option<StorageEntity>)>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let type_def = self
             .type_of(entity)
             .with_context(|| format!("no type is declared for the typed entity '{entity}'"))?;
@@ -150,7 +151,7 @@ impl TypedEntitySink for SqlTypedEntitySink {
             "SELECT * FROM {} WHERE id = $id",
             TursoAdapter::raw_table_name(&type_def)
         );
-        let mut ops = Vec::with_capacity(rows.len());
+        let mut writes = Vec::with_capacity(rows.len());
         for (id, row) in rows {
             let held = self
                 .db
@@ -174,12 +175,29 @@ impl TypedEntitySink for SqlTypedEntitySink {
                 ),
                 (None, None) => continue,
             };
-            ops.push(BatchOp::data(op, params));
+            writes.push((id, op, params));
         }
-        provider
-            .execute_batch_with_origin(entity, ops, EventOrigin::Loro)
+        let batch = (writes.iter())
+            .map(|(_, op, params)| BatchOp::data(*op, params.clone()))
+            .collect();
+        let Err(e) = provider
+            .execute_batch_with_origin(entity, batch, EventOrigin::Loro)
             .await
-            .map_err(|e| anyhow::anyhow!("projecting {entity} rows into its Turso table: {e}"))?;
-        Ok(())
+        else {
+            return Ok(Vec::new());
+        };
+        tracing::warn!("[SqlTypedEntitySink] writing the rows of '{entity}' one by one: {e}");
+        let mut refused = Vec::new();
+        for (id, op, params) in writes {
+            let alone = vec![BatchOp::data(op, params)];
+            if let Err(e) = provider
+                .execute_batch_with_origin(entity, alone, EventOrigin::Loro)
+                .await
+            {
+                tracing::warn!("[SqlTypedEntitySink] the table refuses '{id}': {e}");
+                refused.push(id);
+            }
+        }
+        Ok(refused)
     }
 }

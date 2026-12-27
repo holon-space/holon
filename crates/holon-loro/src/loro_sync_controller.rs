@@ -1896,8 +1896,8 @@ impl LoroProjection {
     /// The entity leg: lands every pending typed entity's current row in the
     /// sink. A failed pass keeps the entities pending for the next one. A type
     /// that another device declared has no table until the next start, which
-    /// then writes its rows. A row of an unknown shape is left out, too: it
-    /// must not stop the pass.
+    /// then writes its rows. A row that cannot be read or that the database
+    /// refuses is left out, too: it must not stop the pass.
     async fn project_entities(&self, collab: &LoroDocument) -> Result<()> {
         let changed = std::mem::take(&mut *self.entity_pending.lock().unwrap());
         if changed.is_empty() {
@@ -1986,8 +1986,11 @@ impl LoroProjection {
                  projection has no typed-entity sink"
             )
         })?;
-        let (rows, mut left_out) = collab
-            .with_read(|doc| crate::loro_entity_operations::read_changed_rows(doc, changed))?;
+        let (rows, mut left_out) = collab.with_read(|doc| {
+            Ok(crate::loro_entity_operations::read_changed_rows(
+                doc, changed,
+            ))
+        })?;
         // The rows are read, so the save holds them: the database never shows a
         // change that a killed process has not left on disk.
         self.doc_store
@@ -2002,8 +2005,11 @@ impl LoroProjection {
                 left_out.push(format!("the type '{entity}' is not declared"));
                 continue;
             }
-            if let Err(e) = sink.project(&entity, rows).await {
-                failed.push(format!("typed entity '{entity}': {e:#}"));
+            match sink.project(&entity, rows).await {
+                Ok(refused) => left_out.extend(
+                    (refused.iter()).map(|id| format!("the database refuses the row '{id}'")),
+                ),
+                Err(e) => failed.push(format!("typed entity '{entity}': {e:#}")),
             }
             #[cfg(feature = "crash-injection")]
             if holon_filesystem::crash_injection::fires("typed_rows_written") {
