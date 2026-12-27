@@ -62,7 +62,10 @@ again; SQL refuses a row that is there with other words, and the pass fails.
 ## Remedy
 - An owner's `unshare` copies the lines into the main document in one write
   batch with the delete of the mount (`unshare_as_owner`,
-  `loro_share_backend/owner_unshare.rs`). A guest's `unshare` is unchanged.
+  `loro_share_backend/owner_unshare.rs`).
+- A guest's `unshare` still removes the copy on this device. It also closes the
+  copy's document (`unregister_shared_doc`), so a key typed after the end is
+  refused with a notice.
 - The four places have one answer to both questions: three hold the main
   document's guard over them, and `project_pass` reads the shares again after
   the rows.
