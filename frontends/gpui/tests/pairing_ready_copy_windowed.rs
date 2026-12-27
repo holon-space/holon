@@ -162,7 +162,7 @@ fn window_size(app: &mut TestApp) -> (f32, f32) {
 }
 
 struct Screen<'a> {
-    joiner: &'a RunningSession,
+    joiner: &'a Arc<RunningSession>,
     owner: &'a RunningSession,
     vault: &'a Vault,
     /// `None` only between two windows.
@@ -461,7 +461,7 @@ fn phone(root: PathBuf) -> ! {
     let (_owner_vault, owner) = boot(Box::leak(Box::new(SessionSlot::new())));
     write_block(&owner, OF_THE_OWNER);
     seed(&root);
-    let started = holon_gpui::running_session::join_or_boot(move || boot_in(&root));
+    let started = holon_gpui::running_session::session_slot().join_or_boot(move || boot_in(&root));
     let phone = futures::executor::block_on(started).unwrap_or_else(|e| panic!("start: {e}"));
     write_block(&phone, BEFORE_THE_COPY);
     let join = phone.session.join_device(invite_of(&owner));

@@ -43,6 +43,7 @@ pub mod running_session;
 pub mod search_ui;
 pub mod share_ui;
 pub mod soft_keyboard;
+pub mod start_view;
 pub mod tab_strip;
 
 pub mod user_driver;
@@ -2405,6 +2406,7 @@ pub fn launch_holon_window_with_engine_and_share(
         nav,
         bounds_registry.clone(),
         None,
+        None,
         cx,
     );
     bounds_registry
@@ -2440,6 +2442,7 @@ pub fn launch_holon_window_with_title(
         nav,
         bounds_registry,
         Some(title.to_string()),
+        None,
         cx,
     );
 }
@@ -2759,7 +2762,7 @@ impl RebindHandle {
 /// if the window failed to open.
 ///
 /// Absent from mobile builds: the mobile app must open its window with
-/// [`launch_holon_window_rebindable_with_share`], so it cannot drop sharing.
+/// [`running_session::open_window`], so it cannot drop sharing.
 // Renders from many independently-owned pieces of view state; grouping them
 // is a view refactor, not a lint fix.
 #[cfg(not(feature = "mobile"))]
@@ -2786,13 +2789,13 @@ pub fn launch_holon_window_rebindable(
         nav,
         bounds_registry,
         Some(title.to_string()),
+        None,
         cx,
     ))
 }
 
-/// The rebindable window with subtree sharing wired: how the mobile app and
-/// the desktop reset test mode open their window, compiled on every host so a
-/// windowed test opens it the same way.
+/// The rebindable window with subtree sharing wired: how the desktop reset
+/// test mode opens its window.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_holon_window_rebindable_with_share(
     session: Arc<FrontendSession>,
@@ -2816,6 +2819,7 @@ pub fn launch_holon_window_rebindable_with_share(
         nav,
         bounds_registry,
         Some(title.to_string()),
+        None,
         cx,
     ))
 }
@@ -2850,6 +2854,7 @@ pub fn launch_holon_window_with_engine_and_registry(
         rt_handle,
         nav,
         bounds_registry,
+        None,
         None,
         cx,
     );
@@ -3037,6 +3042,7 @@ type LaunchedWindow = (
 /// Shared implementation for launching a Holon window.
 ///
 /// `engine` is shared with the MCP server.
+/// `existing` is the window that gets the pages; `None` opens a new one.
 /// `share_backend` gates the share context menu (`ShareTrigger`) only.
 /// `degraded_bus` gates the disclosure bridge and is independent of it: every
 /// production entry point supplies the bus, so the bridge is wired in every
@@ -3055,6 +3061,7 @@ fn launch_holon_window_impl(
     nav: NavigationState,
     bounds_registry: BoundsRegistry,
     custom_title: Option<String>,
+    existing: Option<AnyWindowHandle>,
     cx: &mut App,
 ) -> Option<LaunchedWindow> {
     gpui_component::init(cx);
@@ -3266,8 +3273,8 @@ fn launch_holon_window_impl(
         })
     });
     let entity_cache_for_view = entity_cache.clone();
-    let window_result = cx.open_window(window_options, move |window, cx| {
-        tracing::debug!("[GPUI] Inside open_window callback — building root view");
+    let build = move |window: &mut Window, cx: &mut App| -> AnyView {
+        tracing::debug!("[GPUI] building root view");
         let close_persist_dir = persist_config_dir.clone();
         window.on_window_should_close(cx, move |window, cx| {
             // Final save on clean shutdown — captures the last position/size
@@ -3521,13 +3528,26 @@ fn launch_holon_window_impl(
             }
         });
         let _ = holon_app_slot_for_window.set(view.clone());
-        let any_view: AnyView = view.into();
-        cx.new(|cx| gpui_component::Root::new(any_view, window, cx))
-    });
-    let window_handle = match window_result {
+        view.into()
+    };
+    let window_result = match existing {
+        None => cx
+            .open_window(window_options, |window, cx| {
+                let view = build(window, cx);
+                cx.new(|cx| gpui_component::Root::new(view, window, cx))
+            })
+            .map(AnyWindowHandle::from),
+        Some(existing) => cx.update_window(existing, |_, window, cx| {
+            window.set_background_appearance(window_options.window_background);
+            let view = build(window, cx);
+            window.replace_root(cx, |window, cx| gpui_component::Root::new(view, window, cx));
+            existing
+        }),
+    };
+    let wh = match window_result {
         Ok(h) => h,
         Err(e) => {
-            tracing::error!("[GPUI] cx.open_window failed: {e:?}");
+            tracing::error!("[GPUI] the window did not open: {e:?}");
             return None;
         }
     };
@@ -3540,11 +3560,10 @@ fn launch_holon_window_impl(
     // pins the activation state so that condition reproduces on demand.
     if std::env::var("HOLON_GPUI_FORCE_ACTIVE").as_deref() == Ok("1") {
         cx.activate(true);
-        let _ = window_handle.update(cx, |_, window, _| window.activate_window());
+        let _ = wh.update(cx, |_, window, _| window.activate_window());
     }
 
     let app_model = model_entity.get().unwrap().clone();
-    let wh: AnyWindowHandle = window_handle.into();
 
     // App-level handlers for TriggerUndo/TriggerRedo. The page-level
     // `capture_action` handlers in `HolonApp::render` only sit on the action
@@ -3721,7 +3740,7 @@ fn launch_holon_window_impl(
         let async_cx = cx.to_async();
         setup_interaction_pump(
             debug,
-            window_handle.into(),
+            wh,
             &async_cx,
             bounds_registry_for_pump,
             live_engine.clone(),
@@ -3743,7 +3762,7 @@ fn launch_holon_window_impl(
         oracles_ui::spawn_oracle_bridge(
             engine.ui_watermark().clone(),
             oracle_ui_entity,
-            window_handle.into(),
+            wh,
             &async_cx,
         );
     }
@@ -3774,11 +3793,8 @@ fn launch_holon_window_impl(
     {
         let toast_ui_entity = app_model.read(cx).share_ui.clone();
         let async_cx = cx.to_async();
-        let op_failure_sink = share_ui::spawn_op_failure_toast_bridge(
-            toast_ui_entity,
-            window_handle.into(),
-            &async_cx,
-        );
+        let op_failure_sink =
+            share_ui::spawn_op_failure_toast_bridge(toast_ui_entity, wh, &async_cx);
         engine.set_op_failure_sink(op_failure_sink);
     }
 
@@ -3794,7 +3810,7 @@ fn launch_holon_window_impl(
             pending.0.clone(),
             engine.ui_watermark().clone(),
             pending_ui_entity,
-            window_handle.into(),
+            wh,
             &async_cx,
         );
     }
@@ -3817,7 +3833,7 @@ fn launch_holon_window_impl(
             bus,
             engine.ui_watermark().clone(),
             share_ui_entity,
-            window_handle.into(),
+            wh,
             &async_cx,
         );
     }
@@ -3833,7 +3849,7 @@ fn launch_holon_window_impl(
         let session_for_trigger = app_model.read(cx).session.clone();
         let rt_handle_for_trigger = rt_handle.clone();
         let watermark_for_trigger = engine.ui_watermark().clone();
-        let window_handle_for_trigger: AnyWindowHandle = window_handle.into();
+        let window_handle_for_trigger = wh;
         cx.set_global(share_ui::ShareTrigger::new(
             move |block_id, cx: &mut App| {
                 let async_cx = cx.to_async();
@@ -3904,7 +3920,7 @@ fn launch_holon_window_impl(
 
     tracing::debug!("[GPUI] Reactive engine running");
     Some((
-        window_handle.into(),
+        wh,
         model_entity.get().unwrap().clone(),
         entity_cache,
         live_engine,

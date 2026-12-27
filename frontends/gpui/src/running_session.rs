@@ -6,10 +6,12 @@ use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::Once;
 
 use futures::channel::oneshot;
+use gpui::AnyWindowHandle;
 use gpui::App;
 use holon::di::SessionDatabase;
 use holon::di::session_database::FREE_WITHIN;
@@ -20,8 +22,11 @@ use holon_frontend::FrontendSession;
 use holon_frontend::HolonConfig;
 use holon_frontend::SessionConfig;
 use holon_frontend::reactive::ReactiveEngine;
+use holon_frontend::starting::StartStep;
+use holon_frontend::starting::Starting;
 
 use crate::geometry::BoundsRegistry;
+use crate::start_view::ProcessStart;
 
 /// What every window of the process shares. The runtime and the DI
 /// application stay alive for the life of the process.
@@ -38,15 +43,20 @@ pub struct RunningSession {
 
 type Saved = std::sync::mpsc::Sender<anyhow::Result<()>>;
 
-static SESSION: SessionSlot<RunningSession> = SessionSlot::new();
+static SESSION: LazyLock<SessionSlot<RunningSession>> = LazyLock::new(SessionSlot::new);
 
-/// The session of this process: the running one, or the result of `boot`
-/// when none runs. The boot runs on its own thread, so the window that awaits
-/// this stays responsive, and a window that ends drops only its wait.
-pub fn join_or_boot(
-    boot: impl FnOnce() -> Result<RunningSession, BootError> + Send + 'static,
-) -> impl Future<Output = Result<Arc<RunningSession>, BootError>> {
-    SESSION.join_or_boot(boot)
+static PROCESS: LazyLock<ProcessStart> =
+    LazyLock::new(|| ProcessStart::now(Arc::new(holon_api::SystemClock)));
+
+/// When this process started: the time of the first call, so an entry point
+/// calls it first.
+pub fn process_start() -> &'static ProcessStart {
+    &PROCESS
+}
+
+/// The slot of the session of this process.
+pub fn session_slot() -> &'static SessionSlot<RunningSession> {
+    &SESSION
 }
 
 /// Saves the session of this process and ends the process. The calling window
@@ -92,11 +102,11 @@ pub fn once_per_process(init: impl FnOnce()) {
     PROCESS.call_once(init);
 }
 
-/// The slot behind [`join_or_boot`]: at most one boot runs, every caller
-/// during it gets the same session, and a boot that fails or panics leaves
-/// the slot empty for the next caller.
+/// At most one boot runs, every caller during it gets the same session, and a
+/// boot that fails or panics leaves the slot empty for the next caller.
 pub struct SessionSlot<T> {
     state: Mutex<Slot<T>>,
+    starting: Starting,
 }
 
 enum Slot<T> {
@@ -117,12 +127,21 @@ impl<T: Send + Sync + 'static> Default for SessionSlot<T> {
 }
 
 impl<T: Send + Sync + 'static> SessionSlot<T> {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             state: Mutex::new(Slot::Empty),
+            starting: Starting::default(),
         }
     }
 
+    /// The step of the boot that runs, for every window that waits for it.
+    pub fn starting(&self) -> &Starting {
+        &self.starting
+    }
+
+    /// The running session, or the result of `boot` when none runs. The boot
+    /// starts at the first poll, on its own thread, so the window that awaits
+    /// this stays responsive, and a window that ends drops only its wait.
     pub fn join_or_boot(
         &'static self,
         boot: impl FnOnce() -> Result<T, BootError> + Send + 'static,
@@ -171,6 +190,7 @@ impl<T: Send + Sync + 'static> SessionSlot<T> {
         boot: impl FnOnce() -> Result<T, BootError> + Send + 'static,
     ) -> oneshot::Receiver<Result<Arc<T>, BootError>> {
         let (tx, rx) = oneshot::channel();
+        self.starting.runs(StartStep::Opening);
         std::thread::Builder::new()
             .name("holon-session-boot".into())
             .spawn(move || {
@@ -184,6 +204,7 @@ impl<T: Send + Sync + 'static> SessionSlot<T> {
                     })
                     .map(Arc::new);
                 let mut state = self.state.lock().expect("session slot poisoned");
+                self.starting.ended();
                 let waiters = match std::mem::replace(&mut *state, Slot::Empty) {
                     Slot::Booting(waiters) => waiters,
                     Slot::Empty | Slot::Running(_) => {
@@ -283,6 +304,7 @@ pub fn boot_session(
     db_path: Option<PathBuf>,
     orgmode_root: Option<PathBuf>,
     config_dir: PathBuf,
+    starting: Starting,
 ) -> Result<RunningSession, BootError> {
     if let Some(dir) = db_path.as_deref().and_then(Path::parent) {
         std::fs::create_dir_all(dir).map_err(|e| {
@@ -319,7 +341,8 @@ pub fn boot_session(
             .map_err(|e| BootError::new(BootComponent::Config, BootStage::ConfigLoad, e))?;
     let database_path = holon_config.resolve_db_path(&config_dir);
     failed_boot_is_gone(&rt, &database_path)?;
-    let session_config = SessionConfig::new(ui_info, Arc::new(holon_api::SystemClock));
+    let session_config =
+        SessionConfig::new(ui_info, Arc::new(holon_api::SystemClock)).with_starting(starting);
 
     // `GpuiModule` starts the embedded MCP server (default `:8520`,
     // `MCP_SERVER_PORT` overrides it).
@@ -431,10 +454,14 @@ pub async fn quit(
     holon_app::quit_session(app).await
 }
 
-/// Open a Holon window on `running`. The window is rebindable, so the
+/// Puts the pages of `running` into `window`. The window is rebindable, so the
 /// `reset_vault` MCP tool can swap its engine and session in place; its MCP
 /// input, geometry and reset channels replace those of any earlier window.
-pub fn open_window(cx: &mut App, running: &RunningSession) -> Result<(), BootError> {
+pub fn open_window(
+    cx: &mut App,
+    window: AnyWindowHandle,
+    running: &RunningSession,
+) -> Result<(), BootError> {
     let debug = &running.debug;
     // The focus is the session's, the editor the ended window's: a focus left
     // on a block makes the new window's click on it seat no caret.
@@ -442,23 +469,24 @@ pub fn open_window(cx: &mut App, running: &RunningSession) -> Result<(), BootErr
     let mut nav =
         crate::navigation_state::NavigationState::with_input_router(debug.input_router.clone());
     nav.set_navigation_debug(debug.navigation_state.clone());
-    let handle = crate::launch_holon_window_rebindable_with_share(
+    let handle = crate::rebind_handle(crate::launch_holon_window_impl(
         running.session.clone(),
         running.engine.clone(),
+        Some(debug.clone()),
+        Some(running.share_backend.clone()),
+        Some(running.degraded_bus.clone()),
         running.rt_handle.clone(),
         nav,
         BoundsRegistry::new(),
-        Some(debug.clone()),
-        running.degraded_bus.clone(),
-        running.share_backend.clone(),
-        "Holon",
+        Some("Holon".to_string()),
+        Some(window),
         cx,
-    )
+    ))
     .ok_or_else(|| {
         BootError::new(
             BootComponent::Platform,
             BootStage::SessionResolve,
-            anyhow::anyhow!("rebindable Holon window failed to open"),
+            anyhow::anyhow!("the pages did not get into the window"),
         )
     })?;
 

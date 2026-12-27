@@ -283,6 +283,8 @@ pub struct SessionConfig {
     pub clock: std::sync::Arc<dyn holon_api::Clock>,
     /// Conditions found before the session existed, which its wiring raises.
     pub boot_notes: Vec<holon_conditions::Condition>,
+    /// Where the start says which step it runs.
+    pub starting: crate::starting::Starting,
 }
 
 impl SessionConfig {
@@ -294,7 +296,13 @@ impl SessionConfig {
             timings: Default::default(),
             clock,
             boot_notes: Vec::new(),
+            starting: Default::default(),
         }
+    }
+
+    pub fn with_starting(mut self, starting: crate::starting::Starting) -> Self {
+        self.starting = starting;
+        self
     }
 
     pub fn with_boot_notes(

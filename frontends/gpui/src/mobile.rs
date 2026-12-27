@@ -25,19 +25,18 @@ fn record_boot_failure(err: &BootError) {
 /// The single mobile boot-failure funnel: shows `err` on screen and keeps the
 /// process alive. An `exit` here runs the static destructors while the GPU
 /// driver's threads still use the surface, and they crash.
-fn boot_failed(cx: &mut App, err: BootError, vault: Option<&Path>) {
+fn boot_failed(
+    err: BootError,
+    vault: Option<&Path>,
+    show: &mut dyn FnMut(String) -> anyhow::Result<()>,
+) {
     record_boot_failure(&err);
-    crate::boot_error_view::show_boot_error(
-        &err,
-        vault,
-        |text| crate::boot_error_view::open_boot_error_window(cx, text, safe_area_top_px()),
-        |e| {
-            log_boot_failure(&format!(
-                "the boot error window did not open, so the process ends: {e:#}"
-            ));
-            std::process::exit(1);
-        },
-    );
+    crate::boot_error_view::show_boot_error(&err, vault, show, |e| {
+        log_boot_failure(&format!(
+            "the boot error did not get on screen, so the process ends: {e:#}"
+        ));
+        std::process::exit(1);
+    });
 }
 
 fn log_boot_failure(message: &str) {
@@ -114,34 +113,31 @@ struct AndroidStoragePaths {
 }
 
 /// Open the main Holon window on the session of the process, which this
-/// window boots when none runs; the boot-error window when the boot fails.
-/// The window thread never waits for the boot: a window that ends first
-/// opens nothing, and the boot goes on for the next window.
+/// window boots when none runs. The window thread never waits for the boot: a
+/// window that ends first shows no pages, and the boot goes on for the next
+/// window.
 fn open_holon_window(
     cx: &mut App,
     db_path: Option<PathBuf>,
     orgmode_root: Option<PathBuf>,
     config_dir: PathBuf,
 ) {
+    // Before the first frame, so its icons resolve.
+    #[cfg(target_os = "android")]
+    register_android_icon_fonts(cx);
     let vault = orgmode_root.clone();
-    let joined = crate::running_session::join_or_boot(move || {
-        crate::running_session::boot_session(db_path, orgmode_root, config_dir)
-    });
-    cx.spawn(async move |cx| {
-        let opened = match joined.await {
-            Ok(running) => cx.update(|cx| {
-                // Before the first frame, so its icons resolve.
-                #[cfg(target_os = "android")]
-                register_android_icon_fonts(cx);
-                crate::running_session::open_window(cx, &running)
-            }),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = opened {
-            cx.update(|cx| boot_failed(cx, e, vault.as_deref()));
-        }
-    })
-    .detach();
+    crate::start_view::open_start_window(
+        cx,
+        crate::running_session::session_slot(),
+        crate::running_session::process_start().clone(),
+        crate::geometry::BoundsRegistry::new(),
+        safe_area_top_px,
+        move |starting| {
+            crate::running_session::boot_session(db_path, orgmode_root, config_dir, starting)
+        },
+        crate::running_session::open_window,
+        move |e, show| boot_failed(e, vault.as_deref(), show),
+    );
 }
 
 // ─── iOS ─────────────────────────────────────────────────────────────────
@@ -161,6 +157,7 @@ fn ios_data_paths() -> (Option<PathBuf>, Option<PathBuf>) {
 #[cfg(target_os = "ios")]
 #[no_mangle]
 pub extern "C" fn gpui_ios_register_app() {
+    crate::running_session::process_start();
     // ALLOW(login_keychain_grant_callers): a shipped entry point. This process
     // is a user's installed app, so it may hold the user's credentials, and
     // nothing below reaches the platform keychain without the grant.
@@ -227,6 +224,7 @@ fn android_main(app: android_activity::AndroidApp) {
     // Android may start a new window in this process; these belong to the
     // process, and a second panic hook would replace the panic record's.
     crate::running_session::once_per_process(|| {
+        crate::running_session::process_start();
         // ALLOW(login_keychain_grant_callers): a shipped entry point. This
         // process is a user's installed app, so it may hold the user's
         // credentials, and nothing below reaches the platform keychain

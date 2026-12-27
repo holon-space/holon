@@ -1,9 +1,8 @@
-//! The screen a mobile boot shows in place of the app when the boot fails.
-//! It uses nothing from the failed container, only the error itself.
+//! What a mobile boot shows in place of the app when the boot fails. It uses
+//! nothing from the failed container, only the error itself.
 
 use std::path::Path;
 
-use gpui::*;
 use holon_app::BootError;
 
 /// The screen's text: the attributed report with its whole cause chain, and
@@ -11,7 +10,7 @@ use holon_app::BootError;
 pub fn boot_error_screen_text(err: &BootError, vault: Option<&Path>) -> String {
     let vault = vault.map_or_else(|| "none".to_string(), |p| p.display().to_string());
     format!(
-        "Holon could not start.\n\n{}\nvault: {vault}\n",
+        "Holon could not start.\nClose Holon and open it again to try once more.\n\n{}\nvault: {vault}\n",
         err.structured_report()
     )
 }
@@ -26,34 +25,6 @@ pub fn show_boot_error(
 ) {
     if let Err(e) = show(boot_error_screen_text(err, vault)) {
         exit(e);
-    }
-}
-
-/// Opens a window that shows `text`. `top_inset` keeps the text below the
-/// status bar.
-pub fn open_boot_error_window(cx: &mut App, text: String, top_inset: f32) -> anyhow::Result<()> {
-    cx.open_window(WindowOptions::default(), move |_, cx| {
-        cx.new(|_| BootErrorScreen { text, top_inset })
-    })
-    .map(|_| ())
-}
-
-struct BootErrorScreen {
-    text: String,
-    top_inset: f32,
-}
-
-impl Render for BootErrorScreen {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("boot-error")
-            .size_full()
-            .overflow_y_scroll()
-            .bg(white())
-            .text_color(black())
-            .p_4()
-            .pt(px(self.top_inset + 16.0))
-            .child(self.text.clone())
     }
 }
 

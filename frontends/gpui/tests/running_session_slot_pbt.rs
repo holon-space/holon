@@ -568,7 +568,12 @@ fn real_boot(
     config_dir: PathBuf,
 ) -> Result<Arc<holon_gpui::running_session::RunningSession>, BootError> {
     futures::executor::block_on(slot.join_or_boot(move || {
-        holon_gpui::running_session::boot_session(Some(db_path), Some(vault), config_dir)
+        holon_gpui::running_session::boot_session(
+            Some(db_path),
+            Some(vault),
+            config_dir,
+            Default::default(),
+        )
     }))
 }
 

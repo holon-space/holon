@@ -9,14 +9,17 @@
 //! @pbt overlaps general_e2e_composed_pbt — kept: the keystone opens one
 //! window per session
 
+use std::cell::Cell;
 use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::AssetSource;
 use gpui::TestApp;
 use holon_app::BootError;
+use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::running_session::RunningSession;
 use holon_gpui::running_session::SessionSlot;
 use holon_mcp::server::InteractionCommand;
@@ -198,16 +201,40 @@ pub(crate) fn boot_in(root: &Path) -> Result<RunningSession, BootError> {
         Some(root.join("db").join("holon.db")),
         Some(root.join("vault")),
         root.join("config"),
+        Default::default(),
     )
 }
 
-pub(crate) fn open(running: &RunningSession) -> TestApp {
+/// Opens a window as a phone does: the window of a start gets the pages.
+pub(crate) fn open(running: &Arc<RunningSession>) -> TestApp {
     let mut app = TestApp::with_text_system_and_assets(
         gpui_platform::current_text_system(),
         Arc::new(()) as Arc<dyn AssetSource>,
     );
-    app.update(|cx| holon_gpui::running_session::open_window(cx, running))
-        .unwrap_or_else(|e| panic!("open a window on the session: {e}"));
+    let has_pages = Rc::new(Cell::new(false));
+    let slot: &'static SessionSlot<()> = Box::leak(Box::new(SessionSlot::new()));
+    app.update(|cx| {
+        let (running, has_pages) = (running.clone(), has_pages.clone());
+        holon_gpui::start_view::open_start_window(
+            cx,
+            slot,
+            holon_gpui::running_session::process_start().clone(),
+            BoundsRegistry::new(),
+            || 0.0,
+            |_| Ok(()),
+            move |cx, window, _| {
+                holon_gpui::running_session::open_window(cx, window, &running)?;
+                has_pages.set(true);
+                Ok(())
+            },
+            |e, _| panic!("open a window on the session: {e}"),
+        )
+    });
+    let met = poll_until(HANG_DEADLINE.at_most(WAIT), || {
+        app.run_until_parked();
+        has_pages.get()
+    });
+    assert!(met, "the window has no pages within {WAIT:?}");
     // A phone's only window is the active one.
     app.update(|cx| {
         for window in cx.windows() {
