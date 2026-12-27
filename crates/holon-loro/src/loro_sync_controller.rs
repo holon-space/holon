@@ -1974,6 +1974,14 @@ impl LoroProjection {
         })?;
         let rows = collab
             .with_read(|doc| crate::loro_entity_operations::read_changed_rows(doc, changed))?;
+        // The rows are read, so the save holds them: the database never shows a
+        // change that a killed process has not left on disk.
+        self.doc_store
+            .read()
+            .await
+            .save_all()
+            .await
+            .context("save the Loro document before the database shows its typed rows")?;
         let mut undeclared = Vec::new();
         let mut failed = Vec::new();
         for (entity, rows) in rows {
