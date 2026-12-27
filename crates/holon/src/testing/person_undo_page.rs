@@ -740,6 +740,21 @@ async fn walk(
             continue;
         }
         if differences(page, &after).is_empty() {
+            if let PageStep::Bold { line, .. } = &step
+                && page[0][line + 1].content_type == ContentType::Image
+            {
+                // A picture has no text to mark, but the bold leaves an undo
+                // step (#2534).
+                let outcome = engine.undo().await;
+                same(
+                    page,
+                    &read().await,
+                    format!("undo of {step:?} on a picture answered {outcome:?}"),
+                )?;
+                prop_assert!(matches!(outcome, Ok(UndoOutcome::Applied)), "{outcome:?}");
+                counts.add("bold on a picture: an undo step without a write, taken back".into());
+                continue;
+            }
             counts.add(format!("{name}: writes nothing"));
             continue;
         }
@@ -1256,6 +1271,22 @@ pub fn examples(kind: Kind) -> Vec<Case> {
                     "a new line inside a line",
                     vec![plain("one")],
                     vec![PageStep::Child { line: 0, number: 0 }],
+                    WalksBack,
+                ),
+                case(
+                    "bold on a picture between two steps that write",
+                    vec![
+                        plain("one"),
+                        Block {
+                            content_type: ContentType::Image,
+                            ..plain("a.png")
+                        },
+                    ],
+                    vec![
+                        write(0, "DEADLINE", "<2026-12-31 Thu>".into()),
+                        PageStep::Bold { line: 1, to: 2 },
+                        write(0, "Note", "after the bold".into()),
+                    ],
                     WalksBack,
                 ),
                 case(

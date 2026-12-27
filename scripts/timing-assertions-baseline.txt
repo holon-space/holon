@@ -183,6 +183,7 @@ crates/holon-integration-tests/tests/editing_suite/schedule_boundary_observables
 crates/holon-integration-tests/tests/enabledness_query_production_cost.rs	timing	holon_api::duration_budget::DurationBudget::small(
 crates/holon-integration-tests/tests/frontend_suite/fire_and_forget_dispatch_disclosure.rs	liveness	Instant::now() < deadline,
 crates/holon-integration-tests/tests/frontend_suite/fire_and_forget_dispatch_disclosure.rs	liveness	assert!(Instant::now() < deadline, "the chain never finished");
+crates/holon-integration-tests/tests/frontend_suite/fire_and_forget_dispatch_disclosure.rs	liveness	assert!(Instant::now() < deadline, "the join never finished");
 crates/holon-integration-tests/tests/frontend_suite/integration_connect_stall_blocks_boot.rs	liveness	Instant::now() < deadline,
 crates/holon-integration-tests/tests/frontend_suite/integration_state_section_refreshes.rs	liveness	Instant::now() < deadline,
 crates/holon-integration-tests/tests/frontend_suite/integration_state_section_refreshes.rs	liveness	Instant::now() < deadline,
