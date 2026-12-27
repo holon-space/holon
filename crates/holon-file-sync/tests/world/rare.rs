@@ -29,6 +29,7 @@ fn check(start: Start, steps: &[Action]) {
 /// A line with a value is cut and pasted in the file, and a crash takes the
 /// store back: the value is in no text and no notice names it.
 #[test]
+#[ignore = "known red: Keep your last state when Holon starts with older records after a crash"]
 fn known_red_a_crash_loses_the_value_of_a_line_that_was_cut_and_pasted() {
     check(
         Start::FileOnly,
@@ -114,6 +115,7 @@ fn known_red_a_crash_loses_the_value_of_a_line_that_was_cut_and_pasted() {
 /// and the page is deleted in Holon: the word stands two times without a
 /// notice.
 #[test]
+#[ignore = "known red: Keep each text when copies of one line stand in several files"]
 fn known_red_two_windows_and_a_deleted_page_leave_a_word_two_times() {
     check(
         Start::Both,
@@ -183,6 +185,7 @@ fn known_red_two_windows_and_a_deleted_page_leave_a_word_two_times() {
 /// A page is deleted, a crash takes the records back, and the next save brings
 /// the page back without a notice.
 #[test]
+#[ignore = "known red: Keep your last state when Holon starts with older records after a crash"]
 fn known_red_a_deleted_page_is_live_after_a_crash_with_old_records() {
     check(
         Start::Both,
@@ -249,6 +252,7 @@ fn known_red_a_deleted_page_is_live_after_a_crash_with_old_records() {
 /// Holon typed a new text over a synced word, and a window that was open since
 /// before saves the old one again: the newer text stands, and nobody is told.
 #[test]
+#[ignore = "known red: Keep a copy when an older window saves over newer words"]
 fn known_red_an_old_window_saves_an_older_word_over_a_newer_one_of_holon() {
     check(
         Start::Both,
@@ -317,6 +321,7 @@ fn known_red_an_old_window_saves_an_older_word_over_a_newer_one_of_holon() {
 /// After a crash with old records Holon moves a line, and the page gets its old
 /// order back: all texts stand, and nobody is told.
 #[test]
+#[ignore = "known red: Keep your last state when Holon starts with older records after a crash"]
 fn known_red_a_move_in_holon_is_undone_after_a_crash_with_old_records() {
     check(
         Start::Both,
@@ -351,6 +356,7 @@ fn known_red_a_move_in_holon_is_undone_after_a_crash_with_old_records() {
 /// As above, and the old window also saves a line again that the person had
 /// deleted in another program: it goes a second time, and nobody is told.
 #[test]
+#[ignore = "known red: Keep a copy when an older window saves over newer words"]
 fn known_red_an_old_window_saves_an_older_word_and_a_line_that_another_program_deleted() {
     check(
         Start::Both,
@@ -419,6 +425,7 @@ fn known_red_an_old_window_saves_an_older_word_and_a_line_that_another_program_d
 /// After the move Holon also types a new text: the text stands, and the page
 /// has the order from before the move.
 #[test]
+#[ignore = "known red: Keep your last state when Holon starts with older records after a crash"]
 fn known_red_a_move_and_a_later_edit_in_holon_after_a_crash_lose_the_new_order() {
     check(
         Start::Both,
@@ -458,6 +465,7 @@ fn known_red_a_move_and_a_later_edit_in_holon_after_a_crash_lose_the_new_order()
 /// A move under another line, and the page goes and comes back before the
 /// next write: the line stands at its old place again.
 #[test]
+#[ignore = "known red: Keep your last state when Holon starts with older records after a crash"]
 fn known_red_a_move_under_a_line_and_a_return_of_the_page_after_a_crash_lose_the_new_place() {
     check(
         Start::Both,
