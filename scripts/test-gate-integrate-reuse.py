@@ -392,7 +392,8 @@ def repeat_cases():
         ("stopped, then green in part", False, {x: [stopped, run_of({})]}),
         ("the log ends before the summary", True, {x: [run_of({a: "stopped"}, ENDS[0])]}),
         ("the log ends before the verdict", False, {"loro-suite": [run_of({LORO[0]: "stopped"}, ENDS[1])]}),
-        ("the log is gone", False, {x: [run_of({a: "stopped"}, ENDS[2])]}))]
+        ("the log is gone", False, {x: [run_of({a: "stopped"}, ENDS[2])]}),
+        ("stopped, then green without its log", True, {"loro-suite": [run_of({LORO[0]: "stopped"}), run_of({}, ENDS[2])]}))]
 
 
 def drawn_repeat(rng, n):
@@ -409,9 +410,11 @@ def drawn_repeat(rng, n):
 
 def wanted(step, history):
     """(the job number of the newest red run, `five`, `as before` or `refused`), or None when the step is kept."""
-    # loro-suite never runs in part, so a green run after a red one keeps it.
+    # loro-suite never runs in part, so a green run after a red one keeps it, unless the log of that run is gone.
     if step == "loro-suite" and not history[-1]["reds"]:
-        return None
+        if history[-1]["end"] != "gone":
+            return None
+        return max(k for k, r in enumerate(history) if r["reds"]), "as before"
     k = max(k for k, r in enumerate(history) if r["reds"])
     if history[k]["end"] != "whole":
         return k, "refused"
@@ -457,6 +460,8 @@ def check_repeat(home, repo, line, case):
             text = f"narrow old-{step}-0 {'five:' + red if w[1] == 'five' else '-'}" if step == "extra-nextest" \
                 else "reused" if not w else f"run {red} five:{red}" if w[1] == "five" else "run"
             got = verdicts.get(step, r.stderr)
+            if got.startswith("gone ") and histories[step][-1]["end"] == "gone":
+                got = "run"
             if got != text and not (text == "reused" and got.startswith("reused ")):
                 bad.append(f"{step}: want {text!r}, got {got!r}")
     if case["gate"] or WHOLE:
