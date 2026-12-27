@@ -1075,6 +1075,108 @@ impl Tally {
         }
     }
 
+    /// The kinds that a drawn case asks for, read from the draw alone. Where a
+    /// kind also depends on the run, this is what the draw must have for it.
+    fn count_draw(&self, life: &SharedLife) {
+        let SharedLife { page, edits, .. } = life;
+        let edited = |wanted: fn(&Edit) -> bool| edits.iter().any(|(_, edit)| wanted(edit));
+        // Not the root: a shared page gives it a title and a tag of its own.
+        let lines: Vec<&DrawnLine> = page
+            .lines
+            .iter()
+            .chain(edits.iter().filter_map(|(_, edit)| match edit {
+                Edit::Add { line, .. } => Some(line),
+                _ => None,
+            }))
+            .collect();
+        let line = |wanted: &dyn Fn(&DrawnLine) -> bool| lines.iter().any(|line| wanted(line));
+        let mark = |wanted: fn(&InlineMark) -> bool| {
+            line(&|line| match &line.content {
+                BlockContent::RichText { marks, .. } => marks.iter().any(|span| wanted(&span.mark)),
+                _ => false,
+            })
+        };
+        let property = |key| line(&|line| line.properties.contains_key(key));
+        let source = line(&|line| matches!(line.content, BlockContent::Source(_)));
+        for (kind, seen) in [
+            ("page share", matches!(page.kind, SharedKind::Page)),
+            ("block share", matches!(page.kind, SharedKind::Block)),
+            ("block from under a plain block", page.under_plain_block),
+            ("brother after the page", page.brothers_after > 0),
+            ("bold", mark(|mark| matches!(mark, InlineMark::Bold))),
+            ("link", mark(|mark| matches!(mark, InlineMark::Link { .. }))),
+            (
+                "text of more than one byte",
+                line(&|line| match &line.content {
+                    BlockContent::Text { raw: text } | BlockContent::RichText { text, .. } => {
+                        !text.is_ascii()
+                    }
+                    _ => false,
+                }),
+            ),
+            ("source", source),
+            (
+                "image",
+                line(&|line| matches!(line.content, BlockContent::Image { .. })),
+            ),
+            ("_drawer_order", property("_drawer_order")),
+            ("empty property", property("empty")),
+            ("property with a line break", property("note")),
+            ("requires", line(&|line| !line.edges.requires.is_empty())),
+            (
+                "advice_suppressed",
+                line(&|line| !line.edges.advice_suppressed.is_empty()),
+            ),
+            (
+                "contributes_to",
+                line(&|line| !line.edges.contributes_to.is_empty()),
+            ),
+            ("tags", line(&|line| !line.edges.tags.to_vec().is_empty())),
+            ("list", line(&|line| line.lists)),
+            ("share mark in a line", line(&|line| line.marked_as_shared)),
+            (
+                "guest's edit",
+                edits.iter().any(|(who, _)| *who == Who::Guest),
+            ),
+            ("move", edited(|edit| matches!(edit, Edit::Move { .. }))),
+            (
+                "write source",
+                source && edited(|edit| matches!(edit, Edit::Write { .. })),
+            ),
+            (
+                "page moved",
+                edited(|edit| matches!(edit, Edit::PlacePage { .. })),
+            ),
+            (
+                "new brother",
+                edited(|edit| matches!(edit, Edit::AddBrother { .. })),
+            ),
+            (
+                "properties dropped",
+                edited(|edit| matches!(edit, Edit::DropProperties { .. })),
+            ),
+            (
+                "row of a deleted line at the end",
+                life.ends_at_once && edited(|edit| matches!(edit, Edit::Delete { .. })),
+            ),
+            (
+                "row with a dropped property at the end",
+                life.ends_at_once && edited(|edit| matches!(edit, Edit::DropProperties { .. })),
+            ),
+            ("share without a role", !life.role_recorded),
+        ] {
+            if seen {
+                self.hit(kind);
+            }
+        }
+        if let Some((at, cause)) = life.failed_end {
+            self.hit(&format!("end fails: {cause:?}"));
+            if at.index(edits.len() + 1) < edits.len() {
+                self.hit("edit after a failed end");
+            }
+        }
+    }
+
     fn assert_every_kind_was_drawn(&self) {
         let drawn = self.0.lock().unwrap();
         println!("cases had: {drawn:?}");
@@ -1634,6 +1736,28 @@ fn an_owner_who_unshares_keeps_the_page() {
                 .map_err(TestCaseError::fail)
         })
         .unwrap();
+    tally.assert_every_kind_was_drawn();
+}
+
+/// The fixed cases of `an_owner_who_unshares_keeps_the_page` have every kind,
+/// so only the draws alone show that the generator still has it too. The seed
+/// is fixed: a red is a changed generator and never chance.
+#[test]
+fn the_generator_draws_every_kind() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::Config;
+    use proptest::test_runner::RngAlgorithm;
+    use proptest::test_runner::TestRng;
+    use proptest::test_runner::TestRunner;
+    let mut runner = TestRunner::new_with_rng(
+        Config::default(),
+        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+    );
+    let tally = Tally::default();
+    for _ in 0..3000 {
+        let life = shared_life().new_tree(&mut runner).unwrap().current();
+        tally.count_draw(&life);
+    }
     tally.assert_every_kind_was_drawn();
 }
 
