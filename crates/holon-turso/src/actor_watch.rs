@@ -127,6 +127,10 @@ struct Commands {
     statement_count: usize,
     recent: VecDeque<Finished>,
     longest: Duration,
+    /// How long no command ran, without the present pause.
+    idle: Duration,
+    /// Since when no command runs. `None` while one runs, and before the first.
+    idle_since: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -188,6 +192,8 @@ impl ActorWatch {
                 statement_count: 0,
                 recent: VecDeque::with_capacity(RECENT_COMMANDS),
                 longest: Duration::ZERO,
+                idle: Duration::ZERO,
+                idle_since: None,
             }),
             bus: OnceLock::new(),
             disclosure: Mutex::new(Disclosure::default()),
@@ -276,8 +282,18 @@ impl ActorWatch {
         Watching(self)
     }
 
+    /// How long the actor had no command to run, from its first command on.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn idle(&self) -> Duration {
+        let c = self.commands();
+        c.idle + c.idle_since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
     fn begin(&self, envelope: &Envelope) {
         let mut c = self.commands();
+        if let Some(since) = c.idle_since.take() {
+            c.idle += since.elapsed();
+        }
         let seq = c.next_seq;
         c.next_seq += 1;
         let Commands {
@@ -303,6 +319,7 @@ impl ActorWatch {
                 .take()
                 .expect("the actor ends only a command it began");
             let took = running.started.elapsed();
+            c.idle_since = Some(Instant::now());
             let mut finished = if c.recent.len() == RECENT_COMMANDS {
                 c.recent.pop_front().expect("the ring is full")
             } else {

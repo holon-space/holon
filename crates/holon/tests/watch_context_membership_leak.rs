@@ -196,7 +196,7 @@ async fn a_failed_watch_setup_leaves_no_membership_row() -> Result<()> {
     // A bad COLUMN, not a bad table. Both are real ways a watch fails, but
     // they fail through different machinery: an unknown TABLE is an
     // unsatisfied DDL dependency, so `execute_ddl_with_deps` waits the full
-    // `DEPENDENCY_TIMEOUT` (120 s, crates/holon-turso/src/turso.rs:1113)
+    // `Timings::ddl_dependency_wait`
     // before erroring — longer than the runner's own cap. Every table here
     // exists, so the DDL is admitted immediately and the engine rejects the
     // column, which is the fast path this property needs.

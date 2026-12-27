@@ -1351,7 +1351,7 @@ impl DbHandle {
         requires: Vec<Resource>,
         priority: u32,
     ) -> Result<()> {
-        let requires_for_error = requires.clone();
+        let needed = requires.clone();
         let sql_preview: String = redact_sql_for_logs(sql).chars().take(80).collect();
 
         let (response_tx, response_rx) = oneshot::channel();
@@ -1366,41 +1366,12 @@ impl DbHandle {
             .await
             .map_err(|_| StorageError::ActorGone)?;
 
-        // Timeout to detect missing mark_available() calls.
-        // wasm32 has no tokio runtime under wasm_bindgen_futures::spawn_local,
-        // so tokio::time::timeout would panic — await directly there.
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        {
-            match tokio::time::timeout(self.ddl_dependency_wait, response_rx).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err(StorageError::OutcomeUnknown {
-                    request: "ExecuteDdlWithDeps".to_string(),
-                }),
-                Err(_elapsed) => {
-                    let missing_resources: Vec<String> = requires_for_error
-                        .iter()
-                        .map(|r| r.name().to_string())
-                        .collect();
-
-                    Err(StorageError::DatabaseError(format!(
-                        "DDL timed out after {:?} waiting for dependencies.\nSQL: \
-                         {}...\nRequired: {:?}\n\nCall mark_available() for resources created \
-                         outside the actor.",
-                        self.ddl_dependency_wait, sql_preview, missing_resources
-                    )))
-                }
-            }
-        }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        {
-            let _ = (requires_for_error, sql_preview);
-            match response_rx.await {
-                Ok(result) => result,
-                Err(_) => Err(StorageError::OutcomeUnknown {
-                    request: "ExecuteDdlWithDeps".to_string(),
-                }),
-            }
-        }
+        self.await_ddl_response(
+            response_rx,
+            format!("ExecuteDdlWithDeps `{sql_preview}`"),
+            &needed,
+        )
+        .await
     }
 
     /// Execute DDL with auto-inferred dependencies.
@@ -1497,6 +1468,7 @@ impl DbHandle {
         select_sql: &str,
     ) -> Result<LeaseGrant> {
         let requires = Self::view_dependencies(view_name, select_sql)?;
+        let needed = requires.clone();
         let (response_tx, response_rx) = oneshot::channel();
         self.tx
             .send(DbCommand::AcquireViewLease {
@@ -1512,14 +1484,19 @@ impl DbHandle {
             view_name,
             response_rx,
         };
-        self.await_view_response(&mut reply.response_rx, "acquire_view_lease", view_name)
-            .await
+        self.await_ddl_response(
+            &mut reply.response_rx,
+            format!("acquire_view_lease('{view_name}')"),
+            &needed,
+        )
+        .await
     }
 
     /// Create the view if absent and hold it open for the life of the process.
     /// A pin is never released, so later lease cycles cannot reap the view.
     pub async fn ensure_pinned_view(&self, view_name: &str, select_sql: &str) -> Result<()> {
         let requires = Self::view_dependencies(view_name, select_sql)?;
+        let needed = requires.clone();
         let (response_tx, response_rx) = oneshot::channel();
         self.tx
             .send(DbCommand::EnsurePinnedView {
@@ -1530,8 +1507,12 @@ impl DbHandle {
             })
             .await
             .map_err(|_| StorageError::ActorGone)?;
-        self.await_view_response(response_rx, "ensure_pinned_view", view_name)
-            .await
+        self.await_ddl_response(
+            response_rx,
+            format!("ensure_pinned_view('{view_name}')"),
+            &needed,
+        )
+        .await
     }
 
     /// Give back a lease. Fire-and-forget by design: the reap it may trigger
@@ -1639,38 +1620,57 @@ impl DbHandle {
             })
     }
 
-    /// Await an actor reply that may be parked behind a `CREATE MATERIALIZED
-    /// VIEW` waiting for its base tables — same bound as `execute_ddl_*`.
-    async fn await_view_response<T>(
+    /// Await the reply to a statement that the actor parks until it has
+    /// `needed`. Only the time in which the actor had nothing to do counts
+    /// against the limit: a long statement, this one or one in front of it,
+    /// holds back the reply and those who create `needed` alike.
+    async fn await_ddl_response<T>(
         &self,
         response_rx: impl Future<Output = std::result::Result<Result<T>, oneshot::error::RecvError>>,
-        op: &str,
-        view_name: &str,
+        request: String,
+        needed: &[Resource],
     ) -> Result<T> {
+        let mut response_rx = std::pin::pin!(response_rx);
+        // wasm32-unknown-unknown has no tokio timer.
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             let limit = self.ddl_dependency_wait;
-            match tokio::time::timeout(limit, response_rx).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err(StorageError::OutcomeUnknown {
-                    request: format!("{op}('{view_name}')"),
-                }),
-                Err(_elapsed) => Err(StorageError::DatabaseError(format!(
-                    "{op}('{view_name}') timed out after {limit:?} — its CREATE is \
-                     still waiting for base tables. Call mark_available() for resources created \
-                     outside the actor."
-                ))),
+            let idle_before = self.watch.idle();
+            let mut waited = std::time::Duration::ZERO;
+            loop {
+                if let Ok(reply) = tokio::time::timeout(limit - waited, &mut response_rx).await {
+                    return reply.map_err(|_| StorageError::OutcomeUnknown { request })?;
+                }
+                // The actor answers in order, so this ends after the work that
+                // is in front of it.
+                let missing = self.missing(needed).await?;
+                if missing.is_empty() {
+                    break;
+                }
+                waited = self.watch.idle() - idle_before;
+                if waited >= limit {
+                    return Err(StorageError::DatabaseError(format!(
+                        "{request}: {missing:?} did not come within {limit:?} in which the \
+                         database had nothing to do. Call mark_available() for resources created \
+                         outside the actor."
+                    )));
+                }
             }
         }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        {
-            match response_rx.await {
-                Ok(result) => result,
-                Err(_) => Err(StorageError::OutcomeUnknown {
-                    request: format!("{op}('{view_name}')"),
-                }),
+        response_rx
+            .await
+            .map_err(|_| StorageError::OutcomeUnknown { request })?
+    }
+
+    /// The names of those of `resources` that are not available now.
+    async fn missing(&self, resources: &[Resource]) -> Result<Vec<String>> {
+        let mut missing = Vec::new();
+        for resource in resources {
+            if !self.resource_exists(resource).await? {
+                missing.push(resource.name().to_string());
             }
         }
+        Ok(missing)
     }
 
     /// Get a reference to the CDC broadcast sender.
