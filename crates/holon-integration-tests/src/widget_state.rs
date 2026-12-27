@@ -7,61 +7,6 @@ use holon::api::ChangeData;
 use holon::api::RowChange;
 use indexmap::IndexMap;
 
-/// Apply a CDC event to a Vec-based row collection.
-///
-/// This is the shared implementation used by both PBT tests (directly) and
-/// Cucumber tests (through WidgetStateModel). It handles all ChangeData
-/// variants:
-/// - Created: appends the new row
-/// - Updated: replaces all fields in the matching row
-/// - FieldsChanged: updates specific fields in the matching row
-/// - Deleted: removes the row with matching entity ID
-///
-/// Rows are matched by their "id" field.
-pub fn apply_cdc_event_to_vec(rows: &mut Vec<holon_api::StorageEntity>, event: &RowChange) {
-    match &event.change {
-        ChangeData::Created { data, .. } => {
-            rows.push(data.clone());
-        }
-        ChangeData::Updated { data, .. } => {
-            if let Some(entity_id) = data.get("id").and_then(|v| v.as_string())
-                && let Some(row) = rows.iter_mut().find(|r| {
-                    r.get("id")
-                        .and_then(|v| v.as_string())
-                        .map(|s| s == entity_id)
-                        .unwrap_or(false)
-                })
-            {
-                for (k, v) in data {
-                    row.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        ChangeData::FieldsChanged {
-            entity_id, fields, ..
-        } => {
-            if let Some(row) = rows.iter_mut().find(|r| {
-                r.get("id")
-                    .and_then(|v| v.as_string())
-                    .map(|s| s == *entity_id)
-                    .unwrap_or(false)
-            }) {
-                for (field_name, _old_value, new_value) in fields {
-                    row.insert(field_name.as_str().into(), new_value.clone());
-                }
-            }
-        }
-        ChangeData::Deleted { id: rowid, .. } => {
-            rows.retain(|r| {
-                r.get("id")
-                    .and_then(|v| v.as_string())
-                    .map(|s| s != *rowid)
-                    .unwrap_or(true)
-            });
-        }
-    }
-}
-
 /// Widget locator for targeting specific widgets in assertions.
 ///
 /// Designed for extensibility - "column 1" is just one locator type.

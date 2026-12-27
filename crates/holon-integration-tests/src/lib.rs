@@ -130,4 +130,3 @@ pub use ui_driver::UiDriver;
 pub use ui_driver::XcapBackend;
 pub use widget_state::WidgetLocator;
 pub use widget_state::WidgetStateModel;
-pub use widget_state::apply_cdc_event_to_vec;
