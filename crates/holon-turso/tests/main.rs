@@ -5,6 +5,7 @@ mod agg_subquery_matview_spike;
 mod antijoin_pbt;
 mod automations_journal_cdc;
 mod backlinks_section_matview;
+mod block_view_contract_pbt;
 mod block_with_path_upkeep_scaling;
 mod cdc_batch_trace_links;
 mod chained_matview_cdc_repro;

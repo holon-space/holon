@@ -150,7 +150,7 @@ pub(crate) fn seed(conn: &Arc<Connection>, parents: &[Option<usize>], range: Ran
 }
 
 /// VM steps of `sql`, maintenance of every view included.
-fn steps_of(conn: &Arc<Connection>, sql: &str) -> u64 {
+pub(crate) fn steps_of(conn: &Arc<Connection>, sql: &str) -> u64 {
     let steps = Arc::new(AtomicU64::new(0));
     let counter = steps.clone();
     conn.set_progress_handler(
@@ -235,7 +235,7 @@ fn assert_flat(
 pub(crate) struct Vault {
     _dir: tempfile::TempDir,
     backend: TursoBackend,
-    handle: DbHandle,
+    pub(crate) handle: DbHandle,
     pub(crate) conn: Arc<Connection>,
     _db: Arc<Database>,
 }
@@ -257,7 +257,7 @@ pub(crate) fn open(path: &Path) -> (Arc<Database>, TursoBackend, DbHandle, Arc<C
 
 /// The tables first and the views over the seeded rows after, as a vault
 /// that grew under an older build and is then booted.
-async fn vault(parents: &[Option<usize>]) -> Vault {
+pub(crate) async fn vault(parents: &[Option<usize>]) -> Vault {
     let dir = tempfile::tempdir().expect("tempdir");
     let (db, backend, handle, conn) = open(&dir.path().join("vault.db"));
     CoreSchemaModule.ensure_schema(&handle).await.expect("core");
@@ -312,7 +312,7 @@ fn check(rt: &tokio::runtime::Runtime, shape: Shape) -> Result<(), TestCaseError
     )
 }
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
