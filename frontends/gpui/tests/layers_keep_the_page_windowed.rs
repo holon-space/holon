@@ -946,8 +946,11 @@ fn each_gesture_reaches_the_bare_page() {
             cursor: None,
             acts: Vec::new(),
         });
-        // In the order that lets each of them change something: a long page
-        // opens at its end.
+        // Where a long page opens is not fixed. After a drag up it is not at
+        // its top, and in this order each gesture can change something.
+        let opened = booted.page().expect("the page as it opens");
+        let (_, row) = row_in_sight(&opened, 3).expect("a row to drag");
+        booted.gesture(Gesture::DragUp, gpui::point(row.x, gpui::px(400.0)));
         for gesture in [
             Gesture::Tap,
             Gesture::DragDown,
