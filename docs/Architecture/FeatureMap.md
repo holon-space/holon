@@ -476,7 +476,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `text-undo-manager-load`
 - `todo-typed-after-search-jump-task-state`
 - `toggle-state-sql-read-repeat-budget`
-- `tui-dead-terminal-draw-panic-skips-shutdown`
 - `tui-dead-terminal-shutdown-over-60s-load`
 - `tui-inline-row-mount-unsettled-frame`
 - `tui-refused-write-back-missing-from-log`
