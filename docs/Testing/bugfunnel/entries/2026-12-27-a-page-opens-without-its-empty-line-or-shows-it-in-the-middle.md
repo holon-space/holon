@@ -28,8 +28,8 @@ first row that the view knew.
 
 - A page gets its structure and its rows in two steps. A view that is built
   between them knows no row, so it had no page and left the empty line out.
-  Rows alone do not build a view again, so the line never came. Measured: 9 of
-  320 and 3 of 248 openings under load; 96 of 96 with the rows 20 ms late.
+  Rows alone do not build a view again, so the line never came. It happens now
+  and then under load, and each time when the rows come late.
 - Rows arrive in the order of their ids. When the first one is a line with
   lines below it, that line was taken for the page.
 
