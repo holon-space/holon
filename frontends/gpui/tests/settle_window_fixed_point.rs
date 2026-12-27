@@ -1720,7 +1720,7 @@ mod driver_hop {
         // The write itself needs a tokio worker, so the hold can start only
         // once it returned.
         apply(&mut window, &mut model, &Op::AddChild);
-        let held = hold_tokio_workers_until_released(&window.runtime);
+        let held = hold_tokio_workers_until_released(window.runtime.handle());
         let lag =
             watermark.routed().expect("routed seq") < watermark.emitted().expect("emitted seq");
         let settled = settle_window(

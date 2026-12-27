@@ -550,7 +550,7 @@ impl Drop for HeldWorkers {
 }
 
 /// Block every tokio worker of `runtime`; returns once each one is blocked.
-pub fn hold_tokio_workers_until_released(runtime: &tokio::runtime::Runtime) -> HeldWorkers {
+pub fn hold_tokio_workers_until_released(runtime: &tokio::runtime::Handle) -> HeldWorkers {
     let workers = runtime.metrics().num_workers();
     let held = std::sync::Arc::new(std::sync::Barrier::new(workers + 1));
     let release = std::sync::Arc::new(std::sync::Barrier::new(workers + 1));

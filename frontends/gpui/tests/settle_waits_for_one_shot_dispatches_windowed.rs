@@ -133,7 +133,7 @@ fn case(dispatches: &[Dispatch], hold_ms: u64) -> Result<(), TestCaseError> {
     let search = rebind.search_state();
     let store = Arc::new(PendingWriteStore::new());
     let journal = engine.ui_state().dispatch_journal();
-    let held = hold_tokio_workers_until_released(&runtime);
+    let held = hold_tokio_workers_until_released(runtime.handle());
     let release = std::thread::spawn(move || {
         pause(HANG_DEADLINE.at_most(Duration::from_millis(hold_ms)));
         drop(held);

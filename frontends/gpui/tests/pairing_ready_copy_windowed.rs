@@ -4,9 +4,11 @@
 //!
 //! @pbt kind windowed
 //! @pbt covers pairing-ready-copy — the line and its two buttons are painted ⇔
-//! a copy waits on the disk, in each window of the session; the button asks
-//! for a restart and changes nothing itself; Cancel removes the copy; a phone's
-//! process saves and ends, and its next start holds the text of both devices
+//! a copy waits on the disk, in each window of the session; the bar of the
+//! window that joined says it too, and nothing painted says it after a cancel;
+//! the button asks for a restart and changes nothing itself; Cancel removes the
+//! copy; a phone's process saves and ends, and its next start holds the text of
+//! both devices
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -33,6 +35,7 @@ use crate::window_joins_session_windowed_pbt::boot;
 use crate::window_joins_session_windowed_pbt::boot_in;
 use crate::window_joins_session_windowed_pbt::end;
 use crate::window_joins_session_windowed_pbt::mcp;
+use crate::window_joins_session_windowed_pbt::mcp_before_tokio;
 use crate::window_joins_session_windowed_pbt::open;
 use crate::window_joins_session_windowed_pbt::seed;
 use crate::window_joins_session_windowed_pbt::wait_for;
@@ -44,6 +47,7 @@ const SETTINGS_GEAR: &str = "settings-gear";
 const PASTE: &str = "pairing-paste";
 const CONFIRM_ADOPT: &str = "pairing-confirm-adopt";
 const STATUS: &str = "pairing-status";
+const COPYING: &str = "pairing-copying";
 const READY: &str = "pairing-ready";
 const RESTART: &str = "pairing-restart";
 const CANCEL_JOIN: &str = "pairing-cancel-join";
@@ -57,6 +61,8 @@ enum Step {
     Cancel,
     /// An agent takes the copy back; the section says so when it opens again.
     CancelElsewhere,
+    /// An agent takes the copy back before the window hears that it is ready.
+    CancelBeforeTheWindowHears,
     /// The disk cannot say whether a copy waits: an error, never "no copy".
     UnreadableMarker,
     ReopenSettings,
@@ -69,6 +75,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => Just(Step::Restart),
         1 => Just(Step::Cancel),
         1 => Just(Step::CancelElsewhere),
+        1 => Just(Step::CancelBeforeTheWindowHears),
         1 => Just(Step::UnreadableMarker),
         1 => Just(Step::ReopenSettings),
         2 => Just(Step::NextWindow),
@@ -162,6 +169,8 @@ struct Screen<'a> {
     app: Option<TestApp>,
     restarts: Rc<Cell<usize>>,
     waits: bool,
+    /// The bar of this window said that a copy waits, and nobody took it back.
+    told: bool,
     offered: bool,
 }
 
@@ -170,6 +179,22 @@ impl Screen<'_> {
         let geometry = self.joiner.debug.geometry.get()?;
         let mut all = geometry.all_elements().into_iter();
         all.find(|(known, _)| known.as_str() == id).map(|(_, e)| e)
+    }
+
+    /// The painted elements, without the section's own line, that say that a
+    /// copy waits.
+    fn said_beside_the_section(&self) -> Vec<String> {
+        let Some(geometry) = self.joiner.debug.geometry.get() else {
+            return vec![];
+        };
+        let mut said = vec![];
+        for (id, e) in geometry.all_elements() {
+            let says = e.displayed_text.is_some_and(|t| t.contains(TEXT));
+            if says && id.as_str() != READY {
+                said.push(id.to_string());
+            }
+        }
+        said
     }
 
     fn text(&self, id: &str) -> Option<String> {
@@ -196,6 +221,13 @@ impl Screen<'_> {
 
     /// Clicks `id`, after a scroll of the modal until it lies in the window.
     fn click(&mut self, id: &str) {
+        let click = self.click_on(id);
+        let app = self.app.as_mut().expect("a window is open");
+        mcp(app, self.joiner, click);
+    }
+
+    /// Scrolls `id` into the window; the click on it.
+    fn click_on(&mut self, id: &str) -> InteractionEvent {
         self.wait(&format!("{id} is painted"), |s| s.element(id).is_some());
         let app = self.app.as_mut().expect("a window is open");
         let (width, height) = window_size(app);
@@ -203,13 +235,11 @@ impl Screen<'_> {
             let info = self.element(id).expect("painted above");
             let app = self.app.as_mut().expect("a window is open");
             if info.shows_full_line() {
-                let click = InteractionEvent::MouseClick {
+                return InteractionEvent::MouseClick {
                     position: info.center(),
                     button: "left".into(),
                     modifiers: vec![],
                 };
-                mcp(app, self.joiner, click);
-                return;
             }
             let above = info.clip.layout.y < info.clip.content_area.y;
             let middle = (width / 2.0, height / 2.0);
@@ -249,10 +279,11 @@ impl Screen<'_> {
     fn next_window(&mut self) {
         let app = self.app.take().expect("a window is open");
         end(app, EndAfter::Rest, self.joiner);
+        self.told = false;
         self.open_window();
     }
 
-    fn join(&mut self) {
+    fn paste_an_invite(&mut self) {
         if self.offered {
             device_op(self.owner, "pair_cancel", &[]).expect("withdraw the last offer");
         }
@@ -261,19 +292,36 @@ impl Screen<'_> {
         let app = self.app.as_ref().expect("a window is open");
         app.write_to_clipboard(ClipboardItem::new_string(invite));
         self.click(PASTE);
-        self.click(CONFIRM_ADOPT);
+    }
+
+    fn marker_is_on_the_disk(&self) -> bool {
         let root = self.vault.root.parent().expect("the device's folder");
-        let root = root.to_path_buf();
-        self.wait("the copy is on the disk", |_| {
-            path_below(&root, |n| n == MARKER_NAME).is_some()
-        });
+        path_below(root, |n| n == MARKER_NAME).is_some()
     }
 
     fn act(&mut self, step: Step) {
         match step {
             Step::Join if !self.waits => {
-                self.join();
+                self.paste_an_invite();
+                self.click(CONFIRM_ADOPT);
+                self.wait("the copy is on the disk", Self::marker_is_on_the_disk);
                 self.waits = true;
+                self.told = true;
+            }
+            Step::CancelBeforeTheWindowHears if !self.waits => {
+                self.paste_an_invite();
+                let confirm = self.click_on(CONFIRM_ADOPT);
+                let mut app = self.app.take().expect("a window is open");
+                mcp_before_tokio(&mut app, self.joiner, confirm, || {
+                    self.element(COPYING).is_some()
+                });
+                self.app = Some(app);
+                let came = wait_without_window(|| self.marker_is_on_the_disk());
+                assert!(came, "the copy is on the disk");
+                device_op(self.joiner, "pair_cancel_join", &[]).expect("the cancel");
+                self.wait("the window heard the end of the join", |s| {
+                    s.element(COPYING).is_none()
+                });
             }
             Step::Restart if self.waits => {
                 let before = self.restarts.get();
@@ -285,10 +333,12 @@ impl Screen<'_> {
             Step::Cancel if self.waits => {
                 self.click(CANCEL_JOIN);
                 self.waits = false;
+                self.told = false;
             }
             Step::CancelElsewhere if self.waits => {
                 device_op(self.joiner, "pair_cancel_join", &[]).expect("the cancel");
                 self.waits = false;
+                self.told = false;
                 self.reopen_settings();
             }
             Step::ReopenSettings => self.reopen_settings(),
@@ -309,6 +359,7 @@ impl Screen<'_> {
             | Step::Restart
             | Step::Cancel
             | Step::CancelElsewhere
+            | Step::CancelBeforeTheWindowHears
             | Step::UnreadableMarker => return,
         }
         self.check(step);
@@ -319,6 +370,11 @@ impl Screen<'_> {
         self.wait(
             &format!("after {after:?} the section says that a copy waits: {waits}"),
             |s| s.element(READY).is_some() == waits,
+        );
+        let told = self.told;
+        self.wait(
+            &format!("after {after:?} the bar says that a copy waits: {told}"),
+            |s| s.said_beside_the_section().is_empty() != told,
         );
         for id in [RESTART, CANCEL_JOIN] {
             assert_eq!(self.element(id).is_some(), waits, "{id} after {after:?}");
@@ -352,6 +408,7 @@ fn a_ready_copy_is_shown_until_it_is_cancelled() {
         app: None,
         restarts: Rc::default(),
         waits: false,
+        told: false,
         offered: false,
     };
     screen.open_window();
@@ -365,7 +422,10 @@ fn a_ready_copy_is_shown_until_it_is_cancelled() {
         Step::Cancel,
         Step::NextWindow,
         Step::Join,
+        Step::Cancel,
+        Step::Join,
         Step::CancelElsewhere,
+        Step::CancelBeforeTheWindowHears,
     ];
     for step in fixed {
         screen.act(step);

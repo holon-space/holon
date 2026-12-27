@@ -400,6 +400,12 @@ impl ShareUiState {
         }
     }
 
+    /// Drop the UI-local toast that says `headline`: it is no longer true.
+    pub fn take_back_local_toast(&mut self, headline: &str) {
+        self.toasts
+            .retain(|t| t.condition.is_some() || t.detail.headline != headline);
+    }
+
     pub fn dismiss_quarantine(&mut self, index: usize) {
         if index < self.quarantines.len() {
             self.quarantines.remove(index);

@@ -195,7 +195,7 @@ fn case(changes: &[Change], hold_ms: u64) -> Result<(), TestCaseError> {
     };
     settle();
 
-    let held = hold_tokio_workers_until_released(&runtime);
+    let held = hold_tokio_workers_until_released(runtime.handle());
     let release = std::thread::spawn(move || {
         pause(HANG_DEADLINE.at_most(Duration::from_millis(hold_ms)));
         drop(held);

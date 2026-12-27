@@ -29,6 +29,8 @@ use crate::geometry::TransparentTracker;
 use crate::share_ui::DegradedToast;
 use crate::share_ui::DegradedToastSink;
 use crate::share_ui::LocalToastKind;
+use crate::share_ui::NotifyShareUi;
+use crate::share_ui::ShareUiState;
 use crate::share_ui::ToastKind;
 
 pub const DEVICES_SECTION: &str = "devices-section";
@@ -88,6 +90,7 @@ pub struct PairingUiState {
     session: Arc<FrontendSession>,
     rt_handle: tokio::runtime::Handle,
     watermark: Arc<UiWatermark>,
+    share_ui: Entity<ShareUiState>,
     /// The invite of this session's live offer.
     invite: Option<String>,
     field: Entity<InputState>,
@@ -110,6 +113,7 @@ impl PairingUiState {
         session: Arc<FrontendSession>,
         rt_handle: tokio::runtime::Handle,
         watermark: Arc<UiWatermark>,
+        share_ui: Entity<ShareUiState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -144,6 +148,7 @@ impl PairingUiState {
             session,
             rt_handle,
             watermark,
+            share_ui,
             invite: None,
             field,
             asked: None,
@@ -158,10 +163,20 @@ impl PairingUiState {
 
     /// An agent can cancel the join too, and a window can open after the copy
     /// came, so whoever opens Settings calls this.
-    pub fn look_for_ready_copy(&mut self) {
+    pub fn look_for_ready_copy(&mut self, cx: &mut Context<Self>) {
         match self.session.join_copy_is_ready() {
             Ok(ready) => self.ready = ready,
-            Err(e) => self.status = Some(format!("{e:#}")),
+            Err(e) => {
+                self.status = Some(format!("{e:#}"));
+                return;
+            }
+        }
+        if !self.ready {
+            self.share_ui.update(cx, |share_ui, cx| {
+                share_ui.take_back_local_toast(READY);
+                cx.emit(NotifyShareUi);
+                cx.notify();
+            });
         }
     }
 
@@ -255,9 +270,13 @@ impl PairingUiState {
                 let join = self.session.join_device(invite);
                 self.await_device_op("pair_with_owner", join, cx, |this, result, cx| {
                     this.joins -= 1;
-                    this.look_for_ready_copy();
+                    this.look_for_ready_copy(cx);
                     match result {
-                        Ok(JoinEnd::Ready) => toast(LocalToastKind::Info, READY.into(), cx),
+                        Ok(JoinEnd::Ready) if this.ready => {
+                            toast(LocalToastKind::Info, READY.into(), cx)
+                        }
+                        // A cancel was faster, or the disk cannot say.
+                        Ok(JoinEnd::Ready) => {}
                         Ok(JoinEnd::Cancelled) => {
                             toast(LocalToastKind::Info, JOIN_CANCELLED.into(), cx)
                         }
@@ -284,7 +303,7 @@ impl PairingUiState {
                     HashMap::new(),
                     cx,
                     |this, result, cx| {
-                        this.look_for_ready_copy();
+                        this.look_for_ready_copy(cx);
                         if let Err(e) = result {
                             this.fail(e, cx);
                         }

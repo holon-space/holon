@@ -1768,8 +1768,8 @@ impl Render for HolonApp {
                         m.show_settings
                     });
                     if opened {
-                        let focus = settings_pairing.update(cx, |s, _| {
-                            s.look_for_ready_copy();
+                        let focus = settings_pairing.update(cx, |s, cx| {
+                            s.look_for_ready_copy(cx);
                             s.section_focus()
                         });
                         window.focus(&focus, cx);
@@ -3313,6 +3313,7 @@ fn launch_holon_window_impl(
                 session_clone.clone(),
                 handle_clone.clone(),
                 engine.ui_watermark().clone(),
+                share_ui_entity.clone(),
                 window,
                 cx,
             )
@@ -3419,7 +3420,7 @@ fn launch_holon_window_impl(
                         m.settings_section = Some(*section);
                         cx.notify();
                     });
-                    settings_pairing.update(cx, |s, _| s.look_for_ready_copy());
+                    settings_pairing.update(cx, |s, cx| s.look_for_ready_copy(cx));
                 },
             )
             .detach();

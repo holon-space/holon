@@ -25,6 +25,7 @@ use holon_mcp::server::InteractionResponse;
 use proptest::prelude::*;
 
 use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::hold_tokio_workers_until_released;
 use crate::pbt_harness::settle::poll_until;
 
 const INDEX_ORG: &str = include_str!("../../../assets/default/index.org");
@@ -321,6 +322,36 @@ pub(crate) fn mcp(
     running: &RunningSession,
     event: InteractionEvent,
 ) -> InteractionResponse {
+    let (what, response) = send(running, event);
+    answer(app, running, &what, response)
+}
+
+/// [`mcp`], but what `event` starts on tokio runs only after the window shows
+/// `shown`.
+pub(crate) fn mcp_before_tokio(
+    app: &mut TestApp,
+    running: &RunningSession,
+    event: InteractionEvent,
+    shown: impl Fn() -> bool,
+) {
+    let held = hold_tokio_workers_until_released(&running.rt_handle);
+    let (what, _response) = send(running, event);
+    let met = poll_until(HANG_DEADLINE.at_most(WAIT), || {
+        app.advance_clock(Duration::from_millis(200));
+        app.run_until_parked();
+        shown()
+    });
+    drop(held);
+    assert!(
+        met,
+        "not within {WAIT:?}, with tokio held: the effect of {what}"
+    );
+}
+
+fn send(
+    running: &RunningSession,
+    event: InteractionEvent,
+) -> (String, tokio::sync::oneshot::Receiver<InteractionResponse>) {
     let what = format!("the MCP input {event:?}");
     let (response_tx, response) = tokio::sync::oneshot::channel();
     running
@@ -330,7 +361,7 @@ pub(crate) fn mcp(
         .expect("a window set its MCP input")
         .try_send(InteractionCommand { event, response_tx })
         .unwrap_or_else(|e| panic!("{what} reached no window: {e}"));
-    answer(app, running, &what, response)
+    (what, response)
 }
 
 /// A click through the MCP tools' user driver, which a window installs.
