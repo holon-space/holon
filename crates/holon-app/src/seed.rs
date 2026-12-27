@@ -12,7 +12,55 @@ use holon::api::BackendEngine;
 use holon::storage::BLOCK_READ_TABLE;
 use holon_api::EntityName;
 use holon_api::EntityUri;
+use holon_api::block::Block;
 use holon_frontend::FrontendSession;
+
+/// The blocks of the boot seed. `with_layout`: also the `__default__` page and
+/// the layout of `index.org` below it.
+fn seed_blocks(with_layout: bool) -> Result<Vec<Block>> {
+    let mut entries = FrontendSession::<()>::build_default_layout_blocks(with_layout)?;
+    if with_layout {
+        let default_doc_uri = FrontendSession::<()>::default_doc_uri();
+        let content = include_str!("../../../assets/default/index.org");
+        let parse_result = holon_orgmode::parse_org_file(
+            Path::new("index.org"),
+            content,
+            &default_doc_uri,
+            Path::new(""),
+        )?;
+        let file_doc_uri = parse_result.document.id.clone();
+        for mut block in parse_result.blocks {
+            if block.parent_id == file_doc_uri {
+                block.parent_id = default_doc_uri.clone();
+            }
+            entries.push(block);
+        }
+    }
+    Ok(entries)
+}
+
+/// Each page that the boot seed can put into the store.
+pub(crate) fn seeded_pages() -> Result<Vec<EntityUri>> {
+    let blocks = seed_blocks(true)?;
+    Ok((blocks.into_iter().filter(Block::is_page))
+        .map(|page| page.id)
+        .collect())
+}
+
+/// Whether Loro holds a layout. SQL shows what the first take-in wrote to Loro
+/// only later.
+async fn layout_in_loro(ordering: &dyn holon_core::block_ordering::BlockOrdering) -> Result<bool> {
+    let root = holon_api::root_layout_block_uri();
+    let seen = ordering
+        .ever_seen(&root)
+        .await
+        .map_err(|e| anyhow::anyhow!("is {root} in Loro: {e:#}"))?;
+    Ok(planted_faults::fault!(
+        "holon-app::the-default-layout-comes-before-sql-shows-the-first-take-in",
+        seen == holon_core::consolidator::Seen::Live,
+        false
+    ))
+}
 
 /// Seed a default layout from the bundled `index.org`.
 ///
@@ -48,6 +96,7 @@ pub async fn seed_default_layout(
     // check makes the outcome deterministic regardless of boot interleaving.
     let root_id = holon_api::ROOT_LAYOUT_BLOCK_ID;
     let fresh = !user_index_org_exists
+        && !layout_in_loro(ordering.as_ref()).await?
         && db
             .query(
                 &format!("SELECT id FROM {BLOCK_READ_TABLE} WHERE id = '{root_id}'"),
@@ -72,26 +121,7 @@ pub async fn seed_default_layout(
     // gates the `__default__` page + parsed `index.org` layout; every
     // `DEFAULT_ASSETS` file is seeded regardless (see
     // `build_default_layout_blocks`).
-    let mut entries = FrontendSession::<()>::build_default_layout_blocks(reseed_default)?;
-
-    // Parse the bundled index.org layout (root-layout + sidebars + sources).
-    // Top-level blocks reparent from the file doc to `__default__`.
-    if reseed_default {
-        let content = include_str!("../../../assets/default/index.org");
-        let parse_result = holon_orgmode::parse_org_file(
-            Path::new("index.org"),
-            content,
-            &default_doc_uri,
-            Path::new(""),
-        )?;
-        let file_doc_uri = parse_result.document.id.clone();
-        for mut block in parse_result.blocks {
-            if block.parent_id == file_doc_uri {
-                block.parent_id = default_doc_uri.clone();
-            }
-            entries.push(block);
-        }
-    }
+    let entries = seed_blocks(reseed_default)?;
 
     // The org document each seed block belongs to = its nearest `Page`-tagged
     // ancestor within the seed set. Resolved ONCE up front so the SqlOnly
@@ -149,15 +179,8 @@ pub async fn seed_default_layout(
         }
     }
 
-    // Copy-on-write auto-update: the default layout (`block:__default__`) is a
-    // VIRTUAL seed doc, but the persisted Loro snapshot pins whatever content
-    // it was first seeded with — `create_in_tree` above is idempotent and does
-    // NOT rewrite an existing block's content. Refresh every default-layout
-    // block whose persisted content DRIFTED from the current bundled asset, so
-    // a shipped-asset change (e.g. a new/edited layout query) reaches an
-    // unmodified vault on the next boot. Churn-free: `reseed_content` compares
-    // against the authority and writes only on a real diff. Skipped when a
-    // `__default__.org` file wins (`reseed_default` is false).
+    // Loro can still hold blocks of a default layout whose root is gone, and
+    // `create_in_tree` leaves their text as it is.
     if reseed_default {
         let refresh: Vec<(EntityUri, String)> = entries
             .iter()

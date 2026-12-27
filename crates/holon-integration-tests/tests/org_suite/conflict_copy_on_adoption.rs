@@ -1,22 +1,27 @@
-//! A file adopts a block it holds a copy of while the copy and Holon's
-//! version were edited apart: the adoption keeps one side, and the side it
-//! drops is saved as a conflict copy that the disclosure names.
+//! A file holds a copy of a block, and the copy and Holon's version were
+//! edited apart. Then the copy takes the block's place, or stands beside it:
+//! both values are on the page, or in a kept copy that a notice names.
 //!
 //! * The user deletes the owner's version (from its file, or the whole file):
-//!   the copy wins, and Holon's version is saved.
-//! * Holon moves the block into the copy's page: Holon's version wins, and the
-//!   file is saved.
+//!   the block moves to the copy's page with Holon's value, and the copy's file
+//!   is kept.
+//! * Holon moves the block into the copy's page: both stand there as two lines,
+//!   each under its own id.
 //!
 //! @pbt kind harness
-//! @pbt covers cross-doc-membership(adoption) — the side an adoption drops
-//! survives as a conflict copy
+//! @pbt covers cross-doc-membership(adoption) — no side of a copy that was
+//! edited apart goes without a word
 //! @pbt overlaps general_e2e_composed_pbt — kept: the keystone does not edit
 //! a copy and its owner apart before the release
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use holon_conditions::FileSyncKind;
 use holon_integration_tests::TestEnvironment;
+
+use crate::boot_suite::kept_copies;
+use crate::boot_suite::kept_copies::names_page;
 
 fn runtime() -> Arc<tokio::runtime::Runtime> {
     Arc::new(
@@ -154,33 +159,6 @@ async fn eventually_on_disk(env: &TestEnvironment, name: &str, needle: &str) {
     }
 }
 
-/// Every conflict copy in the vault, with its text.
-pub(crate) async fn conflict_copies(env: &TestEnvironment) -> Vec<(std::path::PathBuf, String)> {
-    let scanned = holon_filesystem::FileSystem::scan_directory(env.org_fs.as_ref(), env.org_root())
-        .await
-        .expect("scan the vault");
-    let mut copies = Vec::new();
-    for path in scanned.files {
-        if holon_core::conflict_copy::is_conflict_copy(&path) {
-            let text = read_file(env, &path).await;
-            copies.push((path, text));
-        }
-    }
-    copies.sort();
-    copies
-}
-
-/// The `Debug` text of every current condition.
-pub(crate) fn conditions(env: &TestEnvironment) -> Vec<String> {
-    env.injector()
-        .expect("injector")
-        .resolve::<Arc<holon_conditions::ConditionBus>>()
-        .current()
-        .into_iter()
-        .map(|c| format!("{c:?}"))
-        .collect()
-}
-
 async fn set_task_state(env: &TestEnvironment, state: &str) {
     let mut params: holon_api::StorageEntity = std::collections::HashMap::new();
     params.insert("id".into(), holon_api::Value::String(COPIED.to_string()));
@@ -214,66 +192,55 @@ async fn edited_apart_owning(rt: Arc<tokio::runtime::Runtime>, day_page: &str) -
     set_task_state(&env, "DONE").await;
     eventually_on_disk(&env, "DayPage.org", "DONE Q1W").await;
     assert!(
-        conflict_copies(&env).await.is_empty(),
+        kept_copies::copies(&env).is_empty(),
         "premise: no conflict copy yet"
     );
     env
 }
 
-/// The one conflict copy holds `needle`, and a condition of `kind` names it.
-async fn assert_one_copy_holding(env: &TestEnvironment, needle: &str, kind: &str) {
-    let copies = conflict_copies(env).await;
+/// The block stands on Overview with Holon's DONE, in the store and in the
+/// file, and the one kept copy is Overview.org as the user saved it.
+async fn assert_done_moved_and_todo_kept(env: &TestEnvironment) {
     assert_eq!(
-        copies.len(),
+        rows(env, COPIED, "parent_id").await,
+        vec!["block:overview".to_string()],
+        "the block must move to the page that still holds it"
+    );
+    assert_eq!(
+        rows(env, COPIED, "json_extract(properties, '$.task_state')").await,
+        vec!["DONE".to_string()],
+        "Holon's value must stand"
+    );
+    eventually_on_disk(env, "Overview.org", "* DONE Q1W").await;
+    let overview = read_file(env, &env.org_root().join("Overview.org")).await;
+    assert_eq!(
+        overview.matches(" Q1W").count(),
         1,
-        "the adoption must save the side it drops as one conflict copy: {copies:?}"
+        "the block must stand once on Overview:\n{overview}"
     );
-    let (copy, text) = &copies[0];
-    assert!(
-        text.contains(needle) && text.contains(":ID: bulk-0-0"),
-        "the conflict copy must hold the dropped {needle:?}:\n{text}"
-    );
-    let named: Vec<String> = conditions(env);
-    assert!(
-        named
-            .iter()
-            .any(|c| c.contains(kind) && c.contains(&copy.display().to_string())),
-        "a {kind} condition must name the conflict copy {}: {named:?}",
-        copy.display()
-    );
+    let copies = kept_copies::copies(env);
+    let [copy] = copies.as_slice() else {
+        panic!("the file's TODO must be in exactly one kept copy: {copies:?}");
+    };
+    assert_eq!(copy.text, OVERVIEW_TODO, "{} is another text", copy.name);
+    assert!(copy.told, "no notice names {}", copy.name);
 }
 
-/// The user deletes the block from its owner's file after the refused
-/// release was disclosed: the copy's TODO wins, Holon's DONE is saved.
+/// The user deletes the block from its owner's file and saves that file again.
 #[test]
 fn a_repeated_release_saves_holons_version() {
     let rt = runtime();
     rt.clone().block_on(async move {
         let mut env = edited_apart(rt).await;
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_RELEASED).await;
-        assert_eq!(
-            rows(&env, COPIED, "parent_id").await,
-            vec!["block:area-daypage".to_string()],
-            "premise: the first release is refused"
-        );
-        save_and_settle(&env, "DayPage.org", DAY_PAGE_RELEASED).await;
-        assert_eq!(
-            rows(&env, COPIED, "parent_id").await,
-            vec!["block:overview".to_string()],
-            "premise: the second release is adopted"
-        );
-        assert_eq!(
-            rows(&env, COPIED, "json_extract(properties, '$.task_state')").await,
-            vec!["TODO".to_string()],
-            "premise: the copy wins"
-        );
-        assert_one_copy_holding(&env, "DONE Q1W", "HolonEditOverruled").await;
+        for _ in 0..2 {
+            save_and_settle(&env, "DayPage.org", DAY_PAGE_RELEASED).await;
+            assert_done_moved_and_todo_kept(&env).await;
+        }
         env.stop_app().await.expect("stop_app");
     });
 }
 
-/// The user deletes the owner's whole file: the copy's TODO wins, Holon's
-/// DONE is saved.
+/// The user deletes the owner's whole file.
 #[test]
 fn deleting_the_owners_file_saves_holons_version() {
     let rt = runtime();
@@ -286,23 +253,13 @@ fn deleting_the_owners_file_saves_holons_version() {
         .await
         .expect("delete DayPage.org");
         settle(&env).await;
-        assert_eq!(
-            rows(&env, COPIED, "parent_id").await,
-            vec!["block:overview".to_string()],
-            "premise: Overview.org adopts the block"
-        );
-        assert_eq!(
-            rows(&env, COPIED, "json_extract(properties, '$.task_state')").await,
-            vec!["TODO".to_string()],
-            "premise: the copy wins"
-        );
-        assert_one_copy_holding(&env, "DONE Q1W", "HolonEditOverruled").await;
+        assert_done_moved_and_todo_kept(&env).await;
         env.stop_app().await.expect("stop_app");
     });
 }
 
-/// Holon moves the block into Overview's page: Holon's DONE wins, the file's
-/// TODO is saved.
+/// Holon moves the block into Overview's page. The copy there gets its own id
+/// and stays beside the block, with the user's TODO.
 #[test]
 fn moving_the_block_into_the_copys_page_saves_the_file() {
     let rt = runtime();
@@ -320,26 +277,46 @@ fn moving_the_block_into_the_copys_page_saves_the_file() {
         env.execute_operation("block", "move_block", params)
             .await
             .expect("move the block in Holon into Overview's page");
+        // A copy can wait 30 s for the cut of its first block.
+        tokio::time::sleep(Duration::from_secs(31)).await;
         settle(&env).await;
-        assert_eq!(
-            rows(&env, COPIED, "parent_id").await,
-            vec!["block:overview".to_string()],
-            "premise: the block is in Overview's page"
+        let file = read_file(&env, &env.org_root().join("Overview.org")).await;
+        let in_file = |state: &str| {
+            let (_, block) = file
+                .split_once(&format!("* {state} Q1W  q9\n:PROPERTIES:\n:ID: "))
+                .unwrap_or_else(|| panic!("Overview.org has no {state} line:\n{file}"));
+            format!("block:{}", block.lines().next().expect("an id"))
+        };
+        let (done, todo) = (in_file("DONE"), in_file("TODO"));
+        assert_eq!(done, COPIED, "the moved block must keep its id:\n{file}");
+        assert_ne!(todo, COPIED, "the copy must have an id of its own:\n{file}");
+        assert_eq!(file.matches(" Q1W").count(), 2, "{file}");
+        for (id, state) in [(&done, "DONE"), (&todo, "TODO")] {
+            assert_eq!(
+                rows(&env, id, "parent_id").await,
+                vec!["block:overview".to_string()],
+                "the {state} line must be on Overview in the store"
+            );
+            assert_eq!(
+                rows(&env, id, "json_extract(properties, '$.task_state')").await,
+                vec![state.to_string()],
+                "the state of {id} in the store"
+            );
+        }
+        let day_page = read_file(&env, &env.org_root().join("DayPage.org")).await;
+        assert!(
+            !day_page.contains(" Q1W"),
+            "the block left DayPage:\n{day_page}"
         );
-        assert_eq!(
-            rows(&env, COPIED, "json_extract(properties, '$.task_state')").await,
-            vec!["DONE".to_string()],
-            "premise: Holon's version wins"
-        );
-        eventually_on_disk(&env, "Overview.org", "DONE Q1W").await;
-        assert_one_copy_holding(&env, "TODO Q1W", "FileEditOverruled").await;
+        let copies = kept_copies::copies(&env);
+        assert!(copies.is_empty(), "both texts are on the page: {copies:?}");
         env.stop_app().await.expect("stop_app");
     });
 }
 
-/// The dropped Holon block holds a value the org form cannot write (text
-/// that stood after a source block): the rescue is degraded, so the
-/// overruled-edit condition names the loss.
+/// The block that moves holds a value that the org form cannot write (text
+/// that stood after a source block): the value moves in the store, and a
+/// notice says that Overview.org does not hold it.
 #[test]
 fn a_lossy_conflict_copy_is_disclosed() {
     let rt = runtime();
@@ -352,18 +329,18 @@ fn a_lossy_conflict_copy_is_disclosed() {
         .await
         .expect("delete DayPage.org");
         settle(&env).await;
-        assert_eq!(
-            rows(&env, COPIED, "parent_id").await,
-            vec!["block:overview".to_string()],
-            "premise: Overview.org adopts the block"
-        );
-        assert_eq!(conflict_copies(&env).await.len(), 1, "premise: one copy");
-        let named = conditions(&env);
+        assert_done_moved_and_todo_kept(&env).await;
+        let content = rows(&env, COPIED, "content").await.concat();
         assert!(
-            named.iter().any(
-                |c| c.contains("HolonEditOverruled") && c.contains("leaves out a stored value")
-            ),
-            "the lossy conflict copy must name the loss in the overruled-edit condition: {named:?}"
+            content.contains("text after the source block"),
+            "the text that the file cannot hold is gone: {content:?}"
+        );
+        let notices = kept_copies::file_sync_notices(&env);
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.kind == FileSyncKind::NotInFormat && names_page(n, "Overview")),
+            "no notice says that Overview.org lacks a value: {notices:?}"
         );
         env.stop_app().await.expect("stop_app");
     });

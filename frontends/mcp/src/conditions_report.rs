@@ -9,6 +9,7 @@
 
 use holon_conditions::ConditionBus;
 use holon_conditions::ConditionKind;
+use holon_conditions::FileSyncNotice;
 use holon_conditions::condition_source::placement_name;
 use holon_conditions::condition_source::severity_name;
 
@@ -53,10 +54,31 @@ pub fn report(bus: Option<&ConditionBus>) -> String {
         for line in &detail.body {
             out.push_str(&format!("  | {line}\n"));
         }
+        if let ConditionKind::FileSync(notice) = &condition.reason {
+            out.push_str(&file_sync_ways_out(notice));
+        }
         if let ConditionKind::VaultIngestFailed(refusals) = &condition.reason {
             out.push_str(&format!(
                 "  every refused file: refused_files(format: \"{}\")\n",
                 refusals.format()
+            ));
+        }
+    }
+    out
+}
+
+/// The operations that answer or close `notice`. The dispatcher takes them only
+/// from the user, so an agent can name them and not run them.
+fn file_sync_ways_out(notice: &FileSyncNotice) -> String {
+    let mut out = String::new();
+    if let Some(question) = &notice.question {
+        for choice in &question.choices {
+            let op = choice.op();
+            out.push_str(&format!(
+                "  only the user can run: {}.{}(subject, saw: \"{}\")\n",
+                op.entity(),
+                op.op(),
+                question.saw,
             ));
         }
     }
@@ -198,6 +220,38 @@ mod tests {
             text.contains("| https://example.invalid/authorize?token=abcdef"),
             "a body line is never truncated: text={text}"
         );
+    }
+
+    /// The report of a notice names each way out, and no other one. Exhaustive
+    /// over the kinds and the sets of choices, so not a PBT.
+    #[test]
+    fn a_file_sync_notice_names_its_ways_out() {
+        use holon_conditions::FileSyncChoice;
+        use holon_conditions::FileSyncKind;
+        use holon_conditions::FileSyncQuestion;
+        let all = FileSyncChoice::ALL;
+        for kind in FileSyncKind::ALL {
+            for choices in [&all[..0], &all[..1], &all[1..2], &all[..2], &all[2..]] {
+                let bus = ConditionBus::new();
+                let question = (!choices.is_empty()).then(|| FileSyncQuestion {
+                    choices: choices.to_vec(),
+                    saw: "aa/none".to_string(),
+                });
+                bus.emit(Condition {
+                    subject: "notes/a.org".to_string(),
+                    reason: ConditionKind::FileSync(FileSyncNotice {
+                        kind: *kind,
+                        detail: holon_conditions::condition_detail::ConditionDetail::prose("text"),
+                        question,
+                    }),
+                });
+                let text = report(Some(&bus));
+                for choice in all {
+                    let line = format!("writeback.{}(subject, saw: \"aa/none\")", choice.op().op());
+                    assert_eq!(text.contains(&line), choices.contains(&choice), "{text}");
+                }
+            }
+        }
     }
 
     #[test]

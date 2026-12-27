@@ -4,7 +4,7 @@ date: 2026-11-30
 gap: COVERAGE
 secondary: ORACLE
 model: SPEC-COVERAGE
-spec: docs/Testing/ModelChecking/ShareBootWriteback.tla
+spec: docs/Testing/ModelChecking/FileCrash.tla
 status: FIXED
 summary: >-
   After a restart over a store that holds a whole-page share, edits under the

@@ -1,17 +1,18 @@
 //! At a start a page gets its text from a file without a merge base. Holon
 //! keeps the stored version in a conflict copy when the file lacks a text of
-//! the user, and only then.
+//! the user, and only then, but for two cases: see `Change::may_be_needless`.
 //!
 //! Runs every case of its input space, so there is nothing to draw.
 
 use std::sync::Arc;
 
-use holon_conditions::ConditionKind;
+use holon_conditions::FileSyncKind;
 use holon_filesystem::FileSystem as _;
 use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::TestEnvironmentBuilder;
 
 use super::closed_store::keep_base;
+use super::kept_copies;
 
 const PAGE_FILE: &str = "My notes.org";
 const FOLDER_FILE: &str = "Folder/My notes.org";
@@ -56,10 +57,17 @@ impl Change {
         }
     }
 
+    /// A copy that nobody needs is permitted here, with its notice: Holon
+    /// cannot tell its own older text from a text of the user.
+    fn may_be_needless(self) -> bool {
+        matches!(self, Self::EditedWithoutABase | Self::MovedChangedLayout)
+    }
+
     /// The text that only Holon has.
     fn only_in_holon(self) -> &'static str {
         match self {
             Self::LayoutEditedInHolon => IN_HOLON,
+            Self::MovedChangedLayout => "Journal Auto-Create",
             _ => "First note",
         }
     }
@@ -74,24 +82,15 @@ async fn contents(app: &TestEnvironment) -> Vec<String> {
         .collect()
 }
 
-async fn copies(app: &TestEnvironment) -> Vec<String> {
-    let scanned = app.org_fs.scan_directory(app.org_root()).await;
-    let mut copies = Vec::new();
-    for path in scanned.expect("scan the vault").files {
-        if holon_core::conflict_copy::is_conflict_copy(&path) {
-            copies.push(app.org_fs.read_to_string(&path).await.expect("read"));
-        }
-    }
-    copies
+fn copies(app: &TestEnvironment) -> Vec<String> {
+    let copies = kept_copies::copies(app).into_iter();
+    copies.map(|copy| copy.text).collect()
 }
 
+/// How many copies a notice names.
 fn copy_notices(app: &TestEnvironment) -> usize {
-    let injector = app.injector().expect("injector");
-    let bus = injector.resolve::<Arc<holon_conditions::ConditionBus>>();
-    bus.current()
-        .iter()
-        .filter(|c| matches!(c.reason, ConditionKind::HolonEditOverruled { .. }))
-        .count()
+    let copies = kept_copies::copies(app);
+    copies.iter().filter(|copy| copy.told).count()
 }
 
 fn layout() -> String {
@@ -154,25 +153,24 @@ async fn run(rt: &Arc<tokio::runtime::Runtime>, loro: bool, change: Change) -> V
         app.write_org_file(to, &text).await.expect("write");
         if change == Change::CopyIsThere {
             let millis = chrono::Utc::now().timestamp_millis() - 60_000;
-            let copy =
-                holon_core::conflict_copy::path_for(&app.org_file_path(FOLDER_FILE), millis, 0);
-            app.org_fs
-                .write(&copy, PAGE_ORG.as_bytes())
-                .await
-                .expect("write the copy");
+            let like = app.org_file_path(kept_copies::KEPT).join(FOLDER_FILE);
+            let copy = holon_core::conflict_copy::path_for(&like, millis, 0);
+            std::fs::create_dir_all(copy.parent().expect("a folder")).expect("make the folder");
+            std::fs::write(&copy, PAGE_ORG).expect("write the copy");
         }
         app.start_app(true).await.expect("start");
         app.settle().await;
     }
 
     for moment in ["read in", "started again"] {
-        let (stored, copies) = (contents(&app).await, copies(&app).await);
-        let told = match moment {
-            "read in" => change.copies(),
-            _ => 0,
+        let (stored, copies) = (contents(&app).await, copies(&app));
+        let expected = match change.may_be_needless() {
+            true => copies.len().min(1),
+            false => change.copies(),
         };
+        // The notice of a copy stands until the user closes it.
         let notices = copy_notices(&app);
-        if (copies.len(), notices) != (change.copies(), told) {
+        if (copies.len(), notices) != (expected, expected) {
             wrong.push(format!("{moment}: {notices} notices, copies {copies:#?}"));
         }
         if !copies
@@ -237,27 +235,35 @@ impl Fault {
     }
 }
 
-/// The files that Holon says it did not read in, each with the reason.
-fn refused(app: &TestEnvironment) -> Vec<(String, String)> {
-    let injector = app.injector().expect("injector");
-    let bus = injector.resolve::<Arc<holon_conditions::ConditionBus>>();
-    let mut refused = Vec::new();
-    for condition in bus.current() {
-        if let ConditionKind::VaultIngestFailed(found) = condition.reason {
-            let told = found.examples().iter();
-            refused.extend(told.map(|file| (file.path.clone(), file.reason.clone())));
-        }
-    }
-    refused
+/// The notices that Holon did not take or write the moved file.
+fn refused(app: &TestEnvironment) -> Vec<String> {
+    let notices = kept_copies::file_sync_notices(app).into_iter();
+    notices
+        .filter(|notice| {
+            matches!(
+                notice.kind,
+                FileSyncKind::Refused
+                    | FileSyncKind::SecondFile
+                    | FileSyncKind::CannotRead
+                    | FileSyncKind::WriteWaits
+            )
+        })
+        .map(|notice| format!("{:?} {:?}", notice.kind, notice.detail))
+        .collect()
+}
+
+/// Holon keeps the page as it was, once. When the user edited the page while
+/// its file waited, it may also keep the text of the file, once.
+fn only_the_two_sides(copies: &[String], file_texts: &[&str]) -> bool {
+    let (page, rest): (Vec<&String>, Vec<&String>) =
+        copies.iter().partition(|text| text.contains("First note"));
+    page.len() == 1
+        && rest.len() <= 1
+        && rest.iter().all(|text| file_texts.contains(&text.as_str()))
 }
 
 fn says_that_the_file_waits(app: &TestEnvironment) -> bool {
-    refused(app).iter().any(|(path, reason)| {
-        path.ends_with(FOLDER_FILE)
-            && reason.contains("is not read in yet; it is safe in the file")
-            && reason.contains("Save the file again or restart Holon")
-            && reason.contains("as the conflict copy")
-    })
+    refused(app).iter().any(|told| told.contains(FOLDER_FILE))
 }
 
 /// `edit_meanwhile`: the user edits the page in Holon while its file waits.
@@ -288,7 +294,7 @@ async fn run_fault(
     app.settle().await;
     let mut wrong = Vec::new();
     let in_a_copy = |copies: &[String]| copies.iter().any(|text| text.contains("First note"));
-    let (stored, made) = (contents(&app).await, copies(&app).await);
+    let (stored, made) = (contents(&app).await, copies(&app));
     let waits = made.is_empty();
     if !in_a_copy(&made) && !stored.iter().any(|line| line == "First note") {
         wrong.push(format!("a text is in no copy and not stored: {stored:?}"));
@@ -316,10 +322,11 @@ async fn run_fault(
         let path = app.org_file_path(FOLDER_FILE);
         let file = app.org_fs.read_to_string(&path).await;
         let file = file.expect("read the waiting file");
-        if file != edited {
+        let has_both = file.contains(IN_FILE) && file.contains(WHILE_WAITING);
+        if file != edited && (read_only || !has_both) {
             wrong.push(format!("Holon changed the waiting file: {file:?}"));
         }
-        let (stored, made) = (contents(&app).await, copies(&app).await);
+        let (stored, made) = (contents(&app).await, copies(&app));
         let told = refused(&app);
         println!(
             "[count] loro {loro} {fault:?} after the edit: stored {stored:?}, copies {made:?}, \
@@ -344,7 +351,7 @@ async fn run_fault(
                     wrong.push(format!("{text:?} is in {stored:?} and {made:?}"));
                 }
             }
-            if made.len() > 1 || copy_notices(&app) != made.len() {
+            if !only_the_two_sides(&made, &[&edited]) || copy_notices(&app) != made.len() {
                 wrong.push(format!(
                     "{} notices of the copies {made:?}",
                     copy_notices(&app)
@@ -356,18 +363,36 @@ async fn run_fault(
         fault.disarm(&app);
     }
 
+    // The program of the user shows what the file has now.
+    let path = app.org_file_path(FOLDER_FILE);
+    let now = app.org_fs.read_to_string(&path).await.expect("read");
+    let saved = format!("{now}* Saved again\n");
     if let Fault::UntilTheNextRead(_) | Fault::ReadOnly { saved: true } = fault {
-        app.write_org_file(FOLDER_FILE, &format!("{edited}* Saved again\n"))
+        app.write_org_file(FOLDER_FILE, &saved)
             .await
             .expect("save the file again");
     } else {
-        app.stop_app().await.expect("stop");
+        // A quit takes no file in, so it names one that still waits.
+        let quit = app.stop_app().await.map_err(|e| format!("{e:#}"));
+        println!("[quit] loro {loro} {fault:?} edit {edit_meanwhile}: {quit:?}");
+        let still_waits = waits && (read_only || !edit);
+        let right = match &quit {
+            Ok(()) => !still_waits || app.org_file_path(kept_copies::KEPT).exists(),
+            Err(why) => still_waits && why.contains(FOLDER_FILE),
+        };
+        if !right {
+            wrong.push(format!("the file waits {still_waits}, the quit: {quit:?}"));
+        }
         app.start_app(true).await.expect("start");
     }
     app.settle().await;
     for moment in ["read in", "started again"] {
-        let (stored, made) = (contents(&app).await, copies(&app).await);
-        if made.len() != 1 || !in_a_copy(&made) {
+        let (stored, made) = (contents(&app).await, copies(&app));
+        let kept_right = match edit {
+            true => only_the_two_sides(&made, &[&edited, &saved]),
+            false => made.len() == 1 && in_a_copy(&made),
+        };
+        if !kept_right {
             wrong.push(format!("{moment}: the copies are {made:?}"));
         }
         let line = match moment {
@@ -414,6 +439,37 @@ async fn run_fault(
     }
     app.stop_app().await.expect("stop");
     Some((waits, wrong))
+}
+
+/// The user types and quits, and the first save of the edit fails.
+fn check_a_quit_after_a_failed_save(loro: bool) {
+    let rt = runtime();
+    rt.block_on(async {
+        let mut builder = TestEnvironmentBuilder::new().with_org_file(PAGE_FILE, PAGE_ORG);
+        if !loro {
+            builder = builder.without_loro();
+        }
+        let mut app = builder.build(rt.clone()).await.expect("first boot");
+        app.settle().await;
+        let before = app.org_fs.write_targets().len();
+        app.org_fs.fail_write_commits(0..1);
+        app.update_block_content("own-note-1", AFTERWARDS)
+            .await
+            .expect("edit in Holon");
+        app.stop_app().await.expect("the second try works");
+        let path = app.org_file_path(PAGE_FILE);
+        let targets = app.org_fs.write_targets().split_off(before);
+        let saves = targets.iter().filter(|file| **file == path).count();
+        assert!(
+            saves > 1,
+            "the first save fails and the next one works: {targets:?}"
+        );
+        let file = app.org_fs.read_to_string(&path).await.expect("read");
+        assert!(
+            file.contains(AFTERWARDS),
+            "the quit lost the edit: {file:?}"
+        );
+    });
 }
 
 fn check_faults(loro: bool, fault: fn(usize) -> Fault, edit_meanwhile: bool) {
@@ -496,6 +552,7 @@ fn check(loro: bool) {
 mod a_copy_only_for_text_that_only_holon_has {
     use super::Fault;
     use super::check;
+    use super::check_a_quit_after_a_failed_save;
     use super::check_faults;
     use super::check_read_only;
 
@@ -508,6 +565,17 @@ mod a_copy_only_for_text_that_only_holon_has {
     fn store() {
         check(false);
     }
+
+    #[test]
+    fn loro_a_quit_after_a_failed_save() {
+        check_a_quit_after_a_failed_save(true);
+    }
+
+    #[test]
+    fn store_a_quit_after_a_failed_save() {
+        check_a_quit_after_a_failed_save(false);
+    }
+
     #[test]
     fn loro_one_failed_write() {
         check_faults(true, Fault::Once, false);

@@ -5,7 +5,7 @@
 # as debt-free. Ratchet DOWN: as violations are fixed, regenerate with
 #   ./archlint/archlint --update-baseline
 # See archlint/BURNDOWN.md for the category table and burn-down priority.
-# Snapshot total: 367 violation(s) across 10 rule(s).
+# Snapshot total: 342 violation(s) across 10 rule(s).
 #
 #   deleted_cell_symbol: 2
 #   entity_uri_from_raw: 9
@@ -14,7 +14,7 @@
 #   loro_doc_escape: 16
 #   no-underscore-params: 22
 #   ok: 2
-#   physical_time: 303
+#   physical_time: 278
 #   raw_sql_in_frontend: 3
 #   sole_block_writer: 1
 
@@ -98,7 +98,6 @@ physical_time	crates/holon-api/src/live_data.rs	let quiet = tokio::time::sleep(q
 physical_time	crates/holon-api/src/live_data.rs	let received_at = std::time::Instant::now();
 physical_time	crates/holon-api/src/live_data.rs	let t_rows = std::time::Instant::now();
 physical_time	crates/holon-api/src/live_data.rs	std::thread::sleep(d * change_count.max(1) as u32);
-physical_time	crates/holon-api/src/live_data/supervision.rs	let now = Instant::now();
 physical_time	crates/holon-api/src/reactive.rs	_ = tokio::time::sleep_until(deadline) => {
 physical_time	crates/holon-api/src/reactive.rs	let deadline = tokio::time::Instant::now() + window;
 physical_time	crates/holon-app/src/consolidator_epoch.rs	let created_at_unix = std::time::SystemTime::now()
@@ -111,19 +110,6 @@ physical_time	crates/holon-connections/src/provider.rs	chrono::Utc::now().timest
 physical_time	crates/holon-core/src/operation_log.rs	let now = holon_api::clock::now_millis();
 physical_time	crates/holon-core/src/traits.rs	let now = holon_api::clock::now_millis();
 physical_time	crates/holon-filesystem/src/change_source.rs	let now = Instant::now();
-physical_time	crates/holon-filesystem/src/file_sync_controller.rs	if tokio::time::Instant::now() >= propagate_deadline {
-physical_time	crates/holon-filesystem/src/file_sync_controller.rs	let t = std::time::Instant::now();
-physical_time	crates/holon-filesystem/src/file_sync_controller.rs	let t = std::time::Instant::now();
-physical_time	crates/holon-filesystem/src/file_sync_controller.rs	let t_ingest = std::time::Instant::now();
-physical_time	crates/holon-filesystem/src/file_sync_controller.rs	let t_place = std::time::Instant::now();
-physical_time	crates/holon-filesystem/src/file_sync_controller.rs	let t_write = std::time::Instant::now();
-physical_time	crates/holon-filesystem/src/file_sync_controller.rs	tokio::time::Instant::now() + tokio::time::Duration::from_millis(2000);
-physical_time	crates/holon-filesystem/src/file_sync_controller.rs	tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-physical_time	crates/holon-filesystem/src/ingest_progress.rs	let mut since = Instant::now();
-physical_time	crates/holon-filesystem/src/ingest_progress.rs	since = Instant::now();
-physical_time	crates/holon-filesystem/src/ingest_progress.rs	since = Instant::now();
-physical_time	crates/holon-filesystem/src/ingest_progress.rs	started: Instant::now(),
-physical_time	crates/holon-filesystem/src/ingest_progress.rs	tokio::time::sleep(WATCHDOG_TICK).await;
 physical_time	crates/holon-frontend/src/geometry.rs	Box::pin(tokio::time::sleep(std::time::Duration::from_millis(20)))
 physical_time	crates/holon-frontend/src/memory_monitor.rs	let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
 physical_time	crates/holon-frontend/src/memory_monitor.rs	tokio::time::sleep(Duration::from_secs(INTERVAL_SECS)).await;
@@ -234,15 +220,6 @@ physical_time	crates/holon-org-format/src/models.rs	self.updated_at = holon_api:
 physical_time	crates/holon-org-format/src/parser.rs	let now = holon_api::clock::now_millis();
 physical_time	crates/holon-org-format/src/parser.rs	let now = holon_api::clock::now_millis();
 physical_time	crates/holon-orgmode/src/block_params.rs	let now = holon_api::clock::now_millis();
-physical_time	crates/holon-orgmode/src/di.rs	backlog_disclosed_at = std::time::Instant::now();
-physical_time	crates/holon-orgmode/src/di.rs	let _ = tokio::time::timeout(remaining, notified).await;
-physical_time	crates/holon-orgmode/src/di.rs	let deadline = tokio::time::Instant::now() + timeout;
-physical_time	crates/holon-orgmode/src/di.rs	let mut backlog_disclosed_at = std::time::Instant::now();
-physical_time	crates/holon-orgmode/src/di.rs	let mut tick = tokio::time::interval(period);
-physical_time	crates/holon-orgmode/src/di.rs	let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-physical_time	crates/holon-orgmode/src/di.rs	let t_file = std::time::Instant::now();
-physical_time	crates/holon-orgmode/src/di.rs	let t_file = std::time::Instant::now();
-physical_time	crates/holon-orgmode/src/di.rs	let t_scan = std::time::Instant::now();
 physical_time	crates/holon-petri/src/lib.rs	DateTime::from_timestamp_millis(holon_api::clock::now_millis()).expect("now within range"),
 physical_time	crates/holon-plugin-host/src/params.rs	let now = holon_api::clock::now_millis();
 physical_time	crates/holon-sharing/src/lease.rs	//! **never `SystemTime::now()` inside this module**. That is what lets the

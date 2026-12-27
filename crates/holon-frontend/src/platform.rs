@@ -117,9 +117,6 @@ impl PlatformCapabilities {
 pub enum BootStep {
     /// Model.md invariant 10: reject a vault consolidated under another mode.
     ConsolidatorEpochGuard,
-    /// Tells the frontend that edits stopped reaching disk. Needs no
-    /// filesystem itself — it is a plain provider that emits on the bus.
-    WritebackDisclosure,
     /// `ThemeRegistry` + `PreferenceDef`s — pure data, no platform need.
     ThemeAndPreferences,
     /// `UiInfo` (window/viewport description) into DI.
@@ -159,9 +156,8 @@ pub enum BootStep {
 }
 
 impl BootStep {
-    pub const ALL: [BootStep; 16] = [
+    pub const ALL: [BootStep; 15] = [
         Self::ConsolidatorEpochGuard,
-        Self::WritebackDisclosure,
         Self::ThemeAndPreferences,
         Self::UiInfo,
         Self::OrgModeIngest,
@@ -193,8 +189,7 @@ impl BootStep {
             Self::McpIntegrations | Self::McpFdwTables | Self::IntegrationStateProjection => {
                 Some(PlatformCapability::ProcessSpawn)
             }
-            Self::WritebackDisclosure
-            | Self::ThemeAndPreferences
+            Self::ThemeAndPreferences
             | Self::UiInfo
             | Self::PublishErrorTracker
             | Self::TransitionDbToReady
@@ -209,7 +204,6 @@ impl BootStep {
     pub fn label(self) -> &'static str {
         match self {
             Self::ConsolidatorEpochGuard => "consolidator-epoch-guard",
-            Self::WritebackDisclosure => "writeback-disclosure",
             Self::ThemeAndPreferences => "theme-and-preferences",
             Self::UiInfo => "ui-info",
             Self::OrgModeIngest => "orgmode-ingest",
@@ -616,7 +610,6 @@ mod tests {
         assert_eq!(
             report.drift(),
             vec![
-                BootStep::WritebackDisclosure,
                 BootStep::UiInfo,
                 BootStep::TransitionDbToReady,
                 BootStep::RedeclareStoredTypes,

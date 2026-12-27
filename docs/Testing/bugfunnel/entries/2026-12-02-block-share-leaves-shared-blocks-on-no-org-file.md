@@ -3,7 +3,7 @@ id: 2026-12-02-block-share-leaves-shared-blocks-on-no-org-file
 date: 2026-12-02
 gap: COVERAGE
 model: SPEC-COVERAGE
-spec: docs/Testing/ModelChecking/ShareBootWriteback.tla
+spec: docs/Testing/ModelChecking/FileParent.tla
 status: FIXED
 summary: >-
   After share_subtree of a block on the desktop, the page's org file keeps

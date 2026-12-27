@@ -2,7 +2,7 @@
 //! longer authors its priority, `SCHEDULED:` line or drawer property, must not
 //! keep those values: the ingesting file is authoritative for the block.
 //!
-//! This is the ingest's re-parent path (`find_foreign_blocks` → an `update`
+//! This is the ingest's re-parent path (an `update`
 //! for a block absent from the file's diff base). A headline moved between two
 //! page files never reaches it — the cross-doc membership guard or a delete +
 //! create handles that — so the stored block here is a top-level one.

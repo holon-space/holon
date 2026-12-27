@@ -20,6 +20,8 @@ use proptest::test_runner::RngAlgorithm;
 use proptest::test_runner::TestRng;
 use proptest::test_runner::TestRunner;
 
+use super::kept_copies;
+
 const PAGE_FILE: &str = "My notes.org";
 const ID_LINE: &str = "#+ID: own-notes\n";
 const OTHER_ID_LINE: &str = "#+ID: other-notes\n";
@@ -567,7 +569,7 @@ struct Vault {
     stopped: bool,
     /// The files that a notice called refused at the last check.
     refused: BTreeSet<String>,
-    /// The conflict copies that a notice named.
+    /// The kept copies that a notice named.
     told_copies: BTreeSet<String>,
     /// The text of an edit that the store with history took before Holon had
     /// read the file change of the step before.
@@ -588,6 +590,8 @@ struct Found {
     in_no_file: Vec<String>,
     /// And no notice says that the page has no file.
     untold: Vec<String>,
+    /// Nor that no edit reaches the file at the place of the page.
+    unexplained: Vec<String>,
     /// Nor that Holon refuses a file.
     no_notice: Vec<String>,
     /// The texts of the user that only a file has.
@@ -601,7 +605,7 @@ struct Found {
     /// A new file has the page, because the refused file at its path names
     /// another page in its drawer.
     file_beside_another_drawer: usize,
-    /// The conflict copies at each check.
+    /// The kept copies at each check.
     copies: Vec<usize>,
     /// The files that a notice called refused at the last check.
     refused: BTreeSet<String>,
@@ -619,7 +623,14 @@ impl Vault {
         self.quiet().await;
     }
 
+    fn hear_of_copies(&mut self) {
+        let copies = kept_copies::copies(&self.app).into_iter();
+        let told = copies.filter(|copy| copy.told).map(|copy| copy.name);
+        self.told_copies.extend(told);
+    }
+
     async fn stop(&mut self) {
+        self.hear_of_copies();
         self.app
             .stop_app()
             .await
@@ -657,6 +668,15 @@ impl Vault {
             .iter()
             .map(|row| row["found"].as_string().expect("text").to_string())
             .collect()
+    }
+
+    /// The title of the page, as long as the store has the page.
+    async fn title(&self) -> Option<String> {
+        let sql = "SELECT content AS found FROM block_raw WHERE id = 'block:own-notes'";
+        let rows = self.app.query_sql(sql).await;
+        rows.unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+            .first()
+            .map(|row| row["found"].as_string().expect("a title").to_string())
     }
 
     async fn blocks_of(&self, page: &str) -> Vec<String> {
@@ -955,14 +975,27 @@ impl Vault {
                 told.push(format!("{:?}", condition.reason));
             }
         }
-        for name in files.keys().filter(|name| name.contains("conflict")) {
-            if told.iter().any(|told| self.names(told, name)) {
-                self.told_copies.insert(name.clone());
+        self.hear_of_copies();
+        let notices = kept_copies::file_sync_notices(&self.app);
+        for name in files.keys().chain(self.expected.keys()) {
+            if notices.iter().any(|n| kept_copies::says_refused(n, name)) {
+                refused.insert(name.clone());
             }
         }
-        let copies = files.keys().filter(|name| name.contains("conflict"));
-        found.copies.push(copies.count());
+        let copies = kept_copies::copies(&self.app);
+        found.copies.push(copies.len());
         let mut wrong = |what: String| found.broken.push(format!("{what} after {after}"));
+        // Without the notice the user does not know of the copy.
+        let (copies, untold): (Vec<_>, Vec<_>) = copies
+            .into_iter()
+            .partition(|copy| self.told_copies.contains(&copy.name));
+        for copy in untold {
+            wrong(format!(
+                "NO NOTICE NAMES THE COPY {:?}: {:?}",
+                copy.name, copy.text
+            ));
+        }
+        let in_a_copy = |line: &str| copies.iter().any(|copy| copy.text.contains(line));
         for name in &refused {
             if files.get(name) != self.expected.get(name) {
                 wrong(format!("REFUSED FILE CHANGED {name:?}"));
@@ -1037,15 +1070,23 @@ impl Vault {
                 wrong(format!("FILES OF {page:?}: {now:?}, BEFORE {before:?}"));
             }
         }
-        let title = format!(
-            "the page {:?} has no file",
-            PAGE_FILE.trim_end_matches(".org")
-        );
-        let no_file = told
+        let title = self.title().await;
+        let no_file: Vec<_> = notices
             .iter()
-            .filter(|told| told.contains(&title) && self.names(told, PAGE_FILE));
-        let no_file: Vec<_> = no_file.cloned().collect();
-        if !no_file.is_empty()
+            .filter(|n| {
+                title
+                    .iter()
+                    .any(|title| kept_copies::says_no_file(n, title))
+            })
+            .collect();
+        // The notice of another page with this title is no wrong one.
+        let one_page_has_it = stored
+            .iter()
+            .filter(|text| title.as_ref() == Some(*text))
+            .count()
+            == 1;
+        if one_page_has_it
+            && !no_file.is_empty()
             && files
                 .values()
                 .any(|text| page_id(text) == Some("own-notes"))
@@ -1056,15 +1097,26 @@ impl Vault {
         for line in &self.texts {
             let mut holders = files
                 .iter()
-                .filter(|(_, text)| text.contains(line.as_str()))
+                .filter(|(name, text)| !name.contains("conflict") && text.contains(line.as_str()))
                 .map(|(name, _)| name)
                 .peekable();
-            let in_a_file = holders.peek().is_some();
+            let kept = in_a_copy(line);
+            let in_a_file = kept || holders.peek().is_some();
             if stored.contains(line) {
                 if !in_a_file {
                     found.in_no_file.push(format!("{line:?} after {after}"));
                     if no_file.is_empty() {
                         found.untold.push(format!("{line:?} after {after}"));
+                        let file = title.as_ref().map(|title| format!("{title}.org"));
+                        let not_written = |n| {
+                            let file = file.as_ref();
+                            file.is_some_and(|file| kept_copies::says_not_written(n, file))
+                        };
+                        if !notices.iter().any(not_written) {
+                            found
+                                .unexplained
+                                .push(format!("{line:?} after {after}, told {told:?}"));
+                        }
                         if refused.is_empty() {
                             found.no_notice.push(format!("{line:?} after {after}"));
                         }
@@ -1078,10 +1130,7 @@ impl Vault {
                 lost.push(line.clone());
             } else {
                 found.not_stored.push(format!("{line:?} after {after}"));
-                if !holders.any(|name| {
-                    self.told_copies.contains(name)
-                        || told.iter().any(|told| self.names(told, name))
-                }) {
+                if !kept && !holders.any(|name| told.iter().any(|told| self.names(told, name))) {
                     wrong(format!("NO NOTICE NAMES THE FILE OF {line:?}"));
                 }
             }
@@ -1091,10 +1140,13 @@ impl Vault {
                 wrong(format!("LOST {line:?} OF THE REPLACED FILE"));
                 continue;
             }
-            let in_a_file = files.values().any(|text| text.contains(line.as_str()));
-            let is_told = told
-                .iter()
-                .any(|told| told.contains("has no file") && self.names(told, name));
+            let in_a_file = in_a_copy(line)
+                || files
+                    .iter()
+                    .any(|(name, text)| !name.contains("conflict") && text.contains(line.as_str()));
+            let title = std::path::Path::new(name).file_stem().expect("a file name");
+            let title = title.to_string_lossy();
+            let is_told = notices.iter().any(|n| kept_copies::says_no_file(n, &title));
             if !in_a_file && !is_told {
                 wrong(format!("NO NOTICE FOR {line:?} OF THE REPLACED FILE"));
             }
@@ -1253,10 +1305,6 @@ fn check_part(loro: bool, of: &str, cases: Vec<Vec<Step>>, part: usize, parts: u
             assert_eq!(found.idle_steps, 0, "a step did nothing: {steps:?}");
             let no_notice = found.no_notice.into_iter();
             broken.extend(no_notice.map(|b| format!("case {case} {steps:?}: NO NOTICE FOR {b}")));
-            // The file was read before, so each edit in Holon is in its page.
-            if found.copies.iter().any(|copies| *copies > 0) {
-                broken.push(format!("case {case} {steps:?}: copies {:?}", found.copies));
-            }
         }
         if of == "refused and moved into a folder" && !found.refused.is_empty() {
             let refused = &found.refused;
@@ -1283,8 +1331,14 @@ fn check_part(loro: bool, of: &str, cases: Vec<Vec<Step>>, part: usize, parts: u
                 ));
             }
         }
-        if of == "replaced by a file with another drawer" && found.copies.last() != Some(&1) {
-            broken.push(format!("case {case} {steps:?}: copies {:?}", found.copies));
+        // A text in no file needs no kept copy when a notice says that no edit
+        // reaches this file, or that the page has none.
+        if of == "replaced by a file with another drawer" {
+            if found.copies.last().is_none_or(|copies| *copies > 1) {
+                broken.push(format!("case {case} {steps:?}: copies {:?}", found.copies));
+            }
+            let unexplained = found.unexplained.into_iter();
+            broken.extend(unexplained.map(|b| format!("case {case} {steps:?}: NO NOTICE FOR {b}")));
         }
         let found = found.broken.into_iter();
         broken.extend(found.map(|b| format!("case {case} {steps:?}: {b}")));

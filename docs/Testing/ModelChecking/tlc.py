@@ -120,16 +120,16 @@ def tlc_command(jar: Path, out: Path, name: str, options: list[str]) -> list[str
 
 
 def run_tlc(jar: Path, out: Path, name: str, modules: dict[str, str], cfg: str, root: str, options: list[str],
-            dump: Path | None = None, limit: float | None = None) -> tuple[int | None, Path, float, bool]:
+            limit: float | None = None) -> tuple[int | None, Path, float, bool]:
     """(exit code, log, seconds, cached) of TLC checking `root` with `cfg` in a folder of exactly `modules`
     (file name -> text). Pre: `modules` holds every non-standard module that `root` uses. `seconds` of a
-    hit is the time of the original run. A run with `dump` writes a state graph there and is never cached.
+    hit is the time of the original run.
     The code is None when the run reached `limit` seconds and was killed."""
     assert f"{root}.tla" in modules, (root, sorted(modules))
     log = out / f"{name}.log"
     key = cache_key(jar, modules, cfg, root, options)
     entry_path = cache_dir() / f"{key}.json"
-    stored = None if dump else read_entry(entry_path)
+    stored = read_entry(entry_path)
     if stored and not FRESH:
         log.write_text(f"CACHED: {key} from {stored['time']}, {stored['seconds']:.1f} s\n{stored['log']}")
         return stored["exit"], log, stored["seconds"], True
@@ -140,8 +140,7 @@ def run_tlc(jar: Path, out: Path, name: str, modules: dict[str, str], cfg: str, 
     for file, text in modules.items():
         (folder / file).write_text(text)
     (folder / CFG).write_text(cfg)
-    dump_args = ["-dump", "dot,actionlabels", str(dump)] if dump else []
-    cmd = tlc_command(jar, out, name, [*options, *dump_args, "-config", CFG, f"{root}.tla"])
+    cmd = tlc_command(jar, out, name, [*options, "-config", CFG, f"{root}.tla"])
     started = time.monotonic()
     with open(log, "w") as f:
         f.write(f"CMD: {' '.join(cmd)}\n")
@@ -154,7 +153,7 @@ def run_tlc(jar: Path, out: Path, name: str, modules: dict[str, str], cfg: str, 
     seconds = time.monotonic() - started
     text = log.read_text()
     found = verdict(code, text)
-    if dump or found is None:
+    if found is None:
         return code, log, seconds, False
     if stored:
         if verdict(stored["exit"], stored["log"]) != found:

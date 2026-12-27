@@ -4,7 +4,7 @@ date: 2026-12-12
 gap: COVERAGE
 secondary: ORACLE
 model: SPEC-COVERAGE
-spec: docs/Testing/ModelChecking/ShareBootWriteback.tla
+spec: docs/Testing/ModelChecking/FileCrash.tla
 status: FIXED
 summary: >-
   An edit of a shared page's org file made outside Holon was skipped with only

@@ -2008,30 +2008,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dugong"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c23962bc60aeb7124388fdea1d86f2dea51f4289be165b57b261a4adcce0c34d"
-dependencies = [
- "dugong-graphlib",
- "rustc-hash 2.1.3",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "dugong-graphlib"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7432b11c597fb4545349873c8bc625b7eee69851f3f3912857bdd0989eda899"
-dependencies = [
- "hashbrown 0.17.1",
- "rustc-hash 2.1.3",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3039,9 +3015,6 @@ name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
-dependencies = [
- "equivalent",
-]
 
 [[package]]
 name = "heapless"
@@ -3190,20 +3163,14 @@ dependencies = [
  "async-trait",
  "hex",
  "holon-api",
- "holon-conditions",
  "holon-core",
  "holon-macros",
- "holon-net",
- "holon-net-shell",
  "ignore",
  "libc",
  "notify",
- "percent-encoding",
  "planted-faults",
  "serde",
- "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "tokio",
  "tracing",
  "workspace-hack",
@@ -3268,48 +3235,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "holon-net"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "holon-api",
- "holon-net-layout",
- "holon-pattern",
- "holon-rules",
- "holon-transition-contract",
- "indexmap",
- "petri-workflow",
- "serde",
- "serde_json",
- "serde_yaml",
- "thiserror 2.0.21",
- "workspace-hack",
-]
-
-[[package]]
-name = "holon-net-layout"
-version = "0.1.0"
-dependencies = [
- "dugong",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "holon-net-shell"
-version = "0.1.0"
-dependencies = [
- "holon-api",
- "holon-net",
- "libc",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "workspace-hack",
-]
-
-[[package]]
 name = "holon-oracles"
 version = "0.1.0"
 dependencies = [
@@ -3328,12 +3253,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
- "hex",
  "holon-api",
  "orgize",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tracing",
  "uuid",
  "workspace-hack",
@@ -3347,17 +3270,6 @@ dependencies = [
  "holon-lens",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
- "workspace-hack",
-]
-
-[[package]]
-name = "holon-rules"
-version = "0.1.0"
-dependencies = [
- "holon-pattern",
- "serde",
- "serde_yaml",
  "thiserror 2.0.21",
  "workspace-hack",
 ]

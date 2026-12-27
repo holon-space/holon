@@ -384,7 +384,7 @@ fn spawn_save_worker(
                         HeldWrite::Panics => panic!("held snapshot save of {id} panicked"),
                     }
                 }
-                if let Err(e) = store.save(&id, &doc) {
+                if let Err(e) = store.save_live(&id, &doc) {
                     // Emit the degraded-mode signal for the UI. The
                     // `Err` return also surfaces in the worker's
                     // tracing::error so both the bus-listener and the
@@ -842,26 +842,39 @@ impl ShareProjection {
 
         let stid = self.shared_tree_id.as_str();
         let mut mark = self.mark.lock().await;
-        let current = self.doc.oplog_frontiers();
+        // The global read lock before the share's, as everywhere.
         let placement = self.placement_now()?;
-        if mark.frontiers == current && mark.placement == placement {
-            return Ok(());
-        }
-
-        let before = if is_empty_frontiers(&mark.frontiers) {
-            HashMap::new()
-        } else {
-            let fork = self.doc.fork_at(&mark.frontiers).map_err(|e| {
-                format!("shared doc projection for {stid}: fork_at watermark failed: {e}")
-            })?;
-            let mut snap = snapshot_blocks_from_doc(&fork);
-            mark.placement.apply(&mut snap, stid);
-            snap
-        };
-
         let mut unreadable = Vec::new();
-        let (ops, after_settled) =
-            share_diff_ops(&self.doc, &before, &placement, stid, &mut unreadable);
+        let mut read = |doc: &LoroDoc| -> anyhow::Result<_> {
+            let current = doc.oplog_frontiers();
+            if mark.frontiers == current && mark.placement == placement {
+                return Ok(None);
+            }
+            let before = if is_empty_frontiers(&mark.frontiers) {
+                HashMap::new()
+            } else {
+                let fork = doc.fork_at(&mark.frontiers).map_err(|e| {
+                    anyhow::anyhow!(
+                        "shared doc projection for {stid}: fork_at watermark failed: {e}"
+                    )
+                })?;
+                let mut snap = snapshot_blocks_from_doc(&fork);
+                mark.placement.apply(&mut snap, stid);
+                snap
+            };
+            let (ops, after_settled) =
+                share_diff_ops(doc, &before, &placement, stid, &mut unreadable);
+            Ok(Some((current, ops, after_settled)))
+        };
+        let read = planted_faults::fault!(
+            "holon-loro::projection-reads-without-lock",
+            crate::LoroDocument::from_existing(self.doc.clone(), stid).with_read(read),
+            read(&self.doc)
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        let Some((current, ops, after_settled)) = read else {
+            return Ok(());
+        };
         let mount_move = ShareRoot::mount_row_move(&mark.placement, &placement);
         crate::loro_sync_controller::disclose_unreadable_fields(
             &self.bus,
@@ -1224,7 +1237,7 @@ impl LoroShareBackend {
                 .collect()
         };
         for (id, doc) in snapshots {
-            if let Err(e) = self.snapshot_store.save(&id, &doc) {
+            if let Err(e) = self.snapshot_store.save_live(&id, &doc) {
                 warn!(
                     shared_tree_id = %id,
                     error = %e,
@@ -1973,7 +1986,7 @@ impl LoroShareBackend {
         // after a push then always finds the pushed ops locally, so we
         // never advertise ops we could lose. Complements (does not
         // replace) the debounced save worker.
-        if let Err(e) = self.snapshot_store.save(shared_tree_id, &doc) {
+        if let Err(e) = self.snapshot_store.save_live(shared_tree_id, &doc) {
             self.degraded_bus.emit(Condition {
                 subject: shared_tree_id.to_string(),
                 reason: ConditionKind::SnapshotSaveFailed(format!("pre-push save failed: {e:#}")),
@@ -2084,6 +2097,29 @@ impl LoroShareBackend {
             }
         }
         Ok(None)
+    }
+
+    /// The live document of a loaded share.
+    pub fn shared_doc(&self, shared_tree_id: &str) -> Option<Arc<LoroDoc>> {
+        self.manager.get_doc(shared_tree_id)
+    }
+
+    /// The ids of the loaded shares.
+    pub fn shared_doc_ids(&self) -> Vec<String> {
+        use crate::shared_tree::SharedTreeStore;
+        self.manager.shared_tree_ids()
+    }
+
+    /// Writes the share to its file now, in order with the save worker. When it
+    /// returns, the file holds every commit made before the call.
+    pub fn save_share(&self, shared_tree_id: &SharedTreeId) -> Result<()> {
+        let doc = self
+            .manager
+            .get_doc(shared_tree_id)
+            .ok_or_else(|| err(format!("no shared doc registered for {shared_tree_id}")))?;
+        self.snapshot_store
+            .save_live(shared_tree_id, &doc)
+            .map_err(|e| err(format!("save of share {shared_tree_id}: {e:#}")))
     }
 
     /// Test-only access to the shared-tree manager (to fetch shared docs).
@@ -2926,7 +2962,7 @@ impl SubtreeShareOperations<()> for LoroShareBackend {
         // Persist the shared snapshot BEFORE creating a mount node in
         // the global tree. If save fails, no mount node has been
         // created — drop the doc and return Err.
-        if let Err(e) = self.snapshot_store.save(&shared_tree_id, &shared_arc) {
+        if let Err(e) = self.snapshot_store.save_live(&shared_tree_id, &shared_arc) {
             self.degraded_bus.emit(Condition {
                 subject: shared_tree_id.to_string(),
                 reason: ConditionKind::SnapshotSaveFailed(format!("{e:#}")),

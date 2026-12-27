@@ -4,7 +4,7 @@ date: 2026-12-10
 gap: COVERAGE
 secondary: ORACLE
 model: CONFORMANCE
-spec: docs/Testing/ModelChecking/ShareFileBase.tla
+spec: docs/Testing/ModelChecking/FileCrash.tla
 status: FIXED
 summary: >-
   With the Loro store, an outside save of an org file overwrote a change made

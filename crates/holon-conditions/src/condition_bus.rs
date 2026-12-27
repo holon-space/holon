@@ -133,57 +133,17 @@ pub enum ConditionKind {
     /// [`OpId::AcceptRemoval`](crate::condition_profile::OpId::AcceptRemoval)
     /// or [`OpId::RewriteFromStore`](crate::condition_profile::OpId::RewriteFromStore).
     VaultFileEmptied { seen: String },
-    /// An `AcceptRemoval` of an emptied file did not remove the document's
-    /// blocks. `cause` says why; when the store changed after the refusal, the
-    /// store content went back to the file. `subject` is the file.
-    ///
-    /// All-clear: the next `AcceptRemoval` of that file that succeeds.
-    RemovalNotAccepted { cause: String },
-    /// A `RewriteFromStore` did not write the file. `cause` says why.
-    /// `subject` is the file.
-    ///
-    /// All-clear: the next `RewriteFromStore` of that file that succeeds.
-    RewriteFromStoreFailed { cause: String },
-    /// Holon did not write a share mount file: the OS or its file system
-    /// refuses the atomic exchange that keeps a user's save from being written
-    /// over, and a write without it could lose that save. Edits stay in the
-    /// store and reach peers; the file keeps its bytes. `cause` names the
-    /// refusal. `subject` is the file.
-    ///
-    /// All-clear: the next write of that file by an exchange.
-    MountSwapRefused { cause: String },
     /// The user's `command` after a file write failed, or runs for very long.
     /// `cause` says which, and names the exit code and the last line of its
     /// errors. `subject` is the vault folder.
     ///
     /// All-clear: the next run of the command that succeeds.
     PostWriteCommandFailed { command: String, cause: String },
-    /// A crash left Holon's write of an ordinary file open, and each block in
-    /// `blocks` was changed by that write and edited since. Holon cannot tell
-    /// whether its write landed, so the boot read the file's text of those
-    /// blocks against what the file held before the write. `subject` is the
-    /// file.
-    ///
-    /// All-clear: none in this process; the user checks the named blocks.
-    CrashWriteAmbiguous { blocks: Vec<String> },
-    /// Holon did not read in the user's edit of the title line of `subject`,
-    /// the file of the container page `block` of a block share: that title is
-    /// this device's own and never reaches peers, so Holon wrote it back. The
-    /// rest of the file was read in.
-    ///
-    /// All-clear: none in this process.
-    ContainerTitleRefused { block: String },
     /// Holon holds the shared page file `subject`: it cannot tell the file's
     /// edits from the peers' operations (`reason`), so nothing of it is read
     /// in and Holon does not write it.
     ///
-    /// All-clear: the user's exit ([`OpId::DiscardFileEdit`],
-    /// [`OpId::KeepFileCopy`](crate::condition_profile::OpId::KeepFileCopy),
-    /// and for [`HeldFor::ForeignId`]
-    /// [`OpId::PublishHere`](crate::condition_profile::OpId::PublishHere)), or
-    /// a later read of the file that holds nothing to hold.
-    ///
-    /// [`OpId::DiscardFileEdit`]: crate::condition_profile::OpId::DiscardFileEdit
+    /// All-clear: a later read of the file that holds nothing to hold.
     ShareFileHeld { reason: String, of: HeldFor },
     /// Holon kept a copy of a text of `subject`, outside the vault, at each
     /// path of `copies`; `of` says which text.
@@ -246,12 +206,6 @@ pub enum ConditionKind {
     /// All-clear: for a stalled file, its next write; for the stream, a
     /// successful respawn, which nothing emits yet.
     WritebackDegraded(String),
-    /// Write-back refused one file, or wrote it without some stored values.
-    /// The store keeps every value. `detail` names each block and what the
-    /// file lacks; `subject` is the file.
-    ///
-    /// All-clear: the next render of that file that holds every value.
-    WritebackLossy { detail: String },
     /// An MCP integration provider did not come up at boot — its sidecar
     /// command is missing/dead, or its `${VAR}` credentials are unresolved. The
     /// integration's `cc_*` cache tables are never created, so every page that
@@ -665,16 +619,6 @@ pub enum ConditionKind {
     ///
     /// All-clear: none in this process.
     DeletedBlockChangedInHolon { file: String },
-    /// `subject`, a vault folder, already resolves to the page `existing_id`,
-    /// and its folder companion declares `companion_id` for the same position.
-    /// The existing page stands: adopting the companion's id would leave that
-    /// page position with two pages.
-    ///
-    /// All-clear: none in this process — the companion file has to change.
-    CompanionPageIdOverruled {
-        existing_id: String,
-        companion_id: String,
-    },
     /// `subject`, a block id, was edited in `file` after Holon `change`d it.
     /// Holon's change stands; the block as the file holds it, `file_text`
     /// (text, properties, tags, state), is not ingested, and the next
@@ -718,11 +662,6 @@ pub enum ConditionKind {
     ///
     /// All-clear: none in this process; a restart runs the step again.
     VaultStartIncomplete { step: String, cause: String },
-    /// `subject`, a vault root, is synced, but `done` of its `total` read-only
-    /// files (recipes) are ingested so far; the rest appear as they are read.
-    ///
-    /// All-clear: the backlog ends, whatever its outcome.
-    VaultBacklogIngesting { done: usize, total: usize },
     /// `subject`, a vault root, holds `files` Holon wrote without recording
     /// which bytes it wrote (`cause`), so the next start reads them again.
     ///
@@ -955,6 +894,12 @@ pub enum ConditionKind {
     ///
     /// All-clear: the next Go Home that finds the Home page.
     HomeNotSet { cause: String },
+    /// A standing notice of the file sync. Subject: the path of the file in the
+    /// vault, the id of the page or line, or
+    /// [`VAULT_SUBJECT`](crate::file_sync_notice::VAULT_SUBJECT).
+    ///
+    /// All-clear: the file sync does not tell it any more.
+    FileSync(crate::FileSyncNotice),
 }
 
 /// Subject of the device-wide conditions on this bus, which have no share to
@@ -1029,16 +974,10 @@ impl ConditionKind {
     pub const SQL_PROJECTION_FAILED: &'static str = "sql-projection-failed";
     pub const VAULT_INGEST_FAILED: &'static str = "vault-ingest-failed";
     pub const VAULT_FILE_EMPTIED: &'static str = "vault-file-emptied";
-    pub const REMOVAL_NOT_ACCEPTED: &'static str = "removal-not-accepted";
-    pub const REWRITE_FROM_STORE_FAILED: &'static str = "rewrite-from-store-failed";
-    pub const MOUNT_SWAP_REFUSED: &'static str = "mount-swap-refused";
     pub const POST_WRITE_COMMAND_FAILED: &'static str = "post-write-command-failed";
-    pub const CRASH_WRITE_AMBIGUOUS: &'static str = "crash-write-ambiguous";
-    pub const CONTAINER_TITLE_REFUSED: &'static str = "container-title-refused";
     pub const SHARE_FILE_HELD: &'static str = "share-file-held";
     pub const FILE_COPY_KEPT: &'static str = "file-copy-kept";
     pub const WRITEBACK_DEGRADED: &'static str = "writeback-degraded";
-    pub const WRITEBACK_LOSSY: &'static str = "writeback-lossy";
     pub const EDIT_REFUSED_READ_ONLY_FORMAT: &'static str = "edit-refused-read-only-format";
     pub const EDIT_REFUSED_BY_SHAPE: &'static str = "edit-refused-by-shape";
     pub const LOCAL_EDIT_NOT_APPLIED: &'static str = "local-edit-not-applied";
@@ -1051,7 +990,6 @@ impl ConditionKind {
     pub const NESTED_SHARE_LOADED: &'static str = "nested-share-loaded";
     pub const DUPLICATE_MOUNT: &'static str = "duplicate-mount";
     pub const WATCH_VIEWS_REBUILDING: &'static str = "watch-views-rebuilding";
-    pub const VAULT_BACKLOG_INGESTING: &'static str = "vault-backlog-ingesting";
     pub const PROFILE_REFUSED: &'static str = "profile-refused";
     pub const TYPE_PROFILE_REFUSED: &'static str = "type-profile-refused";
     pub const INTEGRATION_TYPE_REFUSED: &'static str = "integration-type-refused";
@@ -1062,7 +1000,6 @@ impl ConditionKind {
         "deletion-undone-block-in-other-file";
     pub const DELETION_ENDED_BY_EDIT: &'static str = "deletion-ended-by-edit";
     pub const DELETED_BLOCK_CHANGED_IN_HOLON: &'static str = "deleted-block-changed-in-holon";
-    pub const COMPANION_PAGE_ID_OVERRULED: &'static str = "companion-page-id-overruled";
     pub const FILE_EDIT_OVERRULED: &'static str = "file-edit-overruled";
     pub const HOLON_EDIT_OVERRULED: &'static str = "holon-edit-overruled";
     pub const VAULT_SYNC_NOT_STARTED: &'static str = "vault-sync-not-started";
@@ -1141,17 +1078,11 @@ impl ConditionKind {
             Self::ForeignIdCollision(_) => Self::FOREIGN_ID_COLLISION,
             Self::VaultIngestFailed(_) => Self::VAULT_INGEST_FAILED,
             Self::VaultFileEmptied { .. } => Self::VAULT_FILE_EMPTIED,
-            Self::RemovalNotAccepted { .. } => Self::REMOVAL_NOT_ACCEPTED,
-            Self::RewriteFromStoreFailed { .. } => Self::REWRITE_FROM_STORE_FAILED,
-            Self::MountSwapRefused { .. } => Self::MOUNT_SWAP_REFUSED,
             Self::PostWriteCommandFailed { .. } => Self::POST_WRITE_COMMAND_FAILED,
-            Self::CrashWriteAmbiguous { .. } => Self::CRASH_WRITE_AMBIGUOUS,
-            Self::ContainerTitleRefused { .. } => Self::CONTAINER_TITLE_REFUSED,
             Self::ShareFileHeld { .. } => Self::SHARE_FILE_HELD,
             Self::FileCopyKept { .. } => Self::FILE_COPY_KEPT,
             Self::SharedSubtreeNotMaterialized { .. } => Self::SHARED_SUBTREE_NOT_MATERIALIZED,
             Self::WritebackDegraded(_) => Self::WRITEBACK_DEGRADED,
-            Self::WritebackLossy { .. } => Self::WRITEBACK_LOSSY,
             Self::PairingReimportedLocalContent { .. } => Self::PAIRING_REIMPORTED_LOCAL_CONTENT,
             Self::LeftSharedPage { .. } => Self::LEFT_SHARED_PAGE,
             Self::DeletedSharedPage { .. } => Self::DELETED_SHARED_PAGE,
@@ -1170,7 +1101,6 @@ impl ConditionKind {
             Self::NestedShareLoaded { .. } => Self::NESTED_SHARE_LOADED,
             Self::DuplicateMount { .. } => Self::DUPLICATE_MOUNT,
             Self::WatchViewsRebuilding => Self::WATCH_VIEWS_REBUILDING,
-            Self::VaultBacklogIngesting { .. } => Self::VAULT_BACKLOG_INGESTING,
             Self::ProfileRefused { .. } => Self::PROFILE_REFUSED,
             Self::TypeProfileRefused(_) => Self::TYPE_PROFILE_REFUSED,
             Self::IntegrationTypeRefused { .. } => Self::INTEGRATION_TYPE_REFUSED,
@@ -1182,7 +1112,6 @@ impl ConditionKind {
             }
             Self::DeletionEndedByEdit { .. } => Self::DELETION_ENDED_BY_EDIT,
             Self::DeletedBlockChangedInHolon { .. } => Self::DELETED_BLOCK_CHANGED_IN_HOLON,
-            Self::CompanionPageIdOverruled { .. } => Self::COMPANION_PAGE_ID_OVERRULED,
             Self::FileEditOverruled { .. } => Self::FILE_EDIT_OVERRULED,
             Self::HolonEditOverruled { .. } => Self::HOLON_EDIT_OVERRULED,
             Self::VaultSyncNotStarted { .. } => Self::VAULT_SYNC_NOT_STARTED,
@@ -1220,6 +1149,7 @@ impl ConditionKind {
             Self::DeviceKeyUnavailable { .. } => Self::DEVICE_KEY_UNAVAILABLE,
             Self::DeviceKeyReplaced { .. } => Self::DEVICE_KEY_REPLACED,
             Self::HomeNotSet { .. } => Self::HOME_NOT_SET,
+            Self::FileSync(notice) => notice.kind.name(),
         }
     }
 }
@@ -1606,6 +1536,12 @@ impl ConditionBus {
         } else {
             self.emit(Self::ingest_refusal_condition(&format, files));
         }
+    }
+
+    /// Replaces the files that [`Self::refused_files`] lists: format, path,
+    /// reason. It raises nothing, so the caller has its own notice of them.
+    pub fn list_refused_files(&self, files: BTreeMap<String, BTreeMap<String, String>>) {
+        *self.refused_files.lock().unwrap() = files;
     }
 
     /// Every file `format` refuses, by path, with its reason.

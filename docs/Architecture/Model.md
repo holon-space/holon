@@ -152,60 +152,19 @@ worst case is not "LWW per field": create the container with its node
     with wrong attribution, order oscillation, and `.sync-conflict` files
     ingested as duplicate-ID documents.
 
-    **Shared/mounted subtrees (share write-back):** the subtree lives in its
-    OWN shared `LoroDoc` that converges across devices over iroh (the
-    sanctioned P2P channel); convergence never travels through the file. The
-    org file of a writable shared page is a replica like any other org file:
-    it takes outside edits, and the org-file component reads them into the
-    shared doc through the normal operation path, so they reach every peer.
-    The rules ([ADR 0037](../adr/0037-shared-page-file-takes-outside-edits.md),
-    spec `docs/Testing/ModelChecking/ShareFileBase.tla`):
-    - **Base per file.** The component persists the bytes it last wrote as the
-      file's Base in `<vault>/.holon/bases/` (device-local, never synced), and
-      the bytes it is about to write as the file's Intent beside it.
-    - **Write by swap.** The component writes the file by exchanging a temp
-      file with it in one step (`renamex_np` `RENAME_SWAP` on macOS,
-      `renameat2` `RENAME_EXCHANGE` on Linux and Android). Where the OS or
-      the file system refuses the exchange, it raises the visible
-      `mount-swap-refused` condition and does not write the file. No
-      compare-then-rename path exists for a mount file. The swapped-out text
-      comes only from a regular file that has one name or is the page file
-      the component read; the `file` row keeps that file's identity until the
-      write ends, so a boot after a stop uses the same rule.
-    - **Swap back.** When the swapped-out text is not the text the render
-      read, the user saved in between: the component swaps the user's text
-      back, keeps the old Base, and ingests the save against it. A second save
-      during the swap back goes to a kept copy in `<vault>/.holon/kept/` with
-      a visible condition. A write whose swap back, copy or removal of the
-      temp file fails stays open: a notice names the temp file, no new write
-      starts, and one rule ends the write at the next write, read or boot.
-      With no recorded exchange the text of the temp file never goes on the
-      page. A temp file that is not the recorded page file replaces Holon's
-      text only after that text is in a kept copy.
-    - **Ingest = Base vs disk.** An outside edit is the delta Base → disk text,
-      applied as id-keyed block operations. A watcher event while an Intent is
-      open waits for the commit, then diffs against the new Base.
-    - **Holds.** The file is held (nothing ingested, nothing written, a
-      `share-file-held` condition with exits) only when it has no Base, when
-      the boot finds that the user edited a block that an open write changed,
-      when the file declares a block of another document, or when an open write
-      does not end and Holon has no Base of this session for the file. A file
-      with no Base whose bytes equal the render is adopted as its Base instead. The
-      exits: discard my file edit, keep a copy in `<vault>/.holon/kept/`, and
-      for a foreign id publish it here as a new block. Discard is refused when
-      the page is no longer in Holon. An exit writes only the
-      held file, over the text that it read once; a later save stops
-      it. Nothing else writes, moves or removes a held file: a new title moves
-      it after the hold.
-    - **Block share container.** The title of the container page of a block
-      share is not shared content: an edit of it is refused with a warning and
-      the title is rendered again; the rest of the save is ingested.
-    - **Crash.** A boot that finds an open Intent picks the base per block:
-      a block equal to its Intent text landed, a block equal to its Base text
-      did not; a block Holon changed and the user then edited is read against
-      the old Base with a `crash-write-ambiguous` condition. A mount file in
-      that state is held: an edit of a shared page goes to all peers, so Holon
-      does not guess.
+    **Shared/mounted subtrees:** the subtree lives in its OWN shared
+    `LoroDoc` that converges across devices over iroh (the sanctioned P2P
+    channel); convergence never travels through the file. The org file of a
+    writable shared page is a replica like any other page file: file sync
+    takes an outside edit into the shared doc, and the edit reaches every
+    peer without a question. File sync has one set of rules for all pages
+    ([Sync.md](Sync.md#file-sync), [ADR 0037](../adr/0037-shared-page-file-takes-outside-edits.md)).
+    A shared page adds two rules:
+    - **One document per change.** A store change writes to one document in
+      one commit. No commit covers the global document and a shared one.
+    - **The file can be the only copy.** When the file of a shared page has no
+      base and the store does not hold the page, file sync refuses the file
+      with a notice and changes neither side.
 
     Read-only shares are outside these rules (card #1703).
 
@@ -483,68 +442,35 @@ crate may import a storage backend or a frontend toolkit — the
 `api-storage-backend` and `api-frontend-dep` arch-lint rules. That is what keeps conditions usable in a configuration with
 no Turso.
 
-## Page identity: name-chains derive only through page ancestors
+## Page identity: the id in the file, else the path
 
-A page's identity — and the on-disk file it materializes to — is its
-**name-chain**: the titles of its page ancestors walked to the vault root
-(`Projects > Optimize RAG` → `Projects/Optimize RAG.org`). The chain is built
-by walking parent links and taking each ancestor's title as a path segment.
+A page file is at the path of its **name-chain**: the titles of the page
+ancestors from the vault root, then the title of the page
+(`Projects > Optimize RAG` -> `Projects/Optimize RAG.org`). File sync decides
+which file is the file of which page
+([Sync.md](Sync.md#file-sync), [ADR 0038](../adr/0038-file-sync-core.md)).
 
-**A name is a guess about identity, an id is a statement.** A file without
-`#+ID:` takes the page that its name-chain names only when no other file on
-disk claims that page: as its home in this session, by its `#+ID:`, or by its
-recorded `file` row. Else it is refused (SHARED PAGE NAME). At boot such a file
-waits until every other file is read, so the read order decides nothing. The
-file on the page's recorded path is the page's file, also without its id line,
-unless another file declares the page.
+**An id is a statement, a path is a guess.** The page id in the text of a file
+names its page. A text without an id keeps the page that the last sync recorded
+for the file. A new file without an id gets the page id that is made from its
+path, so each device finds the same page.
 
-**One page has one recorded home.** The write that records a page for a file
-takes the page away from each other `file` row, in one transaction. When a boot
-still finds two such rows, the page is the one file that holds the bytes of its
-own row. When no file or more than one does, or when files without any record
-share the name, Holon reads none of them, writes the page to no file, and keeps
-the page in the store. The notice names all these files. The user ends this with
-the page's `#+ID:` line in the right file, with other names for the others, or
-by deleting all of them. Then Holon writes the page to its own file again.
+**One page has one file.** A second file that names the same page is refused
+while the first file is there: Holon reads no line of it into the page, and a
+notice names both files. A copied line with an id becomes a line of its own with
+a new id.
 
-**Holon writes a page to its recorded home.** The title decides the path only
-for a page that has no home yet or whose name-chain changes in Holon, so a page
-whose file has another name than its title never gets a second file. A refused
-file stays the home of its page, so the page waits and gets no second file. One
-exception, for a page that has no home yet in this session: the refused file
-declares another page, and the page that its row records is not shared. Then the
-refused file is not the home of that page. Holon writes the page to the path of its
-title when that path is free, and a file without an id can get the page.
+**Title and file name follow each other.** A new title in Holon renames the
+file. A new file name from outside becomes the title. A file also moves with the
+file of the page above it, and a file that the user puts into another folder
+puts its page below the page of that folder. When another file has the wanted
+path, the file keeps its name, and a notice names the page that has the path.
 
-**No file takes away a text that only Holon has.** Two reads can do that. When a
-file other than the recorded one becomes the page's text and lacks a text of the
-page, Holon writes the page as it has it to a conflict copy first, with a notice.
-The store changes only when the copy is on disk. If that write fails, the file waits and the notice names the
-write. When a file lost a block that was changed in Holon since the file's Base,
-the block and its ancestors stay, the write-back puts them back in the file, and
-a notice names the block. No conflict copy is made. A second delete without a
-new change in Holon stands.
-
-**Pages nest only under pages. A `:Page:`-tagged heading under a non-page
-(plain) heading is refused at ingest** — a non-page ancestor contributes no
-name-chain segment, so the page's identity and file path cannot be derived
-through it. The refusal is topology-first and loud (it names the offending
-non-page ancestor and tells the author to either tag that ancestor `:Page:` or
-unnest the page), never a silent coercion to a plausible-but-colliding path and
-never a fake data-loss message.
-
-**This is a deliberate contract, not a limitation to be "fixed"** (Martin ruled
-Option A, 2026-08-09; keep-the-refusal, for identity-model simplicity — the
-earlier interim ruling 2026-07-13 in
-`docs/Proposals/PageHierarchy-2026-07-13.md` is now ratified). A future change
-must not silently legalize the topology; the refusal is pinned by
-`non_page_ancestor_fails_loud` (`crates/holon-filesystem/src/sync_ports.rs`) and
-by the controller-level `name_chain_error_propagation.rs`
-(`crates/holon-orgmode/tests/`).
-
-Refusal code sites: `DocumentManager::name_chain` and
-`FileSyncController::authoritative_name_chain` (both in
-`crates/holon-filesystem/src/`).
+**Only page ancestors are part of the path.** A plain line between two pages
+adds no segment. A file can hold a page-tagged line below a plain line, and
+file sync keeps its text. An operation in Holon that moves a page below a plain line is
+refused (`page_under_non_page_prohibited`, used by `move_block` in
+`crates/holon-core/src/traits.rs`), so the two sides differ here.
 
 ## Cell vs Mutable (the UI state cut)
 

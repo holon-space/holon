@@ -401,8 +401,11 @@ impl Joiner {
     }
 
     async fn read_in(&self, change: u64, limit: Duration) -> bool {
-        let sync = self.frontend.org_idle_signal().expect("a file sync");
-        sync.wait_for_change_seq(change, limit).await
+        let sync = self.frontend.file_sync().expect("a file sync");
+        let mut state = sync.handle.state();
+        let read = state.wait_for(|now| now.file_changes_heard >= change && now.no_more_comes());
+        let end = tokio::time::timeout(limit, read).await;
+        end.is_ok_and(|read| read.is_ok())
     }
 
     async fn blocks(&self) -> Blocks {
@@ -443,27 +446,40 @@ impl Joiner {
             .collect()
     }
 
-    async fn conflict_copies(&self) -> Vec<(PathBuf, String)> {
-        let fs = self.frontend.org_fs();
-        let vault = fs.scan_directory(self.frontend.org_root()).await;
-        let mut copies = vault.expect("the scan of the vault").files;
-        copies.retain(|path| holon_core::conflict_copy::is_conflict_copy(path));
-        let mut read = Vec::new();
-        for path in copies {
-            let text = fs.read_to_string(&path).await.expect("a conflict copy");
-            read.push((path, text));
-        }
-        read
+    fn conflict_copies(&self) -> Vec<(PathBuf, String)> {
+        holon_integration_tests::kept_copies::kept_copies(self.frontend.org_root())
+    }
+
+    /// Whether a copy holds `text` of the file `path`, and a notice names it.
+    fn is_kept(&self, path: &Path, text: &str) -> bool {
+        let name = |path: &Path| PathBuf::from(path.file_name().expect("a file name"));
+        let told = self.frontend.degraded_bus().expect("the bus").current();
+        let told: Vec<_> = told
+            .iter()
+            .map(|told| format!("{:?}", told.reason))
+            .collect();
+        self.conflict_copies().iter().any(|(copy, kept)| {
+            let copy = name(copy);
+            kept == text
+                && holon_core::conflict_copy::is_copy_of(&copy, &name(path))
+                && told
+                    .iter()
+                    .any(|told| told.contains(copy.to_str().unwrap()))
+        })
+    }
+
+    /// Whether the edits of this start go to the screen before each page file
+    /// was looked at.
+    fn everyday(&self) -> bool {
+        self.frontend.file_sync().expect("a file sync").everyday
     }
 
     async fn write_back_settled(&self) {
-        let sync = self.frontend.org_idle_signal().expect("a file sync");
-        let busy = still_wrong(|| async {
-            let busy = sync.writeback_unsettled();
-            busy.into_iter().map(str::to_string).collect()
-        })
-        .await;
-        assert!(busy.is_empty(), "the write-back is not settled: {busy:?}");
+        let sync = self.frontend.file_sync().expect("a file sync");
+        let rest = tokio::time::timeout(3 * LIMIT, sync.handle.wait_at_rest()).await;
+        let now = sync.handle.state().borrow().clone();
+        rest.unwrap_or_else(|_| panic!("the write-back is not settled: {now:?}"))
+            .expect("the file sync runs");
     }
 
     /// What differs from `blocks` and `files` in the document, in the rows that
@@ -1192,7 +1208,8 @@ fn a_second_device_joins_an_owner_that_was_only_started() {
 /// file's text is kept beside it with a notice, and the file of a new page is
 /// read. The second start finds what a stop between the copy and the page
 /// leaves, and makes no second copy. The third finds an edit in a file without
-/// a merge base and no join before it: the edit comes in.
+/// a merge base and no join before it: the edit comes in, and the text of the
+/// store that it replaces is kept beside it with a notice.
 #[test]
 fn a_join_without_merge_bases_keeps_the_text_of_the_store() {
     let (_owner, joiner, whole) = copied();
@@ -1248,25 +1265,18 @@ fn a_join_without_merge_bases_keeps_the_text_of_the_store() {
             })
             .await;
             assert!(wrong.is_empty(), "{start}: {wrong:#?}");
-            let copies = side.conflict_copies().await;
+            let copies = side.conflict_copies();
             assert_eq!(copies.len(), old.len(), "{start}: {copies:#?}");
-            let told = side.frontend.degraded_bus().expect("the bus").current();
             for (path, org) in &old {
-                assert!(
-                    copies.iter().any(|(copy, text)| text == org
-                        && holon_core::conflict_copy::is_copy_of(copy, path)),
-                    "{start}: no copy of {}: {copies:#?}",
-                    path.display()
-                );
-                assert!(
-                    told.iter().any(|told| matches!(
-                        &told.reason,
-                        ConditionKind::FileEditOverruled { file, .. }
-                            if *file == path.display().to_string()
-                    )),
-                    "{start}: no notice for {}: {told:#?}",
-                    path.display()
-                );
+                let kept = still_wrong(|| async {
+                    let kept = side.is_kept(path, org);
+                    (!kept)
+                        .then(|| path.display().to_string())
+                        .into_iter()
+                        .collect()
+                });
+                let lost = kept.await;
+                assert!(lost.is_empty(), "{start}: no copy with a notice: {lost:?}");
             }
         });
     };
@@ -1295,15 +1305,22 @@ fn a_join_without_merge_bases_keeps_the_text_of_the_store() {
     check(&joiner, "the start after the stop");
 
     let (path, org) = joiner.run(joiner.side.page_file(BOTH_PAGE, "* both-note"));
-    let org = org.replace("* both-note", "* edited after the join");
-    let joiner = joiner.restart(|_| without_bases(vec![(path, org)]));
+    let edited = org.replace("* both-note", "* edited after the join");
+    let written = vec![(path.clone(), edited)];
+    let joiner = joiner.restart(|_| without_bases(written));
     let mut blocks = blocks.clone();
     blocks.get_mut(&uri(BOTH_NOTE)).expect("the block").0 = "edited after the join".to_string();
     joiner.run(async {
         let side = &joiner.side;
         let wrong = still_wrong(|| async { wrong_or_lost(&side.blocks().await, &blocks) }).await;
         assert!(wrong.is_empty(), "the edit is not read: {wrong:#?}");
-        assert_eq!(side.conflict_copies().await.len(), old.len(), "a new copy");
+        side.write_back_settled().await;
+        let copies = side.conflict_copies();
+        assert!(
+            side.is_kept(&path, &org),
+            "no copy with a notice: {copies:#?}"
+        );
+        assert_eq!(copies.len(), old.len() + 1, "{copies:#?}");
     });
 }
 
@@ -1318,7 +1335,9 @@ enum Unreadable {
 /// One order of steps for each member of a closed set, nothing to draw: the
 /// start that joins cannot read one page file, which has no merge base. The
 /// other pages come in, the person sees a notice for the file, and its bytes
-/// stay. Once it can be read, its text does not replace the store's.
+/// stay. An edit from before the join is kept beside its page, one after it
+/// comes in. Another start, before that file could be read, is not an everyday
+/// one. Once the file can be read, its text does not replace the store's.
 fn a_page_file_that_cannot_be_read(why: Unreadable) {
     let (_owner, joiner, mut whole) = copied();
     let fs = Arc::clone(joiner.side.frontend.org_fs());
@@ -1329,18 +1348,19 @@ fn a_page_file_that_cannot_be_read(why: Unreadable) {
         Unreadable::NoText => [b"\xff".as_slice(), old.as_bytes()].concat(),
         Unreadable::TwoIds => format!(":PROPERTIES:\n:ID: other\n:END:\n{old}").into_bytes(),
     };
+    let overruled = org.replace("* join-edit", "* changed outside");
     let joiner = joiner.restart(|_| async {
         let bases = root.join(".holon").join("bases");
-        let mut lost = 0;
+        let mut lost = false;
         for base in fs.list_dir(&bases).expect("the merge bases") {
             let text = fs.read(&base).await.expect("a merge base");
             if String::from_utf8_lossy(&text).contains("* both-note") {
                 fs.remove_file(&base).expect("removing a merge base");
-                lost += 1;
+                lost = true;
             }
         }
-        assert_eq!(lost, 1, "the merge base of the page");
-        let org = org.replace("* join-edit", "* changed outside");
+        assert!(lost, "no merge base to lose");
+        let org = overruled.as_str();
         for (path, bytes) in [
             (&unreadable, bytes.as_slice()),
             (&edited, org.as_bytes()),
@@ -1355,7 +1375,7 @@ fn a_page_file_that_cannot_be_read(why: Unreadable) {
         .store
         .storage_dir()
         .join(holon_loro::join_at_start::FILES_UNREAD);
-    let come_in = |whole: &Whole, what: &str| {
+    let come_in = |joiner: &Device, whole: &Whole, what: &str| {
         joiner.run(async {
             let side = &joiner.side;
             let wrong = still_wrong(|| async {
@@ -1370,31 +1390,72 @@ fn a_page_file_that_cannot_be_read(why: Unreadable) {
             assert!(wrong.is_empty(), "{what}: {wrong:#?}");
         });
     };
-    let told = || {
+    let told = |joiner: &Device| {
         let bus = joiner.side.frontend.degraded_bus().expect("the bus");
         let name = unreadable.file_name().unwrap().to_str().unwrap();
         let told = bus.current().into_iter().map(|told| told.reason);
         told.filter(|reason| format!("{reason:?}").contains(name))
-            .collect::<Vec<_>>()
+            .partition::<Vec<_>, _>(|reason| {
+                matches!(reason, ConditionKind::FileSync(notice)
+                    if notice.detail.headline.starts_with("Holon cannot read "))
+            })
     };
-    whole.change("join-edit", "changed outside");
-    come_in(&whole, "an edit in a page with a merge base");
-    assert!(!told().is_empty(), "no notice for {}", unreadable.display());
+    come_in(&joiner, &whole, "the start that joins");
+    let untold = joiner.run(still_wrong(|| async {
+        match told(&joiner) {
+            (cannot_read, others) if cannot_read.is_empty() => vec![format!(
+                "no notice that {} cannot be read, others: {others:?}",
+                unreadable.display()
+            )],
+            _ => Vec::new(),
+        }
+    }));
+    assert!(untold.is_empty(), "{untold:#?}");
 
     joiner.run(async {
         let side = &joiner.side;
+        side.write_back_settled().await;
+        // JOINEDEDIT1987
+        assert!(
+            side.is_kept(&edited, &overruled),
+            "the edit from before the join is lost"
+        );
+        let page = edited
+            .strip_prefix(&root)
+            .expect("a file of the vault")
+            .with_extension("");
+        let page = format!("\u{201c}{}\u{201d}", page.display());
+        let told = side.frontend.degraded_bus().expect("the bus").current();
+        assert!(
+            told.iter().any(
+                |told| matches!(&told.reason, ConditionKind::FileSync(notice)
+                if notice.kind == holon_conditions::FileSyncKind::KeptCopy
+                    && format!("{:?}", notice.detail).contains(&page))
+            ),
+            "no notice of a kept copy names {page}: {told:#?}"
+        );
         let org = fs.read_to_string(&edited).await.expect("the page file");
         let org = org.replace("* join-toggle", "* changed again");
         fs.write(&edited, org.as_bytes()).await.expect("the write");
         assert!(side.read_in(fs.last_change_seq(), LIMIT).await, "not read");
         side.write_back_settled().await;
-        assert!(side.conflict_copies().await.is_empty(), "a copy");
+        assert_eq!(side.conflict_copies().len(), 1, "a copy");
         let now = fs.read(&unreadable).await.expect("the unreadable file");
         assert!(now == bytes, "Holon wrote over the unreadable file");
     });
     whole.change("join-toggle", "changed again");
-    come_in(&whole, "an edit in the same session");
+    come_in(&joiner, &whole, "an edit in the same session");
+    assert!(
+        !joiner.side.everyday(),
+        "the start that joins is an everyday one"
+    );
 
+    let joiner = joiner.restart(|_| async {});
+    assert!(
+        !joiner.side.everyday(),
+        "a file is not read, and the start is an everyday one"
+    );
+    come_in(&joiner, &whole, "a start before the file could be read");
     joiner.run(async {
         let side = &joiner.side;
         let org = old.replace("* both-note", "* text of the file");
@@ -1403,21 +1464,18 @@ fn a_page_file_that_cannot_be_read(why: Unreadable) {
             .expect("the write");
         assert!(side.read_in(fs.last_change_seq(), LIMIT).await, "not read");
         side.write_back_settled().await;
-        let copies = side.conflict_copies().await;
         assert!(
-            matches!(&copies[..], [(copy, text)] if *text == org
-                && holon_core::conflict_copy::is_copy_of(copy, &unreadable)),
-            "{copies:#?}"
+            side.is_kept(&unreadable, &org),
+            "{:#?}",
+            side.conflict_copies()
         );
     });
-    come_in(&whole, "the file can be read");
-    assert!(
-        told()
-            .iter()
-            .any(|told| matches!(told, ConditionKind::FileEditOverruled { .. })),
-        "no notice for the copy"
-    );
+    come_in(&joiner, &whole, "the file can be read");
     let joiner = joiner.restart(|_| async {});
+    assert!(
+        joiner.side.everyday(),
+        "each file was read, and the start is no everyday one"
+    );
     assert!(!unread.exists(), "every file is read, and the note stays");
     let wrong = joiner.run(async { wrong_or_lost(&joiner.side.blocks().await, &whole.joined.0) });
     assert!(wrong.is_empty(), "after the next start: {wrong:#?}");

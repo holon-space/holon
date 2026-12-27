@@ -1,7 +1,8 @@
 //! The user copies a block into another page, puts it at a place of that page
 //! itself, and Holon writes that page. The copy stays there with the text the
-//! user gave it, the first block keeps its page and its text, and when the
-//! user cuts the first one the copy is the block.
+//! user gave it, and the first block keeps its page and its text. When the
+//! user cuts the first one within 30 s the copy is the block. A later copy is a
+//! block of its own, with its own id.
 //!
 //! Not drawn: the cases are the whole product of their few inputs.
 //!
@@ -11,15 +12,26 @@
 //! @pbt overlaps general_e2e_composed_pbt — kept: the keystone copies headings
 //! only
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use holon_api::EntityUri;
 use holon_api::Value;
+use holon_conditions::FileSyncKind;
 use holon_filesystem::FileSystem;
 use holon_integration_tests::TestEnvironment;
+
+use crate::boot_suite::kept_copies::file_sync_notices;
+use crate::boot_suite::kept_copies::names_page;
+use crate::boot_suite::kept_copies::says_refused;
+
+/// After this time no copy waits for the cut of its first block.
+const NO_COPY_WAITS: Duration = Duration::from_secs(31);
+
+/// Id, parent id and text of a block.
+type Line = (String, String, String);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
@@ -207,6 +219,11 @@ impl App {
         self.rig.settle().await;
     }
 
+    async fn until_no_copy_waits(&self) {
+        tokio::time::sleep(NO_COPY_WAITS).await;
+        self.rig.settle().await;
+    }
+
     async fn text(&self, at: usize, page: &str) -> String {
         let path = self.rig.org_root().join(format!("{}.org", name(at, page)));
         FileSystem::read_to_string(self.rig.org_fs.as_ref(), &path)
@@ -259,7 +276,7 @@ impl App {
     }
 
     /// Each block of the page file with the id it is below and its text.
-    async fn file(&self, at: usize, page: &str) -> Vec<(String, String, String)> {
+    async fn file(&self, at: usize, page: &str) -> Vec<Line> {
         let root = self.rig.org_root();
         let path = root.join(format!("{}.org", name(at, page)));
         let text = self.text(at, page).await;
@@ -276,9 +293,9 @@ impl App {
         .collect()
     }
 
-    async fn stored(&self, at: usize) -> BTreeMap<String, (String, String)> {
-        let sql =
-            format!("SELECT id, parent_id, content FROM block_raw WHERE id LIKE 'block:cs{at}-%'");
+    /// The stored blocks that the SQL condition `which` names.
+    async fn stored(&self, which: &str) -> BTreeSet<Line> {
+        let sql = format!("SELECT id, parent_id, content FROM block_raw WHERE {which}");
         let rows = self.rig.query_sql(&sql).await.expect("the stored blocks");
         rows.iter()
             .map(|row| {
@@ -286,94 +303,112 @@ impl App {
                     let value = row.get(key).and_then(|v| v.as_string());
                     value.expect("a text column").to_string()
                 };
-                (text("id"), (text("parent_id"), text("content")))
+                (text("id"), text("parent_id"), text("content"))
             })
             .collect()
     }
 
-    /// `c` stands once in `page`, below `below`, with `content`.
-    async fn c_in_file(
-        &self,
-        at: usize,
-        page: &str,
-        wanted: Option<(&str, String)>,
-    ) -> Vec<String> {
-        let lines = self.file(at, page).await;
-        let c: Vec<_> = lines
-            .iter()
-            .filter(|(id, ..)| *id == uri(at, "c"))
-            .map(|(_, below, content)| (below.clone(), content.clone()))
+    /// The blocks `d` and `c` of a page file, also under another id.
+    async fn copied(&self, at: usize, case: &Case, page: &str) -> Vec<Line> {
+        let texts = [
+            name(at, "d"),
+            case.content(at, false),
+            case.content(at, true),
+        ];
+        let mut lines = self.file(at, page).await;
+        lines.retain(|(_, _, content)| texts.contains(content));
+        lines
+    }
+
+    /// The first page has its blocks under their own ids, `c` only while it
+    /// is not cut.
+    async fn first_page(&self, at: usize, case: &Case, with_c: bool) -> Vec<String> {
+        let c = (uri(at, "c"), uri(at, "d"), case.content(at, false));
+        let wanted: Vec<Line> = std::iter::once((uri(at, "d"), uri(at, "pa"), name(at, "d")))
+            .chain(with_c.then_some(c))
+            .chain([(uri(at, "a"), uri(at, "pa"), name(at, "a"))])
             .collect();
-        let wanted: Vec<_> = wanted
-            .into_iter()
-            .map(|(below, content)| (uri(at, below), content))
-            .collect();
-        if c == wanted {
+        let there = self.file(at, "pa").await;
+        if there == wanted {
             Vec::new()
         } else {
-            vec![format!("{page} has c as {c:?}, not {wanted:?}")]
+            vec![format!("pa has {there:?}, not {wanted:?}")]
         }
     }
 
-    async fn c_in_store(&self, at: usize, below: &str, content: String) -> Vec<String> {
-        let c = self.stored(at).await.remove(&uri(at, "c"));
-        let wanted = Some((uri(at, below), content));
-        if c == wanted {
+    /// Each copied block stands once in the second page, at its place and with
+    /// the text the user gave it.
+    async fn second_page(&self, at: usize, case: &Case) -> Vec<String> {
+        let copied = self.copied(at, case, "pb").await;
+        let mut there: Vec<_> = copied.into_iter().map(|(_, below, c)| (below, c)).collect();
+        let copy = (uri(at, case.below()), case.content(at, case.edited));
+        let d = (uri(at, "pb"), name(at, "d"));
+        let mut wanted: Vec<_> = std::iter::once(copy)
+            .chain(case.out_of_d.then_some(d))
+            .collect();
+        there.sort();
+        wanted.sort();
+        if there == wanted {
             Vec::new()
         } else {
-            vec![format!("the store has c as {c:?}, not {wanted:?}")]
+            vec![format!("pb has the copies {there:?}, not {wanted:?}")]
         }
+    }
+
+    /// No copy waits any more: the store has exactly the copied blocks of the
+    /// two files, and no id is in both.
+    async fn own_ids(&self, at: usize, case: &Case) -> Vec<String> {
+        let mut lines = self.copied(at, case, "pa").await;
+        lines.extend(self.copied(at, case, "pb").await);
+        let ids: BTreeSet<&String> = lines.iter().map(|(id, ..)| id).collect();
+        let mut wrong = Vec::new();
+        if ids.len() != lines.len() {
+            wrong.push(format!("an id stands twice: {lines:?}"));
+        }
+        let page_blocks = ["pa", "pb", "d", "e"].map(|line| uri(at, line));
+        let parents: Vec<String> = page_blocks
+            .iter()
+            .chain(ids)
+            .map(|id| format!("'{id}'"))
+            .collect();
+        let which = format!("parent_id IN ({})", parents.join(", "));
+        let texts: BTreeSet<&String> = lines.iter().map(|(_, _, content)| content).collect();
+        let old = [case.content(at, false), case.content(at, true)];
+        let mut stored = self.stored(&which).await;
+        stored.retain(|(_, _, c)| texts.contains(c) || old.contains(c));
+        let wanted: BTreeSet<Line> = lines.iter().cloned().collect();
+        if stored != wanted {
+            wrong.push(format!("the store has {stored:?}, the files {wanted:?}"));
+        }
+        wrong
     }
 
     async fn while_both_stand(&self, at: usize, case: &Case) -> Vec<String> {
-        let first = case.content(at, false);
-        let copy = case.content(at, case.edited);
-        let mut wrong = self.c_in_file(at, "pa", Some(("d", first.clone()))).await;
-        wrong.extend(self.c_in_file(at, "pb", Some((case.below(), copy))).await);
-        wrong.extend(self.c_in_store(at, "d", first).await);
-        let told = self.conditions().iter().any(|c| {
-            c.contains(&format!("subject: \"{}\"", uri(at, "c")))
-                && (c.contains("BlockInTwoFiles") || c.contains("BlockEditedInTwoFiles"))
-        });
-        if !told {
-            wrong.push("no notice names the two places of c".into());
+        let mut wrong = self.first_page(at, case, true).await;
+        wrong.extend(self.second_page(at, case).await);
+        let stored = self.stored(&format!("id = '{}'", uri(at, "c"))).await;
+        let first = (uri(at, "c"), uri(at, "d"), case.content(at, false));
+        if stored != BTreeSet::from([first.clone()]) {
+            wrong.push(format!("the store has c as {stored:?}, not {first:?}"));
         }
         wrong
     }
 
     async fn after_the_cut(&self, at: usize, case: &Case) -> Vec<String> {
+        let mut wrong = self.first_page(at, case, false).await;
+        wrong.extend(self.second_page(at, case).await);
         let copy = case.content(at, case.edited);
-        let mut wrong = self.c_in_file(at, "pa", None).await;
-        let place = Some((case.below(), copy.clone()));
-        wrong.extend(self.c_in_file(at, "pb", place).await);
-        wrong.extend(self.c_in_store(at, case.below(), copy).await);
-        // Holon knows the copied text only of a block that came into the file
-        // alone and in this session. Else it cannot tell which side the user
-        // edited, and may keep both.
-        let base_unknown = case.restarted || case.out_of_d;
-        // The indent of the block's own lines is a part of what it compares.
-        let differs = case.edited || case.form != Form::Plain;
-        if !wrong.is_empty() && differs && base_unknown {
-            let wrong = self.while_both_stand(at, case).await;
-            println!(
-                "TWICE loro={} {at} {case:?} told={}",
-                self.rig.loro_enabled(),
-                wrong.is_empty()
-            );
-            return wrong;
+        let mut lines = self.copied(at, case, "pb").await;
+        lines.retain(|(_, _, content)| *content == copy);
+        for line in lines {
+            let stored = self.stored(&format!("id = '{}'", line.0)).await;
+            if stored != BTreeSet::from([line.clone()]) {
+                wrong.push(format!(
+                    "the store has the copy as {stored:?}, not {line:?}"
+                ));
+            }
         }
         wrong
-    }
-
-    fn conditions(&self) -> Vec<String> {
-        self.rig
-            .injector()
-            .expect("injector")
-            .resolve::<Arc<holon_conditions::ConditionBus>>()
-            .current()
-            .into_iter()
-            .map(|c| format!("{c:?}"))
-            .collect()
     }
 }
 
@@ -545,6 +580,7 @@ fn the_copies_stay_and_become_the_blocks(loro: bool, cases: Vec<Case>) {
             }
         }
         app.restart().await;
+        app.until_no_copy_waits().await;
         for (at, case) in cases.iter().enumerate() {
             note(
                 "write",
@@ -553,6 +589,7 @@ fn the_copies_stay_and_become_the_blocks(loro: bool, cases: Vec<Case>) {
             );
             if case.restarted {
                 note("both, restarted", at, app.while_both_stand(at, case).await);
+                note("ids, both", at, app.own_ids(at, case).await);
                 app.save(at, "pa", &case.first(at, false)).await;
                 note(
                     "write",
@@ -561,6 +598,7 @@ fn the_copies_stay_and_become_the_blocks(loro: bool, cases: Vec<Case>) {
                 );
             }
             note("cut, restarted", at, app.after_the_cut(at, case).await);
+            note("ids, cut", at, app.own_ids(at, case).await);
         }
         assert!(red.is_empty(), "{} red:\n{}", red.len(), red.join("\n"));
     });
@@ -678,29 +716,32 @@ fn a_page_is_written_or_named(loro: bool) {
                     println!("STOP loro={loro} {}", format!("{e:#}").replace('\n', " "));
                 }
                 app.rig.start_app(true).await.expect("restart");
-                app.rig.settle().await;
+                app.until_no_copy_waits().await;
             }
             for (at, case) in cases.iter().enumerate() {
                 app.holon_writes(at, line).await;
                 let text = app.text(at, "pb").await;
                 let written = text.contains(&heading(at, "**", line));
-                if !text.contains(&format!(":id {}\n", name(at, "c"))) {
+                let file = format!("{}.org", name(at, "pb"));
+                let notices = file_sync_notices(&app.rig);
+                let refused = notices.iter().any(|n| says_refused(n, &file));
+                if text.matches("echo c\n").count() != 1 {
                     red.push(format!(
-                        "{line}, {at} {case:?}: the copy is not in the file"
+                        "{line}, {at} {case:?}: the copy is not once in the file:\n{text}"
                     ));
                 }
-                let file = format!("{}.org", name(at, "pb"));
-                let told: Vec<_> = app
-                    .conditions()
-                    .into_iter()
-                    .filter(|c| c.contains(&file))
-                    .filter(|c| c.contains("is not written") || c.contains("VaultIngestFailed"))
-                    .collect();
-                println!(
-                    "OPEN loro={loro} {line} {at} {case:?} written={written} told={}",
-                    told.len()
-                );
-                if !written && told.is_empty() {
+                let first_id = text.contains(&format!(":id {}\n", name(at, "c")));
+                if line == "z" && first_id && !refused {
+                    red.push(format!(
+                        "{line}, {at} {case:?}: c stands under one id in two files, no notice"
+                    ));
+                }
+                let told = refused
+                    || notices.iter().any(|n| {
+                        n.kind == FileSyncKind::CannotRead && names_page(n, &name(at, "pb"))
+                    });
+                println!("OPEN loro={loro} {line} {at} {case:?} written={written} told={told}");
+                if !written && !told {
                     red.push(format!("{line}, {at} {case:?}: not in the file, no notice"));
                 }
             }

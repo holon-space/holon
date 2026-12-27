@@ -542,6 +542,8 @@ pub struct ReferenceState {
     /// The vault file names of the `.cook` files on disk that the cooklang
     /// adapter refuses: saved broken, or broken after they ingested.
     pub refused_recipes: BTreeSet<String>,
+    /// No `.cook` file can be read.
+    pub recipe_reads_held: bool,
 
     /// Whether the transition being applied pushed an undo snapshot, and
     /// whether the last finished one did; the latter biases `UndoLastMutation`.
@@ -1207,23 +1209,58 @@ impl Resolved<ReferenceState> {
 }
 
 impl ReferenceState {
-    /// The cooklang refusals as the bus groups them (D71.b): ONE condition,
-    /// subject the format, naming the first refused files by path — or none
-    /// once the last one is gone.
+    /// The recipe refusals as the app tells them. A refused file that has a
+    /// page carries a question, so it is a condition of its own; all others
+    /// are ONE condition, which names the first files by path. While nobody can
+    /// read the files, the app says so instead: the text can be another one
+    /// now.
     pub fn disclose_refused_recipes(&mut self) {
-        const FORMAT: &str = "cooklang";
-        let kind = holon_conditions::ConditionKind::VAULT_INGEST_FAILED;
-        if self.refused_recipes.is_empty() {
-            self.conditions.clear(FORMAT, kind);
-        } else {
-            let named = self
-                .refused_recipes
-                .iter()
-                .take(holon_conditions::IngestRefusals::EXAMPLES)
-                .cloned()
-                .collect();
+        /// How many files the notice names.
+        const NAMED: usize = 4;
+        let vault = holon_conditions::file_sync_notice::VAULT_SUBJECT;
+        let cannot_read = holon_conditions::FileSyncKind::CannotRead.name();
+        if self
+            .conditions
+            .expected()
+            .iter()
+            .any(|c| c.kind == cannot_read && c.subject_name == vault)
+        {
+            self.conditions.clear(vault, cannot_read);
+        }
+        let kind = holon_conditions::FileSyncKind::Refused.name();
+        let told: Vec<String> = self
+            .conditions
+            .expected()
+            .iter()
+            .filter(|c| c.kind == kind)
+            .map(|c| c.subject_name.clone())
+            .filter(|subject| subject == vault || subject.ends_with(".cook"))
+            .collect();
+        for subject in told {
+            self.conditions.clear(&subject, kind);
+        }
+        if self.recipe_reads_held {
+            if !self.refused_recipes.is_empty() {
+                let named = self.refused_recipes.iter().take(NAMED).cloned().collect();
+                self.conditions
+                    .raise_naming_files(vault, cannot_read, named);
+            }
+            return;
+        }
+        let page_file = self.read_only_recipe_file().map(str::to_string);
+        let (own, others): (Vec<String>, Vec<String>) = self
+            .refused_recipes
+            .iter()
+            .cloned()
+            .partition(|file| Some(file) == page_file.as_ref());
+        for file in own {
             self.conditions
-                .raise_counting_files(FORMAT, kind, self.refused_recipes.len(), named);
+                .raise_counting_files(file.clone(), kind, 1, vec![file]);
+        }
+        if !others.is_empty() {
+            let named = others.iter().take(NAMED).cloned().collect();
+            self.conditions
+                .raise_counting_files(vault, kind, others.len(), named);
         }
     }
 
@@ -1339,72 +1376,17 @@ impl ReferenceState {
         let resolve = |u: &EntityUri| map.get(u).cloned().unwrap_or_else(|| u.clone());
         let mut resolved = self.clone();
         resolved.domain.block_state = self.domain.block_state.remapped_doc_uris(map);
-        // The copy map is keyed by block ids, which a split or a creation may
-        // have minted under a synthetic key.
         resolved.files.copies = self
             .files
             .copies
             .iter()
-            .map(|(id, copy)| {
-                let blocks = |blocks: &[Block]| -> Vec<Block> {
-                    blocks
-                        .iter()
-                        .map(|block| {
-                            let mut block = block.clone();
-                            block.id = resolve(&block.id);
-                            block.parent_id = resolve(&block.parent_id);
-                            block
-                        })
-                        .collect()
-                };
-                (
-                    resolve(id),
-                    crate::pbt::file_adapter_state::PastedCopy {
-                        pasted: blocks(&copy.pasted),
-                        files: copy
-                            .files
-                            .iter()
-                            .map(|(doc, on_disk)| {
-                                (
-                                    resolve(doc),
-                                    crate::pbt::file_adapter_state::CopyOnDisk {
-                                        blocks: blocks(&on_disk.blocks),
-                                        disk_task_state: on_disk.disk_task_state.clone(),
-                                    },
-                                )
-                            })
-                            .collect(),
-                        conflict: copy.conflict,
-                        base_known: copy.base_known,
-                        undone: copy
-                            .undone
-                            .iter()
-                            .map(|(member, undone)| {
-                                (
-                                    resolve(member),
-                                    crate::pbt::file_adapter_state::UndoneMember {
-                                        holders: undone.holders.iter().map(&resolve).collect(),
-                                        put_back: blocks(std::slice::from_ref(&undone.put_back))
-                                            .remove(0),
-                                    },
-                                )
-                            })
-                            .collect(),
-                    },
-                )
+            .map(|(original, copies)| {
+                let copies = copies
+                    .iter()
+                    .map(|(doc, copy)| (resolve(doc), resolve(copy)))
+                    .collect();
+                (resolve(original), copies)
             })
-            .collect();
-        resolved.files.kept_after_delete = self
-            .files
-            .kept_after_delete
-            .iter()
-            .map(|(id, doc)| (resolve(id), resolve(doc)))
-            .collect();
-        resolved.files.deletions_ended_by_edit = self
-            .files
-            .deletions_ended_by_edit
-            .iter()
-            .map(|(id, file)| (resolve(id), file.clone()))
             .collect();
         // A block-keyed condition's subject is a block id.
         resolved.conditions = self.conditions.with_subjects_resolved(|subject| {
@@ -1509,6 +1491,7 @@ impl ReferenceState {
             shape: super::shape_state::ShapeRefState::default(),
             conditions: super::conditions_state::ConditionsRefState::default(),
             refused_recipes: BTreeSet::new(),
+            recipe_reads_held: false,
             undo_pushed_this_transition: false,
             undo_pushed_by_last_transition: false,
             history_ever_created: BTreeSet::new(),

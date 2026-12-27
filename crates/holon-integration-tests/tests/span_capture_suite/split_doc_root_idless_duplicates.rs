@@ -1,71 +1,40 @@
-//! Regression pin: a file whose declared `#+ID:` doc anchor is DISJOINT from
-//! the subtree its blocks actually live in must be QUARANTINED, not minted
-//! into. Before the guard it re-minted every ID-less headline on EVERY ingest,
-//! accreting duplicates without bound.
+//! A file shows a heading with an id that stands on another page, and a line
+//! without an id below that heading. Each save of such a file must take the
+//! line in once: one block in the store and one line with an id in the file.
+//! The fault is a new block for the line at each save, without end.
 //!
-//! Mechanism. `CacheBlockReader::get_blocks(doc_id)` walks a recursive CTE
-//! down from `parent_id = doc_id` and excludes `Page`-tagged blocks together
-//! with their subtrees. When the anchor's only child is itself a page, that
-//! read is EXACTLY EMPTY. The ID-less reconcile in
-//! `FileSyncController::ingest_file` uses it as `existing`, and in
-//! `tiered_match` an empty candidate set is the sole `MintFresh` path — so
-//! every ID-less headline mints a new UUID each pass. The created blocks are
-//! parented by the `:ID:` written in the FILE, which sits in the OTHER root's
-//! subtree, so the copies accrete there while the candidate read keeps staring
-//! at the empty anchor. Nothing prunes them: the diff base is that same empty
-//! read, so the delete pass has nothing to diff against, and the write-back
-//! renders from the empty anchor and never stamps an `:ID:` back — leaving the
-//! headline ID-less on disk for the next pass to mint again.
-//!
-//! Contract under test: `assert_mint_parents_inside_doc_anchor` refuses the
-//! ingest, the `Err` quarantines the file from write-back, and the refusal
-//! discloses the anchor, the offending authored block and its real owner.
-//! REPAIR semantics — reconciling the ID-less headlines onto the authored
-//! parent's subtree so they ingest normally across a split root — is a
-//! deliberately out-of-scope alternative pending a ruling by Martin.
-//!
-//! Shape under test, mirroring the live vault's
-//! `Projects/Holon/Prepare personal usage.org`:
+//! Shape under test:
 //! - `Projects/Holon.org` holds an untagged chain `Tasks` -> `Prepare personal
-//!   usage` -> `Fix bugs`, so `Fix bugs` is authoritatively owned by that
-//!   document.
-//! - `Projects/Holon/Prepare personal usage.org` declares a DIFFERENT `#+ID:` —
-//!   a `Page`-tagged sibling under `Holon` — and carries the same `Fix bugs`
-//!   `:ID:` as its top-level headline. The cross-doc-membership guard refuses
-//!   to adopt that block, so the anchor never gains a non-page child.
-//! - `Projects/Holon/Prepare personal usage/DeleteMe.org` makes the anchor's
-//!   sole child a page, mirroring the live `DeleteMe` block.
+//!   usage` -> `Fix bugs`, so `Fix bugs` is a line of that page.
+//! - `Projects/Holon/Prepare personal usage.org` is a page of its own and has
+//!   the same `Fix bugs` `:ID:` as its top-level headline.
+//! - `Projects/Holon/Prepare personal usage/DeleteMe.org` is a page below it,
+//!   so the page has a child that is no line of it.
 //!
-//! The split root is established by letting the page-file APPEAR after the
-//! chain is already in the store — the order the live vault reached this state
-//! — rather than by hand-writing store rows.
+//! Not a property test: the forms that this split needs are fixed. The copied
+//! and pasted headings of the core are drawn in `holon-file-sync`.
 //!
 //! @pbt kind harness
-//! @pbt covers split-doc-root-idless-duplicates — an ID-less headline under a
-//! doc anchor disjoint from its content subtree must be quarantined, never
-//! minted (dogfood 2026-07-28, BugFunnel)
+//! @pbt covers split-doc-root-idless-duplicates — an ID-less headline below a
+//! heading with the id of another page is taken in once, at each save (dogfood
+//! 2026-07-28, BugFunnel)
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use holon_api::QueryLanguage;
+use holon_api::TestClock;
 use holon_filesystem::FileSystem;
 use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::TestEnvironmentBuilder;
-use holon_integration_tests::test_tracing::SpanCollector;
-use holon_integration_tests::test_tracing::attach_scope_to_runtime;
-use holon_integration_tests::test_tracing::begin_test_scope;
+use holon_integration_tests::polling::Probe;
+use holon_integration_tests::polling::wait_until;
 
-/// Runtime whose workers are bound to this case's observability scope, so the
-/// quarantine `error!` — emitted on a tokio worker, not the test thread — is
-/// attributed here and readable through `captured_problems`.
+use crate::boot_suite::kept_copies::file_sync_notices;
+
 fn runtime() -> Arc<tokio::runtime::Runtime> {
-    // Installs the subscriber carrying `ErrorCaptureLayer`. Must happen before
-    // the SUT runs, or the refusal is emitted with no layer to record it.
-    SpanCollector::global();
-    let scope = begin_test_scope();
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
-    attach_scope_to_runtime(&mut builder, scope);
     Arc::new(builder.build().expect("Failed to create runtime"))
 }
 
@@ -166,30 +135,70 @@ async fn page_tagged(env: &TestEnvironment, id: &str) -> bool {
     !rows.is_empty()
 }
 
-/// Every ERROR-level event captured for this case, joined — the quarantine
-/// refusal reaches here through `on_file_changed`'s `error!` disclosure.
-fn captured_errors() -> String {
-    SpanCollector::global()
-        .captured_problems()
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("\n")
+async fn on_disk(app: &TestEnvironment, path: &str) -> String {
+    let path = app.org_file_path(path);
+    let text = app.org_fs.read_to_string(&path).await;
+    text.unwrap_or_else(|e| panic!("read {path:?}: {e}"))
 }
 
-/// How many split-doc-root refusals have been captured so far.
-fn split_root_refusals() -> usize {
-    SpanCollector::global()
-        .captured_problems()
-        .iter()
-        .filter(|p| p.to_string().contains("split doc root"))
-        .count()
+/// The headline stands once in the store, and once in the file with its id.
+/// Returns the id.
+async fn stands_once(app: &TestEnvironment, headline: &str, path: &str) -> String {
+    let ids = ids_with_content(app, headline).await;
+    let file = on_disk(app, path).await;
+    let [id] = ids.as_slice() else {
+        panic!("{headline:?} stands as {ids:?}, not once, for the file:\n{file}");
+    };
+    let bare = id.strip_prefix("block:").expect("the id of a block");
+    assert_eq!(
+        file.matches(headline).count(),
+        1,
+        "{headline:?} stands once in {path}:\n{file}"
+    );
+    let below = file.split_once(headline).expect("counted").1;
+    let own = below.split("\n*").next().expect("a split has a first part");
+    assert!(
+        own.contains(&format!(":ID: {bare}\n")),
+        "{headline:?} has its id {bare} in {path}:\n{file}"
+    );
+    id.clone()
+}
+
+/// A copied line waits this long for the cut of its original. Then `Fix bugs`
+/// is still the line of the chain, and the heading in `path` has an id of its
+/// own, without a notice.
+async fn copied_heading_gets_its_own_id(app: &TestEnvironment, clock: &TestClock, path: &str) {
+    clock.jump(Duration::from_secs(30));
+    let target = format!("{path} has an id of its own for its heading");
+    let file = wait_until(&target, Duration::from_secs(10), || async {
+        let file = on_disk(app, path).await;
+        if file.contains("* Fix bugs\n:PROPERTIES:\n:ID: ") && !file.contains(FIXBUGS) {
+            Probe::Reached(file)
+        } else {
+            Probe::NotYet(format!("{file}\n{:#?}", file_sync_notices(app)))
+        }
+    })
+    .await
+    .unwrap_or_else(|hung| panic!("{hung}"));
+    app.settle().await;
+    assert_eq!(on_disk(app, path).await, file, "{path} changed once more");
+    assert_eq!(
+        parent_of_id(app, FIXBUGS).await,
+        format!("block:{PPU_INLINE}"),
+        "the heading left the page that had it first"
+    );
+    let chain = on_disk(app, CHAIN_PATH).await;
+    assert!(chain.contains(FIXBUGS), "the chain lost its line:\n{chain}");
+    let notices = file_sync_notices(app);
+    assert!(notices.is_empty(), "nothing is lost here: {notices:#?}");
 }
 
 /// Boot the chain, then let the page-file appear, and assert the split root
 /// actually formed — so a harness break is distinguishable from the bug.
-async fn split_root_env(rt: Arc<tokio::runtime::Runtime>) -> TestEnvironment {
+async fn split_root_env(rt: Arc<tokio::runtime::Runtime>) -> (TestEnvironment, Arc<TestClock>) {
+    let clock = Arc::new(TestClock::new(1_785_196_800_000));
     let env = TestEnvironmentBuilder::new()
+        .with_clock(clock.clone())
         .without_loro()
         .with_org_file(CHAIN_PATH, chain_org())
         .build(rt)
@@ -232,101 +241,35 @@ async fn split_root_env(rt: Arc<tokio::runtime::Runtime>) -> TestEnvironment {
         "precondition: the content subtree must stay under the untagged chain, \
          disjoint from the declared anchor"
     );
-    env
+    (env, clock)
 }
 
-/// Write the page-file with an ID-less headline under `Fix bugs`, let it
-/// ingest, settle. `label` is `Fix bugs`' body text, so each label is new file
-/// content: a byte-identical rewrite is no disk change and is not re-ingested.
-/// Returns the exact bytes written, so the caller can assert the write-back was
-/// skipped.
-async fn write_idless(env: &TestEnvironment, label: &str) -> String {
-    let page_path = env.org_file_path(PAGE_PATH);
+/// Save the page file with an ID-less headline below `Fix bugs`, as an editor
+/// does that does not know the ids that Holon wrote. `label` is the text of
+/// `Fix bugs`, so each save is a new text.
+async fn save_idless(app: &TestEnvironment, label: &str) {
+    let page_path = app.org_file_path(PAGE_PATH);
     let body = page_org(&format!("{label}\n** {PROBE}\n"));
-    FileSystem::write(env.org_fs.as_ref(), &page_path, body.as_bytes())
+    FileSystem::write(app.org_fs.as_ref(), &page_path, body.as_bytes())
         .await
         .unwrap_or_else(|e| panic!("write page file [{label}]: {e}"));
-    env.settle().await;
-    body
+    app.settle().await;
 }
 
-/// The core contract: the ingest is REFUSED, nothing is minted, the refusal
-/// names the anchor, the offending authored block and its real owner, and the
-/// file on disk is left byte-identical (write-back quarantined).
 #[test]
-fn split_doc_root_is_quarantined_never_minted() {
+fn an_idless_line_below_a_copied_heading_stands_once_after_each_save() {
     let rt = runtime();
     rt.block_on(async {
-        let env = split_root_env(rt.clone()).await;
-
-        let written = write_idless(&env, "quarantined ingest").await;
-
-        let minted = ids_with_content(&env, PROBE).await;
-        assert!(
-            minted.is_empty(),
-            "a split doc root must mint NOTHING, got {minted:?}"
-        );
-
-        let errors = captured_errors();
-        assert!(
-            errors.contains("split doc root"),
-            "the refusal must be disclosed as a quarantine, captured errors:\n{errors}"
-        );
-        for (what, id) in [
-            ("the declared anchor", PPU_PAGE),
-            ("the offending authored block", FIXBUGS),
-            ("the anchor that really owns it", HOLON),
-        ] {
+        let (app, clock) = split_root_env(rt.clone()).await;
+        for label in ["save 1", "save 2", "save 3"] {
+            save_idless(&app, label).await;
+            stands_once(&app, PROBE, PAGE_PATH).await;
+            copied_heading_gets_its_own_id(&app, &clock, PAGE_PATH).await;
+            stands_once(&app, PROBE, PAGE_PATH).await;
+            let file = on_disk(&app, PAGE_PATH).await;
             assert!(
-                errors.contains(id),
-                "the refusal must name {what} ({id}), captured errors:\n{errors}"
-            );
-        }
-
-        let on_disk = env
-            .org_fs
-            .read_to_string(&env.org_file_path(PAGE_PATH))
-            .await
-            .expect("read page file");
-        assert_eq!(
-            on_disk, written,
-            "a quarantined file must not be written back over"
-        );
-    });
-}
-
-/// The accretion facet, inverted: repeated ingests of the same refused file
-/// stay at zero blocks instead of adding a copy per pass. Each round must
-/// capture a FRESH refusal — zero blocks alone would also hold if the file had
-/// simply stopped being ingested at all.
-#[test]
-fn quarantine_is_stable_across_reingests() {
-    let rt = runtime();
-    rt.block_on(async {
-        let env = split_root_env(rt.clone()).await;
-
-        for label in ["ingest 1", "ingest 2", "ingest 3"] {
-            let refusals_before = split_root_refusals();
-            let written = write_idless(&env, label).await;
-            let refusals_after = split_root_refusals();
-            assert!(
-                refusals_after > refusals_before,
-                "the guard must refuse AGAIN at [{label}], not merely leave the \
-                 file un-ingested (refusals {refusals_before} -> {refusals_after})"
-            );
-            let minted = ids_with_content(&env, PROBE).await;
-            assert!(
-                minted.is_empty(),
-                "still nothing may be minted at [{label}], got {minted:?}"
-            );
-            let on_disk = env
-                .org_fs
-                .read_to_string(&env.org_file_path(PAGE_PATH))
-                .await
-                .expect("read page file");
-            assert_eq!(
-                on_disk, written,
-                "the file must stay untouched at [{label}]"
+                file.contains(label),
+                "the text of [{label}] is gone:\n{file}"
             );
         }
     });
@@ -346,101 +289,51 @@ fn third_org() -> String {
     )
 }
 
-/// The whole-file refusal is for a CONTESTED slug, never for the stale copy of
-/// one the store already routes elsewhere.
-///
-/// `write_idless` leaves the page file still claiming `Fix bugs` on disk (its
-/// refusal skipped the write-back that would have pruned it) while the store
-/// routes that id to the CHAIN's document, so the two names disagree and the
-/// identity is genuinely in dispute. A further file claiming the same id must
-/// therefore be refused WHOLE, with nothing of it reaching the store.
+/// One more file with the id of `Fix bugs`: its own line is taken in, and the
+/// two files that had the heading before stay as they are.
 #[test]
-fn disputed_slug_is_refused_whole() {
+fn a_third_file_with_the_id_is_taken_in_and_changes_no_other_file() {
     let rt = runtime();
     rt.block_on(async {
-        let env = split_root_env(rt.clone()).await;
-        write_idless(&env, "contested claim").await;
+        let (app, clock) = split_root_env(rt.clone()).await;
+        save_idless(&app, "contested claim").await;
+        copied_heading_gets_its_own_id(&app, &clock, PAGE_PATH).await;
+        let before = [
+            on_disk(&app, PAGE_PATH).await,
+            on_disk(&app, CHAIN_PATH).await,
+        ];
 
-        // Premise, both halves: the claim is on disk AND the store routes the
-        // id elsewhere. Either half alone is not a dispute.
-        let page_before = env
-            .org_fs
-            .read_to_string(&env.org_file_path(PAGE_PATH))
-            .await
-            .expect("read page file");
-        assert!(
-            page_before.contains(FIXBUGS),
-            "precondition: the page file must still CLAIM the id on disk:\n{page_before}"
-        );
-        assert_eq!(
-            parent_of_id(&env, FIXBUGS).await,
-            format!("block:{PPU_INLINE}"),
-            "precondition: the store must route the id to the CHAIN's document, not to the \
-             page file claiming it"
-        );
-
-        let third_path = env.org_file_path(THIRD_PATH);
-        FileSystem::write(env.org_fs.as_ref(), &third_path, third_org().as_bytes())
+        let third_path = app.org_file_path(THIRD_PATH);
+        FileSystem::write(app.org_fs.as_ref(), &third_path, third_org().as_bytes())
             .await
             .expect("write Third.org");
-        env.settle().await;
+        app.settle().await;
 
-        let ingested = ids_with_content(&env, THIRD_HEADLINE).await;
-        assert!(
-            ingested.is_empty(),
-            "a disputed slug must refuse the WHOLE file — nothing of it may reach the store, \
-             got {ingested:?}"
-        );
-
-        let errors = captured_errors();
-        let refusal = SpanCollector::global()
-            .captured_problems()
-            .iter()
-            .map(ToString::to_string)
-            .find(|p| p.contains("Third.org"))
-            .unwrap_or_else(|| {
-                panic!("no disclosure names the refused file, captured errors:\n{errors}")
-            });
-        for (what, needle) in [
-            ("the disputed id", FIXBUGS),
-            ("the refusal itself", "is NOT ingested"),
-            ("the on-disk claimant", "Prepare personal usage.org"),
-        ] {
-            assert!(
-                refusal.contains(needle),
-                "the refusal must name {what}; '{needle}' is missing from:\n{refusal}"
-            );
-        }
-
-        let page_after = env
-            .org_fs
-            .read_to_string(&env.org_file_path(PAGE_PATH))
-            .await
-            .expect("read page file");
-        assert_eq!(
-            page_after, page_before,
-            "the refusal is about the OTHER file — the on-disk claimant's bytes must be \
-             untouched"
-        );
+        let id = stands_once(&app, THIRD_HEADLINE, THIRD_PATH).await;
+        assert_eq!(id, "block:third-only");
+        copied_heading_gets_its_own_id(&app, &clock, THIRD_PATH).await;
+        let after = [
+            on_disk(&app, PAGE_PATH).await,
+            on_disk(&app, CHAIN_PATH).await,
+        ];
+        assert_eq!(after, before, "the third file changed an other file");
     });
 }
 
-/// The discriminating control: a well-formed file — whose anchor owns its own
-/// content — still mints its ID-less headline exactly once and reconciles on
-/// re-ingest. The guard must fire on the split root ONLY.
+/// The control: a file whose heading is its own.
 #[test]
 fn healthy_doc_root_still_mints_once() {
     let rt = runtime();
     rt.block_on(async {
-        let env = TestEnvironmentBuilder::new()
+        let app = TestEnvironmentBuilder::new()
             .without_loro()
             .with_org_file(HEALTHY_PATH, healthy_org())
             .build(rt.clone())
             .await
             .expect("boot");
-        env.settle().await;
+        app.settle().await;
 
-        let first = ids_with_content(&env, HEALTHY_PROBE).await;
+        let first = ids_with_content(&app, HEALTHY_PROBE).await;
         assert_eq!(
             first.len(),
             1,
@@ -450,25 +343,19 @@ fn healthy_doc_root_still_mints_once() {
         // Re-write the same pre-mint (still ID-less) text: the reconcile must
         // land on the existing block, not on the guard.
         FileSystem::write(
-            env.org_fs.as_ref(),
-            &env.org_file_path(HEALTHY_PATH),
+            app.org_fs.as_ref(),
+            &app.org_file_path(HEALTHY_PATH),
             healthy_org().as_bytes(),
         )
         .await
         .expect("re-write healthy file");
-        env.settle().await;
+        app.settle().await;
 
-        let second = ids_with_content(&env, HEALTHY_PROBE).await;
+        let second = ids_with_content(&app, HEALTHY_PROBE).await;
         assert_eq!(
             second, first,
-            "a healthy re-ingest must reconcile, not mint or quarantine \
-             (before {first:?}, after {second:?})"
+            "a second save of the same text takes the line in once"
         );
-
-        let errors = captured_errors();
-        assert!(
-            !errors.contains("split doc root"),
-            "the guard must NOT fire on a well-formed file, captured errors:\n{errors}"
-        );
+        stands_once(&app, HEALTHY_PROBE, HEALTHY_PATH).await;
     });
 }

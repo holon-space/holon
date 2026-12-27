@@ -579,7 +579,7 @@ fn shown(value: &Value) -> String {
 
 /// [`read_block_from_tree`] that appends every typed field it had to read as
 /// its default to `unreadable`.
-fn read_block_noting(
+pub fn read_block_noting(
     tree: &loro::LoroTree,
     node: loro::TreeID,
     parent_tree_id: Option<loro::TreeID>,
@@ -782,7 +782,7 @@ impl MountIndex {
 }
 
 /// A change in which mounts of one shared tree are live.
-pub(crate) enum MountReport<'a> {
+pub enum MountReport<'a> {
     Duplicated {
         canonical: loro::TreeID,
         others: &'a [loro::TreeID],
@@ -797,7 +797,7 @@ pub(crate) enum MountReport<'a> {
 /// that accept one ticket before they sync each create a mount, and the
 /// merged doc holds both. The smallest `TreeID` is canonical on every device
 /// and on both paths; `report` hears each change in the set of duplicates.
-fn mount_node_of(
+pub fn mount_node_of(
     doc: &loro::LoroDoc,
     mounts: &MountCache,
     shared_tree_id: &str,
@@ -826,6 +826,23 @@ fn mount_node_of(
     }
     rebuild_mounts(&mut index, &tree, report);
     Ok(index.canonical.get(shared_tree_id).copied())
+}
+
+/// The ids of all shared trees with a live mount in `doc`, sorted.
+pub fn live_share_ids(
+    doc: &loro::LoroDoc,
+    mounts: &MountCache,
+    report: impl Fn(&str, MountReport<'_>),
+) -> Vec<String> {
+    let tree = doc.get_tree(TREE_NAME);
+    let mut index = mounts.lock().unwrap();
+    index.watch(doc, &tree);
+    if !index.built || index.mounts_touched(&tree) {
+        rebuild_mounts(&mut index, &tree, report);
+    }
+    let mut ids: Vec<String> = index.canonical.keys().cloned().collect();
+    ids.sort();
+    ids
 }
 
 fn rebuild_mounts(
@@ -980,7 +997,7 @@ fn block_at(tree: &loro::LoroTree, node: loro::TreeID) -> Block {
 /// `Vec` when the key is absent ("no tags"). Malformed JSON in a present value
 /// is a corruption of metadata we wrote ourselves — fail loud rather than
 /// silently dropping the tags.
-fn read_tags_from_meta(meta: &loro::LoroMap) -> Vec<String> {
+pub fn read_tags_from_meta(meta: &loro::LoroMap) -> Vec<String> {
     meta.get_typed("tags", |val| val.as_string().map(|s| s.to_string()))
         .map(|s| {
             serde_json::from_str::<Vec<String>>(&s)
@@ -1036,7 +1053,7 @@ fn reject_unrepresentable_tags(caller: &str, block: &str, tags: &[String]) -> an
 /// it is an edge field (a junction table), never part of the generic
 /// `properties` blob. Empty when absent; malformed JSON in a present value is
 /// corruption of our own metadata — fail loud.
-fn read_edge_from_meta(meta: &loro::LoroMap, key: &str) -> Vec<EntityUri> {
+pub fn read_edge_from_meta(meta: &loro::LoroMap, key: &str) -> Vec<EntityUri> {
     meta.get_typed(key, |val| val.as_string().map(|s| s.to_string()))
         .map(|s| {
             serde_json::from_str::<Vec<String>>(&s)
@@ -1085,7 +1102,7 @@ fn update_text_field(
     })
 }
 
-fn write_content_to_meta(
+pub fn write_content_to_meta(
     doc: &loro::LoroDoc,
     meta: &loro::LoroMap,
     content: &BlockContent,
@@ -1329,7 +1346,7 @@ fn merge_properties_into_meta(
 /// Replace the block's EXACT property set: keys absent from `properties` are
 /// deleted. Authoritative full-set writes (block creation, org re-parse) use
 /// this.
-fn replace_properties_in_meta(
+pub fn replace_properties_in_meta(
     meta: &loro::LoroMap,
     properties: &HashMap<String, Value>,
 ) -> anyhow::Result<()> {
@@ -1350,7 +1367,7 @@ fn replace_properties_in_meta(
 
 /// Apply per-field changes: a `Null` new value deletes the key, anything else
 /// inserts it. Only the named fields are touched (per-key convergence, H3).
-fn apply_field_changes_to_meta(
+pub fn apply_field_changes_to_meta(
     meta: &loro::LoroMap,
     fields: &[(String, Value, Value)],
 ) -> anyhow::Result<()> {
@@ -1495,7 +1512,7 @@ fn set_birth_widening_ms(ms: u64) {
     BIRTH_WIDENING_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn write_new_node(
+pub fn write_new_node(
     doc: &loro::LoroDoc,
     tree: &loro::LoroTree,
     request: &NewBlockWithProperties,

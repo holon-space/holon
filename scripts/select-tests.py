@@ -744,6 +744,8 @@ def gate_selection(root, meta, gate, changed):
             add(step, "crate-reached")
     if "holon-gpui" in reached:
         add("windowed-gate", "crate-reached")
+    if "holon-file-sync" in reached:
+        add("file-sync-core", "crate-reached")
     # The integrate gate builds every binary the timing gate runs, so both gates take one timing rule.
     if timing_named or reached & timing_packages(root, meta):
         for step in TIMING_STEPS:
@@ -1172,6 +1174,7 @@ def gate_crate_problems(root, meta):
         want = set(TREE_STEPS) | {"gate-compile", "check-release-shape"} | ({"extra-nextest"} if reached - excluded else set())
         want |= set(INTEGRATION_STEPS) if INTEGRATION in reached else set()
         want |= {"windowed-gate"} if "holon-gpui" in reached else set()
+        want |= {"file-sync-core"} if "holon-file-sync" in reached else set()
         want |= {"check-frontend-wasm"} if "holon-frontend" in reached else set()
         want |= {step for step, d in NON_MEMBER_STEPS.items() if {dirs[n] for n in reached} & path_deps(root, d)}
         path = f"{dirs[crate]}/src/gate_probe.rs"

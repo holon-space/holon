@@ -119,9 +119,6 @@ pub struct PanelSpec {
     pub id: EntityUri,
     /// UI region this panel targets, when declared (`region: main`).
     pub region: Option<Region>,
-    /// Ordering key among sibling panels (from the `sequence` property, else
-    /// the child's positional index).
-    pub sequence: i64,
     /// The panel's data-source query (a query-source child block). `None` for a
     /// panel that declares only a render (e.g. a static header).
     pub source: Option<PanelSource>,
@@ -155,7 +152,7 @@ pub struct PerspectiveSpec {
     /// Human-readable name (`perspective_name` property, else the block
     /// content).
     pub name: String,
-    /// The panels, ordered by `(sequence, id)`.
+    /// The panels, in the order of the outline.
     pub panels: Vec<PanelSpec>,
     /// Profile this perspective resolves collection variants through, if any
     /// (`perspective_profile` property). Named after the profile-cache key —
@@ -242,17 +239,11 @@ impl PerspectiveSpec {
             })
             .unwrap_or_default();
 
-        let mut panels: Vec<PanelSpec> = blocks
+        let panels: Vec<PanelSpec> = blocks
             .iter()
-            .enumerate()
-            .filter(|(_, b)| &b.parent_id == perspective_id)
-            .map(|(idx, panel)| PanelSpec::parse(panel, blocks, idx as i64))
+            .filter(|b| &b.parent_id == perspective_id)
+            .map(|panel| PanelSpec::parse(panel, blocks))
             .collect::<anyhow::Result<_>>()?;
-        panels.sort_by(|a, b| {
-            a.sequence
-                .cmp(&b.sequence)
-                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
-        });
 
         Ok(PerspectiveSpec {
             id: perspective_id.clone(),
@@ -376,7 +367,7 @@ impl PanelSpec {
         self.source.is_some() || self.render.is_some()
     }
 
-    fn parse(panel: &Block, blocks: &[Block], positional: i64) -> anyhow::Result<Self> {
+    fn parse(panel: &Block, blocks: &[Block]) -> anyhow::Result<Self> {
         let region =
             match panel.get_property_str("region") {
                 Some(raw) => Some(raw.parse::<Region>().map_err(|e| {
@@ -384,13 +375,6 @@ impl PanelSpec {
                 })?),
                 None => None,
             };
-
-        let sequence = match panel.properties.get("sequence") {
-            Some(v) => v.as_i64().ok_or_else(|| {
-                anyhow::anyhow!("panel {}: sequence must be an integer, got {v:?}", panel.id)
-            })?,
-            None => positional,
-        };
 
         let ideal_width = match panel.properties.get("ideal_width") {
             Some(v) => Some(v.as_f64().ok_or_else(|| {
@@ -441,7 +425,6 @@ impl PanelSpec {
         Ok(PanelSpec {
             id: panel.id.clone(),
             region,
-            sequence,
             source,
             render,
             ideal_width,

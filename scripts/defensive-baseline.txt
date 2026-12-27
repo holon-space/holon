@@ -18,7 +18,6 @@ crates/holon-api/src/live_data/home_by.rs	.unwrap_or_default())
 crates/holon-api/src/live_data/home_by.rs	for c in t.order.get(&parent).cloned().unwrap_or_default() {
 crates/holon-api/src/live_data/home_by.rs	if let Ok(HomedDiff::Remove { key, .. }) = d {
 crates/holon-api/src/live_data/home_by.rs	if let Ok(HomedDiff::Upsert { key, .. }) = d {
-crates/holon-api/src/live_data/supervision.rs	Err(e) => {
 crates/holon-api/src/perspective.rs	.unwrap_or_default();
 crates/holon-api/src/reactive.rs	let _ = tx.send(n * 100).await;
 crates/holon-api/src/render_dsl.rs	if let Ok(expr) = serde_json::from_str::<RenderExpr>(trimmed) {
@@ -44,17 +43,8 @@ crates/holon-engine/src/value.rs	} else if let Ok(i) = d.as_int() {
 crates/holon-engine/src/value.rs	} else if let Ok(s) = d.into_string() {
 crates/holon-filesystem/src/change_source.rs	Err(e) => {
 crates/holon-filesystem/src/change_source.rs	let _ = event_tx.send(FileChange { path, kind, seq });
-crates/holon-filesystem/src/file_sync_controller.rs	.unwrap_or_default(),
-crates/holon-filesystem/src/file_sync_controller.rs	.unwrap_or_default();
-crates/holon-filesystem/src/file_sync_controller.rs	Err(e) => {
-crates/holon-filesystem/src/file_sync_controller.rs	if let Ok(rel) = to.strip_prefix(&self.root_dir) {
-crates/holon-filesystem/src/file_sync_controller.rs	let filename_title = segments.last().cloned().unwrap_or_default();
-crates/holon-filesystem/src/file_sync_controller.rs	let mut ids = self.scan_feed_ids.take().unwrap_or_default();
-crates/holon-filesystem/src/file_sync_controller.rs	let mut stack: Vec<&EntityUri> = by_parent.get(root).cloned().unwrap_or_default();
 crates/holon-filesystem/src/fs_port.rs	if let Ok(meta) = std::fs::metadata(path) {
 crates/holon-filesystem/src/in_memory.rs	let _ = self.tx.send(FileChange {
-crates/holon-filesystem/src/sync_base_store.rs	.unwrap_or_default()
-crates/holon-filesystem/src/sync_base_store.rs	Err(e) => {
 crates/holon-frontend/src/advice_weaver.rs	Err(e) => {
 crates/holon-frontend/src/advice_weaver.rs	let _ = rules_stream.next().await;
 crates/holon-frontend/src/advice_weaver.rs	let _ = s.next().await; // skip initial snapshot
@@ -322,7 +312,6 @@ crates/holon-orgmode/src/di.rs	let _ = tx.send(RerenderMsg { rerender, origins }
 crates/holon-orgmode/src/di.rs	let _ = tx.send(RerenderMsg::unattributed(OrgRerender::Reset));
 crates/holon-orgmode/src/di.rs	let classifier = classifier.unwrap_or_default();
 crates/holon-orgmode/src/file_io.rs	Value::Object(_) | Value::Json(_) => serde_json::to_string(value).unwrap_or_default(),
-crates/holon-orgmode/src/orgmode_sync_provider.rs	let _ = self.file_tx.send(WithMetadata {
 crates/holon-pattern/src/value.rs	serde_json::to_string(&serde_json::Value::Number(n)).unwrap_or_default(),
 crates/holon-pattern/src/value.rs	serde_json::to_string(self).unwrap_or_default()
 crates/holon-pattern/src/value.rs	Value::Object(map) => serde_json::to_string(map).unwrap_or_default(),

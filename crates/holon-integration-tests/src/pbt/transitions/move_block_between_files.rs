@@ -93,8 +93,7 @@ fn movable_subtree(
     })
 }
 
-/// The cut & paste moves of a block no copy involves, from its file to
-/// another page file.
+/// The cut & paste moves of a block from its file to another page file.
 pub(super) fn candidates(state: &ReferenceState) -> Vec<(EntityUri, EntityUri, EntityUri)> {
     let docs: Vec<(EntityUri, Option<Vec<TaskState>>)> = state
         .files
@@ -117,9 +116,7 @@ pub(super) fn candidates(state: &ReferenceState) -> Vec<(EntityUri, EntityUri, E
             continue;
         }
         let subtree = BlockState::subtree_ids_in(&children, &id);
-        if !movable_subtree(state, &peer_modified, &subtree)
-            || subtree_involves_a_copy(state, &id, &subtree)
-        {
+        if !movable_subtree(state, &peer_modified, &subtree) {
             continue;
         }
         for (target, keywords) in &docs {
@@ -233,52 +230,17 @@ fn owned_by_its_file(state: &ReferenceState, id: &EntityUri, doc: &EntityUri) ->
     state.owning_page(id).is_some_and(|page| page.id == *doc)
 }
 
-/// Pastes of a copied heading into one more page file, from its owner's
-/// file.
-pub(super) fn another_copy_candidates(
-    state: &ReferenceState,
-) -> Vec<(EntityUri, EntityUri, EntityUri)> {
-    let peer_modified = state.peer_modified_stable_ids();
-    let mut out = Vec::new();
-    for (id, copy) in &state.files.copies {
-        if copy.conflict
-            || !copy.undone.is_empty()
-            || !movable_subtree(
-                state,
-                &peer_modified,
-                &state.domain.block_state.subtree_ids(id),
-            )
-        {
-            continue;
-        }
-        let Some(owner) = state.owner_doc_of(id) else {
-            continue;
-        };
-        for target in state.files.documents.keys() {
-            if *target != owner
-                && !copy.files.contains_key(target)
-                && movable_doc(state, target)
-                && same_keywords(state, &owner, target)
-            {
-                out.push((id.clone(), owner.clone(), target.clone()));
-            }
-        }
-    }
-    out
-}
-
-/// Whether a copy holds `id`, a block above it, or a block below it.
-pub(super) fn involves_a_copy(state: &ReferenceState, id: &EntityUri) -> bool {
-    subtree_involves_a_copy(state, id, &state.domain.block_state.subtree_ids(id))
-}
-
-/// `involves_a_copy`, given `id`'s subtree.
-fn subtree_involves_a_copy(state: &ReferenceState, id: &EntityUri, subtree: &[EntityUri]) -> bool {
-    !state.files.copies.is_empty()
-        && (state.copied_heading_above(id).is_some()
-            || subtree
-                .iter()
-                .any(|member| state.files.copies.contains_key(member)))
+/// Whether `doc`'s file holds `id` with a subtree an editor can cut out.
+pub(crate) fn can_be_cut(state: &ReferenceState, id: &EntityUri, doc: &EntityUri) -> bool {
+    state.block_content(id).is_some()
+        && state.file_home_of(id) == DrawnHome::File(doc.clone())
+        && owned_by_its_file(state, id, doc)
+        && movable_doc(state, doc)
+        && movable_subtree(
+            state,
+            &state.peer_modified_stable_ids(),
+            &state.domain.block_state.subtree_ids(id),
+        )
 }
 
 pub(super) fn preconditions_of_a_cut(
@@ -290,20 +252,11 @@ pub(super) fn preconditions_of_a_cut(
     vec![
         check(state.app_started(), Reason::AppNotStarted),
         check(
-            state.block_content(block_id).is_some()
-                && state.file_home_of(block_id) == DrawnHome::File(source_doc.clone())
-                && owned_by_its_file(state, block_id, source_doc)
-                && movable_subtree(
-                    state,
-                    &state.peer_modified_stable_ids(),
-                    &state.domain.block_state.subtree_ids(block_id),
-                )
-                && !involves_a_copy(state, block_id),
+            can_be_cut(state, block_id, source_doc),
             Reason::PreconditionFailed,
         ),
         check(
             source_doc != target_doc
-                && movable_doc(state, source_doc)
                 && movable_doc(state, target_doc)
                 && same_keywords(state, source_doc, target_doc),
             Reason::PreconditionFailed,

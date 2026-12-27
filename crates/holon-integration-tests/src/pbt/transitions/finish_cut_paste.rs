@@ -1,14 +1,11 @@
-//! Transition: the second save of an external cut & paste whose pasted copy
-//! is on disk in both files — the owner's file is saved without the block,
-//! or the copy is deleted from the file that holds it.
+//! Transition: the external editor deletes one of the two headings of an
+//! earlier paste from its file: the original, or the copy.
 //!
 //! @pbt rung external
 //!   rewrites one page file through the in-memory vault and lets the
 //!   production FileSyncController ingest it.
-//! @pbt covers move-block-between-files — the later save resolves a block
-//!   held by two files: adopted and merged with Holon's edits, refused when
-//!   both were edited apart (the next deletion decides), or left with its
-//!   owner (D229.b)
+//! @pbt covers move-block-between-files — the original and its copy are
+//!   separate: the deletion of one leaves the other as it is
 
 use holon_api::EntityUri;
 use holon_pbt_core::TransitionFactory;
@@ -30,7 +27,7 @@ use crate::pbt::transition_budgets::ExpectedSql;
 #[cfg(feature = "otel-testing")]
 use crate::pbt::transition_budgets::cdc_tolerance;
 
-/// The second save of a cut & paste whose copy is on disk in both files.
+/// The deletion of the original or of the copy, when both are on disk.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, holon_macros::StepVocabulary)]
 #[step_template(
     "the cut of block {block_id} from document {source_doc} to document {target_doc} ends: \
@@ -38,33 +35,20 @@ use crate::pbt::transition_budgets::cdc_tolerance;
 )]
 pub struct FinishCutPaste {
     pub block_id: EntityUri,
-    /// The document whose file owns the block now.
+    /// The document whose file holds the original.
     pub source_doc: EntityUri,
     /// The document whose file holds the copy.
     pub target_doc: EntityUri,
     pub finish: CutPasteFinish,
 }
 
-/// The app still holds `id`'s pasted ancestor, which a release merges
-/// against; the model describes no release without it.
-fn base_known(state: &ReferenceState, id: &EntityUri) -> bool {
-    state.files.copies[id].base_known
-}
-
-/// Every standing copy, as `(block, owner document, copy document)`.
+/// Every copy whose original still stands, as `(original, its document, copy
+/// document)`.
 fn standing(state: &ReferenceState) -> Vec<(EntityUri, EntityUri, EntityUri)> {
     state
-        .files
-        .copies
-        .iter()
-        .flat_map(|(id, copy)| {
-            let owner = state
-                .owner_doc_of(id)
-                .unwrap_or_else(|| panic!("copied block {id} is in no file"));
-            copy.files
-                .keys()
-                .map(move |doc| (id.clone(), owner.clone(), doc.clone()))
-        })
+        .standing_copies()
+        .into_iter()
+        .filter_map(|pair| Some((pair.original, pair.source_doc?, pair.copy_doc)))
         .collect()
 }
 
@@ -80,46 +64,16 @@ impl TransitionFactory<ReferenceState> for FinishCutPaste {
         if standing.is_empty() {
             return Validated::fail(Reason::NoCopyStands);
         }
-        let edited_apart = state.copies_edited_apart();
-        let ripe: Vec<_> = standing
-            .iter()
-            .filter(|(id, _, _)| edited_apart.contains(id) && base_known(state, id))
-            .cloned()
-            .collect();
-        if !ripe.is_empty() {
-            let strat = prop::sample::select(ripe)
-                .prop_map(|(block_id, source_doc, target_doc)| FinishCutPaste {
-                    block_id,
-                    source_doc,
-                    target_doc,
-                    finish: CutPasteFinish::SourceSaved,
-                })
-                .boxed();
-            return Validated::Good((300, strat));
-        }
-        // The owner's save, which adopts the copy, is the feature's main path.
-        let finish = prop_oneof![
-            3 => Just(CutPasteFinish::SourceSaved),
-            1 => Just(CutPasteFinish::CopyDeletedFromTarget),
-        ];
-        let known: Vec<bool> = standing
-            .iter()
-            .map(|(id, _, _)| base_known(state, id))
-            .collect();
         let strat = (
-            prop::sample::select(standing.into_iter().zip(known).collect::<Vec<_>>()),
-            finish,
+            prop::sample::select(standing),
+            prop::sample::select(CutPasteFinish::ALL.to_vec()),
         )
             .prop_map(
-                |(((block_id, source_doc, target_doc), known), finish)| FinishCutPaste {
+                |((block_id, source_doc, target_doc), finish)| FinishCutPaste {
                     block_id,
                     source_doc,
                     target_doc,
-                    finish: if known {
-                        finish
-                    } else {
-                        CutPasteFinish::CopyDeletedFromTarget
-                    },
+                    finish,
                 },
             )
             .boxed();
@@ -131,32 +85,39 @@ impl TransitionRef<ReferenceState> for FinishCutPaste {
     type Reason = Reason;
 
     fn preconditions(&self, state: &ReferenceState) -> Validated<(), Reason> {
-        check(
-            standing(state).contains(&(
-                self.block_id.clone(),
-                self.source_doc.clone(),
-                self.target_doc.clone(),
-            )) && (self.finish == CutPasteFinish::CopyDeletedFromTarget
-                || base_known(state, &self.block_id)),
-            Reason::NoCopyStands,
-        )
+        let stands = state.standing_copies().iter().any(|pair| {
+            pair.original == self.block_id
+                && pair.copy_doc == self.target_doc
+                && (self.finish == CutPasteFinish::CopyDeletedFromTarget
+                    || pair.source_doc.as_ref() == Some(&self.source_doc))
+        });
+        check(stands, Reason::NoCopyStands)
     }
 
     fn apply_to_ref(&self, state: &mut ReferenceState) {
-        match self.finish {
-            CutPasteFinish::SourceSaved => state.release_copy(&self.block_id),
+        let line = match self.finish {
+            CutPasteFinish::SourceSaved => self.block_id.clone(),
             CutPasteFinish::CopyDeletedFromTarget => {
-                state.drop_copy_file(&self.block_id, &self.target_doc);
+                state.line_in_file(&self.block_id, &self.target_doc)
             }
-        }
+        };
+        state.delete_section_from_file(&line);
     }
 }
 
 crate::cap_transition! {
     FinishCutPaste: SutSeamMutate,
     where R: [ RefLifecycle + RefBlockTree + RefDocuments ],
-    |me, _state, sut| {
-        sut.finish_cut_paste(&me.block_id, &me.source_doc, &me.target_doc, me.finish).await;
+    |me, state, sut| {
+        match me.finish {
+            CutPasteFinish::SourceSaved => {
+                sut.delete_line_from_file(&me.block_id, &me.source_doc).await
+            }
+            CutPasteFinish::CopyDeletedFromTarget => {
+                let copy = state.line_in_file(&me.block_id, &me.target_doc);
+                sut.delete_line_from_file(&copy, &me.target_doc).await
+            }
+        }
     }
     sql_budget: |_me, state| {
         let blocks = state.block_count();

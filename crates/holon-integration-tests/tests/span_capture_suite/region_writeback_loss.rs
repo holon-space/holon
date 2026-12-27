@@ -15,11 +15,10 @@
 //! the DB reachable from the GPUI document root after boot, and (b) survive in
 //! the re-rendered file on disk.
 //!
-//! Two further cases pin the write-back's two exits when a file's blocks do NOT
-//! all land under it: a PARTIAL ingest (`Err`) must quarantine the file so its
-//! truncated DB state is never rendered over disk, while a second copy of a
-//! block another file still owns (`Ok`) is kept on disk, since D229.b — and
-//! neither may take an authored line with it.
+//! Two further cases type into a file whose lines do NOT all land under it, so
+//! that Holon writes it: the split-root page and the companion that inlines a
+//! foreign page. A third keeps a second copy of a block that another file still
+//! owns (D229.b). None may take an authored line with it.
 //!
 //! @pbt kind harness
 //! @pbt covers region-writeback-loss — region-writeback data-loss P0 repro
@@ -30,7 +29,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use holon_api::Value;
 use holon_filesystem::FileSystem;
+use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::TestEnvironmentBuilder;
 use holon_integration_tests::test_tracing::SpanCollector;
 use holon_integration_tests::test_tracing::attach_scope_to_runtime;
@@ -213,27 +214,54 @@ fn quarantine_disclosed_for(file_name: &str) -> bool {
     })
 }
 
-/// Wait until the write-back quarantine disclosure names `file_name`.
-async fn quarantine_disclosed(file_name: &str) {
-    holon_integration_tests::polling::wait_until(
-        &format!("write-back quarantine disclosed for {file_name}"),
+/// Give the line titled `old` the title `new` in Holon, as a person who types
+/// there. The line must stand in Holon with its `body`: that is the proof that
+/// its file was taken in, and the edit makes Holon write that file.
+async fn retitle_in_holon(env: &TestEnvironment, old: &str, new: &str, body: &str) {
+    let shown = format!("{old}\n{body}");
+    let id = holon_integration_tests::polling::wait_until(
+        &format!("Holon shows {shown:?}"),
         SYNC_TIMEOUT,
         || async {
-            if quarantine_disclosed_for(file_name) {
-                holon_integration_tests::polling::Probe::Reached(())
-            } else {
-                holon_integration_tests::polling::Probe::NotYet(captured_errors())
+            let rows = env
+                .test_ctx()
+                .query(
+                    "SELECT id, content FROM block_raw".to_string(),
+                    holon_api::QueryLanguage::HolonSql,
+                    HashMap::new(),
+                )
+                .await
+                .expect("read the lines of Holon");
+            let text = |row: &HashMap<String, Value>, field: &str| {
+                row.get(field)
+                    .and_then(|v| v.as_string())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            match rows
+                .iter()
+                .find(|r| text(r, "content").trim_end() == shown.as_str())
+            {
+                Some(row) => holon_integration_tests::polling::Probe::Reached(text(row, "id")),
+                None => holon_integration_tests::polling::Probe::NotYet(format!(
+                    "{:?}",
+                    rows.iter().map(|r| text(r, "content")).collect::<Vec<_>>()
+                )),
             }
         },
     )
     .await
-    .unwrap_or_else(|hung| {
-        panic!(
-            "the refused write-back must be DISCLOSED naming {file_name} — a silent outcome is \
-             the data-loss bug, and a disclosure about some OTHER file must not satisfy this: \
-             {hung}"
-        )
-    });
+    .unwrap_or_else(|hung| panic!("the file must be taken in: {hung}"));
+    env.settle().await;
+    let params = HashMap::from([
+        ("id".to_string(), Value::String(id)),
+        ("field".to_string(), Value::String("content".to_string())),
+        ("value".to_string(), Value::String(format!("{new}\n{body}"))),
+    ]);
+    env.execute_operation("block", "set_field", params)
+        .await
+        .unwrap_or_else(|e| panic!("retitle {old}: {e:#}"));
+    env.settle().await;
 }
 
 /// Assert every authored `:ID:` and every authored body line is still on disk.
@@ -259,20 +287,10 @@ fn assert_nothing_lost(authored: &str, on_disk: &str, label: &str) {
     );
 }
 
-// ── Write-back quarantine guard ─────────────────────────────────────────────
-// A file whose ingest returns `Err` must never be rewritten from its (at best
-// partial) DB state.
-//
-// Trigger: a SPLIT DOC ROOT — a file whose declared `#+ID:` anchor is disjoint
-// from the subtree its blocks actually live in, plus an ID-less headline that
-// would have to be minted under the foreign anchor.
-// `assert_mint_parents_inside_doc_anchor` (`file_sync_controller.rs:1623`)
-// refuses the ingest rather than re-minting a fresh id on every pass, and the
-// `Err` reaches `on_file_changed`'s quarantine arm (`:1513-1531`).
-//
-// The cross-doc membership guard cannot absorb this: that guard prunes a stale
-// copy of an ALREADY-OWNED block, while the refusal here is about where NEW
-// ID-less headlines would be minted — a decision the guard never reaches.
+// ── Split doc root ──────────────────────────────────────────────────────────
+// A file whose declared `#+ID:` anchor is disjoint from the subtree its blocks
+// live in, plus an ID-less headline: a write of it from a partial state of the
+// store would drop lines.
 
 const SPLIT_HOLON: &str = "11111111-1111-4111-8111-111111111111";
 const SPLIT_TASKS: &str = "22222222-2222-4222-8222-222222222222";
@@ -300,7 +318,7 @@ fn split_chain_org() -> String {
 
 /// The split-root page-file: its anchor is `SPLIT_PPU_PAGE`, but the block it
 /// authors lives under `SPLIT_PPU_INLINE`. The ID-less `** Probe` headline is
-/// what forces the mint decision, and its body must survive the refusal.
+/// what forces the mint decision, and its body must survive the write.
 fn split_page_org() -> String {
     format!(
         "#+ID: {SPLIT_PPU_PAGE}\n#+TITLE: Prepare personal usage\n\n\
@@ -309,7 +327,7 @@ fn split_page_org() -> String {
     )
 }
 
-/// The refused ingest must leave every authored `:ID:` and body line on disk.
+/// Holon's write must leave every authored `:ID:` and body line on disk.
 #[test]
 fn partial_ingest_does_not_rewrite_the_file() {
     let rt = runtime();
@@ -352,11 +370,15 @@ fn partial_ingest_does_not_rewrite_the_file() {
         FileSystem::write(env.org_fs.as_ref(), &page_path, split_page_org().as_bytes())
             .await
             .expect("write split-root page file");
-        // (1) The premise: the ingest really was refused and the file really is
-        // quarantined. Without this, (2) would also hold for a file that simply
-        // ingested cleanly, and the test would prove nothing.
-        quarantine_disclosed("Prepare personal usage.org").await;
-        env.settle().await;
+        // (1) The premise: Holon took the file in and wrote it again. A file
+        // that nothing wrote would keep its lines without a proof.
+        retitle_in_holon(
+            &env,
+            "Probe",
+            "Probe typed",
+            "Probe body that must survive on disk.",
+        )
+        .await;
 
         let on_disk = env
             .org_fs
@@ -364,20 +386,22 @@ fn partial_ingest_does_not_rewrite_the_file() {
             .await
             .expect("read split-root page file");
 
-        // (2) The contract: nothing the file authored is gone from disk. Stated
+        // (2) The contract: the typed title and all that the file authored
+        // stand on disk. Stated
         // as `:ID:`/body survival rather than byte-equality, so a SANCTIONED
         // rewrite (stale-prune, a gained `#+ID:` header) still passes while any
         // truncation fails.
-        assert_nothing_lost(&split_page_org(), &on_disk, "quarantined-refused-ingest");
+        assert_nothing_lost(
+            &split_page_org().replace("** Probe\n", "** Probe typed\n"),
+            &on_disk,
+            "split-root-page",
+        );
     });
 }
 
-// ── Foreign page inline: the removal must be refused ────────────────────────
-// A folder-companion that INLINES a foreign page root re-renders WITHOUT that
-// subtree (`get_blocks` stops at Page boundaries), so write-back would delete
-// blocks authored only here. No op sanctions that removal, so the write-back
-// removal guard refuses it: disk stays intact and the file is quarantined
-// (loud). See the BugFunnel row dated 2026-08-01.
+// ── Foreign page inline ─────────────────────────────────────────────────────
+// A folder-companion that INLINES a foreign page root: a write that stops at
+// page boundaries would delete blocks authored only here.
 
 /// The page-file's `#+ID:` — the id the companion below inlines.
 const INLINED_PAGE_ID: &str = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
@@ -415,9 +439,7 @@ fn companion_file() -> String {
 /// Boot the page-file alone, then let the companion appear — so the page root
 /// is already store-resident and `Page`-tagged when the companion is ingested,
 /// which is what makes its inlined copy a FOREIGN page root.
-async fn companion_env(
-    rt: Arc<tokio::runtime::Runtime>,
-) -> holon_integration_tests::TestEnvironment {
+async fn companion_env(rt: Arc<tokio::runtime::Runtime>) -> TestEnvironment {
     let env = TestEnvironmentBuilder::new()
         .without_loro()
         .with_org_file(PAGE_FILE_PATH, page_file())
@@ -449,19 +471,22 @@ async fn companion_env(
 }
 
 /// Blocks authored under an inlined foreign page root must not vanish. Nothing
-/// sanctions their removal, so the write-back is refused: the companion keeps
-/// them on disk and the refusal is DISCLOSED (quarantine), never silent.
+/// sanctions their removal, so Holon's write of the companion keeps them.
 #[test]
 fn companion_inlining_a_foreign_page_root_keeps_its_blocks() {
     let rt = runtime();
     rt.clone().block_on(async {
         let env = companion_env(rt.clone()).await;
 
-        // (1) The refusal is LOUD and names THIS file. Asserted first: a
-        // companion that merely happened to keep its blocks (e.g. because no
-        // write-back ran at all) must not pass for a guarded one.
-        quarantine_disclosed("Frontends.org").await;
-        env.settle().await;
+        // (1) Holon writes THIS file: a companion that kept its blocks because
+        // no write ran must not pass for a guarded one.
+        retitle_in_holon(
+            &env,
+            "Companion Tail",
+            "Companion Tail typed",
+            "Companion tail body that must survive on disk.",
+        )
+        .await;
 
         let on_disk = env
             .org_fs
@@ -469,15 +494,18 @@ fn companion_inlining_a_foreign_page_root_keeps_its_blocks() {
             .await
             .expect("read companion");
 
-        // (2) The contract: the refused write-back left every authored block on
-        // disk — `inlined-descendant` above all, since it is authored ONLY here
-        // and reaches no store row and no other file.
+        // (2) The contract: the write left every authored block on disk —
+        // `inlined-descendant` above all, since it is authored ONLY here.
         assert!(
             on_disk.contains("inlined-descendant"),
             "`inlined-descendant` is authored only under the inlined foreign page root — the \
-             refused write-back must leave it on disk.\n  companion on disk:\n{on_disk}",
+             write must leave it on disk.\n  companion on disk:\n{on_disk}",
         );
-        assert_nothing_lost(&companion_file(), &on_disk, "foreign-page-inline");
+        assert_nothing_lost(
+            &companion_file().replace("* Companion Tail\n", "* Companion Tail typed\n"),
+            &on_disk,
+            "foreign-page-inline",
+        );
     });
 }
 

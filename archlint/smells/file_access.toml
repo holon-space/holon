@@ -1,0 +1,14 @@
+# The file sync core opens no file: the shell does, through FilePort
+# (crates/holon-file-sync/src/file_port.rs).
+
+[[smell]]
+id = "file_access"
+case_sensitive = true
+files = "crates/holon-file-sync/src/**/*.rs"
+skip_test_mods = true
+pattern = '''\b(std|tokio|async_std)::fs\b|^\s*use\s+(std|tokio)::\{[^}]*\bfs\b|\b(File|OpenOptions)::(open|create|create_new|new)\s*\('''
+message = """
+The file sync core opens no file: it decides, and the shell carries out the \
+Effect through FilePort (crates/holon-file-sync/src/file_port.rs). \
+To suppress: // ALLOW(file_access): <reason>
+"""

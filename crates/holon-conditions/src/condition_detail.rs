@@ -65,8 +65,7 @@ impl ConditionKind {
             | Self::RehydrationFailed(detail)
             | Self::SqlProjectionFailed(detail)
             | Self::ForeignIdCollision(detail)
-            | Self::WritebackDegraded(detail)
-            | Self::WritebackLossy { detail } => ConditionDetail::prose(detail.clone()),
+            | Self::WritebackDegraded(detail) => ConditionDetail::prose(detail.clone()),
 
             // The capped headline names one file or counts them; each example's
             // path and reason, an error chain whose cause comes last, go whole.
@@ -104,19 +103,6 @@ impl ConditionKind {
                 "{subject} is empty on disk (content sha256 {seen}) — Holon kept the document it \
                  last read from it, so what you see is no longer in the file. Accept the \
                  removal, rewrite the file from Holon, or save new content into it"
-            )),
-
-            Self::RemovalNotAccepted { cause } => {
-                ConditionDetail::prose(format!("removal of {subject} not accepted: {cause}"))
-            }
-
-            Self::RewriteFromStoreFailed { cause } => {
-                ConditionDetail::prose(format!("{subject} not rewritten from Holon: {cause}"))
-            }
-
-            Self::MountSwapRefused { cause } => ConditionDetail::prose(format!(
-                "Holon did not write the shared page file {subject}: {cause}. Your edits are \
-                 kept in Holon and reach your peers; the file keeps what it held"
             )),
 
             Self::PostWriteCommandFailed { command, cause } => ConditionDetail::prose(format!(
@@ -176,20 +162,6 @@ impl ConditionKind {
                  that was in the file or beside it: a save of yours, or Holon's own text. \
                  Compare it with the file and take from it what is missing",
                 copies.join(", ")
-            )),
-
-            Self::CrashWriteAmbiguous { blocks } => ConditionDetail::prose(format!(
-                "Holon stopped while it wrote {subject}, and the blocks {} changed since. Holon \
-                 cannot tell whether its write landed, so it read your text of them in against \
-                 what the file held before the write. Check them",
-                blocks.join(", ")
-            )),
-
-            Self::ContainerTitleRefused { block } => ConditionDetail::prose(format!(
-                "You changed the title line of {subject}. That file holds the shared block \
-                 {block} in a page of this device only, so its title never reaches the people \
-                 you share with: Holon kept the old title and wrote it back. The rest of your \
-                 edit was read in"
             )),
 
             // The file the shared content was inlined into — what the user
@@ -586,14 +558,6 @@ impl ConditionKind {
                 .collect(),
             ),
 
-            Self::VaultBacklogIngesting { done, total } => ConditionDetail::with_body(
-                format!(
-                    "Holon syncs the files in {subject}; {done} of its {total} read-only files \
-                     are read so far, and the rest appear as they are read."
-                ),
-                vec![],
-            ),
-
             Self::WatchViewsRebuilding => ConditionDetail::prose(
                 "every watched view is being dropped and recreated; lists may lag until it \
                  finishes",
@@ -697,20 +661,6 @@ impl ConditionKind {
                      so Holon put it back. Delete it again to remove it."
                 ),
                 vec![file.clone()],
-            ),
-
-            // Both ids are BODY lines: the user compares them against the
-            // `#+ID` line they wrote, so neither may be cut.
-            Self::CompanionPageIdOverruled {
-                existing_id,
-                companion_id,
-            } => ConditionDetail::with_body(
-                format!(
-                    "{subject} already belongs to a page, so the `#+ID` of its companion file is \
-                     not applied and the folder keeps that page. Remove the `#+ID` line, or set it \
-                     to the page's id. The page's id and the one in the file:"
-                ),
-                vec![existing_id.clone(), companion_id.clone()],
             ),
 
             Self::FileEditOverruled {
@@ -1045,6 +995,7 @@ impl ConditionKind {
                  in index.org to the id of the page Home should show.",
                 vec![cause.clone()],
             ),
+            Self::FileSync(notice) => notice.detail.clone(),
         }
     }
 }

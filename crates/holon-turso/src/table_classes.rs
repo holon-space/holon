@@ -70,7 +70,19 @@ const CACHE_PREFIXES: &[(&str, &str)] = &[
     ("jp_", "jsonplaceholder"),
 ];
 
+/// The records of the file sync: a start without them cannot tell a line that a
+/// file deleted from a line that is new in Holon.
+const FILE_SYNC_LOST: &str = "what Holon and each file agreed on last: lines deleted in a file \
+     while Holon was closed can come back";
+
 const LOST: &[(&str, &str)] = &[
+    ("file_sync", FILE_SYNC_LOST),
+    ("file_slot", FILE_SYNC_LOST),
+    ("file_no_file", FILE_SYNC_LOST),
+    ("file_hidden", FILE_SYNC_LOST),
+    ("file_kept", FILE_SYNC_LOST),
+    ("file_gone_together", FILE_SYNC_LOST),
+    ("file_joined", FILE_SYNC_LOST),
     ("undo_log", "undo history"),
     ("operation", "the operation log"),
     (
@@ -179,10 +191,13 @@ pub fn lost_tables() -> impl Iterator<Item = &'static str> {
 
 /// Every kind of state a database alone holds, in the words of [`Class::Lost`].
 pub fn lost_kinds() -> Vec<&'static str> {
-    LOST.iter()
+    let mut kinds: Vec<_> = LOST
+        .iter()
         .map(|(_, what)| *what)
         .chain([RAW_TABLE_LOST_WHAT])
-        .collect()
+        .collect();
+    kinds.dedup();
+    kinds
 }
 
 /// Without the Loro store (`crdt.enabled = false`) the block tree's tables

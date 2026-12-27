@@ -67,6 +67,16 @@ impl RefDocuments for ReferenceState {
                 return DrawnHome::Storeless;
             };
             if block.parent_id.is_no_parent() || block.parent_id.is_sentinel() {
+                let index_org = crate::pbt::composed::boot_fault::index_org_page();
+                let is_layout = (self.domain.block_state.block_documents.get(&cursor))
+                    .is_some_and(|doc| doc.is_no_parent() || doc.is_sentinel())
+                    && (cursor == index_org || !block.is_page());
+                if is_layout && self.domain.block_state.blocks.contains_key(&index_org) {
+                    if self.domain.block_state.native_homed.contains(&cursor) {
+                        return DrawnHome::Storeless;
+                    }
+                    return DrawnHome::File(index_org);
+                }
                 return DrawnHome::Storeless;
             }
             cursor = block.parent_id.clone();
@@ -128,10 +138,8 @@ impl RefDocumentsMut for ReferenceState {
             });
         self.files.documents.remove(&doc_uri);
         if self.files.refused.remove(&doc_uri).is_some() {
-            self.conditions.clear(
-                file_name,
-                holon_conditions::ConditionKind::VAULT_FILE_EMPTIED,
-            );
+            self.conditions
+                .clear(file_name, holon_conditions::FileSyncKind::Refused.name());
         }
 
         // Cascade-delete the page block + all descendants through the same
@@ -372,6 +380,27 @@ mod rehome_state_tests {
 
     use super::*;
     use crate::pbt::state_machine::fresh_reference_state;
+
+    /// A layout block has its home in `index.org` until it is re-homed. An
+    /// example: the rule has these two states, and the keystone draws the rest.
+    #[test]
+    fn only_a_rehomed_layout_block_leaves_index_org() {
+        let mut state = fresh_reference_state(holon_pbt_core::Wiring::loro_backend());
+        let index_org = crate::pbt::composed::boot_fault::index_org_page();
+        let ids = [EntityUri::block("moved"), EntityUri::block("kept")];
+        for id in [&index_org, &ids[0], &ids[1]] {
+            let block = Block::new_text(id.clone(), EntityUri::no_parent(), "layout");
+            let tree = &mut state.domain.block_state;
+            tree.blocks.insert(id.clone(), block);
+            tree.block_documents
+                .insert(id.clone(), EntityUri::no_parent());
+        }
+
+        state.rehome_to_native_storage(&ids[0]);
+
+        assert!(matches!(state.file_home_of(&ids[0]), DrawnHome::Storeless));
+        assert!(matches!(state.file_home_of(&ids[1]), DrawnHome::File(home) if home == index_org));
+    }
 
     /// A re-homed block leaves DISK and stays in every block comparison.
     ///

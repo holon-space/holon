@@ -11,11 +11,7 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use anyhow::Context;
-use anyhow::Result;
 use holon_core::CanonicalPath;
-
-use crate::fs_port::FileSystem;
 
 /// The file's name inside the folder of the undone deletions.
 pub const FILE_NAME: &str = "undone-deletions.json";
@@ -44,30 +40,4 @@ pub fn in_org_folder(org_folder: &Path) -> PathBuf {
 
 pub fn path(dir: &Path) -> PathBuf {
     dir.join(FILE_NAME)
-}
-
-/// The records in `dir`; none when the file does not exist.
-pub async fn load(fs: &dyn FileSystem, dir: &Path) -> Result<Vec<UndoneDeletionRecord>> {
-    let path = path(dir);
-    if !fs.exists(&path) {
-        return Ok(Vec::new());
-    }
-    let text = fs
-        .read_to_string(&path)
-        .await
-        .with_context(|| format!("read the undone deletions at {}", path.display()))?;
-    serde_json::from_str(&text)
-        .with_context(|| format!("parse the undone deletions at {}", path.display()))
-}
-
-/// Replace the records in `dir` (an atomic write).
-pub async fn save(fs: &dyn FileSystem, dir: &Path, records: &[UndoneDeletionRecord]) -> Result<()> {
-    let path = path(dir);
-    fs.create_dir_all(dir)
-        .await
-        .with_context(|| format!("create {}", dir.display()))?;
-    let text = serde_json::to_string_pretty(records).expect("records serialize");
-    fs.write(&path, text.as_bytes())
-        .await
-        .with_context(|| format!("write the undone deletions to {}", path.display()))
 }

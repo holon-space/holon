@@ -99,14 +99,6 @@ impl Seen {
     pub fn admits_adoption(&self) -> bool {
         matches!(self, Seen::Never)
     }
-
-    /// The store holds no live entity for this id AND has a history saying so.
-    ///
-    /// `NoHistory` is excluded: "cannot say" is not "absent", and a caller that
-    /// read it as absence would refuse a store it simply cannot ask.
-    pub fn is_absent_from_history(&self) -> bool {
-        matches!(self, Seen::Never | Seen::Deleted(_))
-    }
 }
 
 /// One entity's change between two versions, restricted to the fields the

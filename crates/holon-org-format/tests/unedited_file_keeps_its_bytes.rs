@@ -293,22 +293,24 @@ fn a_moved_headline_is_written_where_org_reads_its_place() {
 }
 
 /// A property a person names like one of the parser's carriers is their data:
-/// the page renders, and the file keeps its bytes.
+/// the page renders, the file keeps its bytes, and the value, which the file
+/// has no place for, is named without a notice.
 #[test]
 fn a_user_property_named_like_a_carrier_is_user_data() {
     let file = format!("#+ID: p\n{HEAD}");
     for key in ["file_properties", "file_id_keyword"] {
         let (mut document, blocks) = parse(&file);
-        document.set_property(
-            key,
-            holon_api::Value::String("{\"ID\":\"evil\"}".to_string()),
-        );
+        let value = r#"{"ID":"evil"}"#;
+        document.set_property(key, holon_api::Value::String(value.to_string()));
         let r = OrgRenderer::render_document(&document, &blocks, Path::new(FILE), &document.id)
             .unwrap_or_else(|e| panic!("{key}: {e:#}"));
-        assert_eq!(
-            (r.text.as_str(), r.losses.len()),
-            (file.as_str(), 0),
-            "{key}"
-        );
+        let lost = holon_api::RenderLoss {
+            block: document.id.clone(),
+            field: key.to_string(),
+            value: value.to_string(),
+            kind: holon_api::LossKind::NoPlace,
+        };
+        assert!(!lost.kind.told_by_a_write());
+        assert_eq!((r.text, r.losses), (file.clone(), vec![lost]), "{key}");
     }
 }

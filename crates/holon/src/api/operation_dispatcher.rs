@@ -1903,6 +1903,10 @@ impl OperationDispatcher {
                                     "value".into(),
                                     holon_api::Value::String(label.clone()),
                                 );
+                                params.insert(
+                                    holon_api::TYPED_MARKS_PARAM.into(),
+                                    holon_api::Value::String(holon_api::marks_to_json(&marks)),
+                                );
                                 if let Some(before) = params
                                     .get(holon_api::BEFORE_TEXT_PARAM)
                                     .and_then(|v| v.as_string())
@@ -1917,10 +1921,6 @@ impl OperationDispatcher {
                                         (
                                             holon_api::BEFORE_MARKS_PARAM,
                                             holon_api::marks_to_json(&shown),
-                                        ),
-                                        (
-                                            holon_api::TYPED_MARKS_PARAM,
-                                            holon_api::marks_to_json(&marks),
                                         ),
                                     ] {
                                         params.insert(key.into(), holon_api::Value::String(value));
@@ -2100,9 +2100,10 @@ impl OperationDispatcher {
                 //   typed); never null on an unknown prior state.
                 // A store that takes a typed text at its place wrote its marks
                 // with it. The follow-up then says that nothing differs.
-                let typed = params
-                    .get(holon_api::TYPED_MARKS_PARAM)
-                    .cloned()
+                let typed_marks = params.get(holon_api::TYPED_MARKS_PARAM).cloned();
+                let typed = typed_marks
+                    .clone()
+                    .filter(|_| params.contains_key(holon_api::BEFORE_TEXT_PARAM))
                     .zip(params.get("value").cloned());
                 let content_marks_followup: Option<(String, holon_api::Value)> =
                     if let Some((id, label, extracted)) = content_edit {
@@ -2170,13 +2171,17 @@ impl OperationDispatcher {
                 // undoable content step). In Loro mode this lands via
                 // `update_block_marked` (Peritext) and the outbound projector
                 // carries `marks` to SQL, deriving the junction in the `update`
-                // arm; in SqlOnly mode it hits `set_field("marks")` directly,
-                // deriving the junction there.
+                // arm; in SqlOnly mode the marks went with the text.
                 if let Some((id, marks_value)) = content_marks_followup {
                     let mut marks_params = StorageEntity::new();
                     marks_params.insert("id".into(), holon_api::Value::String(id));
                     marks_params.insert("field".into(), holon_api::Value::String("marks".into()));
                     marks_params.insert("value".into(), marks_value);
+                    // Tells a store that writes the marks with their text that
+                    // these are done.
+                    if let Some(marks) = typed_marks {
+                        marks_params.insert(holon_api::TYPED_MARKS_PARAM.into(), marks);
+                    }
                     if let Some((marks, label)) = typed {
                         marks_params.insert(holon_api::BEFORE_TEXT_PARAM.into(), label);
                         marks_params.insert(holon_api::BEFORE_MARKS_PARAM.into(), marks);

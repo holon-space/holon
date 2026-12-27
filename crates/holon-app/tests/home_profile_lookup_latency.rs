@@ -212,14 +212,6 @@ async fn the_derived_home_profile_lookup_fits_the_interaction_budget() {
             "the seeded row count must be the scale under test"
         );
 
-        let sql = Arc::new(holon::core::SqlOperationProvider::with_edge_fields(
-            handle.clone(),
-            "block_raw".to_string(),
-            "block".to_string(),
-            "block".to_string(),
-            BlockSchemaModule.edge_fields(),
-            std::sync::Arc::new(holon_api::SystemClock),
-        ));
         let mut type_def = Block::type_definition();
         type_def.name = "block_raw".to_string();
         let cache = Arc::new(
@@ -227,13 +219,9 @@ async fn the_derived_home_profile_lookup_fits_the_interaction_budget() {
                 .await
                 .expect("cache"),
         );
-        let blocks = Arc::new(holon::core::sql_block_operations::SqlBlockOperations::new(
-            sql,
-            cache.clone(),
-        ));
         let reader: Arc<dyn BlockReader> =
             Arc::new(holon_app::turso_seams::CacheBlockReader::new(cache));
-        let authority = BlockHomeAuthority::new(reader.clone(), blocks);
+        let authority = BlockHomeAuthority::new(reader.clone());
 
         report.push_str(&format!(
             "\n  scale {scale} blocks ({bytes} bytes on disk)\n"

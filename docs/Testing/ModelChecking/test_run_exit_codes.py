@@ -22,8 +22,8 @@ from pathlib import Path
 
 RUN = Path(__file__).resolve().parent / "run.py"
 ROOT = RUN.parents[3]
-MODELLED = "crates/holon-orgmode/src/di.rs"
-SPEC_ANCHOR = "crates/holon-api/src/live_data/home_by.rs:home_diffs_with_progress"
+MODELLED = "crates/holon-file-sync/src/decide/take.rs"
+SPEC_ANCHOR = "crates/holon-file-sync/src/decide/take.rs:conclude_take"
 
 
 def stub_java(folder: Path, version: str = "27.0.1") -> Path:
@@ -81,7 +81,7 @@ def test_a_modelled_file_runs_the_specs():
     with tempfile.TemporaryDirectory() as tmp:
         done = gate(Path(tmp), f"README.md\n{MODELLED}\n")
         assert done.returncode == 2 and f"{tmp}/no-jar" in done.stderr, (done.returncode, done.stdout, done.stderr)
-        assert done.stdout.startswith(f"RUN: {MODELLED} is modelled by Writeback.tla:"), done.stdout
+        assert done.stdout.startswith(f"RUN: {MODELLED} is modelled by FileCrash.tla:"), done.stdout
 
 
 def test_a_change_in_the_spec_folder_runs_the_specs():
@@ -303,7 +303,7 @@ def test_a_missing_or_old_java_for_tlc_exits_2_naming_path_version_and_install()
 def test_the_anchors_of_the_repo_specs_resolve_and_cover_continuation_lines():
     os.chdir(ROOT)
     anchors = load_run().modelled_files(RUN.parent)
-    assert {a.path for a in anchors} >= {MODELLED, "crates/holon-filesystem/src/file_sync_controller/writeback.rs",
+    assert {a.path for a in anchors} >= {MODELLED, "crates/holon-file-sync/src/lines.rs",
                                          "crates/holon/src/api/ui_watcher.rs"}, sorted(anchors)
 
 
@@ -312,7 +312,7 @@ def test_an_anchor_with_a_renamed_function_or_missing_file_names_its_spec_line()
     run = load_run()
     with tempfile.TemporaryDirectory() as tmp:
         specs = Path(tmp)
-        for anchor, text in ((SPEC_ANCHOR.replace("home_diffs_with_progress", "renamed_fn"), "no `fn renamed_fn`"),
+        for anchor, text in ((SPEC_ANCHOR.replace("conclude_take", "renamed_fn"), "no `fn renamed_fn`"),
                              ("crates/gone.rs:f", "does not exist")):
             (specs / "A.tla").write_text(f"---- MODULE A ----\n\\* Models: {anchor} (x)\nAct == TRUE\n")
             try:

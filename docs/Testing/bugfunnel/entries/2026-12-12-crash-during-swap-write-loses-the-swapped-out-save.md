@@ -4,7 +4,7 @@ date: 2026-12-12
 gap: COVERAGE
 secondary: null
 model: CONFORMANCE
-spec: docs/Testing/ModelChecking/ShareFileBase.tla
+spec: docs/Testing/ModelChecking/FileSlot.tla
 status: FIXED
 summary: >-
   A crash between the swap write of a shared page file and its swap back lost

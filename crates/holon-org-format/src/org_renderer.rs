@@ -4,10 +4,12 @@
 //! OrgBlockExt.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::Context;
 use holon_api::EntityUri;
+use holon_api::LossKind;
 use holon_api::RenderLoss;
 use holon_api::Rendered;
 use holon_api::block::Block;
@@ -15,9 +17,11 @@ use holon_api::types::ContentType;
 
 use crate::models::KeywordLine;
 use crate::models::LineBreaks;
+use crate::models::MintedHere;
 use crate::models::OrgBlockExt;
 use crate::models::OrgDocumentExt;
 use crate::models::carrier_or_loss;
+use crate::models::disclose;
 use crate::models::with_source_block;
 use crate::task_keyword::TaskKeywordVocabulary;
 
@@ -33,6 +37,42 @@ fn refuse_unreadable(path: &Path, text: &str) -> anyhow::Result<crate::ParseResu
     })
 }
 
+/// Records a loss for each value of `blocks` that `read`, the blocks of the
+/// written text, do not have. `page` is the page block, stored and read back.
+fn disclose_unheld(
+    page: Option<(&Block, &Block)>,
+    blocks: &[Block],
+    read: &[Block],
+    losses: &mut Vec<RenderLoss>,
+) {
+    let stored_by_id: HashMap<&EntityUri, &Block> = blocks.iter().map(|b| (&b.id, b)).collect();
+    let by_id: std::collections::HashMap<&EntityUri, &Block> =
+        read.iter().map(|b| (&b.id, b)).collect();
+    for block in blocks {
+        // An image has no id in org: the parser names it by its place.
+        let text_is_there = !block.is_image_block()
+            || read
+                .iter()
+                .any(|b| b.is_image_block() && b.content == block.content);
+        if !text_is_there {
+            // Its line is read as text of the headline or page above it.
+            let above = std::iter::successors(stored_by_id.get(&block.parent_id), |b| {
+                stored_by_id.get(&b.parent_id)
+            })
+            .find(|b| b.content_type.is_heading());
+            let taken_in = match above {
+                Some(above) => by_id.get(&above.id).map(|read| (*above, *read)),
+                None => page,
+            };
+            if let Some((stored, read)) = taken_in {
+                crate::models::disclose_text_taken_in(stored, read, above.is_none(), losses);
+            }
+        }
+        let read = by_id.get(&block.id).copied();
+        crate::models::disclose_unheld_values(block, read, text_is_there, false, losses);
+    }
+}
+
 /// One render of a page: its text, losses, header lines, and its re-read.
 struct Pass {
     text: String,
@@ -46,15 +86,20 @@ struct Pass {
 struct Place<'b> {
     block: &'b Block,
     level: i64,
-    minted_here: Option<String>,
+    minted_here: Option<MintedHere>,
 }
 
 /// `kids` of `parent`, written at `parent_level`, each in its place. A
 /// headline keeps its authored star count while org reads it as a child of
 /// `parent` below its earlier siblings (more stars than the parent, at most
 /// as many as each earlier sibling); else it is written one level below
-/// `parent`.
-fn places<'b>(kids: &[&'b Block], parent: &EntityUri, parent_level: i64) -> Vec<Place<'b>> {
+/// `parent`. `ids` are those of all blocks of the page.
+fn places<'b>(
+    kids: &[&'b Block],
+    parent: &EntityUri,
+    parent_level: i64,
+    ids: &HashSet<&str>,
+) -> Vec<Place<'b>> {
     let mut ceiling: Option<i64> = None;
     let mut source_index = 0;
     kids.iter()
@@ -78,7 +123,9 @@ fn places<'b>(kids: &[&'b Block], parent: &EntityUri, parent_level: i64) -> Vec<
                     ceiling = Some(place.level);
                 }
                 ContentType::Source => {
-                    place.minted_here = Some(format!("{}::src::{source_index}", parent.id()));
+                    let id = EntityUri::block(&format!("{}::src::{source_index}", parent.id()));
+                    let is_of_another = id != block.id && ids.contains(id.as_str());
+                    place.minted_here = Some(MintedHere { id, is_of_another });
                     source_index += 1;
                 }
                 _ => {}
@@ -131,6 +178,19 @@ impl OrgRenderer {
             &pass.reread.document,
             &mut pass.losses,
         );
+        crate::models::disclose_unheld_values(
+            doc_block,
+            Some(&pass.reread.document),
+            true,
+            true,
+            &mut pass.losses,
+        );
+        disclose_unheld(
+            Some((doc_block, &pass.reread.document)),
+            blocks,
+            &pass.reread.blocks,
+            &mut pass.losses,
+        );
         Ok(Rendered {
             text: pass.text,
             losses: pass.losses,
@@ -169,7 +229,6 @@ impl OrgRenderer {
                 doc_block,
                 crate::models::org_props::AUTHORED_TEXT,
             ),
-            &doc_block.id,
             &mut losses,
         );
         let preamble = crate::models::written_text(
@@ -177,8 +236,14 @@ impl OrgRenderer {
             preamble,
             authored.as_deref(),
         );
-        crate::models::disclose_text_after_source(doc_block, &preamble, &header, &mut losses);
-        let blank_lines = carrier_or_loss(doc_block.blank_lines(), &doc_block.id, &mut losses);
+        crate::models::disclose_text_after_source(
+            doc_block,
+            &preamble,
+            &header,
+            crate::models::org_props::HEADER_LINES,
+            &mut losses,
+        );
+        let blank_lines = carrier_or_loss(doc_block.blank_lines(), &mut losses);
         for line in &blank_lines.before_body {
             result.push_str(line);
             result.push('\n');
@@ -209,7 +274,7 @@ impl OrgRenderer {
             file_id,
             result,
             &head_after,
-            &mut |block: &Block, minted_here: Option<&str>| {
+            &mut |block: &Block, minted_here: Option<&MintedHere>| {
                 let mut block = block.clone();
                 if block.content_type.is_heading() {
                     // render_headline_block records the loss for an unreadable
@@ -218,7 +283,7 @@ impl OrgRenderer {
                     Self::apply_page_keyword_edits(&mut block, edits);
                 }
                 if let Some(loss) = Self::refuse_undeclared_task_state(&mut block, &vocabulary) {
-                    losses.push(loss);
+                    disclose(&mut losses, loss);
                 }
                 crate::models::block_to_org(&block, &vocabulary, minted_here, &mut losses)
             },
@@ -230,18 +295,25 @@ impl OrgRenderer {
         }
         let extra = trailing_blank_lines(&result).saturating_sub(last_section_blank_lines.len());
         result.truncate(result.len() - extra);
-        match carrier_or_loss(doc_block.line_breaks(), &doc_block.id, &mut losses) {
+        match carrier_or_loss(doc_block.line_breaks(), &mut losses) {
             LineBreaks::Lf => {}
             LineBreaks::Crlf => result = result.replace("\r\n", "\n").replace('\n', "\r\n"),
             LineBreaks::Mixed => {
                 result = result.replace("\r\n", "\n");
-                losses.push(RenderLoss {
-                    block: doc_block.id.clone(),
-                    detail: format!(
-                        "{} mixes CRLF and LF line breaks; every line break is written as LF",
-                        path.display()
-                    ),
-                });
+                let field = crate::models::org_props::LINE_BREAKS;
+                let value = doc_block
+                    .get_property(field)
+                    .expect("mixed line breaks are stored")
+                    .to_display_string();
+                disclose(
+                    &mut losses,
+                    RenderLoss {
+                        block: doc_block.id.clone(),
+                        field: field.to_string(),
+                        value,
+                        kind: LossKind::MixedLineBreaks,
+                    },
+                );
             }
         }
         let reread = refuse_unreadable(path, &result)?;
@@ -340,11 +412,12 @@ impl OrgRenderer {
             file_id,
             String::new(),
             &[],
-            &mut |block: &Block, minted_here: Option<&str>| {
+            &mut |block: &Block, minted_here: Option<&MintedHere>| {
                 crate::models::block_to_org(block, &vocabulary, minted_here, &mut losses)
             },
         )?;
-        refuse_unreadable(path, &text)?;
+        let reread = refuse_unreadable(path, &text)?;
+        disclose_unheld(None, blocks, &reread.blocks, &mut losses);
         Ok(Rendered { text, losses })
     }
 
@@ -357,7 +430,7 @@ impl OrgRenderer {
         blocks: &[Block],
         file_id: &EntityUri,
         alias_table: &crate::dense::AliasTable,
-        gap_ids: &std::collections::HashSet<String>,
+        gap_ids: &HashSet<String>,
     ) -> String {
         let Ok(text) =
             Self::render_walk(blocks, file_id, String::new(), &[], &mut |b: &Block, _| {
@@ -373,7 +446,7 @@ impl OrgRenderer {
     /// `head` (the page's text before its blocks) followed by the blocks. The
     /// blank lines that end the page's own section (`head_after`) stand
     /// after its source blocks, before its first headline.
-    fn render_walk<E, F: FnMut(&Block, Option<&str>) -> Result<String, E>>(
+    fn render_walk<E, F: FnMut(&Block, Option<&MintedHere>) -> Result<String, E>>(
         blocks: &[Block],
         file_id: &EntityUri,
         head: String,
@@ -387,7 +460,7 @@ impl OrgRenderer {
         // it and never re-derives order from a per-block key. Build a
         // parent→children index that preserves the input order.
         let mut children_by_parent: HashMap<&str, Vec<&Block>> = HashMap::new();
-        let mut ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut ids: HashSet<&str> = HashSet::new();
         for b in blocks {
             ids.insert(b.id.as_str());
             children_by_parent
@@ -434,10 +507,10 @@ impl OrgRenderer {
             kids.sort_by_key(|b| b.content_type.sibling_order_group());
         }
 
-        let mut visited: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut visited: HashSet<&str> = HashSet::new();
         let mut head_ended = false;
         if let Some(roots) = children_by_parent.get(file_id.as_str()) {
-            for place in places(roots, file_id, 0) {
+            for place in places(roots, file_id, 0, &ids) {
                 if place.block.content_type.is_heading() && !head_ended {
                     end_with_blank_lines(&mut result, head_after);
                     head_ended = true;
@@ -445,6 +518,7 @@ impl OrgRenderer {
                 Self::render_entity_tree(
                     place,
                     &children_by_parent,
+                    &ids,
                     &mut result,
                     &mut visited,
                     render_block,
@@ -488,11 +562,12 @@ impl OrgRenderer {
     }
 
     /// Render a block and its children recursively.
-    fn render_entity_tree<'b, E, F: FnMut(&Block, Option<&str>) -> Result<String, E>>(
+    fn render_entity_tree<'b, E, F: FnMut(&Block, Option<&MintedHere>) -> Result<String, E>>(
         place: Place<'b>,
         children_by_parent: &HashMap<&'b str, Vec<&'b Block>>,
+        ids: &HashSet<&str>,
         result: &mut String,
-        visited: &mut std::collections::HashSet<&'b str>,
+        visited: &mut HashSet<&'b str>,
         render_block: &mut F,
     ) -> Result<(), E> {
         let block = place.block;
@@ -508,7 +583,7 @@ impl OrgRenderer {
         // Render via the caller-supplied per-block renderer (canonical
         // `Block::to_org` or the dense token form). Both guarantee a trailing
         // newline.
-        let text = render_block(&prepared_block, place.minted_here.as_deref())?;
+        let text = render_block(&prepared_block, place.minted_here.as_ref())?;
         if block.content_type == ContentType::Source {
             // source_block_to_org records the loss for an unreadable carrier.
             let blank_before = block.blank_lines().unwrap_or_default().before_body;
@@ -521,12 +596,19 @@ impl OrgRenderer {
         let blank_lines_after = prepared_block.blank_lines().unwrap_or_default().after;
         let mut section_ended = false;
         if let Some(kids) = children_by_parent.get(block.id.as_str()) {
-            for child in places(kids, &block.id, place.level) {
+            for child in places(kids, &block.id, place.level, ids) {
                 if child.block.content_type.is_heading() && !section_ended {
                     end_with_blank_lines(result, &blank_lines_after);
                     section_ended = true;
                 }
-                Self::render_entity_tree(child, children_by_parent, result, visited, render_block)?;
+                Self::render_entity_tree(
+                    child,
+                    children_by_parent,
+                    ids,
+                    result,
+                    visited,
+                    render_block,
+                )?;
             }
         }
         if !section_ended {
@@ -554,15 +636,11 @@ impl OrgRenderer {
             return None;
         }
         block.set_task_state(None);
-        let detail = format!(
-            "its task state {:?} is not written: the file's `#+TODO:` keywords are {:?}",
-            state.keyword,
-            vocabulary.all_keywords()
-        );
-        tracing::warn!(target: "org.render", block = %block.id, "org render: {detail}");
         Some(RenderLoss {
             block: block.id.clone(),
-            detail,
+            field: crate::models::org_props::TASK_STATE.to_string(),
+            value: state.keyword,
+            kind: LossKind::UndeclaredTaskState(vocabulary.all_keywords().to_vec()),
         })
     }
 
@@ -668,21 +746,26 @@ impl OrgRenderer {
     }
 }
 
-/// Records a loss when the written file reads back with another page id,
-/// title or task keywords than `doc_block`, or with other header lines, in
-/// another order or place, than the renderer meant to write (`header`).
+/// Records a loss for each of the page's id, title and task keywords that the
+/// written file reads back otherwise than `doc_block` has it, and for header
+/// lines in another order or place than the renderer meant to write
+/// (`header`).
 fn check_header_reads_back(
     doc_block: &Block,
     header: &[KeywordLine],
     read: &Block,
     losses: &mut Vec<RenderLoss>,
 ) {
-    let lines = |lines: &[KeywordLine]| -> Vec<(String, usize)> {
+    use crate::models::json;
+    use crate::models::org_props;
+    let raws = |lines: &[KeywordLine]| -> Vec<String> {
         lines
             .iter()
-            .map(|l| (l.raw.trim().replace('\r', ""), l.before_line))
+            .map(|l| l.raw.trim().replace('\r', ""))
             .collect()
     };
+    let places =
+        |lines: &[KeywordLine]| -> Vec<usize> { lines.iter().map(|l| l.before_line).collect() };
     let declared = |block: &Block| -> Vec<(String, bool, bool)> {
         block
             .todo_keywords()
@@ -692,36 +775,50 @@ fn check_header_reads_back(
             .map(|s| (s.keyword.clone(), s.is_active(), s.is_done()))
             .collect()
     };
-    let id_differs = !doc_block.id.is_file() && read.id != doc_block.id;
-    let read_lines = lines(
-        &read
-            .header_keyword_lines()
-            .expect("the parser writes a readable carrier"),
-    );
-    if !id_differs
-        && read.file_title() == doc_block.file_title()
-        && declared(read) == declared(doc_block)
-        && read_lines == lines(header)
-    {
-        return;
-    }
-    let detail = format!(
-        "the page header reads back as id {}, title {:?}, task keywords {:?}, lines {:?}; \
-         the page holds id {}, title {:?}, task keywords {:?}, and the render meant lines {:?}",
-        read.id,
-        read.file_title(),
-        read.todo_keywords(),
-        read_lines,
-        doc_block.id,
-        doc_block.file_title(),
-        doc_block.todo_keywords(),
-        lines(header),
-    );
-    tracing::warn!(page = %doc_block.id, "org render: {detail}");
-    losses.push(RenderLoss {
-        block: doc_block.id.clone(),
-        detail,
-    });
+    let stored = |block: &Block, key: &str| {
+        block
+            .get_property(key)
+            .map(|v| v.to_display_string())
+            .unwrap_or_default()
+    };
+    let read_lines = read
+        .header_keyword_lines()
+        .expect("the parser writes a readable carrier");
+    let written: Vec<&str> = header.iter().map(|l| l.raw.as_str()).collect();
+    let reread: Vec<&str> = read_lines.iter().map(|l| l.raw.as_str()).collect();
+    let fields = [
+        (
+            "id",
+            doc_block.id.is_file() || read.id == doc_block.id,
+            doc_block.id.id().to_string(),
+            read.id.id().to_string(),
+        ),
+        (
+            org_props::TITLE,
+            read.file_title() == doc_block.file_title(),
+            doc_block.file_title().unwrap_or_default(),
+            read.file_title().unwrap_or_default(),
+        ),
+        (
+            org_props::TODO_KEYWORDS,
+            declared(read) == declared(doc_block),
+            stored(doc_block, org_props::TODO_KEYWORDS),
+            stored(read, org_props::TODO_KEYWORDS),
+        ),
+        (
+            org_props::HEADER_LINES,
+            raws(&read_lines) == raws(header),
+            json(&written),
+            json(&reread),
+        ),
+        (
+            org_props::HEADER_PLACES,
+            places(&read_lines) == places(header),
+            json(&places(header)),
+            json(&places(&read_lines)),
+        ),
+    ];
+    crate::models::disclose_read_back(&doc_block.id, fields, losses);
 }
 
 /// Ends `text`, which is empty or ends with a line break, with the blank lines

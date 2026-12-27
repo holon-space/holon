@@ -214,15 +214,15 @@ SaveMain ==
 
 AfterLastQuestion == {"asked", "passed", "holding"}
 
-\* Models: crates/holon-filesystem/src/file_sync_controller.rs:hold_of (the file
-\* of a shared page gets a text that Holon cannot merge or cannot read).
+\* Models: crates/holon-filesystem/src/sync_ports.rs:hold_of (a file sync that
+\* holds the file of a shared page answers it; the one of the app never holds a
+\* file, so this step only adds to what can happen).
 HoldBegins ==
     /\ held = "no" /\ gm.mount
     /\ held' = IF pc \in AfterLastQuestion THEN "late" ELSE "early"
     /\ UNCHANGED <<gm, gd, sm, sd, reg, closed, net, pc, by, w, g, ask, harm, durable, crashes, role, rowvars>>
 
-\* Models: crates/holon-filesystem/src/file_sync_controller.rs:exit_hold (each of
-\* its three exits; they work only while the page is shared).
+\* The hold is over; that works only while the page is shared.
 HoldExits ==
     /\ held \in {"early", "late"} /\ gm.mount
     /\ held' = "over"

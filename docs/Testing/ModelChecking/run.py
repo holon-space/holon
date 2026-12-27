@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check every write-back, settle, reader-isolation, work-runtime and keystroke spec with TLC, and the Quint model.
+"""Check every spec of this folder with TLC.
 First regenerate every generated module from its net file and fail on any
 difference from the checked-in module.
 
@@ -22,7 +22,7 @@ drift check of the generated modules, unless another path runs a config. Every r
 that does not skip first checks that GENERATOR_INPUTS is what the build reads;
 --write-generator-inputs rewrites it from the build.
 
-Each row of the tables (EXPECTED, RED_TEST_ORACLES, INVARIANT_CHECKS, RI_ROWS,
+Each row of the tables (EXPECTED, RED_TEST_ORACLES, RI_ROWS,
 WORK_RUNTIME, INTEGRATION_SUPERVISOR, ADVICE_RULE_WATCH, NET_EXECUTOR, KEYSTROKE) is one property with its expected outcome. The rows of one
 config that must hold share one TLC run; a row that must be violated (a witness, a
 known defect) runs alone. TLC stops at the first violation: the other rows of that
@@ -36,8 +36,8 @@ lines, one result per row) go to DIR (default target/model-checking/logs).
 TLC starts only in tlc.py, which caches each complete verdict by the exact bytes TLC gets
 (README.md, "Result cache"); --fresh runs TLC also on a hit and fails when the verdict differs.
 
-Tools: TLA2TOOLS_JAR and QUINT name them; otherwise the jar is downloaded to
-target/model-checking/ (checksum pinned) and Quint is installed there by npm. TLC runs on
+Tools: TLA2TOOLS_JAR names the jar; otherwise it is downloaded to
+target/model-checking/ (checksum pinned). TLC runs on
 java 27 or newer: TLC_JAVA, else the Homebrew openjdk; the generator PBT uses the java on PATH.
 
 Exit codes:
@@ -45,8 +45,8 @@ Exit codes:
   1  an outcome differs from EXPECTED (a green spec violates, a red one holds),
      or a generated module differs from its net file's, or GENERATOR_INPUTS
      differs from what the build reads
-  2  no verdict: a tool failed (missing java or jar, download, checksum, TLC or
-     Quint error, unreadable log, damaged cache entry, a --fresh verdict that
+  2  no verdict: a tool failed (missing java or jar, download, checksum, TLC
+     error, unreadable log, damaged cache entry, a --fresh verdict that
      differs from the stored one), a `Models:` anchor names a missing file or
      function, the changed-paths file is unreadable or empty, the command line
      is wrong, the generator fails, a net file has no row, or this script crashed
@@ -77,7 +77,6 @@ REPO = HERE.parents[2]
 TOOLS = Path("target/model-checking")
 JAR_URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
 JAR_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
-QUINT_PACKAGE = "@informalsystems/quint@0.34.0"
 
 INVARIANT = "SettledReadsNewest"
 TEMPORAL = ["EveryOwedRenderWritten", "SettleReturns"]
@@ -85,9 +84,6 @@ PROPERTIES = [INVARIANT] + TEMPORAL
 
 # spec (config name) -> the properties TLC must find violated
 EXPECTED = {
-    "Writeback_prefix": {INVARIANT},
-    "Writeback_main": {INVARIANT},
-    "Writeback_through": set(),
     "SettleWake_spin": set(),
     "SettleWake_fixed": set(),
     "SettleWake_nowake": {"SettleReturns"},
@@ -128,217 +124,6 @@ WORK_RUNTIME = {
         "NeverBlocked": ("INVARIANT", True, "witness of BlockedResumes"),
         "StaysBlocked": ("PROPERTY", True, "witness of BlockedResumes: a manual firing lifts the block"),
         "BlockedResumesAtBound": ("PROPERTY", True, "known false: at the bound, Bound stops the manual firing"),
-    },
-    "ShareBootWriteback_today_loads": {
-        "WritebackRunsOnceLoaded": ("PROPERTY", True, "known defect: the stream reads the mount before the "
-                                    "rehydration and spends its restart budget (bugfunnel "
-                                    "2026-11-30-writeback-gives-up-on-boot-with-share-mount)"),
-    },
-    "ShareBootWriteback_today_fails": {
-        "OthersKeepWritingOnFailedLoad": ("PROPERTY", True, "known defect: a mount whose document does not "
-                                          "load kills the stream silently (bugfunnel "
-                                          "2026-11-30-writeback-gives-up-on-boot-with-share-mount)"),
-    },
-    "ShareBootWriteback_ordered_loads": {
-        "WritebackRunsOnceLoaded": ("PROPERTY", False, "property"),
-        "NeverLive": ("INVARIANT", True, "witness of WritebackRunsOnceLoaded"),
-    },
-    "ShareBootWriteback_ordered_fails": {
-        "OthersKeepWritingOnFailedLoad": ("PROPERTY", False, "property"),
-        "NeverLiveDisclosed": ("INVARIANT", True, "witness of OthersKeepWritingOnFailedLoad"),
-    },
-    "ShareBootWriteback_base_today_fails": {
-        "EditsUnderMountReachDisk": ("PROPERTY", True, "replay of a design whose boot scan skipped a "
-                                     "registered mount file and gave its document no Base, so the "
-                                     "edits under the mount never reach disk (bugfunnel "
-                                     "2026-11-30-page-share-edits-lost-after-restart)"),
-    },
-    "ShareFileBase_defer_holds": {
-        "TypeOK": ("INVARIANT", False, "property"),
-        "NoUserEditLost": ("INVARIANT", False, "property"),
-        "NoOwnWriteIngested": ("INVARIANT", False, "property"),
-        "NoIngestWithoutBase": ("INVARIANT", False, "property"),
-        "HoldOnlyAtBoot": ("PROPERTY", False, "property"),
-        "OpenIntentResolvedFirst": ("PROPERTY", False, "property"),
-        "NoMoveAcrossDocuments": ("INVARIANT", False, "property"),
-        "NeverUserEditIngested": ("INVARIANT", True, "witness of NoUserEditLost"),
-        "NeverHeld": ("INVARIANT", True, "witness of NoUserEditLost and HoldOnlyAtBoot"),
-        "NeverReverted": ("INVARIANT", True, "witness of NoUserEditLost: the user undoes edits outside Holon"),
-        "NeverSwappedOutAtBoot": ("INVARIANT", True, "witness of NoUserEditLost: a crash after the "
-                                  "swap leaves the swapped-out text for the boot"),
-        "NeverSavedDuringSwapBack": ("INVARIANT", True, "witness of NoUserEditLost: a second save "
-                                     "comes out of the swap back and is kept in a copy"),
-        "NeverForeignIngested": ("INVARIANT", True, "witness of NoUserEditLost: a paste whose "
-                                 "cut Holon read first is read in as an ordinary edit"),
-        "NeverCopyIngested": ("INVARIANT", True, "witness of NoUserEditLost and PublishHere: a "
-                              "held foreign block, copied or cut, is published as a new block "
-                              "with a fresh id"),
-        "NeverCutPublished": ("PROPERTY", True, "witness of PublishHere and "
-                              "NoMoveAcrossDocuments: a cut block is published as a new "
-                              "block"),
-        "NeverPublishedAfterSourceRead": ("PROPERTY", True, "witness of PublishHere: the source's "
-                                          "cut is read in before the publish"),
-        "NeverSwapBackFailed": ("PROPERTY", True, "witness of NoOwnWriteIngested: a swap back fails "
-                                "and leaves Holon's text at the page"),
-        "NeverFailedExitStopped": ("PROPERTY", True, "witness of NoOwnWriteIngested: Holon stops after "
-                                   "the swap back of a hold exit failed"),
-        "NeverOwnTextToldAtBoot": ("PROPERTY", True, "witness of NoOwnWriteIngested: the boot tells "
-                                   "Holon's own text from the user's edit in one page"),
-        "NeverPutBackRead": ("PROPERTY", True, "witness of NoOwnWriteIngested: the user puts a peer's "
-                             "edit back on the page, and it is read in as the user's"),
-        "NeverReadBesideIntent": ("PROPERTY", True, "witness of NoOwnWriteIngested: the boot reads a "
-                                  "newer text in beside an open Intent"),
-        "NeverPutBackLater": ("PROPERTY", True, "witness of NoUserEditLost: a later try puts the save "
-                              "of a failed swap back on the page"),
-        "NeverPutBackInHold": ("PROPERTY", True, "witness of NoUserEditLost: the same on a held page, "
-                               "which stays held"),
-        "NeverKeptLater": ("PROPERTY", True, "witness of NoUserEditLost: a later try keeps the save of a "
-                           "failed swap back in a copy beside a newer text"),
-        "NeverKeptAtBoot": ("PROPERTY", True, "witness of NoUserEditLost: the same at the boot"),
-        "NeverNewerSaveAtSlot": ("PROPERTY", True, "witness of NoUserEditLost: the swap back lands and a "
-                                 "newer save stays at the slot"),
-        "NeverPublishEndedAtBoot": ("PROPERTY", True, "witness of NoUserEditLost: a stop leaves an "
-                                    "exchange of PublishHere open, and the next boot ends it"),
-        "NoStoreEditLost": ("PROPERTY", False, "property"),
-        "NeverIngestedOverUnwritten": ("PROPERTY", True, "witness of NoStoreEditLost: an outside "
-                                       "edit is ingested while an in-app edit is not on disk"),
-    },
-    "ShareFileBase_replace_fails": {
-        "NoStoreEditLost": ("PROPERTY", True, "replay of an ingest that replaces the store's text "
-                            "with the file's: an in-app edit that is not on disk is lost"),
-    },
-    "ShareFileBase_hold_fails": {
-        "TypeOK": ("INVARIANT", False, "property"),
-        "NoUserEditLost": ("INVARIANT", False, "property"),
-        "NoOwnWriteIngested": ("INVARIANT", False, "property"),
-        "NoIngestWithoutBase": ("INVARIANT", False, "property"),
-        "HoldOnlyAtBoot": ("PROPERTY", True, "replay of the hold design: a save while "
-                           "Holon's write is open is held at runtime"),
-    },
-    "ShareFileBase_compare_fails": {
-        "TypeOK": ("INVARIANT", False, "property"),
-        "NoOwnWriteIngested": ("INVARIANT", False, "property"),
-        "NoIngestWithoutBase": ("INVARIANT", False, "property"),
-        "NoUserEditLost": ("INVARIANT", True, "replay of the compare-then-rename write: a save "
-                           "between the compare and the rename is written over"),
-    },
-    "RefusedFile_forget_fails": {
-        "RefusedTextKept": ("PROPERTY", True, "replay of a write that the quarantine stops and whose new "
-                            "Base forgets the refused read: the next edit writes over the user's text "
-                            "(bugfunnel 2026-12-16-edit-in-holon-writes-over-a-refused-file)"),
-        "NoUserTextLost": ("INVARIANT", True, "the same replay: the text is in no place any more"),
-    },
-    "RefusedFile_wait_holds": {
-        "RefusedTextKept": ("PROPERTY", False, "property"),
-        "NoUserTextLost": ("INVARIANT", False, "property"),
-        "NoticeStays": ("INVARIANT", False, "property"),
-        "WaitingEditWritten": ("PROPERTY", False, "property"),
-        "NeverEditWaits": ("INVARIANT", True, "witness of RefusedTextKept and NoticeStays: an edit waits "
-                           "on a refused file"),
-        "NeverBothSides": ("INVARIANT", True, "witness of NoUserTextLost and WaitingEditWritten: after a "
-                           "restart the file holds the text of both sides"),
-    },
-    "ShareFileBase_slot_holds": {
-        "TypeOK": ("INVARIANT", False, "property"),
-        "NoUserEditLost": ("INVARIANT", False, "property"),
-        "NoPlantedTextRead": ("INVARIANT", False, "property"),
-        "OldPageNeverRefused": ("INVARIANT", False, "property"),
-        "NoSilentReplacement": ("PROPERTY", False, "property"),
-        "NoOwnWriteIngested": ("INVARIANT", False, "property"),
-        "NoIngestWithoutBase": ("INVARIANT", False, "property"),
-        "HoldOnlyAtBoot": ("PROPERTY", False, "property"),
-        "OpenIntentResolvedFirst": ("PROPERTY", False, "property"),
-        "NeverDiscardedEditBack": ("PROPERTY", True, "known limit, not covered by NoOwnWriteIngested: a "
-                                   "stop in a hold exit before its write brings the discarded edit back"),
-        "NeverUnrecordedAtSlot": ("PROPERTY", True, "witness of NoSilentReplacement: a file at the slot of "
-                                  "an open write that has no file record goes to a kept copy"),
-        "NeverRenamedSavePutBack": ("PROPERTY", True, "witness of NoSilentReplacement: a save by rename "
-                                    "that is not the recorded file goes back on the page"),
-        "NeverOtherFilePutBack": ("PROPERTY", True, "witness of NoSilentReplacement: another program's "
-                                  "file with one name goes on the page, and Holon's text to a kept copy"),
-        "NeverEndedAfterMove": ("PROPERTY", True, "witness of NoPlantedTextRead: the user moves a "
-                                "refused file away, and the exchange ends in the same session"),
-        "NeverPlantRefused": ("PROPERTY", True, "witness of NoPlantedTextRead: an open write "
-                              "refuses a planted file"),
-        "NeverIngestedWhileStopped": ("PROPERTY", True, "witness of NoUserEditLost: an outside edit "
-                                      "is read in while a refused file at the slot stops the writes"),
-        "NeverTwoNamesAtBoot": ("PROPERTY", True, "witness of OldPageNeverRefused: a boot takes the "
-                                "text of an old page file that has two names"),
-        "NeverExitCrashed": ("PROPERTY", True, "witness of OldPageNeverRefused: a crash after the "
-                             "swap of a hold exit"),
-        "NeverStoppedAfterSlotEmptied": ("PROPERTY", True, "witness of NoUserEditLost: a stop between "
-                                         "the emptied slot and the new Base, after an outside save"),
-        "NeverSavedAfterExitRead": ("PROPERTY", True, "witness of NoUserEditLost: a save after the read "
-                                    "of a hold exit goes back on disk, and the hold stays"),
-        "NeverSwapBackFailed": ("PROPERTY", True, "witness of NoOwnWriteIngested: a swap back fails "
-                                "and leaves Holon's text at the page"),
-    },
-    "ShareFileBase_slot_handle_fails": {
-        "TypeOK": ("INVARIANT", False, "property"),
-        "NoUserEditLost": ("INVARIANT", True, "replay of a read from the page file opened before the "
-                           "swap: a save by rename between the open and the swap is lost"),
-    },
-    "ShareFileBase_slot_path_fails": {
-        "TypeOK": ("INVARIANT", False, "property"),
-        "NoPlantedTextRead": ("INVARIANT", True, "replay of a read by path: the write takes the text "
-                              "of a file another program put at the slot"),
-        "OldPageNeverRefused": ("INVARIANT", True, "replay of a rule without the file record: the "
-                                "boot refuses the old page file when it has two names"),
-    },
-    "ShareFileBase_slot_forget_fails": {
-        "TypeOK": ("INVARIANT", False, "property"),
-        "NoOwnWriteIngested": ("INVARIANT", True, "replay of a refused slot read that leaves Holon with "
-                               "the text from before the swap: its own write is read in, with no hold"),
-    },
-    "ShareFileBase_swap_back_forget_fails": {
-        "TypeOK": ("INVARIANT", False, "property"),
-        "NoOwnWriteIngested": ("INVARIANT", True, "replay of a failed swap back that leaves Holon with "
-                               "the text from before the swap: its own write is read in, with no hold"),
-        "NoOwnWriteIngestedInHold": ("PROPERTY", True, "the same after a hold exit: the read that ends "
-                                     "the hold takes Holon's own write in"),
-    },
-    "ShareFileBase_slot_unread_fails": {
-        "TypeOK": ("INVARIANT", False, "property"),
-        "NoUserEditLost": ("INVARIANT", True, "replay of a boot that finds the Intent in the Base and "
-                           "empties the slot without a read: the save at the slot is lost"),
-    },
-    "ShareFileBase_slot_unrecorded_fails": {
-        "TypeOK": ("INVARIANT", False, "property"),
-        "NoSilentReplacement": ("PROPERTY", True, "replay of an end of an exchange that puts a file at the "
-                                "slot on the page without a file record: that text was never there"),
-    },
-    "ShareFileBase_slot_uncopied_fails": {
-        "TypeOK": ("INVARIANT", False, "property"),
-        "NoSilentReplacement": ("PROPERTY", True, "replay of an end of an exchange that replaces Holon's "
-                                "text by a file that is not the recorded one, without a copy"),
-    },
-    "ShareFileBase_exit_reread_fails": {
-        "TypeOK": ("INVARIANT", False, "property"),
-        "NoUserEditLost": ("INVARIANT", True, "replay of a hold exit that reads the page again for its "
-                           "write: a save after the text was kept is written over"),
-    },
-    "ShareBootWriteback_base_fixed_holds": {
-        "EditsUnderMountReachDisk": ("PROPERTY", False, "property"),
-        "NeverEditWrittenAfterBootOverMount": ("INVARIANT", True, "witness of EditsUnderMountReachDisk"),
-    },
-    "ShareBootWriteback_block_alone_fails": {
-        "SharedSubtreeReachesDisk": ("PROPERTY", True, "replay of a fold whose children read goes "
-                                     "through the mount: a live block share of the only child of its "
-                                     "page leaves the shared root out of the container document's "
-                                     "holder, the fold gate skips and nothing re-triggers the write "
-                                     "(bugfunnel "
-                                     "2026-12-02-block-share-leaves-shared-blocks-on-no-org-file)"),
-        "FoldGateNeverSkips": ("INVARIANT", True, "the replayed fold-gate skip"),
-    },
-    "ShareBootWriteback_block_alone_fixed_holds": {
-        "SharedSubtreeReachesDisk": ("PROPERTY", False, "property"),
-        "FoldGateNeverSkips": ("INVARIANT", False, "the fix does not lean on the authority resync"),
-        "NeverContainerWritten": ("INVARIANT", True, "witness of SharedSubtreeReachesDisk"),
-    },
-    "ShareBootWriteback_block_sibling_fixed_holds": {
-        "SharedSubtreeReachesDisk": ("PROPERTY", False, "property"),
-        "FoldGateNeverSkips": ("INVARIANT", False, "the fix does not lean on the authority resync"),
-        "NeverContainerWritten": ("INVARIANT", True, "witness of SharedSubtreeReachesDisk"),
     },
     "BlockCarriers_today": {
         "DeletedStaysDeleted": ("INVARIANT", True, "known defect: a delete removes only the smallest "
@@ -432,10 +217,6 @@ WORK_RUNTIME = {
         "NeverTwoDrainers": ("INVARIANT", True, "witness of the drain_user3 rows: two devices drain one entry"),
         "NeverReasserts": ("INVARIANT", True, "witness of ReassertBound"),
         "NeverQuiescentAfterUserMoveAndDrain": ("INVARIANT", True, "witness of LogicalParentIsUsers"),
-    },
-    "ShareBootWriteback_block_sibling_holds": {
-        "SharedSubtreeReachesDisk": ("PROPERTY", False, "property"),
-        "NeverContainerWritten": ("INVARIANT", True, "witness of SharedSubtreeReachesDisk"),
     },
     "PeerHeal_today": {
         "Converges": ("PROPERTY", True, PUSH_FORGOTTEN),
@@ -535,6 +316,173 @@ WORK_RUNTIME = {
     "ShareEndKeeps_oldrefused": {
         "Ends": ("PROPERTY", True, "teeth: a share without a recorded role is refused")},
 }
+# spec config with one rule of the file sync off -> the property that it violates: the rule is needed
+FILE_SYNC_REDS = {
+    "FileCopyBase_b21noAddedStays": ("PROPERTY", "HolonKept", "AddedStays = FALSE"),
+    "FileCopyBase_b21noEqual": ("PROPERTY", "PastedKept", "Equal = FALSE"),
+    "FileCopyBase_b21noOldNote": ("PROPERTY", "PastedKept", "OldNote = FALSE"),
+    "FileCopyBase_b21noOlds": ("PROPERTY", "HolonKept", "Olds = FALSE"),
+    "FileCopyBase_b21undonoEach": ("PROPERTY", "HolonKept", "Each = FALSE"),
+    "FileCrash_all1b121noEqualLook": ("INVARIANT", "NoLoss", "EqualLook = FALSE"),
+    "FileCrash_all1b121noMarked": ("INVARIANT", "NoLoss", "Marked = FALSE"),
+    "FileCrash_all1b201noIntent": ("PROPERTY", "OnlyTyped", "Intent = FALSE"),
+    "FileCrash_all1b210noBothGone": ("INVARIANT", "NoLoss", "BothGone = 'today'"),
+    "FileCrash_all1b210noOnlyGone": ("INVARIANT", "NoLoss", "BothGone = 'each'"),
+    "FileCrash_all1b211latenoOpenCounts": ("INVARIANT", "NoLoss", "OpenCounts = FALSE"),
+    "FileCrash_back_no_IntentVersion": ("INVARIANT", "NoLoss", "IntentVersion = FALSE"),
+    "FileCrash_back_no_KnowsOlder": ("INVARIANT", "NoLoss", "KnowsOlder = FALSE"),
+    "FileCrash_no_FileCAS": ("INVARIANT", "NoLoss", "FileCAS = FALSE"),
+    "FileCrash_no_SavedFirst": ("INVARIANT", "NoLoss", "SavedFirst = FALSE"),
+    "FileCrash_no_StampLate": ("INVARIANT", "NothingWaits", "StampLate = FALSE"),
+    "FileCrash_no_StoreCAS": ("INVARIANT", "NoLoss", "StoreCAS = FALSE"),
+    "FileCrash_und1b20today": ("PROPERTY", "WholeKept", "RecRule = 'today'"),
+    "FileCrash_und2b11early": ("PROPERTY", "WholeKept", "RecRule = 'early'"),
+    "FileHang_n1b11noMarksHang": ("PROPERTY", "StaysGone", "MarksHang = FALSE"),
+    "FileHang_n1b11strictnoLateTakes": ("PROPERTY", "StaysGone", "LateTakes = FALSE"),
+    "FileHang_n1b12strictnoLateCloses": ("INVARIANT", "NoLoss", "LateCloses = FALSE"),
+    "FileHang_n2b11noKnowsText": ("PROPERTY", "StaysGone", "KnowsText = FALSE"),
+    "FileHang_n2b12noRefusedMark": ("PROPERTY", "StaysGone", "RefusedMark = FALSE"),
+    "FileMoveSeen_movenoFollows": ("INVARIANT", "LostInOrder", "EditFollows = FALSE"),
+    "FileMove_hid1b020no": ("INVARIANT", "HiddenKept", "HiddenBack = 'no'"),
+    "FileMove_hid1b021record": ("INVARIANT", "HiddenKept", "HiddenBack = 'record'"),
+    "FileMove_late1b020noLateCheck": ("PROPERTY", "NotRebornLate", "LateCheck = FALSE"),
+    "FileMove_noChecked": ("INVARIANT", "NoLoss", "Checked = FALSE"),
+    "FileMove_noCopyNoBase": ("INVARIANT", "NoLoss", "CopyNoBase = FALSE"),
+    "FileMove_noCopyRecorded": ("INVARIANT", "NoLoss", "CopyRecorded = FALSE"),
+    "FileMove_noIntent": ("INVARIANT", "NoLoss", "Intent = FALSE"),
+    "FileMove_noLastOne": ("INVARIANT", "NoLoss", "LastOne = FALSE"),
+    "FileMove_noMarked": ("INVARIANT", "NoLoss", "Marked = FALSE"),
+    "FileMove_noOwnWaits": ("INVARIANT", "NotSplit", "OwnWaits = FALSE"),
+    "FileMove_noReadAllFirst": ("INVARIANT", "NotReborn", "ReadAllFirst = FALSE"),
+    "FileMove_noReadFirst": ("INVARIANT", "NoLoss", "ReadFirst = FALSE"),
+    "FileMove_noSameIsCopy": ("INVARIANT", "NoLoss", "SameIsCopy = FALSE"),
+    "FileMove_noSavedFirst": ("INVARIANT", "NoLoss", "SavedFirst = FALSE"),
+    "FileMove_noSeeStamp": ("INVARIANT", "NoLoss", "SeeStamp = FALSE"),
+    "FileMove_noUnsureKeeps": ("INVARIANT", "NoLoss", "UnsureKeeps = FALSE"),
+    "FileMove_refnoBase": ("INVARIANT", "NoLoss", "RefusedBase = FALSE"),
+    "FileMove_refnoFollows": ("INVARIANT", "NoLoss", "EditFollows = FALSE"),
+    "FileMove_refnoNames": ("INVARIANT", "NotReborn", "RefusedNames = FALSE"),
+    "FileMove_refnoOnlyNamed": ("INVARIANT", "NothingWaits", "RefusedOnlyNamed = FALSE"),
+    "FileMove_refnoUnread": ("INVARIANT", "NoLoss", "RefusedUnread = FALSE"),
+    "FileOpenGone_q211each": ("INVARIANT", "WaitsOnlyFor", "WhoWaits = 'each'"),
+    "FileOpenGone_q211named": ("INVARIANT", "NoSecondFile", "WhoWaits = 'named'"),
+    "FileOpenGone_q211noListedAfter": ("INVARIANT", "NoSecondFile", "ListedAfter = FALSE"),
+    "FileOpenGone_q211noOnlyListing": ("INVARIANT", "NoSecondFile", "OnlyListing = FALSE"),
+    "FileOpenGone_q211norecord": ("INVARIANT", "NoSecondFile", "WhoWaits = 'norecord'"),
+    "FileOpenGone_q211noWaitNotice": ("INVARIANT", "Told", "WaitNotice = FALSE"),
+    "FilePages_l1201noBasePage": ("INVARIANT", "NoLoss", "BasePage = FALSE"),
+    "FilePages_l1201record": ("INVARIANT", "NotMade", "LostOrder = 'record'"),
+    "FilePages_l1201store": ("INVARIANT", "NoLoss", "LostOrder = 'store'"),
+    "FilePages_noOwnWaits": ("PROPERTY", "OthersAgree", "OwnWaits = FALSE"),
+    "FilePages_q2000noAllRead": ("INVARIANT", "NotReborn", "AllRead = FALSE"),
+    "FilePages_q2000noListedAfter": ("INVARIANT", "NotReborn", "ListedAfter = FALSE"),
+    "FilePages_q2000noReadOther": ("INVARIANT", "ToldIsTrue", "ReadOther = FALSE"),
+    "FilePages_q2000noStillFolder": ("INVARIANT", "NotReborn", "StillFolder = FALSE"),
+    "FilePages_q2100noUnchanged": ("INVARIANT", "NoLoss", "Unchanged = FALSE"),
+    "FilePages_s1110noSlowScan": ("PROPERTY", "Agrees", "SlowScan = FALSE"),
+    "FilePages_s1110noWaitEnds": ("PROPERTY", "Agrees", "WaitEnds = FALSE"),
+    "FilePages_twob2noOverStays": ("INVARIANT", "ReplacedStays", "OverStays = FALSE"),
+    "FileParent_laternoBelowChecked": ("INVARIANT", "Tree", "BelowChecked = FALSE"),
+    "FileParent_laternoChildStays": ("INVARIANT", "AsLeft", "ChildStays = FALSE"),
+    "FileParent_laternoKeepsNew": ("INVARIANT", "NotTaken", "KeepsNew = FALSE"),
+    "FileParent_laternoMarksOwn": ("INVARIANT", "AsLeft", "MarksOwn = FALSE"),
+    "FileParent_laternoParentChecked": ("INVARIANT", "Tree", "ParentChecked = FALSE"),
+    "FileParent_laternoParentWaits": ("INVARIANT", "AsLeft", "ParentWaits = FALSE"),
+    "FileParent_laternoRing": ("INVARIANT", "Tree", "NoRing = FALSE"),
+    "FileParent_laternoWithParent": ("INVARIANT", "ShownBelow", "WithParent = FALSE"),
+    "FileParent_mlateradddelcounts": ("INVARIANT", "DeletedStays", "ChildMark = 'counts'"),
+    "FileParent_mlateradddelnoChildMark": ("INVARIANT", "DeletedStays", "ChildMark = 'no'"),
+    "FileParent_mlateraddnoMarkKeeps": ("INVARIANT", "NotLost", "MarkKeeps = FALSE"),
+    "FileParent_two1del3noOnlyDeleted": ("INVARIANT", "DeletedSettled", "DelCloses = 'gone'"),
+    "FileParent_two1delnoOpened": ("INVARIANT", "DeletedSettled", "Opened = FALSE"),
+    "FileParent_two1movenoDelCloses": ("INVARIANT", "NotLost", "DelCloses = 'no'"),
+    "FileSlotLooks_new22noLook": ("PROPERTY", "LastSaveWinsL", "LookAll = FALSE and LookOther = FALSE"),
+    "FileSlotOrder_swapNoOldestFirst": ("PROPERTY", "LastSaveWins", "OldestFirst = FALSE"),
+    "FileSlotOrder_swapNoW4": ("PROPERTY", "LastSaveWins", "W4 = FALSE"),
+    "FileSlotWins_swap22noExact": ("PROPERTY", "HolonStands", "Exact = FALSE"),
+    "FileSlotWins_take12fileStands": ("PROPERTY", "HolonStands", "StoreStands = FALSE"),
+    "FileSlotWins_take12noFromSlot": ("PROPERTY", "LaterStands", "FromSlot = FALSE"),
+    "FileSlotWins_take21noExactnoMovedOnly": ("PROPERTY", "HolonStands", "MovedOnly = FALSE"),
+    "FileSlot_go220NoOldMoves": ("PROPERTY", "NoComeBack", "OldMoves = FALSE"),
+    "FileSlot_takeNoAppend": ("INVARIANT", "NoLoss", "Append = FALSE"),
+    "FileSlot_takeNoOExcl": ("INVARIANT", "NoLoss", "OExcl = FALSE"),
+    "FileSlot_takeNoOneSave": ("INVARIANT", "NoLoss", "OneSave = FALSE"),
+    "FileSlot_takeNoOwnOld": ("INVARIANT", "NoLoss", "OwnOld = FALSE"),
+    "FileSlot_takeNoSlotKeeps": ("INVARIANT", "NoLoss", "SlotKeeps = FALSE"),
+    "FileSlot_takeNoSlotLast": ("INVARIANT", "NoLoss", "SlotLast = FALSE"),
+    "FileSlot_takeNoW1": ("INVARIANT", "NoNeedlessCopy", "W1 = FALSE"),
+    "FileSlot_takeNoW2": ("INVARIANT", "NoLoss", "W2 = FALSE"),
+    "FileSlot_takeNoW3": ("INVARIANT", "NoLoss", "W3 = FALSE"),
+    "FileSlot_takeNoW6": ("INVARIANT", "NoHalfLine", "W6 = FALSE"),
+    "FileSlot_takeNoW7": ("INVARIANT", "NoLoss", "W7 = FALSE"),
+    "FileSlot_takeNoW8": ("INVARIANT", "NoLoss", "W8 = FALSE"),
+}
+# the same bounds with all rules on -> the properties that hold
+FILE_SYNC_HOLDS = {
+    "FileCopyBase_b21": {"PROPERTY": "HolonKept PastedKept TakenOut Silent OneSide NoNeedlessNote"},
+    "FileCopyBase_b21undo": {"PROPERTY": "HolonKept PastedKept TakenOut Silent OneSide NoNeedlessNote"},
+    "FileCrash_all1b121": {"INVARIANT": "NoLoss NothingWaits"},
+    "FileCrash_all1b201": {"PROPERTY": "OnlyTyped"},
+    "FileCrash_all1b210": {"INVARIANT": "NoLoss NothingWaits"},
+    "FileCrash_all1b211late": {"INVARIANT": "NoLoss NothingWaits"},
+    "FileCrash_back": {"INVARIANT": "NoLoss"},
+    "FileCrash_crash": {"INVARIANT": "NoLoss NothingWaits"},
+    "FileCrash_und1b20whole": {"PROPERTY": "WholeKept"},
+    "FileCrash_und2b11whole": {"PROPERTY": "WholeKept"},
+    "FileHang_n1b11noLateTakes": {"INVARIANT": "NoLoss Agree", "PROPERTY": "StaysGone"},
+    "FileHang_n1b11strict": {"INVARIANT": "NoLoss Agree", "PROPERTY": "StaysGone"},
+    "FileHang_n1b12strict": {"INVARIANT": "NoLoss Agree", "PROPERTY": "StaysGone"},
+    "FileHang_n2b11noLateTakes": {"INVARIANT": "NoLoss Agree", "PROPERTY": "StaysGone"},
+    "FileHang_n2b12strict": {"INVARIANT": "NoLoss Agree", "PROPERTY": "StaysGone"},
+    "FileMoveSeen_move": {"INVARIANT": "LostInOrder"},
+    "FileMove_hid1b020mark": {"INVARIANT": "NoLoss NothingWaits NotReborn OneHome HiddenKept"},
+    "FileMove_hid1b021mark": {"INVARIANT": "NoLoss NothingWaits NotReborn OneHome HiddenKept"},
+    "FileMove_late1b020": {"INVARIANT": "NoLoss NothingWaits NotReborn OneHome", "PROPERTY": "NotRebornLate"},
+    "FileMove_one": {"INVARIANT": "NoLoss NothingWaits NotReborn OneHome"},
+    "FileMove_own": {"INVARIANT": "NoLoss NothingWaits NotReborn OneHome TwoLines NotSplit"},
+    "FileMove_ref": {"INVARIANT": "NoLoss NothingWaits NotReborn OneHome"},
+    "FileOpenGone_q111rests": {"PROPERTY": "Rests"},
+    "FileOpenGone_q211": {"INVARIANT": "NoSecondFile WordKept WordArrives Told WaitsOnlyFor Agrees"},
+    "FilePages_l1201going": {"INVARIANT": "NoLoss NotReborn OneFilePerPage IdleScans ToldIsTrue ReplacedStays NotMade"},
+    "FilePages_q2000": {"INVARIANT": "NoLoss NotReborn OneFilePerPage IdleScans ToldIsTrue ReplacedStays"},
+    "FilePages_q2100": {"INVARIANT": "NoLoss NotReborn OneFilePerPage IdleScans ToldIsTrue ReplacedStays"},
+    "FilePages_s1110": {"PROPERTY": "Agrees"},
+    "FilePages_twob2": {"INVARIANT": "NoLoss NotReborn OneFilePerPage IdleScans ToldIsTrue ReplacedStays"},
+    "FilePages_typing": {"PROPERTY": "OthersAgree"},
+    "FileParent_lateradd": {"INVARIANT": "Tree NotTaken NothingWaits AsLeft NotLost ShownBelow"},
+    "FileParent_latercut3": {"INVARIANT": "Tree NotTaken NothingWaits AsLeft NotLost ShownBelow"},
+    "FileParent_laterdel": {"INVARIANT": "Tree NotTaken NothingWaits AsLeft NotLost ShownBelow DeletedSettled"},
+    "FileParent_laterring": {"INVARIANT": "Tree NotTaken NothingWaits AsLeft NotLost ShownBelow"},
+    "FileParent_mlateradd": {"INVARIANT": "Tree NotTaken NothingWaits NotLost ShownBelow DeletedStays OnlyOpenNames"},
+    "FileParent_mlateradddel": {"INVARIANT": "Tree NotTaken NothingWaits NotLost ShownBelow DeletedStays OnlyOpenNames"},
+    "FileParent_two1del": {"INVARIANT": "Tree NotTaken NothingWaits NotLost DeletedSettled OnlyOpenNames"},
+    "FileParent_two1del3": {"INVARIANT": "Tree NotTaken NothingWaits NotLost DeletedSettled OnlyOpenNames"},
+    "FileParent_two1move": {"INVARIANT": "NotLost"},
+    "FileSlotLooks_new22": {"PROPERTY": "LastSaveWinsL"},
+    "FileSlotLooks_new22all": {"PROPERTY": "LastSaveWinsL"},
+    "FileSlotOrder_swap": {"PROPERTY": "LastSaveWins"},
+    "FileSlotWins_swap22": {"INVARIANT": "NoLoss NothingWaits NoHalfLine NoNeedlessCopy", "PROPERTY": "LastSaveWins LaterStands NoComeBack HolonStands"},
+    "FileSlotWins_take12": {"INVARIANT": "NoLoss NothingWaits NoHalfLine NoNeedlessCopy", "PROPERTY": "LastSaveWins LaterStands NoComeBack HolonStands"},
+    "FileSlotWins_take21noExact": {"PROPERTY": "HolonStands"},
+    "FileSlot_go220": {"INVARIANT": "NoLoss NothingWaits NoHalfLine NoNeedlessCopy", "PROPERTY": "NoComeBack"},
+    "FileSlot_takeOn110": {"INVARIANT": "NoLoss NothingWaits NoHalfLine NoNeedlessCopy", "PROPERTY": "NoComeBack"},
+    "FileSlot_takeOn111": {"INVARIANT": "NoLoss NothingWaits NoHalfLine NoNeedlessCopy", "PROPERTY": "NoComeBack"},
+}
+WORK_RUNTIME |= {config: {prop: (kind, True, f"violated with {rule}")} for config, (kind, prop, rule) in FILE_SYNC_REDS.items()}
+WORK_RUNTIME |= {config: {prop: (kind, False, "property") for kind, props in kinds.items() for prop in props.split()}
+                 for config, kinds in FILE_SYNC_HOLDS.items()}
+# more than one million states
+FILE_SYNC_LARGE = (
+    "FileCrash_back",
+    "FileMove_one",
+    "FileOpenGone_q211",
+    "FilePages_q2100",
+    "FilePages_twob2",
+    "FileParent_two1move",
+    "FileSlotLooks_new22",
+    "FileSlotOrder_swap",
+    "FileSlotWins_swap22",
+)
 # keystroke config -> property -> (TLC kind, whether TLC must find it violated,
 # why). The design and world of each config are its constants (Keystroke.tla).
 # A known defect names its finding in KeystrokeReport.md; a replay names its
@@ -794,35 +742,18 @@ WORK_RUNTIME_TEETH = {
 SCHEDULED = {"WorkRuntime_l0sched": "WorkRuntime_l0", "WorkRuntime_l0livesched": "WorkRuntime_l0live",
              "WorkRuntime_l0person": "WorkRuntime_l0person",
              "BlockCarriers_drain_user3": "BlockCarriers_drain_user3"}
+SCHEDULED |= {config: config for config in FILE_SYNC_LARGE}
 WORK_RUNTIME |= {full: WORK_RUNTIME[rows] for full, rows in SCHEDULED.items()}
 WORK_RUNTIME_TEETH |= {full: WORK_RUNTIME_TEETH[rows] for full, rows in SCHEDULED.items() if rows in WORK_RUNTIME_TEETH}
-# specs whose violating returns windows.py counts by pipeline stage
-WINDOWS = ["Writeback_prefix", "Writeback_main"]
-QUINT_EXPECTED_VIOLATED = "settledReadsNewest"
 # config whose INVARIANT is a red test's oracle on the fixed design -> whether
 # TLC must find that oracle violated
 RED_TEST_ORACLES = {
-    "Writeback_through_oracle": ("RedTestOracle", True),
     "Keystroke_oracle_whole": ("ExtStaysStored", True),
     "Keystroke_oracle_delta": ("ExtStaysStored", False),
     "Keystroke_oracle_spacetrim": ("SpaceStaysInEditor", True),
     "Keystroke_oracle_spacekeep": ("SpaceStaysInEditor", False),
     "Keystroke_oracle_splittrim": ("SplitLands", True),
     "Keystroke_oracle_splitkeep": ("SplitLands", False),
-}
-# config of a spec with invariants only -> invariant -> whether TLC must find
-# it violated. A witness is expected violated: the state it excludes is
-# reachable, so the property is not vacuous.
-WITNESSES = [
-    "QuietReadAfterChangeUnreached",
-    "FoldNeverParked",
-    "ChannelNeverHolds",
-    "ConsumerNeverTakes",
-    "CursorNeverApplied",
-]
-INVARIANT_CHECKS = {
-    "HomeBySettle_flag": {INVARIANT: True},
-    "HomeBySettle_through": {INVARIANT: False, **{w: True for w in WITNESSES}},
 }
 
 TLC_HOLDS, TLC_DEADLOCK, TLC_SAFETY, TLC_LIVENESS = 0, 11, 12, 13
@@ -986,7 +917,7 @@ DEPENDS = re.compile(r"\bEXTENDS\s+(\w+(?:\s*,\s*\w+)*)|\bINSTANCE\s+(\w+)")
 # a change to these files of the spec folder runs every config
 RUNNERS = ("run.py", "tlc.py")
 # module -> the files of the spec folder besides its .tla that its checks read
-EXTRA_FILES = {"Writeback": ("Writeback.qnt", "windows.py")}
+EXTRA_FILES = {}
 SKIP_MESSAGE = "SKIP: no modelled file touched"
 DRIFT_ONLY = "drift check only"
 
@@ -1153,23 +1084,6 @@ def tla_jar() -> Path:
     return jar
 
 
-def quint_bin() -> Path:
-    if os.environ.get("QUINT"):
-        quint = Path(os.environ["QUINT"])
-        if not quint.is_file():
-            raise ToolError(f"QUINT={quint} is not a file")
-        return quint
-    quint = TOOLS / "node_modules/.bin/quint"
-    if not quint.is_file():
-        TOOLS.mkdir(parents=True, exist_ok=True)
-        done = subprocess.run(
-            ["npm", "install", "--prefix", str(TOOLS), "--no-fund", "--no-audit", QUINT_PACKAGE]
-        )
-        if done.returncode != 0 or not quint.is_file():
-            raise ToolError(f"npm install {QUINT_PACKAGE} failed ({done.returncode})")
-    return quint
-
-
 def number(pattern, text, log):
     found = re.findall(pattern, text)
     if not found:
@@ -1195,8 +1109,6 @@ def all_rows() -> list[Row]:
            for spec, expected in EXPECTED.items() for prop in PROPERTIES]
     out += [Row(f"{spec}.{oracle}", spec, None, "INVARIANT", (oracle,), "violated" if v else "holds", "red test oracle")
             for spec, (oracle, v) in RED_TEST_ORACLES.items()]
-    out += [Row(f"{spec}.{inv}", spec, None, "INVARIANT", (inv,), "violated" if v else "holds", "invariant")
-            for spec, invariants in INVARIANT_CHECKS.items() for inv, v in invariants.items()]
     out += [Row(f"ReaderIsolation.{label}", cfg, case, kind, tuple(names), expected, "reader isolation")
             for label, cfg, case, kind, names, expected in RI_ROWS]
     keystroke = {spec: with_witnesses(spec, r) for spec, r in KEYSTROKE.items()}
@@ -1218,14 +1130,14 @@ def tlc_runs(selected: list[Row]) -> list[tuple[str, list[Row]]]:
     return list(runs.items())
 
 
-def tlc(jar, out, config, add, name, extra=(), dump=None, workers=2, limit=None):
+def tlc(jar, out, config, add, name, extra=(), workers=2, limit=None):
     """(exit code, log, seconds, cached) of one TLC run of `config` with `add` appended to its cfg. The
     code is None when the run reached `limit` seconds and was killed."""
     local = {tla.stem: tla.read_text() for tla in HERE.glob("*.tla")}
     root = config.split("_")[0]
     # a fixed fingerprint function (-fp 0) keeps liveness traces reproducible
     return tlc_runner.run_tlc(jar, out, name, tlc_modules(local, root), (HERE / f"{config}.cfg").read_text() + add, root,
-                              ["-workers", str(workers), "-fp", "0", *extra], dump, limit)
+                              ["-workers", str(workers), "-fp", "0", *extra], limit)
 
 
 VIOLATED_NAME = re.compile(r"Error: (?:Invariant|Action property|Property) (\w+) is violated")
@@ -1517,48 +1429,6 @@ def check_work_runtime_teeth(jar, out, numbers, configs):
     return mismatches
 
 
-def check_windows(jar, out, numbers, configs):
-    for spec in (s for s in WINDOWS if s in configs):
-        graph = (out / f"{spec}.dot").resolve()
-        code, log, seconds, _ = tlc(jar, out, spec, "", f"{spec}.graph", dump=graph)
-        if code != TLC_HOLDS or "No error has been found" not in log.read_text():
-            raise ToolError(f"{log}: TLC state graph dump exit {code}")
-        numbers[f"{spec}.graph.seconds"] = f"{seconds:.1f}"
-        done = subprocess.run(
-            [sys.executable, str(HERE / "windows.py"), str(graph), f"{spec}.window"],
-            capture_output=True, text=True,
-        )
-        if done.returncode != 0:
-            raise ToolError(f"windows.py {log}: {done.stderr.strip()}")
-        for line in done.stdout.splitlines():
-            key, value = line.split(": ")
-            numbers[key] = value
-
-
-def check_quint(quint, out, numbers):
-    log = out / "Writeback.qnt.log"
-    # a fixed fingerprint function (-fp 0) keeps liveness traces reproducible
-    cmd = [
-        str(quint), "run", "--invariant", QUINT_EXPECTED_VIOLATED, "--max-samples", "10000",
-        "--max-steps", "30", "--seed", "1", "--verbosity", "3", str(HERE / "Writeback.qnt"),
-    ]
-    started = time.monotonic()
-    with open(log, "w") as f:
-        f.write(f"CMD: {' '.join(cmd)}\n")
-        f.flush()
-        code = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT).returncode
-    numbers["quint.Writeback.seconds"] = f"{time.monotonic() - started:.1f}"
-    text = log.read_text()
-    if code == 0 and "No violation found" in text:
-        numbers["quint.Writeback.result"] = "holds"
-        return [f"quint Writeback.{QUINT_EXPECTED_VIOLATED}: holds, expected violated"]
-    if code != 0 and f"❌ {QUINT_EXPECTED_VIOLATED}" in text:
-        numbers["quint.Writeback.result"] = "violated"
-        numbers["quint.Writeback.trace_states"] = number(r"\[State (\d+)\]", text, log) + 1
-        return []
-    raise ToolError(f"{log}: quint exit {code} without a verdict")
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default=str(TOOLS / "logs"))
@@ -1625,9 +1495,6 @@ def main():
         mismatches += check_net_mutants(jar, binary, out, numbers, configs)
         mismatches += check_rows(jar, out, numbers, rows)
         mismatches += check_work_runtime_teeth(jar, out, numbers, configs)
-        check_windows(jar, out, numbers, configs)
-        if any(config.startswith("Writeback_") for config in configs):
-            mismatches += check_quint(quint_bin(), out, numbers)
     except Exception as e:
         print(f"TOOL ERROR: {type(e).__name__}: {e}", file=sys.stderr)
         sys.exit(2)

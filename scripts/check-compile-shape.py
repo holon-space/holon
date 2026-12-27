@@ -54,6 +54,9 @@ EXCEPTIONS = [
     ("planted faults off", "CANON unifies planted-faults/on into the workspace, so only this build compiles the "
      "faults-off paths",
      lambda sub, red, args: sub == "test" and red == {"-p": ["planted-faults"], "--no-default-features": [True]}),
+    ("file sync core", "`just file-sync-core` builds five crates optimized; in the canonical shape Holon would follow",
+     lambda sub, red, args: sub == "nextest" and red.keys() == {"-p", "--config"} and red["-p"] == ["holon-file-sync"]
+     and all(c.endswith(".opt-level=2") for c in red["--config"])),
 ]
 # nextest runs prebuilt binaries with these; it builds nothing.
 NEXTEST_REUSE = {"--binaries-metadata", "--archive-file", "--cargo-metadata"}

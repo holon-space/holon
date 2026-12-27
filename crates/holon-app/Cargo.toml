@@ -21,6 +21,7 @@ crash-injection = ["holon-filesystem/crash-injection", "holon-loro/crash-injecti
 [dependencies]
 holon.workspace = true
 holon-api.workspace = true
+planted-faults.workspace = true
 holon-conditions.workspace = true
 # Pricing a re-home is this crate's job: `holon` may not link this (its own
 # profile must stay an independent statement about it), so the decorator does.
@@ -32,8 +33,11 @@ holon-frontend.workspace = true
 holon-kitchen.workspace = true
 holon-plugin-host.workspace = true
 holon-orgmode.workspace = true
+holon-file-sync.workspace = true
+holon-file-sync-ports.workspace = true
 holon-filesystem.workspace = true
 holon-net.workspace = true
+holon-net-shell.workspace = true
 holon-loro.workspace = true
 holon-loro-wiring.workspace = true
 holon-turso.workspace = true
@@ -51,16 +55,21 @@ chrono.workspace = true
 fluxdi.workspace = true
 futures.workspace = true
 futures-signals.workspace = true
+percent-encoding = "2.3"
+tempfile.workspace = true
 tokio = { workspace = true, features = ["signal"] }
+thiserror.workspace = true
 tokio-stream.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+planted-faults = { workspace = true, features = ["on"] }
 holon-api = { workspace = true, features = ["test-helpers"] }
 turso_core.workspace = true
 turso_sqlite.workspace = true
 holon = { workspace = true, features = ["test-helpers"] }
 holon-block-roundtrip-testing.workspace = true
+holon-file-sync-ports = { workspace = true, features = ["test-helpers"] }
 # `ShareCredentials::in_memory`: a share dispatched through the shipped wiring
 # needs custody that is not the login keychain.
 holon-loro = { workspace = true, features = ["test-helpers"] }
@@ -68,7 +77,6 @@ holon-net.workspace = true
 holon-org-format.workspace = true
 proptest.workspace = true
 serde_yaml.workspace = true
-tempfile.workspace = true
 # `io-util`/`net`: the shopping tests drive the real `rest` transport against a
 # hand-rolled local mock HTTP server, so no HTTP-server dependency is pulled in.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "net", "test-util"] }
@@ -76,6 +84,7 @@ toml.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 holon-transition-contract.workspace = true
+holon-views.workspace = true
 zstd = "0.14"
 
 [[test]]

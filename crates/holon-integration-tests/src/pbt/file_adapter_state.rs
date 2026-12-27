@@ -25,6 +25,7 @@ use std::collections::BTreeSet;
 
 use holon_api::block::Block;
 use holon_api::entity_uri::EntityUri;
+use holon_conditions::FileSyncKind;
 use holon_orgmode::models::OrgBlockExt;
 
 /// File-adapter file-state extracted from `ReferenceState` (ADR 0004 Phase 5).
@@ -60,30 +61,32 @@ pub struct FileAdapterState {
     /// Number of pre-startup org files created (for weighting StartApp).
     pub pre_startup_file_count: usize,
 
-    /// Blocks an external editor pasted into a second file while the file
-    /// that owns them still holds them (D229.b), by the pasted heading.
-    pub copies: BTreeMap<EntityUri, PastedCopy>,
+    /// Lines an external editor pasted, with their id, into a second file: the
+    /// original, the document pasted into, and the line Holon made of it.
+    pub copies: BTreeMap<EntityUri, BTreeMap<EntityUri, EntityUri>>,
 
-    /// Blocks deleted in Holon that a file holding a copy brought back, and
-    /// that file's document.
-    pub kept_after_delete: BTreeMap<EntityUri, EntityUri>,
-
-    /// Blocks whose undone deletion an edit ended in this process, and the
-    /// name of the file the deletion was undone in.
-    pub deletions_ended_by_edit: BTreeMap<EntityUri, String>,
+    /// The kinds of file-sync notice that a step of this run may have raised.
+    pub told_by_right: BTreeSet<FileSyncKind>,
 
     /// Documents whose file some process keeps rewriting with its own bytes.
-    /// Churn only delays a write-back; it never changes the expected end
-    /// state. A deleted document's churn ends with its file.
+    /// Each write-back still lands, so the file has the store's content. A
+    /// deleted document's churn ends with its file.
     pub write_churn: BTreeSet<EntityUri>,
 
-    /// A churn was armed in this run.
-    pub write_churn_ran: bool,
+    /// Documents whose file the disk refuses to write: the file stays behind
+    /// the store until the fault ends.
+    pub write_refused: BTreeSet<EntityUri>,
+
+    /// A churn or a refusal was armed in this run.
+    pub write_fault_ran: bool,
 
     /// Documents whose file an editor emptied, which Holon refuses to
     /// ingest until the user accepts the removal or rewrites the file from
-    /// the store, with the document's blocks at the refusal.
-    pub refused: BTreeMap<EntityUri, Vec<Block>>,
+    /// the store.
+    pub refused: BTreeMap<EntityUri, EmptiedFile>,
+    /// The last taken answer about an emptied file found a line whose text was
+    /// edited in Holon since the emptying.
+    pub answer_met_an_edit: bool,
 
     /// Each held document's file as the last landed write-back or ingest of
     /// it recorded it: the base the next boot merges the file against. Only a
@@ -99,6 +102,14 @@ pub struct FileAdapterState {
     pub crash_owed_write_back: bool,
 }
 
+/// The blocks of a document whose file an editor emptied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmptiedFile {
+    pub at_emptying: Vec<Block>,
+    /// As the user last read the question.
+    pub read: Vec<Block>,
+}
+
 /// A document's file as a landed write-back or ingest recorded it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergeBase {
@@ -109,8 +120,26 @@ pub struct MergeBase {
 }
 
 impl FileAdapterState {
-    pub fn churning_docs(&self) -> impl Iterator<Item = &EntityUri> {
+    /// The documents with an armed write fault, a churn or a refusal.
+    pub fn faulted_docs(&self) -> impl Iterator<Item = &EntityUri> {
         self.write_churn
+            .iter()
+            .chain(&self.write_refused)
+            .filter(|doc| self.documents.contains_key(*doc))
+    }
+
+    pub fn has_write_fault(&self, doc: &EntityUri) -> bool {
+        self.write_churn.contains(doc) || self.write_refused.contains(doc)
+    }
+
+    pub fn end_write_fault(&mut self, doc: &EntityUri) {
+        self.write_churn.remove(doc);
+        self.write_refused.remove(doc);
+    }
+
+    /// The documents whose file the disk refuses to write.
+    pub fn held_docs(&self) -> impl Iterator<Item = &EntityUri> {
+        self.write_refused
             .iter()
             .filter(|doc| self.documents.contains_key(*doc))
     }
@@ -121,48 +150,9 @@ impl FileAdapterState {
             .filter(|doc| self.documents.contains_key(*doc))
     }
 
-    pub fn write_churn_armed(&self) -> bool {
-        self.churning_docs().next().is_some()
+    pub fn write_fault_armed(&self) -> bool {
+        self.faulted_docs().next().is_some()
     }
-}
-
-/// A heading on disk in other files beside its owner's (D229.b).
-#[derive(Debug, Clone)]
-pub struct PastedCopy {
-    /// The subtree as the editor first pasted it, heading first: the common
-    /// ancestor of every copy and the store.
-    pub pasted: Vec<Block>,
-    /// Each document whose file holds a copy, and what that copy holds.
-    pub files: BTreeMap<EntityUri, CopyOnDisk>,
-    /// A copy and the store were edited apart; the user's next deletion of
-    /// one of them decides.
-    pub conflict: bool,
-    /// The app holds `pasted` as the common ancestor: the paste happened in
-    /// this session. A restart forgets it.
-    pub base_known: bool,
-    /// Members the user deleted from the owner's file, which Holon put back.
-    pub undone: BTreeMap<EntityUri, UndoneMember>,
-}
-
-/// A member of a copied heading whose deletion from the owner's file Holon
-/// undid.
-#[derive(Debug, Clone)]
-pub struct UndoneMember {
-    /// The documents whose copy still holds it.
-    pub holders: std::collections::BTreeSet<EntityUri>,
-    /// The member as Holon put it back. The deletion removes only this
-    /// version.
-    pub put_back: Block,
-}
-
-/// One file's copy of a pasted heading.
-#[derive(Debug, Clone)]
-pub struct CopyOnDisk {
-    /// The subtree as the editor pasted it into this file, heading first,
-    /// less the members deleted from it since.
-    pub blocks: Vec<Block>,
-    /// The copy's task keyword as the editor last saved it.
-    pub disk_task_state: Option<String>,
 }
 
 impl FileAdapterState {
@@ -188,20 +178,21 @@ impl crate::pbt::reference_state::ReferenceState {
     /// so the file as the store has it now is the merge base; a doc already
     /// held keeps its base.
     pub fn hold_write_backs(&mut self, doc: &EntityUri) {
-        if self.files.write_churn.insert(doc.clone()) {
+        if self.files.write_refused.insert(doc.clone()) {
             let base = MergeBase {
                 blocks: self.file_blocks(doc),
                 ids_on_disk: true,
             };
             self.files.merge_base.insert(doc.clone(), base);
         }
-        self.files.write_churn_ran = true;
+        self.files.write_fault_ran = true;
+        self.files.told_by_right.insert(FileSyncKind::WriteWaits);
     }
 
-    /// The ingest of `doc`'s id-less file while a churn holds its write-back:
+    /// The ingest of `doc`'s id-less file while a fault holds its write-back:
     /// the base is the file without ids, and stamping them is owed.
     pub fn record_held_id_less_ingest(&mut self, doc: &EntityUri) {
-        if !self.files.write_churn.contains(doc) {
+        if !self.files.write_refused.contains(doc) {
             return;
         }
         let base = MergeBase {
@@ -220,11 +211,15 @@ impl crate::pbt::reference_state::ReferenceState {
         written: &[EntityUri],
         ingest: impl FnOnce(&mut Self) -> T,
     ) -> T {
+        let owed: Vec<EntityUri> = (self.files.write_refused.iter())
+            .filter(|doc| self.write_back_owed(doc))
+            .cloned()
+            .collect();
         let held: Vec<(EntityUri, BTreeMap<EntityUri, Block>)> = self
             .files
             .merge_base
             .keys()
-            .filter(|doc| self.files.write_churn.contains(*doc))
+            .filter(|doc| self.files.write_refused.contains(*doc))
             .map(|doc| (doc.clone(), unsequenced(self.file_blocks(doc))))
             .collect();
         let out = ingest(self);
@@ -242,6 +237,10 @@ impl crate::pbt::reference_state::ReferenceState {
                 .filter(|id| before.get(*id) != after.get(*id))
                 .chain(written.iter().filter(|id| after.contains_key(*id)))
                 .collect();
+            if owed.contains(&doc) && !changed.is_empty() {
+                let of_two_edits = [FileSyncKind::PutBack, FileSyncKind::Overruled];
+                self.files.told_by_right.extend(of_two_edits);
+            }
             let base = self.files.merge_base.get_mut(&doc).expect("held above");
             base.blocks.retain(|block| !changed.contains(&block.id));
             base.blocks.extend(
@@ -267,7 +266,7 @@ impl crate::pbt::reference_state::ReferenceState {
 
     /// An external write left `doc`'s file short of ids: stamping them is owed.
     pub fn ids_missing_from_held_file(&mut self, doc: &EntityUri) {
-        if self.files.write_churn.contains(doc) {
+        if self.files.write_refused.contains(doc) {
             self.files
                 .merge_base
                 .get_mut(doc)
@@ -278,6 +277,9 @@ impl crate::pbt::reference_state::ReferenceState {
 
     /// Whether `doc`'s file is behind the store: a write-back of it is owed.
     pub fn write_back_owed(&self, doc: &EntityUri) -> bool {
+        if !self.files.write_refused.contains(doc) {
+            return false;
+        }
         let base = self
             .files
             .merge_base
@@ -285,6 +287,16 @@ impl crate::pbt::reference_state::ReferenceState {
             .unwrap_or_else(|| panic!("{doc} has no merge base in the model"));
         !base.ids_on_disk || base.blocks != self.file_blocks(doc)
     }
+}
+
+/// The blocks of `now` that are new or another one than in `before`.
+pub fn edited_since(before: Vec<Block>, now: Vec<Block>) -> BTreeSet<EntityUri> {
+    let before = unsequenced(before);
+    unsequenced(now)
+        .into_iter()
+        .filter(|(id, block)| before.get(id) != Some(block))
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// `blocks` by id, with the sequence every block takes from its siblings
@@ -352,10 +364,18 @@ mod tests {
     }
 
     #[test]
+    fn a_churn_owes_no_write_back() {
+        let (mut state, doc, child) = state_with_one_block_doc();
+        state.files.write_churn.insert(doc.clone());
+        edit(&mut state, &child, "after");
+        assert!(!state.write_back_owed(&doc));
+    }
+
+    #[test]
     fn a_write_back_that_lands_between_two_holds_moves_the_merge_base() {
         let (mut state, doc, child) = state_with_one_block_doc();
         state.hold_write_backs(&doc);
-        state.files.write_churn.remove(&doc);
+        state.files.end_write_fault(&doc);
         edit(&mut state, &child, "after");
         state.hold_write_backs(&doc);
         assert!(!state.write_back_owed(&doc));

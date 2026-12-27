@@ -234,6 +234,7 @@ impl InputBoxView {
                         detail: detail.into(),
                         condition: None,
                         refusals: None,
+                        question: None,
                     },
                     cx,
                 );

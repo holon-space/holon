@@ -59,6 +59,7 @@ fn set_preference_or_toast(
                 detail: format!("Couldn't save '{key}': {e:#}").into(),
                 condition: None,
                 refusals: None,
+                question: None,
             },
             cx,
         );

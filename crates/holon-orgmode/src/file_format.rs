@@ -1,10 +1,11 @@
 //! `OrgFormatAdapter` — implements `holon_core::FileFormatAdapter` for `.org`.
 //!
 //! Stateless wrapper: delegates to `holon_org_format::parser::parse_org_file`
-//! and `holon_org_format::org_renderer::OrgRenderer` so the sync controller
+//! and `holon_org_format::org_renderer::OrgRenderer` so the file sync
 //! can call parse/render through the trait without knowing the format.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Result;
 use holon_api::EntityUri;
@@ -13,7 +14,10 @@ use holon_api::block::Block;
 use holon_api::link_parser::LinkTargetClassifier;
 use holon_core::file_format::FileFormatAdapter;
 use holon_core::file_format::FileFormatParseResult;
+use holon_core::file_format::FormatRegistry;
 use holon_core::file_format::WriteTier;
+use holon_filesystem::FileSystem;
+use holon_filesystem::ScannedEntries;
 
 use crate::block_params::build_block_params;
 use crate::models::OrgBlockExt;
@@ -89,23 +93,13 @@ impl FileFormatAdapter for OrgFormatAdapter {
         OrgRenderer::render_entitys(blocks, file_path, file_id)
     }
 
-    fn positional_property_keys(&self) -> &'static [&'static str] {
-        &[
-            crate::models::org_props::SEQUENCE,
-            crate::models::org_props::LEVEL,
-        ]
-    }
-
     fn keep_subtrees(&self, disk: &str, rendered: &str, bare_ids: &[String]) -> Result<String> {
         crate::subtree::keep_subtrees(disk, rendered, bare_ids)
     }
 
     fn doc_id_from_content(&self, content: &str) -> Result<Option<EntityUri>> {
-        // BOTH carriers, not just `#+ID:`. The controller treats `None` as "no
-        // stable identity" and force-writes `#+ID: <name-chain uuid>` onto the
-        // file; for a file identified by its file-level drawer that would add a
-        // SECOND, disagreeing carrier, and the next parse rejects the file
-        // outright. Seeing the drawer here is what keeps that from happening.
+        // Both carriers, not only `#+ID:`: `None` means that the text names no
+        // page, and for a file with a file-level drawer that is wrong.
         parse_doc_uri_any_carrier(content)
     }
 
@@ -145,7 +139,7 @@ impl FileFormatAdapter for OrgFormatAdapter {
                 != b.get_property(crate::models::org_props::STARS)
             || a.get_property(crate::models::org_props::HEADLINE_END)
                 != b.get_property(crate::models::org_props::HEADLINE_END)
-        // `positional_property_keys` are left out: the ingest applies position
+        // `SEQUENCE` and `LEVEL` are left out: the ingest applies position
         // through `place`/`place_all` (ADR 0005). `STARS` stays: it is the
         // authored star count where the parent cannot derive it.
     }
@@ -283,6 +277,27 @@ impl FileFormatAdapter for OrgFormatAdapter {
             source_block_count: drops.source_block_count,
         })
     }
+}
+
+/// A registry holding org alone — the single-format vault.
+pub fn org_only_format_registry() -> Arc<FormatRegistry> {
+    Arc::new(
+        FormatRegistry::new(vec![Arc::new(OrgFormatAdapter::new())])
+            .expect("one adapter cannot contest its own extensions"),
+    )
+}
+
+/// Scan a directory for vault files through the `FileSystem` port (ADR 0011).
+///
+/// Keeps only the files that a registered format claims.
+pub async fn scan_directory(
+    fs: &dyn FileSystem,
+    root: &Path,
+    formats: &FormatRegistry,
+) -> std::io::Result<ScannedEntries> {
+    let mut scanned = fs.scan_directory(root).await?;
+    scanned.files.retain(|p| formats.handles(p));
+    Ok(scanned)
 }
 
 #[cfg(test)]

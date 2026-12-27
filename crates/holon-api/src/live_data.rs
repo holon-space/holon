@@ -30,7 +30,6 @@ use crate::delivery_ledger::ViewKey;
 
 pub mod group_by;
 pub mod home_by;
-pub mod supervision;
 
 /// Pull `_rowid` (set by `process_cdc_event`) out of a row's data, if present.
 fn extract_rowid(data: &StorageEntity) -> Option<String> {
@@ -87,15 +86,6 @@ pub struct LiveData<T: Clone + Send + Sync + 'static> {
     /// stale relative to its underlying matview — exactly the
     /// `right_sidebar` `focus_roots` flake after `NavigateBack`.
     rowid_to_key: Mutex<HashMap<String, String>>,
-    /// Per-key trace contexts of the CDC batches that last touched a key, for
-    /// consumers that run on their own task and so cannot see the applying
-    /// span. The `futures-signals` map between them carries values only, so a
-    /// downstream projection (org write-back) has no other way to name the
-    /// interaction it serves.
-    ///
-    /// Written before the keys reach the signal map, so a consumer woken by
-    /// the signal always finds the provenance already there.
-    provenance: Mutex<HashMap<String, Vec<crate::streaming::BatchTraceContext>>>,
     /// Runs with the key of every delete just before it is applied, while the
     /// map is still write-locked, so no reader sees the removal before the
     /// hook ran.
@@ -103,14 +93,6 @@ pub struct LiveData<T: Clone + Send + Sync + 'static> {
 }
 
 type DeleteHook = Box<dyn Fn(&str) + Send + Sync>;
-
-/// Keys retained in [`LiveData::provenance`] before the log is dropped whole.
-///
-/// Only mirrors whose rows carry `_change_origin` record anything, and the
-/// only consumer drains per key on every diff, so the steady state is a
-/// handful of entries; reaching the cap means the consumer is gone and the
-/// log would otherwise grow for the life of the process.
-const PROVENANCE_MAX_KEYS: usize = 4096;
 
 impl<T: Clone + Send + Sync + 'static> LiveData<T> {
     pub fn new(
@@ -143,7 +125,6 @@ impl<T: Clone + Send + Sync + 'static> LiveData<T> {
             seq_advanced: Arc::new(Notify::new()),
             items_changed: Arc::new(Notify::new()),
             rowid_to_key: Mutex::new(rowid_to_key),
-            provenance: Mutex::new(HashMap::new()),
             on_delete: OnceLock::new(),
         })
     }
@@ -160,7 +141,7 @@ impl<T: Clone + Send + Sync + 'static> LiveData<T> {
     }
 
     /// A panicking hook must not unwind the `subscribe` actor (the
-    /// Created/Updated arm of `apply_changes_with_origins` says why).
+    /// Created/Updated arm of `apply_changes` says why).
     fn run_delete_hook(&self, key: &str) {
         if let Some(hook) = self.on_delete.get() {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(key))).is_err() {
@@ -374,31 +355,12 @@ impl<T: Clone + Send + Sync + 'static> LiveData<T> {
 
     /// Apply a batch of CDC changes incrementally.
     pub fn apply_changes(&self, changes: Vec<Change<StorageEntity>>) {
-        self.apply_changes_with_origins(changes, &[]);
-    }
-
-    /// Apply a batch and record `origins` as the provenance of every key the
-    /// batch upserts, for [`take_provenance`](Self::take_provenance).
-    ///
-    /// `origins` is the batch's writing contexts — the parent first, the
-    /// consolidated writers past it after (ruling D3.a). An empty slice
-    /// records nothing: a mirror whose projection drops `_change_origin`
-    /// has no provenance to offer and must not fabricate one.
-    pub fn apply_changes_with_origins(
-        &self,
-        changes: Vec<Change<StorageEntity>>,
-        origins: &[crate::streaming::BatchTraceContext],
-    ) {
         let applied_any = !changes.is_empty();
         let mut lock = self.items.lock_mut();
         let mut rowid_map = self
             .rowid_to_key
             .lock()
             .expect("rowid_to_key mutex poisoned");
-        // Held across the loop so every key's provenance is in place before
-        // the signal map publishes it — the consumer wakes on that publish.
-        let mut provenance = (!origins.is_empty())
-            .then(|| self.provenance.lock().expect("provenance mutex poisoned"));
         for change in changes {
             match change {
                 Change::Created { data, .. } | Change::Updated { data, .. } => {
@@ -438,18 +400,6 @@ impl<T: Clone + Send + Sync + 'static> LiveData<T> {
                     if let Some(rowid) = extract_rowid(&data) {
                         rowid_map.insert(rowid, id.clone());
                     }
-                    if let Some(log) = provenance.as_deref_mut() {
-                        if log.len() >= PROVENANCE_MAX_KEYS && !log.contains_key(&id) {
-                            tracing::warn!(
-                                keys = log.len(),
-                                "LiveData: provenance log hit its cap — nothing is draining it, \
-                                 so write-back spans lose their link to the writing interaction \
-                                 until a consumer reconnects"
-                            );
-                            log.clear();
-                        }
-                        log.insert(id.clone(), origins.to_vec());
-                    }
                     lock.insert_cloned(id, Arc::new(parsed));
                 }
                 Change::Deleted { id, .. } => {
@@ -458,10 +408,6 @@ impl<T: Clone + Send + Sync + 'static> LiveData<T> {
                     // `id_fn`'s composite key never matches that. Try direct
                     // removal first (the entity-id case), then fall back to
                     // the rowid → user-key map populated by Created/Updated.
-                    if let Some(log) = provenance.as_deref_mut() {
-                        let key = rowid_map.get(&id).cloned().unwrap_or_else(|| id.clone());
-                        log.insert(key, origins.to_vec());
-                    }
                     let key = if lock.contains_key(&id) {
                         id.clone()
                     } else {
@@ -490,40 +436,11 @@ impl<T: Clone + Send + Sync + 'static> LiveData<T> {
                 }
             }
         }
-        drop(provenance);
         drop(rowid_map);
         drop(lock);
         if applied_any {
             self.items_changed.notify_waiters();
         }
-    }
-
-    /// Read, without consuming, the trace contexts of the batch that last
-    /// touched `key`.
-    ///
-    /// For stages that run BEFORE the projection consuming the diff — the home
-    /// authority reads a block to place it, then the write-back pass renders
-    /// it. The pass is the one that takes.
-    pub fn provenance_for(&self, key: &str) -> Vec<crate::streaming::BatchTraceContext> {
-        self.provenance
-            .lock()
-            .expect("provenance mutex poisoned")
-            .get(key)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Take the trace contexts of the batch that last touched `key`, if the
-    /// mirror behind it carries `_change_origin`.
-    ///
-    /// Draining: a projection attributes each diff once, and a key that is
-    /// re-read without a new batch has no interaction left to name.
-    pub fn take_provenance(&self, key: &str) -> Vec<crate::streaming::BatchTraceContext> {
-        self.provenance
-            .lock()
-            .expect("provenance mutex poisoned")
-            .remove(key)
-            .unwrap_or_default()
     }
 
     /// Spawn a background task that listens to the CDC stream and applies
@@ -623,7 +540,7 @@ impl<T: Clone + Send + Sync + 'static> LiveData<T> {
                 if let Some(d) = crate::latency_slo::fault_injection::delivery_delay() {
                     std::thread::sleep(d * change_count.max(1) as u32);
                 }
-                live.apply_changes_with_origins(changes, &origins);
+                live.apply_changes(changes);
                 crate::latency_e2e::rows_delivered(
                     source_name,
                     feed,
@@ -1007,9 +924,9 @@ pub fn reporting_cursor() -> Option<Arc<DeliveryCursor>> {
 /// It exists for one reason: [`replace_all`](Self::replace_all) lives here and
 /// nowhere else. A whole-set replacement invalidates the CDC bookkeeping a
 /// matview mirror keeps (`rowid_to_key`, which is how a CDC delete finds its
-/// key, and the per-key `provenance` log), and the mirror has no way to
-/// rebuild either from a set it did not ingest. Rather than leave the two
-/// silently stale on a mirror, the operation is simply not reachable from one:
+/// key), and the mirror has no way to rebuild it from a set it did not ingest.
+/// Rather than leave it silently stale on a mirror, the operation is simply not
+/// reachable from one:
 /// `LiveData::new` yields an `Arc<LiveData<T>>` with no `replace_all` on it.
 ///
 /// Everything else forwards by `Deref`, so a holder still reads and writes

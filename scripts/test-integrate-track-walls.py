@@ -42,6 +42,7 @@ STEP_TIMES = {
     "featuremap": [1778, 1621, 2907, 5392, 2244, 2088, 6486, 1578, 1073, 980],
     "guests-verify": [2, 2, 2, 6, 2, 9, 7, 3, 2, 2],
     "extra-nextest": [1854, 2903, 3824, 3577, 4334, 3573, 3901, 4733, 3663, 3233],
+    "file-sync-core": [2100] * 10,  # an estimate (25 to 45 min on the Mac), not a measured time
     "windowed-gate": [487, 586, 1078, 982, 752, 612, 900, 840, 826, 829],
     "keystone-smoke": [210, 238, 561, 507, 1211, 822, 554, 717, 326, 392],
     "check-release-shape": [47, 103, 168, 311, 427, 448, 494, 229, 59, 162],

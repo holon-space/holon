@@ -6,10 +6,10 @@
 //! @c4 uses holon-filesystem "filesystem ports" "Rust"
 //! @c4 uses holon-org-format "org parse/render" "Rust"
 //!
-//! Org-mode disk I/O and sync layer.
+//! Org-mode disk I/O.
 //!
-//! This crate handles file watching, bidirectional sync between org files and
-//! the block store, and DI wiring. Format-level concerns (parsing, rendering,
+//! This crate holds the org file format, the seed of the default pages, the
+//! home of a block and DI wiring. Format-level concerns (parsing, rendering,
 //! diffing) live in `holon-org-format` and are re-exported here so external //
 //! ALLOW(compatibility): re-export bridge during the org-format split
 //! callers keep working through the crate split.
@@ -40,10 +40,7 @@ pub mod block_params;
 pub mod di;
 pub mod file_format;
 pub mod file_io;
-pub mod file_sync_controller;
-pub mod file_watcher;
 pub mod home_authority;
-pub mod orgmode_sync_provider;
 pub mod writeback_guard;
 
 // Re-export key types
@@ -52,29 +49,16 @@ pub use block_params::build_block_params;
 #[cfg(feature = "di")]
 pub use di::AssetSeedGate;
 #[cfg(feature = "di")]
-pub use di::BootSeedAnswer;
-#[cfg(feature = "di")]
-pub use di::BootSeedGate;
-#[cfg(feature = "di")]
-pub use di::FileWatcherReadySignal;
-#[cfg(feature = "di")]
 pub use di::OrgModeConfig;
-#[cfg(feature = "di")]
-pub use di::OrgSyncIdleSignal;
-#[cfg(feature = "di")]
-pub use di::VaultBacklogDrained;
-// Sync providers and adapters
 pub use file_format::OrgFormatAdapter;
+pub use file_format::org_only_format_registry;
+pub use file_format::scan_directory;
 // File I/O utilities for org-mode files
 pub use file_io::{
     delete_source_block, format_api_source_block, format_block_result, format_header_args,
     format_header_args_from_values, format_org_source_block, insert_source_block,
     update_source_block, value_to_header_arg_string,
 };
-pub use file_sync_controller::org_only_format_registry;
-pub use file_watcher::FileEvent;
-pub use file_watcher::VaultFileWatcher;
-pub use file_watcher::classify_change_to_event;
 // Core types
 // Note: Block is NOT re-exported here to avoid duplicate type issues with
 // flutter_rust_bridge Use holon_api::block::Block directly instead
@@ -92,6 +76,5 @@ pub use models::get_block_file_path;
 pub use models::org_props;
 pub use models::render_document_header;
 pub use org_renderer::OrgRenderer;
-pub use orgmode_sync_provider::OrgModeSyncProvider;
 pub use parser::ParseResult;
 pub use parser::parse_org_file;

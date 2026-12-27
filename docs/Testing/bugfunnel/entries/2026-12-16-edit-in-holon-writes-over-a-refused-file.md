@@ -4,7 +4,7 @@ date: 2026-12-16
 gap: COVERAGE
 secondary: null
 model: SPEC-COVERAGE
-spec: docs/Testing/ModelChecking/ShareBootWriteback.tla
+spec: docs/Testing/ModelChecking/FileMove.tla
 status: FIXED
 summary: >-
   After Holon refuses a saved file, the next edit of that page in Holon writes

@@ -2,7 +2,6 @@
 # land gate. Format and checks: crates/holon-integration-tests/tests/keystone_tour.rs
 {"engages":["inv-editor-text/mirror","inv-sql-budget"],"transition":{"SplitBlock":{"block_id":"block:c1","position":2}}}
 {"engages":["inv-editor-text/mirror","inv-sql-budget"],"transition":{"DenseProjectionEdit":{"parent_id":"block:structural-page","edit":{"CreateChild":{"place":{"Before":5},"content":"sxjddu","tags":["ops","review"],"properties":{}}}}}}
-{"engages":["inv-editor-text/mirror","inv-sql-budget"],"transition":{"FullSync":null}}
 {"engages":["inv-editor-text/mirror","inv-sql-budget"],"transition":{"EmitMcpData":null}}
 {"engages":["inv-editor-text/mirror","inv-shape-gate-refuses-illegal-writes","inv-shape-sim-matches-authority","inv-sql-budget"],"transition":{"EditDecisionSubtree":{"root":"block:kd-1","edit":{"AddOption":{"id":"kd-first-0-e","key":"e","label":"Option e"}}}}}
 {"engages":["inv-editor-text/mirror","inv-shape-gate-refuses-illegal-writes","inv-shape-sim-matches-authority","inv-sql-budget"],"transition":{"MoveBlockBetweenFiles":{"block_id":"block:archive-80","source_doc":"block:archive","target_doc":"block:decision-page","order":"SourceFirst"}}}
@@ -77,7 +76,7 @@
 {"engages":["inv-editor-text/mirror","inv-render-only-block-draws-its-render","inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"SplitBlock":{"block_id":"block:archive-79","position":7}}}
 {"engages":["inv-editor-caret/mirror","inv-editor-text/mirror","inv-render-only-block-draws-its-render","inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"MoveCursor":{"byte_position":2}}}
 {"engages":["inv-editor-caret/mirror","inv-editor-text/mirror","inv-render-only-block-draws-its-render","inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"MoveBlockBetweenFiles":{"block_id":"block:archive-39","source_doc":"block:archive","target_doc":"block:forward-edge-page","order":"TargetFirst"}}}
-{"engages":["inv-render-only-block-draws-its-render","inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"TriggerSlashCommand":{"block_id":"block::split-19"}}}
+{"engages":["inv-render-only-block-draws-its-render","inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"TriggerSlashCommand":{"block_id":"block::split-27"}}}
 {"engages":["inv-render-only-block-draws-its-render","inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"CreateBlockUnderFocus":{"content":"jka","id":null}}}
 {"engages":["inv-render-only-block-draws-its-render","inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"WritePrivateFieldGenerically":{"id":"block:archive-23","field":"parent_id","via":"mcp_set_field","value":"block:archive-76"}}}
 {"engages":["inv-render-only-block-draws-its-render","inv-shape-gate-refuses-illegal-writes","inv-sql-budget","inv-unparseable-render-is-error-node"],"transition":{"MoveBlockBetweenFiles":{"block_id":"block:archive-91","source_doc":"block:archive","target_doc":"block:decision-page","order":"TargetFirst"}}}

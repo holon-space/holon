@@ -303,3 +303,220 @@ async fn id_form_links_resolve_trivially_and_externals_are_skipped() {
         "id-form link resolves trivially; external URL links are not block links"
     );
 }
+
+/// Links by title in one batch of the writer, whatever the order of its ops.
+mod batch_links {
+    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
+
+    use holon_core::BatchOp;
+    use holon_core::EventOrigin;
+    use holon_core::OriginTaggedWrites;
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const TITLES: [&str; 3] = ["Pasta", "Quince", "Medlar"];
+
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        /// Creates the page of this title, or writes it again.
+        Page(usize),
+        /// Creates this line with a link to the title, or changes its link.
+        Line(usize, usize),
+        DeletePage(usize),
+    }
+    use Step::*;
+
+    #[derive(Debug, Clone)]
+    struct Case {
+        before: Vec<Step>,
+        batch: Vec<Step>,
+    }
+
+    /// What the steps leave: at most one page has a title at a time.
+    #[derive(Default)]
+    struct Model {
+        pages: BTreeMap<usize, String>,
+        lines: BTreeMap<usize, usize>,
+        created: usize,
+        /// Pages written since `written` was cleared, and if one was deleted.
+        written: BTreeSet<String>,
+        deleted_a_written_page: bool,
+    }
+
+    impl Model {
+        fn op(&mut self, step: Step) -> Option<(&'static str, holon_api::StorageEntity)> {
+            match step {
+                Page(title) => {
+                    let known = self.pages.get(&title).cloned();
+                    let id = known.clone().unwrap_or_else(|| {
+                        self.created += 1;
+                        format!("page-{}", self.created)
+                    });
+                    self.pages.insert(title, id.clone());
+                    self.written.insert(id.clone());
+                    let mut params = create_params(&id, TITLES[title]);
+                    let tags = vec![Value::String("Page".to_string())];
+                    params.insert("tags".into(), Value::Array(tags));
+                    Some((known.map_or("create", |_| "update"), params))
+                }
+                Line(line, title) => {
+                    let known = self.lines.insert(line, title).is_some();
+                    let name = TITLES[title];
+                    let mut params = create_params(&format!("line-{line}"), &format!("see {name}"));
+                    let marks = name_link_marks(name, 4, 4 + name.len());
+                    params.insert("marks".into(), Value::String(marks));
+                    Some((if known { "update" } else { "create" }, params))
+                }
+                DeletePage(title) => {
+                    let id = self.pages.remove(&title)?;
+                    self.deleted_a_written_page |= self.written.contains(&id);
+                    let id = Value::String(format!("block:{id}"));
+                    Some(("delete", HashMap::from([("id".into(), id)])))
+                }
+            }
+        }
+
+        fn links(&self) -> BTreeMap<String, Option<String>> {
+            (self.lines.iter())
+                .map(|(line, title)| {
+                    let page = self.pages.get(title).map(|id| format!("block:{id}"));
+                    (format!("block:line-{line}"), page)
+                })
+                .collect()
+        }
+    }
+
+    async fn stored_links(
+        handle: &holon::storage::turso::DbHandle,
+    ) -> BTreeMap<String, Option<String>> {
+        let sql = "SELECT source_block_id, resolved_id FROM block_links";
+        let rows = handle.query(sql, HashMap::new()).await.expect("links");
+        rows.iter()
+            .map(|row| {
+                let text = |column| row.get(column).and_then(|v| v.as_string());
+                let line = text("source_block_id").expect("a source").to_string();
+                (line, text("resolved_id").map(str::to_string))
+            })
+            .collect()
+    }
+
+    /// The links after `case`, its batch as one batch or op by op, against the
+    /// model.
+    async fn links_follow_the_titles(case: &Case, as_batch: bool) -> Result<(), String> {
+        let (_backend, handle) = TursoBackend::new_in_memory().await.expect("turso");
+        setup_schema(&handle).await;
+        let provider = provider(handle.clone());
+        let entity = EntityName::new(ENTITY);
+        let mut model = Model::default();
+        let one_by_one = |ops: Vec<(&'static str, holon_api::StorageEntity)>| async {
+            for (op, params) in ops {
+                let done = provider.execute_operation(&entity, op, params).await;
+                done.unwrap_or_else(|e| panic!("{op} in {case:?}: {e}"));
+            }
+        };
+        one_by_one(case.before.iter().filter_map(|s| model.op(*s)).collect()).await;
+        let start = stored_links(&handle).await;
+        if start != model.links() {
+            return Err(format!(
+                "before the batch: {start:?}, wanted {:?}",
+                model.links()
+            ));
+        }
+
+        model.written.clear();
+        model.deleted_a_written_page = false;
+        let ops: Vec<_> = case.batch.iter().filter_map(|s| model.op(*s)).collect();
+        if as_batch {
+            let ops = (ops.into_iter())
+                .map(|(op, params)| BatchOp::data(op, params))
+                .collect();
+            let done = provider
+                .execute_batch_with_origin(&entity, ops, EventOrigin::Loro)
+                .await;
+            if let Err(e) = done {
+                // A page written and deleted in one batch has a tag without a
+                // row: the store refuses the whole batch.
+                assert!(model.deleted_a_written_page, "{case:?}: {e}");
+                let now = stored_links(&handle).await;
+                return (now == start)
+                    .then_some(())
+                    .ok_or_else(|| format!("refused, but {start:?} became {now:?}"));
+            }
+        } else {
+            one_by_one(ops).await;
+        }
+        let (now, wanted) = (stored_links(&handle).await, model.links());
+        (now == wanted)
+            .then_some(())
+            .ok_or_else(|| format!("{now:?}, wanted {wanted:?}"))
+    }
+
+    fn steps(len: std::ops::RangeInclusive<usize>) -> impl Strategy<Value = Vec<Step>> {
+        let step = prop_oneof![
+            3 => (0..TITLES.len()).prop_map(Page),
+            4 => (0..3usize, 0..TITLES.len()).prop_map(|(line, title)| Line(line, title)),
+            2 => (0..TITLES.len()).prop_map(DeletePage),
+        ];
+        proptest::collection::vec(step, len)
+    }
+
+    /// The steps of a batch: a projection names each line once.
+    fn batch() -> impl Strategy<Value = Vec<Step>> {
+        steps(1..=8).prop_map(|mut steps| {
+            let mut lines = BTreeSet::new();
+            steps.retain(|step| !matches!(step, Line(line, _) if !lines.insert(*line)));
+            steps
+        })
+    }
+
+    fn fixed(before: &[Step], batch: &[Step]) -> Case {
+        Case {
+            before: before.to_vec(),
+            batch: batch.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_batch_links_each_line_to_the_page_of_its_title() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let check = |case: &Case| -> Result<(), String> {
+            for (way, as_batch) in [("one by one", false), ("one batch", true)] {
+                runtime
+                    .block_on(links_follow_the_titles(case, as_batch))
+                    .map_err(|e| format!("{way}: {case:?}: {e}"))?;
+            }
+            Ok(())
+        };
+        let wrong: Vec<String> = [
+            fixed(&[], &[Page(0), Line(0, 0)]),
+            fixed(&[], &[Line(0, 0), Page(0)]),
+            fixed(&[Page(0)], &[Line(0, 0)]),
+            fixed(&[], &[Line(0, 0)]),
+            fixed(&[Page(0)], &[Line(0, 0), DeletePage(0)]),
+            fixed(&[Page(0)], &[DeletePage(0), Line(0, 0)]),
+            fixed(&[], &[Page(0), Line(0, 0), DeletePage(0)]),
+            fixed(&[Page(0), Line(0, 0)], &[DeletePage(0), Page(0)]),
+            fixed(&[Page(0)], &[DeletePage(0), Page(0), Line(0, 0)]),
+        ]
+        .iter()
+        .filter_map(|case| check(case).err())
+        .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+
+        let config = ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        };
+        proptest!(config, |(before in steps(0..=5), batch in batch())| {
+            check(&Case { before, batch }).map_err(TestCaseError::fail)?;
+        });
+    }
+}

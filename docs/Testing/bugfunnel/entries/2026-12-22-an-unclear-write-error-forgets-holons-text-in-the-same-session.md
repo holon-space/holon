@@ -4,7 +4,7 @@ date: 2026-12-22
 gap: COVERAGE
 secondary: null
 model: SPEC-COVERAGE  # model work: holon-work#2115
-spec: docs/Testing/ModelChecking/ShareFileBase.tla
+spec: docs/Testing/ModelChecking/FileHang.tla
 status: PARTIAL
 summary: >-
   After a write of a page file that failed without saying whether the new text

@@ -27,6 +27,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 use holon_api::Value;
+use holon_app::file_sync::FileSyncStarted;
+use holon_filesystem::crash_injection::hold_next_render;
+use holon_filesystem::crash_injection::release_render;
+use holon_filesystem::crash_injection::render_held;
 use holon_integration_tests::polling::Probe;
 use holon_integration_tests::polling::wait_until;
 use holon_integration_tests::test_environment::TestEnvironment;
@@ -40,15 +44,13 @@ use opentelemetry_sdk::trace::SpanData;
 /// descend from it.
 const ROOT_SPAN: &str = "interaction.dispatch";
 
-/// Spans that must share the root's trace id: both operation rungs, the Turso
-/// write the projection issues, and the org write-back that consumes the
-/// change.
+/// Spans that must share the root's trace id: both operation rungs and the
+/// Turso write the projection issues.
 const REQUIRED_SPANS: &[&str] = &[
     "dispatcher.execute_operation",
     "backend.execute_operation",
     "execute",
     "commit_internal",
-    "provider.orgmode.sync_changes",
 ];
 
 /// Spans that root a trace of their own by construction: long-lived actors and
@@ -57,10 +59,9 @@ const REQUIRED_SPANS: &[&str] = &[
 /// interaction's root.
 const BACKGROUND_ROOTS: &[&str] = &["live_data.subscribe_actor", "live_data.stream_next"];
 
-/// The coalesced org write-back pass. Both ends of the channel feeding it are
-/// tasks spawned at container construction, so its only possible attribution is
-/// the context the block feed carried on the message.
-const ORG_WRITE_BACK_PASS: &str = "org.on_block_feed";
+/// One write of a page into its file. It runs on a task of the file sync, so
+/// its only possible attribution is the context of the batch of the store.
+const ORG_WRITE_BACK_PASS: &str = "file_sync.write_out";
 
 /// One batch applied to a reactive mirror.
 const MIRROR_APPLY: &str = "live_data.apply_batch";
@@ -91,47 +92,47 @@ pub(super) async fn pick_target(session: &holon_frontend::FrontendSession) -> St
         .expect("seeded vault must contain an editable content block")
 }
 
-/// The document of the write queued first, and the one of the observed write.
-const AHEAD_DOC: &str = "trace-ahead";
-const OWN_DOC: &str = "trace-own";
+const DOC: &str = "trace-own";
 
-/// Park the write-back loop in a vault scan and queue a write to
-/// [`AHEAD_DOC`], so that the next write shares its write-back pass and is not
-/// the pass's first writer.
+/// Hold a write-out of [`DOC`] at its file and make one more edit, so that the
+/// next write-out serves that edit first and then the observed one.
 async fn queue_another_write_first(env: &TestEnvironment) {
     env.settle().await;
-    env.org_fs.hold_scans();
-    env.org_fs.scan_parked().await;
-    set_content(env, AHEAD_DOC).await;
-    wait_for_queued_documents(env, 1).await;
-}
-
-async fn set_content(env: &TestEnvironment, block: &str) {
-    let params = HashMap::from([
-        ("id".to_string(), Value::String(format!("block:{block}"))),
-        ("field".to_string(), Value::String("content".to_string())),
-        ("value".to_string(), Value::String("edited".to_string())),
-    ]);
-    env.execute_operation("block", "set_field", params)
-        .await
-        .unwrap_or_else(|e| panic!("edit {block}: {e:#}"));
-}
-
-/// Wait until `n` documents have a re-render queued.
-async fn wait_for_queued_documents(env: &TestEnvironment, n: usize) {
-    let idle = env
-        .injector()
-        .expect("a booted app has an injector")
-        .resolve::<holon_orgmode::OrgSyncIdleSignal>();
-    wait_until("documents queued for write-back", HANG, || async {
-        let documents = idle.queued_renders().documents();
-        match documents.len() == n {
+    hold_next_render(env.org_file_path(&format!("{DOC}.org")));
+    set_content(env, "held").await;
+    wait_until("the write-out waits at the file", HANG, || async {
+        match render_held() {
             true => Probe::Reached(()),
-            false => Probe::NotYet(format!("{documents:?}, not {n}")),
+            false => Probe::NotYet("no write-out".to_string()),
         }
     })
     .await
     .unwrap();
+    set_content(env, "ahead").await;
+}
+
+async fn set_content(env: &TestEnvironment, text: &str) {
+    let params = HashMap::from([
+        ("id".to_string(), Value::String(format!("block:{DOC}"))),
+        ("field".to_string(), Value::String("content".to_string())),
+        ("value".to_string(), Value::String(text.to_string())),
+    ]);
+    env.execute_operation("block", "set_field", params)
+        .await
+        .unwrap_or_else(|e| panic!("write {text}: {e:#}"));
+}
+
+/// Until the file sync heard each edit that the store has.
+async fn heard_by_the_file_sync(env: &TestEnvironment) {
+    let injector = env.injector().expect("a booted app has an injector");
+    if let Some(loro) = env.loro_sync_handle() {
+        loro.wait_settled().await.expect("the Loro projection");
+    }
+    let sync = injector.resolve_async::<FileSyncStarted>().await;
+    let emitted = env.engine().db_handle().cdc_emitted_watermark();
+    let views = env.engine().matview_manager();
+    let heard = tokio::time::timeout(HANG, sync.hear_through(views, emitted)).await;
+    heard.expect("the file sync hears in time").unwrap();
 }
 
 fn is_block_apply(span: &SpanData) -> bool {
@@ -188,12 +189,10 @@ fn one_connected_trace(behind_another_write: bool) {
     runtime.clone().block_on(async move {
         let env = TestEnvironment::new(runtime.clone()).unwrap();
         if behind_another_write {
-            for id in [AHEAD_DOC, OWN_DOC] {
-                let org = format!("* seeded\n:PROPERTIES:\n:ID: {id}\n:END:\n");
-                env.write_org_file(&format!("{id}.org"), &org)
-                    .await
-                    .expect("seed a document");
-            }
+            let org = format!("* seeded\n:PROPERTIES:\n:ID: {DOC}\n:END:\n");
+            env.write_org_file(&format!("{DOC}.org"), &org)
+                .await
+                .expect("seed a document");
         }
         env.start_app(true).await.expect("start_app");
 
@@ -206,7 +205,7 @@ fn one_connected_trace(behind_another_write: bool) {
 
         let target_id = if behind_another_write {
             queue_another_write_first(&env).await;
-            format!("block:{OWN_DOC}")
+            format!("block:{DOC}")
         } else {
             pick_target(&session).await
         };
@@ -238,8 +237,8 @@ fn one_connected_trace(behind_another_write: bool) {
         .expect("set_field dispatch");
 
         if behind_another_write {
-            wait_for_queued_documents(&env, 2).await;
-            env.org_fs.release_scans();
+            heard_by_the_file_sync(&env).await;
+            release_render();
         }
 
         // The write-back trails the op return. Settled, every pass that serves
@@ -320,14 +319,17 @@ fn one_connected_trace(behind_another_write: bool) {
         // descends from its root by parenthood. Scoped to named spans, so
         // concurrent background work in the same window cannot move it.
         let reachable = descendants_of(&spans, root);
-        for required in REQUIRED_SPANS {
+        // A write-out that serves another edit first is a child of that edit
+        // and links this one: (d) covers it.
+        let own_pass = (!behind_another_write).then_some(ORG_WRITE_BACK_PASS);
+        for required in REQUIRED_SPANS.iter().copied().chain(own_pass) {
             assert!(
-                in_trace.iter().any(|s| &s.name == required),
+                in_trace.iter().any(|s| s.name == required),
                 "trace {interaction_trace} is BROKEN at `{required}`: it is absent from the \
                  interaction's trace. Spans in trace: {:?}",
                 in_trace.iter().map(|s| &s.name).collect::<Vec<_>>()
             );
-            for span in in_trace.iter().filter(|s| &s.name == required) {
+            for span in in_trace.iter().filter(|s| s.name == required) {
                 assert!(
                     reachable.contains(&span.span_context.span_id()),
                     "`{required}` carries the interaction's trace id but does not descend from \
@@ -411,11 +413,8 @@ fn one_connected_trace(behind_another_write: bool) {
             .iter()
             .filter(|a| own.contains(&a.span_context.span_id()));
 
-        // (d) THE WRITE-BACK PASS IS BILLABLE. `org.on_block_feed` runs on the
-        // file-sync controller task, spawned at container construction, and is
-        // fed over a channel by a second such task — so before the provenance
-        // the feed now carries, it could only be a child of the process boot.
-        // It names the pass that WROTE the row, as its parent or in a link.
+        // (d) THE WRITE-BACK PASS IS BILLABLE. It names the pass that WROTE
+        // the row, as its parent or in a link.
         let write_backs: Vec<&SpanData> = spans
             .iter()
             .filter(|s| s.name == ORG_WRITE_BACK_PASS)
@@ -426,11 +425,8 @@ fn one_connected_trace(behind_another_write: bool) {
              write-back, so the attribution below would be vacuous"
         );
         let apply_traces: Vec<String> = own_applies.map(|a| trace_id(a)).collect();
-        // Existence, not universality: the controller also runs passes no
-        // interaction asked for — boot seeding, the ingest poll — and those are
-        // roots of their own, because the task they run on is spawned at
-        // container construction and holds no span to inherit. The claim is
-        // that the pass serving THIS write is billed to it.
+        // Existence, not universality: the write-out of a page that the boot
+        // seeded is a root of its own.
         assert!(
             write_backs
                 .iter()

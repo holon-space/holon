@@ -738,11 +738,11 @@ step_field_via_json!(
             block: holon_api::EntityUri::block("blk-a"),
             disk_text: "old".to_string(),
             text: "new".to_string(),
-            watcher_sees: false,
+            when: crate::types::EditAtShareEnd::Unseen,
         },
-        crate::types::FileAtShareEnd::Held {
+        crate::types::FileAtShareEnd::Pasted {
             foreign: holon_api::EntityUri::block("blk-b"),
-            exit: crate::types::HeldFileExit::KeepCopy,
+            cut: true,
         },
     ]
 );

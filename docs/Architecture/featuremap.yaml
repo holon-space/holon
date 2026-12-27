@@ -477,7 +477,7 @@ areas:
         transitions: [StaleExternalRewrite, ExternalWriteWhileFocused, ExternalWriteSameBlockFocused]
         ruled_by: Model.md inv 1, 6
         mode_axes: File adapter; Merge fidelity
-        entry: "`crates/holon-orgmode/src/`"
+        entry: "`crates/holon-file-sync/src/decide/take.rs`"
       - feature: Page identity / name chains
         what: A page's file path is its chain of **page** ancestors
         transitions: [RenamePage, BlockToPage, CreatePageAtFreedPath]
@@ -489,9 +489,9 @@ areas:
         what: Creating, renaming, deleting docs and dirs on disk
         transitions: [CreateDocument, RenameDocument, DeleteDocument, CreateDirectory]
         invariants: [inv-no-write-outside-vault-root]
-        ruled_by: "[0011](../adr/0011-filesystem-port-trait.md)"
+        ruled_by: "[0011](../adr/0011-filesystem-port-trait.md); [0038](../adr/0038-file-sync-core.md)"
         mode_axes: File adapter
-        entry: "`crates/holon-filesystem/src/`"
+        entry: "`crates/holon-file-sync/src/`, `crates/holon-file-sync-ports/src/disk.rs`"
       - feature: Tombstones
         what: A tombstone outlives every registered replica's base
         pin_note: "*(no keystone invariant)*"
@@ -733,12 +733,12 @@ areas:
         entry: "`crates/holon-sharing/src/alias_ledger.rs`"
         unpinned_exempt: crate-local `tests/inc56_pbt.rs`
       - feature: Mount boundary
-        what: A writable shared page's org file takes outside edits; Holon writes it by swap against a persisted Base and holds it only at boot without a Base or for a foreign id
-        pin_note: "`crates/holon-orgmode/tests/a_registered_mount_file_takes_edits_after_boot.rs` (crate-local)"
-        ruled_by: "Model.md inv 11; [0037](../adr/0037-shared-page-file-takes-outside-edits.md)"
+        what: A writable shared page's org file takes outside edits by the rules of every page file; a store change writes to one document
+        pin_note: "`crates/holon-integration-tests/tests/boot_suite/an_edit_of_a_shared_block_in_its_file_arrives.rs` (boot suite)"
+        ruled_by: "Model.md inv 11; [0037](../adr/0037-shared-page-file-takes-outside-edits.md); [0038](../adr/0038-file-sync-core.md)"
         mode_axes: Transport; File adapter
-        entry: "`crates/holon-filesystem/src/file_sync_controller.rs`"
-        unpinned_exempt: crate-local `crates/holon-orgmode/tests/a_registered_mount_file_takes_edits_after_boot.rs`
+        entry: "`crates/holon-file-sync/src/lib.rs`"
+        unpinned_exempt: boot suite `crates/holon-integration-tests/tests/boot_suite/an_edit_of_a_shared_block_in_its_file_arrives.rs`
       - feature: Page-share placement
         what: A shared page keeps its identity on every peer; where a peer hangs it is that peer's own placement record
         transitions: [SharePage, MovePlacedRoot]

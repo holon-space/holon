@@ -12,6 +12,8 @@ use holon_api::Block;
 use holon_api::EntityName;
 use holon_api::EntityUri;
 use holon_api::Value;
+use holon_conditions::ConditionKind;
+use holon_filesystem::FileSystem;
 use holon_integration_tests::TestEnvironment;
 use holon_integration_tests::polling::wait_for_file_condition;
 use holon_loro::DocScope;
@@ -320,22 +322,21 @@ fn a_loro_doc_holding_invalid_typed_fields_boots_reads_defaults_and_discloses() 
     });
 }
 
-/// An org drawer key naming the `block_type` column is refused for every
-/// value, valid or not, as `build_block_params` refuses it: the block boots
-/// untyped, nothing is unreadable, and the write-back no longer carries the
-/// key.
+/// An org drawer key naming the `block_type` column never reaches that field,
+/// valid value or not. The person's own line stays in the file byte for byte,
+/// across edits on both sides and a restart, so nothing has to be told.
 fn a_block_type_drawer_is_refused(value: &str) {
     let rt = runtime();
     rt.clone().block_on(async move {
-        let env = TestEnvironment::new(rt.clone()).unwrap();
-        env.write_org_file(
-            "drawer.org",
-            &format!(
-                "* drawer probe\n:PROPERTIES:\n:ID: bt-drawer-probe\n:block_type: {value}\n:END:\n"
-            ),
-        )
-        .await
-        .expect("write drawer.org");
+        let mut env = TestEnvironment::new(rt.clone()).unwrap();
+        let written = |headline: &str| {
+            format!(
+                "* {headline}\n:PROPERTIES:\n:ID: bt-drawer-probe\n:block_type: {value}\n:END:\n"
+            )
+        };
+        env.write_org_file("drawer.org", &written("drawer probe"))
+            .await
+            .expect("write drawer.org");
         env.start_app(true)
             .await
             .expect("start_app with the drawer");
@@ -345,53 +346,144 @@ fn a_block_type_drawer_is_refused(value: &str) {
         env.wait_for_loro_quiescence(Duration::from_secs(10)).await;
 
         let mut failures: Vec<String> = Vec::new();
-        let projected = view_block(&env, "block:bt-drawer-probe").await.block_type;
-        if projected.is_some() {
-            failures.push(format!("the block view reads block_type {projected:?}"));
-        }
-        let held = authority_block(&env, "block:bt-drawer-probe")
-            .await
-            .block_type;
-        if held.is_some() {
-            failures.push(format!("the authority reads block_type {held:?}"));
-        }
-        let raised = unreadable_conditions(&env);
-        if !raised.is_empty() {
-            failures.push(format!("block_field_unreadable raised: {raised:?}"));
-        }
-
-        service(&env)
-            .execute_operation(
-                &EntityName::new("block"),
-                "set_field",
-                set_field_params(
-                    "block:bt-drawer-probe",
-                    "content",
-                    Value::String("drawer edited".into()),
-                ),
-            )
-            .await
-            .unwrap_or_else(|e| panic!("editing the content must land: {e:#}"));
-        let path = env.org_file_path("drawer.org");
-        let file = match wait_for_file_condition(
-            env.org_fs.as_ref(),
-            &path,
-            |c| c.contains("drawer edited"),
-            Duration::from_secs(30),
+        note_drawer_in_the_store(&env, "boot", &mut failures).await;
+        edit_and_compare_the_file(&env, "drawer edited", &written, &mut failures).await;
+        note_drawer_in_the_store(&env, "after the edit", &mut failures).await;
+        edit_the_file_and_compare_the_block(
+            &env,
+            "drawer edited",
+            "drawer edited outside",
+            &mut failures,
         )
-        .await
-        {
-            Ok(file) => file,
-            Err(hung) => {
-                failures.push(format!("the edit never reached the file: {hung}"));
-                hung.last_value
-            }
-        };
-        if file.contains(":block_type:") {
-            failures.push(format!("the write-back carries the refused key:\n{file}"));
-        }
+        .await;
+        note_drawer_in_the_store(&env, "after the edit outside", &mut failures).await;
+
+        env.stop_app().await.expect("stop_app");
+        env.start_app(true).await.expect("restart with the drawer");
+        env.wait_for_loro_quiescence(Duration::from_secs(10)).await;
+        note_drawer_in_the_store(&env, "after the restart", &mut failures).await;
+        edit_and_compare_the_file(&env, "drawer edited twice", &written, &mut failures).await;
+        note_drawer_in_the_store(&env, "after the second edit", &mut failures).await;
+        edit_the_file_and_compare_the_block(
+            &env,
+            "drawer edited twice",
+            "drawer edited outside twice",
+            &mut failures,
+        )
+        .await;
+        note_drawer_in_the_store(&env, "after the second edit outside", &mut failures).await;
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     });
+}
+
+async fn note_drawer_in_the_store(env: &TestEnvironment, when: &str, failures: &mut Vec<String>) {
+    let id = "block:bt-drawer-probe";
+    let projected = view_block(env, id).await.block_type;
+    if projected.is_some() {
+        failures.push(format!(
+            "{when}: the block view reads block_type {projected:?}"
+        ));
+    }
+    let held = authority_block(env, id).await.block_type;
+    if held.is_some() {
+        failures.push(format!("{when}: the authority reads block_type {held:?}"));
+    }
+    let raised: Vec<String> = env
+        .injector()
+        .expect("booted injector")
+        .resolve::<Arc<holon_conditions::ConditionBus>>()
+        .current()
+        .into_iter()
+        .filter(|c| {
+            matches!(
+                c.reason,
+                ConditionKind::BlockFieldUnreadable { .. }
+                    | ConditionKind::VaultIngestFailed(_)
+                    | ConditionKind::FileSync(_)
+            )
+        })
+        .map(|c| format!("{c:?}"))
+        .collect();
+    if !raised.is_empty() {
+        failures.push(format!("{when}: raised: {raised:?}"));
+    }
+}
+
+/// Edits the headline in the file; Holon takes it and leaves the file as it is.
+async fn edit_the_file_and_compare_the_block(
+    env: &TestEnvironment,
+    was: &str,
+    headline: &str,
+    failures: &mut Vec<String>,
+) {
+    let path = env.org_file_path("drawer.org");
+    let old = env.org_fs.read_to_string(&path).await.expect("read");
+    let new = old.replacen(&format!("* {was}\n"), &format!("* {headline}\n"), 1);
+    assert_ne!(old, new, "the file has no headline {was:?}");
+    env.write_org_file("drawer.org", &new)
+        .await
+        .expect("edit the file");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let held = view_block(env, "block:bt-drawer-probe").await.content;
+        if held == headline {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            failures.push(format!("{headline:?} never reached Holon: {held:?}"));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    env.wait_for_loro_quiescence(Duration::from_secs(10)).await;
+    let now = env.org_fs.read_to_string(&path).await.expect("read");
+    if now != new {
+        failures.push(format!("{headline:?}: Holon changed the file:\n{now}"));
+    }
+}
+
+/// Edits the headline in Holon; the file then holds `written(headline)` below
+/// the page id that Holon puts on its first line.
+async fn edit_and_compare_the_file(
+    env: &TestEnvironment,
+    headline: &str,
+    written: &impl Fn(&str) -> String,
+    failures: &mut Vec<String>,
+) {
+    service(env)
+        .execute_operation(
+            &EntityName::new("block"),
+            "set_field",
+            set_field_params(
+                "block:bt-drawer-probe",
+                "content",
+                Value::String(headline.into()),
+            ),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("editing the content must land: {e:#}"));
+    let file = match wait_for_file_condition(
+        env.org_fs.as_ref(),
+        &env.org_file_path("drawer.org"),
+        |c| c.contains(&format!("* {headline}\n")),
+        Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok(file) => file,
+        Err(hung) => {
+            failures.push(format!("{headline:?} never reached the file: {hung}"));
+            hung.last_value
+        }
+    };
+    let own_lines = match file.split_once('\n') {
+        Some((first, rest)) if first.starts_with("#+ID: ") => rest,
+        _ => file.as_str(),
+    };
+    if own_lines != written(headline) {
+        failures.push(format!("{headline:?}: the person's lines changed:\n{file}"));
+    }
+    env.wait_for_loro_quiescence(Duration::from_secs(10)).await;
 }
 
 #[test]

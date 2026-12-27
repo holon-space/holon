@@ -210,11 +210,20 @@ impl RefBlockTree for ReferenceState {
     }
 
     fn is_copied(&self, id: &EntityUri) -> bool {
-        self.files.copies.contains_key(id)
+        self.files.copies.get(id).is_some_and(|copies| {
+            copies
+                .values()
+                .any(|copy| self.domain.block_state.blocks.contains_key(copy))
+        })
     }
 
-    fn copy_file_count(&self, id: &EntityUri) -> usize {
-        self.files.copies.get(id).map_or(0, |copy| copy.files.len())
+    fn line_in_file(&self, id: &EntityUri, doc: &EntityUri) -> EntityUri {
+        self.files
+            .copies
+            .get(id)
+            .and_then(|copies| copies.get(doc))
+            .unwrap_or(id)
+            .clone()
     }
 
     fn is_collapsed(&self, id: &EntityUri) -> bool {

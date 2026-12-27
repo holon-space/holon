@@ -338,6 +338,7 @@ pub fn render_breadcrumb_inline(
                                     ),
                                     condition: None,
                                     refusals: None,
+                                    question: None,
                                 },
                                 cx,
                             );

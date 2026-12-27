@@ -2701,6 +2701,7 @@ fn a_moved_rows_child_is_checked_in_the_file_it_moves_to() {
     };
     let from = at(&text, " Alpha0 {#");
     let moved: Vec<Vec<String>> = text.rows.drain(from..from + 2).collect();
+    let child = moved[1].clone();
     let to = at(&text, " Beta0 {#");
     for (k, row) in moved.into_iter().enumerate() {
         text.rows.insert(to + 1 + k, row);
@@ -2713,8 +2714,14 @@ fn a_moved_rows_child_is_checked_in_the_file_it_moves_to() {
         .expect_err("the child would read back in the target file as a NEXT task");
 
     let msg = format!("{err:#}");
+    // Ruling of 2026-12-27 23:24 on #1987: the refusal names the row by its
+    // handle and its id, and the reason.
+    let handle = child[0].split_once(" NEXT step ").expect("the child").1;
     assert!(
-        msg.contains("NEXT step") && !msg.contains("ROLLED BACK"),
+        msg.contains(&format!("row {}: ", handle.trim()))
+            && msg.contains(&s.subtree_ids(&a)[1])
+            && msg.contains(r#"task_state "" reads back from the file as "NEXT""#)
+            && !msg.contains("ROLLED BACK"),
         "{msg}\n{edited}"
     );
     s.sut.settle_projections();
