@@ -10,6 +10,8 @@
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -17,8 +19,11 @@ use holon_conditions::Condition;
 use holon_conditions::ConditionBus;
 use holon_conditions::ConditionChange;
 use holon_conditions::ConditionKind;
+use holon_core::storage::Resource;
+use holon_turso::scalar_fns::ScalarFn;
 use holon_turso::turso::DbHandle;
 use holon_turso::turso::TursoBackend;
+use holon_turso::turso::priority;
 use tracing::Instrument;
 
 /// A write whose WHERE counts an endless recursion, so it never finishes.
@@ -37,14 +42,13 @@ fn runtime() -> ManuallyDrop<tokio::runtime::Runtime> {
 
 fn open(rt: &tokio::runtime::Runtime, bus: &Arc<ConditionBus>, hang_bound: Duration) -> DbHandle {
     rt.block_on(async {
-        let db = TursoBackend::open_database(":memory:").expect("in-memory db");
-        let (cdc_tx, _) = tokio::sync::broadcast::channel(1024);
         let timings = holon_api::Timings {
             actor_hang: hang_bound,
             ..Default::default()
         };
-        let (backend, handle) =
-            TursoBackend::new_with_timings(db, cdc_tx, &timings).expect("backend");
+        let (backend, handle) = TursoBackend::new_in_memory_with_scalar_fns(&[HELD_ECHO], &timings)
+            .await
+            .expect("backend");
         // The actor lives as long as a handle does; the backend only owns the
         // database file, which an in-memory database does not have.
         std::mem::forget(backend);
@@ -52,6 +56,21 @@ fn open(rt: &tokio::runtime::Runtime, bus: &Arc<ConditionBus>, hang_bound: Durat
         handle
     })
 }
+
+static RELEASED: AtomicBool = AtomicBool::new(false);
+
+/// Holds the statement that calls it until [`RELEASED`].
+const HELD_ECHO: ScalarFn = ScalarFn {
+    name: "held_echo",
+    arg_count: 1,
+    version: 1,
+    func: |args| {
+        while !RELEASED.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(args[0].clone())
+    },
+};
 
 struct Stuck {
     command: String,
@@ -279,4 +298,98 @@ fn a_slow_healthy_command_under_the_bound_is_not_disclosed() {
         bus.current()
     );
     ManuallyDrop::into_inner(rt).shutdown_background();
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ViewRequest {
+    Ddl,
+    Lease,
+    Pin,
+}
+
+async fn create_view(handle: DbHandle, request: ViewRequest, view: &'static str, select: String) {
+    match request {
+        ViewRequest::Ddl => handle
+            .execute_ddl_with_deps(
+                &format!("CREATE MATERIALIZED VIEW {view} AS {select}"),
+                vec![Resource::schema(view)],
+                ["seed", "late"].map(Resource::schema).to_vec(),
+                priority::DDL_MATVIEW,
+            )
+            .await
+            .expect("create the view"),
+        ViewRequest::Lease => {
+            handle
+                .acquire_view_lease(view, &select)
+                .await
+                .expect("lease the view");
+        }
+        ViewRequest::Pin => handle
+            .ensure_pinned_view(view, &select)
+            .await
+            .expect("pin the view"),
+    }
+}
+
+// Not property-based: the ways to a build are few, so all of them run.
+#[test]
+fn a_view_build_past_the_bound_is_disclosed_and_named_with_its_age() {
+    const VIEW: &str = "watch_view_held";
+    let mut red = Vec::new();
+    for request in [ViewRequest::Ddl, ViewRequest::Lease, ViewRequest::Pin] {
+        for waits_for_a_table in [false, true] {
+            RELEASED.store(false, Ordering::SeqCst);
+            let rt = runtime();
+            let bus = Arc::new(ConditionBus::new());
+            let handle = open(&rt, &bus, Duration::from_millis(100));
+            let create_late = "CREATE TABLE late (id TEXT PRIMARY KEY)";
+            let building = rt.block_on(async {
+                for sql in [
+                    "CREATE TABLE seed (id TEXT PRIMARY KEY)",
+                    "INSERT INTO seed VALUES ('row')",
+                ] {
+                    handle.execute_ddl(sql).await.expect("seed");
+                }
+                if !waits_for_a_table {
+                    handle.execute_ddl(create_late).await.expect("create late");
+                }
+                let building = tokio::spawn(create_view(
+                    handle.clone(),
+                    request,
+                    VIEW,
+                    "SELECT held_echo(id) AS id FROM seed UNION ALL SELECT id FROM late".into(),
+                ));
+                if waits_for_a_table {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let provider = handle.clone();
+                    tokio::spawn(async move { provider.execute_ddl(create_late).await });
+                }
+                building
+            });
+
+            let report = wait_for_stuck(&bus, Duration::from_secs(10)).report;
+            std::thread::sleep(Duration::from_secs(1));
+            let running = holon_turso::running_commands();
+            RELEASED.store(true, Ordering::SeqCst);
+            rt.block_on(building).expect("the view is built in the end");
+            wait_for_clear(&bus, CLEAR_WITHIN);
+
+            let named = running
+                .iter()
+                .any(|line| line.contains(VIEW) && !line.contains("since 0 s"));
+            if !named || !report.contains(VIEW) {
+                red.push(format!(
+                    "{request:?}, waits for a table: {waits_for_a_table}\nrunning: \
+                     {running:?}\nreport: {report}"
+                ));
+            }
+            ManuallyDrop::into_inner(rt).shutdown_background();
+        }
+    }
+    assert!(
+        red.is_empty(),
+        "{} of 6 do not name the view:\n{}",
+        red.len(),
+        red.join("\n")
+    );
 }
