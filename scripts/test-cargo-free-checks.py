@@ -52,6 +52,8 @@ RECIPE = "cargo-free-checks"
 VERDICT = re.compile(r"(?:PASS (\S+)|FAIL (\S+) \(exit \d+\))")
 CHECK_LINE = re.compile(r" *check (?:tree|scoped|script) ([\w-]+) \S+ '([^']*)' (.+)")
 WRONG_LAST_LINE = "stand-in: not the last line"
+# The text of a `*` in a stand-in's last line: two words, so that `PASS *` is no verdict line of a check named `1`.
+STAR = "1 1"
 # The one cargo subcommand the recipe may call: it reads the tree and builds nothing.
 ALLOWED_CARGO = "fmt"
 CARGO_SUBCOMMANDS = ["fmt", "fmt-all", "fmtx", "build", "check", "metadata", "nextest", "test", "clippy", ""]
@@ -219,7 +221,7 @@ def stand_ins(justfile, recipe, real=(), wrong=(), cargo=()):
         assert paths, f"no stand-in for {name}: {command} names no file of the tree"
         for path in paths:
             assert (REPO / path).is_file(), f"no stand-in for {name}: {path} is no file of the tree under test"
-        stand_in = f"printf '%s\\n' {shlex.quote(WRONG_LAST_LINE if name in wrong else last.split('|')[0].replace('*', '1'))}"
+        stand_in = f"printf '%s\\n' {shlex.quote(WRONG_LAST_LINE if name in wrong else last.split('|')[0].replace('*', STAR))}"
         if name in cargo:
             stand_in = f"sh -c {shlex.quote(f'cargo build; {stand_in}')}"
         assert justfile.count(line + "\n") == 1, f"the check line of {name} stands more than once in the justfile"
