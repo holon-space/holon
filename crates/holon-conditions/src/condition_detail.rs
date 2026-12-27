@@ -223,15 +223,43 @@ impl ConditionKind {
             Self::PairingReimportedLocalContent {
                 blocks,
                 conflict_copies,
+                types,
+                rows,
+                replaced_types,
+                kept_rows,
                 archive,
-            } => ConditionDetail::with_body(
-                format!(
-                    "{blocks} block(s) written on this device were added to the paired store, \
-                     {conflict_copies} of them kept as a copy under the owner's block of the same \
-                     id. The pre-pair document is here:"
-                ),
-                vec![archive.clone()],
-            ),
+            } => {
+                let mut body = vec![archive.clone()];
+                if !types.is_empty() {
+                    body.push(format!("Types added: {}", types.join(", ")));
+                }
+                if !rows.is_empty() {
+                    let rows: Vec<String> =
+                        rows.iter().map(|(of, n)| format!("{n} {of}")).collect();
+                    body.push(format!("Entries added: {}", rows.join(", ")));
+                }
+                if !replaced_types.is_empty() {
+                    body.push(format!(
+                        "The owner's type of the same name stays, yours is only in that document: \
+                         {}",
+                        replaced_types.join(", ")
+                    ));
+                }
+                if !kept_rows.is_empty() {
+                    body.push(format!(
+                        "Not added, only in that document: {}",
+                        kept_rows.join(", ")
+                    ));
+                }
+                ConditionDetail::with_body(
+                    format!(
+                        "{blocks} block(s) written on this device were added to the paired store, \
+                         {conflict_copies} of them kept as a copy under the owner's block of the \
+                         same id. The pre-pair document is here:"
+                    ),
+                    body,
+                )
+            }
 
             Self::PairingReimportDeferred { orphans, archive } => ConditionDetail::with_body(
                 format!(

@@ -71,6 +71,10 @@ use crate::loro_document_store::DocScope;
 /// `.loro` snapshot. One file per `LoroDocumentStore`.
 pub const SIDECAR_FILENAME: &str = "holon_tree.loro.sync";
 
+/// Its presence in the store folder says that the database owes the typed rows
+/// of the document. It names the types whose table has an older definition.
+pub const TYPED_ROWS_OWED: &str = "join-typed-rows-owed";
+
 /// Process-global tally of `LoroProjection::project` passes that actually
 /// emitted ops. The per-pass `holon_latency` events are opt-in
 /// (`HOLON_LATENCY_SLO=1`), so an ordinary boot log carries none of them — boot
@@ -1870,24 +1874,79 @@ impl LoroProjection {
     /// walk. Returns the number of facts taken, the changed rows, whether the
     /// read is settled, and the frontier the rows are at.
     /// The entity leg: lands every pending typed entity's current row in the
-    /// sink. A failed pass keeps the entities pending for the next one.
+    /// sink. A failed pass keeps the entities pending for the next one. A type
+    /// that another device declared has no table until the next start, which
+    /// then writes its rows.
     async fn project_entities(&self, collab: &LoroDocument) -> Result<()> {
         let changed = std::mem::take(&mut *self.entity_pending.lock().unwrap());
         if changed.is_empty() {
             return Ok(());
         }
-        let projected = self.project_entity_rows(collab, &changed).await;
+        let projected = match self.project_entity_rows(collab, &changed).await {
+            Ok(undeclared) if undeclared.is_empty() => Ok(()),
+            Ok(undeclared) => self.owe_typed_rows(&undeclared),
+            Err(e) => Err(e),
+        };
         if projected.is_err() {
             self.entity_pending.lock().unwrap().extend(changed);
         }
         projected
     }
 
+    fn typed_rows_owed_path(&self) -> PathBuf {
+        self.sidecar_path.with_file_name(TYPED_ROWS_OWED)
+    }
+
+    fn owe_typed_rows(&self, undeclared: &[holon_api::EntityName]) -> Result<()> {
+        tracing::warn!(
+            "[LoroProjection] another device declared {undeclared:?}; their rows are stored, and \
+             the next start shows them"
+        );
+        let path = self.typed_rows_owed_path();
+        if path.exists() {
+            return Ok(());
+        }
+        write_sidecar(&path, &serde_json::to_vec(&Vec::<String>::new())?)
+    }
+
+    /// The types whose table a join left with this device's older definition,
+    /// when the database owes the typed rows of the Global doc.
+    pub fn typed_rows_owed(&self) -> Result<Option<Vec<String>>> {
+        let path = self.typed_rows_owed_path();
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .with_context(|| format!("{} names no types", path.display()))
+    }
+
+    /// Writes every typed row of the Global doc into the database. A document
+    /// that is loaded raises no event, so no pass names its rows.
+    pub async fn pay_typed_rows(&self) -> Result<()> {
+        let _guard = self.project_lock.lock().await;
+        let (collab, _) = self.docs().await?;
+        let held = collab.with_read(|doc| Ok(crate::loro_entity_operations::held_entities(doc)))?;
+        let undeclared = if held.is_empty() {
+            Vec::new()
+        } else {
+            self.project_entity_rows(&collab, &held).await?
+        };
+        anyhow::ensure!(
+            undeclared.is_empty(),
+            "the rows of {undeclared:?} have no declared type"
+        );
+        let path = self.typed_rows_owed_path();
+        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
+    }
+
     async fn project_entity_rows(
         &self,
         collab: &LoroDocument,
         changed: &std::collections::BTreeSet<(String, String)>,
-    ) -> Result<()> {
+    ) -> Result<Vec<holon_api::EntityName>> {
         let sink = self.entity_sink.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
                 "[LoroProjection] the Global doc holds typed entities {changed:?}, but this \
@@ -1896,12 +1955,23 @@ impl LoroProjection {
         })?;
         let rows = collab
             .with_read(|doc| crate::loro_entity_operations::read_changed_rows(doc, changed))?;
+        let mut undeclared = Vec::new();
+        let mut failed = Vec::new();
         for (entity, rows) in rows {
-            sink.project(&entity, rows)
-                .await
-                .with_context(|| format!("[LoroProjection] projecting typed entity '{entity}'"))?;
+            if !sink.declares(&entity) {
+                undeclared.push(entity);
+                continue;
+            }
+            if let Err(e) = sink.project(&entity, rows).await {
+                failed.push(format!("typed entity '{entity}': {e:#}"));
+            }
         }
-        Ok(())
+        anyhow::ensure!(
+            failed.is_empty(),
+            "[LoroProjection] projecting {}",
+            failed.join("; ")
+        );
+        Ok(undeclared)
     }
 
     fn read_incremental(

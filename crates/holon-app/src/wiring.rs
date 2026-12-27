@@ -734,15 +734,47 @@ impl FrontendInjectorExt for Injector {
                         .resolve_async::<dyn holon_core::TypeWriteAuthority>()
                         .await;
                     let registry = resolver.resolve::<holon_profiles::TypeRegistry>();
-                    match crate::type_admission::redeclare_stored_types(
-                        &profiles,
-                        authority.as_ref(),
-                        engine.db_handle(),
-                        &registry,
-                        &engine.get_dispatcher(),
-                    )
-                    .await
-                    {
+                    let redeclared = async {
+                        let owing = match resolver
+                            .try_resolve_async::<holon_loro::loro_sync_controller::LoroProjection>()
+                            .await
+                        {
+                            Ok(projection) => projection
+                                .typed_rows_owed()
+                                .map_err(|e| format!("{e:#}"))?
+                                .map(|replaced| (projection, replaced)),
+                            Err(e) if e.kind == fluxdi::ErrorKind::ServiceNotProvided => None,
+                            Err(e) => return Err(e.to_string()),
+                        };
+                        if let Some((_, replaced)) = &owing {
+                            crate::type_admission::drop_replaced_type_tables(
+                                replaced,
+                                authority.as_ref(),
+                                engine.db_handle(),
+                            )
+                            .await?;
+                        }
+                        let declared = crate::type_admission::redeclare_stored_types(
+                            &profiles,
+                            authority.as_ref(),
+                            engine.db_handle(),
+                            &registry,
+                            &engine.get_dispatcher(),
+                        )
+                        .await;
+                        let paid = match &owing {
+                            Some((projection, _)) => projection
+                                .pay_typed_rows()
+                                .await
+                                .map_err(|e| format!("filling the typed tables: {e:#}")),
+                            None => Ok(()),
+                        };
+                        match (declared, paid) {
+                            (Err(a), Err(b)) => Err(format!("{a}\n{b}")),
+                            (a, b) => a.and(b),
+                        }
+                    };
+                    match redeclared.await {
                         Ok(()) => disclosure.performed(BootStep::RedeclareStoredTypes),
                         Err(why) => disclosure.failed(BootStep::RedeclareStoredTypes, why),
                     }

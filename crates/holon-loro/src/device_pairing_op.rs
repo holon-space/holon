@@ -62,6 +62,7 @@ use crate::iroh_sync_adapter::make_alpn;
 use crate::iroh_sync_adapter::sync_doc_initiate_enrolled;
 use crate::loro_document_store::DocScope;
 use crate::loro_document_store::LoroDocumentStore;
+use crate::loro_entity_operations::TypedReimport;
 use crate::share_enrollment::CapabilitySecret;
 use crate::share_enrollment::ExpiryTime;
 use crate::share_enrollment::ShareRoster;
@@ -338,6 +339,7 @@ pub struct Reimport {
     pub divergent: Vec<String>,
     /// Captured blocks left in the archive, each with the parent it wants.
     pub orphans: Vec<String>,
+    pub typed: TypedReimport,
 }
 
 /// The creates one re-import owes the adopted store.
@@ -884,6 +886,7 @@ impl DevicePairing {
             blocks: plan.requests.len(),
             divergent: plan.divergent,
             orphans: plan.orphans,
+            typed: TypedReimport::default(),
         })
     }
 
@@ -1010,7 +1013,7 @@ impl DevicePairing {
     /// where its pre-pair document is. The archive path is the only handle on
     /// content the re-import could not carry.
     fn disclose(&self, archive: &std::path::Path, reimported: &Reimport) {
-        if reimported.blocks == 0 {
+        if reimported.blocks == 0 && reimported.typed == TypedReimport::default() {
             return;
         }
         self.bus.emit(Condition {
@@ -1018,6 +1021,10 @@ impl DevicePairing {
             reason: ConditionKind::PairingReimportedLocalContent {
                 blocks: reimported.blocks,
                 conflict_copies: reimported.divergent.len(),
+                types: reimported.typed.types.clone(),
+                rows: reimported.typed.rows.clone(),
+                replaced_types: reimported.typed.replaced_types.clone(),
+                kept_rows: reimported.typed.kept_rows.clone(),
                 archive: archive.display().to_string(),
             },
         });

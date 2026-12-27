@@ -39,20 +39,28 @@ impl SqlTypedEntitySink {
             clock,
         }
     }
+
+    fn type_of(&self, entity: &EntityName) -> Option<holon_api::TypeDefinition> {
+        self.registry
+            .all()
+            .into_iter()
+            .find(|t| &EntityName::new(t.name.as_str()) == entity)
+    }
 }
 
 #[async_trait]
 impl TypedEntitySink for SqlTypedEntitySink {
+    fn declares(&self, entity: &EntityName) -> bool {
+        self.type_of(entity).is_some()
+    }
+
     async fn project(
         &self,
         entity: &EntityName,
         rows: Vec<(String, Option<StorageEntity>)>,
     ) -> Result<()> {
         let type_def = self
-            .registry
-            .all()
-            .into_iter()
-            .find(|t| &EntityName::new(t.name.as_str()) == entity)
+            .type_of(entity)
             .with_context(|| format!("no type is declared for the typed entity '{entity}'"))?;
         let provider =
             SqlOperationProvider::for_type(self.db.clone(), &type_def, self.clock.clone())

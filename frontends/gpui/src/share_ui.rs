@@ -3532,6 +3532,10 @@ mod tests {
             reason: ConditionKind::PairingReimportedLocalContent {
                 blocks: 4,
                 conflict_copies: 1,
+                types: vec!["recipe".into()],
+                rows: [("person".to_string(), 2)].into(),
+                replaced_types: vec![],
+                kept_rows: vec!["person:ada".into()],
                 archive: archive.into(),
             },
         });

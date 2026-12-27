@@ -3,9 +3,9 @@
 //! The copy of the owner's store waits in its staging folder, named by the
 //! marker. This device's own files are copied to the archive, and the joined
 //! store is built beside them: the owner's document, with this device's own
-//! text as new edits. The rename to [`JOINED`] is the commit point. Before it
-//! the live files are as they were; from it on, a start after a stop only puts
-//! the joined files in place again.
+//! text, types and typed rows as new edits. The rename to [`JOINED`] is the
+//! commit point. Before it the live files are as they were; from it on, a start
+//! after a stop only puts the joined files in place again.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -25,7 +25,9 @@ use crate::device_pairing_op::plan_reimport;
 use crate::loro_backend::LoroBackend;
 use crate::loro_backend::NewBlockWithProperties;
 use crate::loro_backend::snapshot_blocks_from_doc;
+use crate::loro_entity_operations::take_over_typed;
 use crate::loro_sync_controller::SIDECAR_FILENAME;
+use crate::loro_sync_controller::TYPED_ROWS_OWED;
 use crate::loro_sync_controller::load_sidecar_blocking;
 use crate::loro_sync_controller::write_sidecar;
 use crate::pairing_swap;
@@ -54,7 +56,7 @@ pub enum Step {
 }
 
 impl Step {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Archived,
         Self::Built,
         Self::Committed,
@@ -64,6 +66,7 @@ impl Step {
         Self::Placed(4),
         Self::Placed(5),
         Self::Placed(6),
+        Self::Placed(7),
     ];
 }
 
@@ -87,9 +90,9 @@ pub enum AtStart {
 }
 
 /// The files that make up one store: the document, its log, what other devices
-/// hold of it, the owner it belongs to, how far the index followed it, and
-/// whether page files are older than it.
-fn store_files(dir: &Path) -> [PathBuf; 6] {
+/// hold of it, the owner it belongs to, how far the index followed it, whether
+/// page files are older than it, and whether the index owes its typed rows.
+fn store_files(dir: &Path) -> [PathBuf; 7] {
     let snapshot = pairing_swap::global_snapshot(dir);
     [
         update_log::log_path(&snapshot),
@@ -97,6 +100,7 @@ fn store_files(dir: &Path) -> [PathBuf; 6] {
         pairing_swap::record_path(dir),
         dir.join(SIDECAR_FILENAME),
         dir.join(FILES_UNREAD),
+        dir.join(TYPED_ROWS_OWED),
         snapshot,
     ]
 }
@@ -308,6 +312,8 @@ async fn build(
         blocks: plan.requests.len(),
         divergent: plan.divergent,
         orphans: plan.orphans,
+        typed: take_over_typed(&own, &doc)
+            .context("adding this device's types and typed rows to the owner's store")?,
     };
     let blocks = plan
         .requests
@@ -364,6 +370,11 @@ async fn build(
     }
     write_durable_blocking(&joining.join(FILES_UNREAD), b"")
         .context("noting that the page files are older than the joined store")?;
+    write_durable_blocking(
+        &joining.join(TYPED_ROWS_OWED),
+        &serde_json::to_vec(&reimport.typed.replaced_types)?,
+    )
+    .context("noting that the database owes the typed rows")?;
     write_durable_blocking(&joining.join(REIMPORT), &serde_json::to_vec(&reimport)?)
         .context("writing the report of the re-import")
 }

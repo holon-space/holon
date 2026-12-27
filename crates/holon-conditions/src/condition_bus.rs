@@ -468,7 +468,10 @@ pub enum ConditionKind {
     /// deliberately not a choice: content written on this device is kept.
     /// `conflict_copies` of those blocks held an id the
     /// owner also had, with different content, and are kept as a child of the
-    /// owner's block. `archive` holds the pre-pair document and is the handle
+    /// owner's block. `types` and `rows` (a count by entity) were added too.
+    /// The owner's declaration stays for each of `replaced_types`, and the
+    /// owner's row for each of `kept_rows`; this device's are in the archive
+    /// only. `archive` holds the pre-pair document and is the handle
     /// on anything the re-import could not carry. `subject` carries the
     /// pairing entity name.
     ///
@@ -476,6 +479,10 @@ pub enum ConditionKind {
     PairingReimportedLocalContent {
         blocks: usize,
         conflict_copies: usize,
+        types: Vec<String>,
+        rows: std::collections::BTreeMap<String, usize>,
+        replaced_types: Vec<String>,
+        kept_rows: Vec<String>,
         archive: String,
     },
     /// This device left a page someone shared with it: deleting the page here

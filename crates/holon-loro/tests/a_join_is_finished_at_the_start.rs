@@ -435,6 +435,7 @@ mod a_start_that_stops_or_fails_at_a_step_loses_nothing {
         placed_4 => Step::Placed(4);
         placed_5 => Step::Placed(5);
         placed_6 => Step::Placed(6);
+        placed_7 => Step::Placed(7);
     }
 }
 

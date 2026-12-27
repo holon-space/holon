@@ -48,6 +48,7 @@ use holon_core::Result;
 use holon_core::TypeWriteAuthority;
 use holon_core::storage::types::StorageEntity;
 use holon_profiles::TypeRegistry;
+use holon_turso::turso_adapter::TursoAdapter;
 use holon_turso::turso_adapter::TursoArtifacts;
 
 /// Why a declaration's home cannot carry it.
@@ -189,6 +190,33 @@ async fn declare_admitted(
         type_def, authority, db_handle, registry, dispatcher,
     )
     .await
+}
+
+/// Drops the tables of the types in `replaced`, which a join gave another
+/// definition. Their rows are in the archive of the join.
+pub async fn drop_replaced_type_tables(
+    replaced: &[String],
+    authority: &dyn holon_core::TypeWriteAuthority,
+    db_handle: &holon::storage::turso::DbHandle,
+) -> std::result::Result<(), String> {
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    let stored = authority
+        .stored_definitions()
+        .await
+        .map_err(|e| format!("reading the stored type definitions failed: {e}"))?;
+    for type_def in (stored.readable.iter()).filter(|def| replaced.contains(&def.name)) {
+        let artifacts = TursoArtifacts {
+            raw_table: TursoAdapter::raw_table_name(type_def),
+            matview: TursoAdapter::matview_name(type_def),
+            prql_stdlib_entries: Vec::new(),
+        };
+        TursoAdapter::teardown(&artifacts, db_handle)
+            .await
+            .map_err(|e| format!("replacing the table of '{}': {e}", type_def.name))?;
+    }
+    Ok(())
 }
 
 /// Declare again, through the admission seat, every type an earlier boot

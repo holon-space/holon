@@ -63,6 +63,7 @@ pub struct LoroEntityOperations {
 }
 
 /// One entity's stored state.
+#[derive(PartialEq)]
 pub struct StoredEntity {
     /// `false` once the store's own tombstone is set.
     pub live: bool,
@@ -830,9 +831,183 @@ pub fn read_changed_rows(
     Ok(out)
 }
 
+/// Each entity key the Global doc holds, as [`changed_entities`] names them.
+pub fn held_entities(doc: &LoroDoc) -> BTreeSet<(String, String)> {
+    let mut held = BTreeSet::new();
+    for root in entity_roots(doc) {
+        if let Some(store) = held_root(doc, &root) {
+            store.for_each(|key, _| {
+                held.insert((root.clone(), key.to_string()));
+            });
+        }
+    }
+    held
+}
+
+/// The names of the type roots the doc holds, whatever their kind.
+fn entity_roots(doc: &LoroDoc) -> BTreeSet<String> {
+    let LoroValue::Map(roots) = doc.get_value() else {
+        unreachable!("the value of a doc is a map")
+    };
+    roots
+        .keys()
+        .filter(|name| name.starts_with(ENTITY_ROOT_PREFIX))
+        .cloned()
+        .collect()
+}
+
+/// What a join took over beside the blocks, and what only the archive has.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TypedReimport {
+    /// The types declared on this device that the owner did not have.
+    pub types: Vec<String>,
+    /// How many rows were added, by entity.
+    pub rows: std::collections::BTreeMap<String, usize>,
+    /// The types the owner declares with other fields. None of this device's
+    /// rows of them were added.
+    pub replaced_types: Vec<String>,
+    /// The ids of the rows that were not added.
+    pub kept_rows: Vec<String>,
+}
+
+/// One row as this device holds it: its root, its key, its content, and its
+/// stored map to copy.
+struct OwnRow {
+    root: String,
+    key: String,
+    entity: EntityName,
+    stored: StoredEntity,
+    raw: LoroValue,
+}
+
+/// Adds the types and typed rows of `own` to `joined`. On an id or a type name
+/// that both hold with other content, the one of `joined` stays.
+pub fn take_over_typed(own: &LoroDocument, joined: &LoroDocument) -> anyhow::Result<TypedReimport> {
+    let (own_types, own_rows) = own.with_read(|doc| Ok((declarations(doc)?, stored_rows(doc)?)))?;
+    joined.with_write(WriteOrigin::BlockOps, |txn| {
+        let mut taken = TypedReimport::default();
+        let types = txn.get_map(TYPE_DECLARATIONS_ROOT);
+        for (name, json) in own_types {
+            match types.get(&name) {
+                None => {
+                    types.insert(&name, json)?;
+                    taken.types.push(name);
+                }
+                Some(ValueOrContainer::Value(LoroValue::String(theirs)))
+                    if same_definition(&theirs, &json) => {}
+                Some(_) => taken.replaced_types.push(name),
+            }
+        }
+        for row in own_rows {
+            let replaced = (taken.replaced_types.iter())
+                .any(|name| EntityName::new(name.as_str()) == row.entity);
+            let store = txn.get_map(row.root.as_str());
+            let theirs = read_entity_in(&store, &row.root, &row.entity, &row.key);
+            if !replaced && theirs.is_none() {
+                copy_map(
+                    &row.raw,
+                    &crate::mergeable_child::ensure_map(&store, &row.key)?,
+                )?;
+                if row.stored.live {
+                    *taken.rows.entry(row.entity.to_string()).or_default() += 1;
+                }
+            } else if row.stored.live && (replaced || theirs.as_ref() != Some(&row.stored)) {
+                taken
+                    .kept_rows
+                    .push(format!("{}:{}", row.entity.as_str(), row.key));
+            }
+        }
+        Ok(taken)
+    })
+}
+
+fn declarations(doc: &LoroDoc) -> anyhow::Result<Vec<(String, String)>> {
+    let mut declared = Vec::new();
+    let mut unreadable = Vec::new();
+    if let Some(root) = held_root(doc, TYPE_DECLARATIONS_ROOT) {
+        root.for_each(|name, value| match value {
+            ValueOrContainer::Value(LoroValue::String(json)) => {
+                declared.push((name.to_string(), json.to_string()));
+            }
+            _ => unreadable.push(name.to_string()),
+        });
+    }
+    anyhow::ensure!(
+        unreadable.is_empty(),
+        "the declarations of the types {unreadable:?} are no text"
+    );
+    declared.sort();
+    Ok(declared)
+}
+
+/// Another version of Holon can write the same definition as another text.
+fn same_definition(a: &str, b: &str) -> bool {
+    let normal = |json: &str| {
+        let definition: TypeDefinition = serde_json::from_str(json).ok()?;
+        serde_json::to_value(definition).ok()
+    };
+    a == b || normal(a).is_some_and(|a| Some(a) == normal(b))
+}
+
+fn stored_rows(doc: &LoroDoc) -> anyhow::Result<Vec<OwnRow>> {
+    let mut rows = Vec::new();
+    for (root, key) in held_entities(doc) {
+        let entity = EntityName::parse_named(&root[ENTITY_ROOT_PREFIX.len()..])
+            .map_err(|e| anyhow::anyhow!("typed-entity root `{root}`: {e}"))?;
+        let store = held_root(doc, &root).expect("a root that holds a key");
+        let Some(stored) = read_entity_in(&store, &root, &entity, &key) else {
+            continue;
+        };
+        let Some(ValueOrContainer::Container(loro::Container::Map(map))) = store.get(&key) else {
+            unreachable!("{root}/{key} was read as a map")
+        };
+        let raw = plain_map(&map)?;
+        rows.push(OwnRow {
+            root,
+            key,
+            entity,
+            stored,
+            raw,
+        });
+    }
+    Ok(rows)
+}
+
+fn plain_map(map: &LoroMap) -> anyhow::Result<LoroValue> {
+    let mut held = Vec::new();
+    map.for_each(|field, value| held.push((field.to_string(), value)));
+    let mut plain = HashMap::new();
+    for (field, value) in held {
+        let value = match value {
+            ValueOrContainer::Value(value) => value,
+            ValueOrContainer::Container(loro::Container::Map(child)) => plain_map(&child)?,
+            other => anyhow::bail!("field {field:?} holds {other:?}"),
+        };
+        plain.insert(field, value);
+    }
+    Ok(LoroValue::from(plain))
+}
+
+/// A column never holds a map value, so each map in `from` is a container.
+fn copy_map(from: &LoroValue, to: &LoroMap) -> anyhow::Result<()> {
+    let LoroValue::Map(fields) = from else {
+        unreachable!("the value of a map is a map")
+    };
+    for (field, value) in fields.iter() {
+        match value {
+            LoroValue::Map(_) => copy_map(value, &crate::mergeable_child::ensure_map(to, field)?)?,
+            value => to.insert(field, value.clone())?,
+        }
+    }
+    Ok(())
+}
+
 /// Where the projector lands typed-entity rows: the Turso table of the type.
 #[async_trait]
 pub trait TypedEntitySink: Send + Sync {
+    /// Whether this session has declared the type, so that it has a table.
+    fn declares(&self, entity: &EntityName) -> bool;
+
     /// Make `entity`'s table hold exactly `rows` for these ids: a row upserts,
     /// `None` removes it. Idempotent.
     async fn project(
