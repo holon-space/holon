@@ -177,7 +177,7 @@ impl Device {
         assert!(!detail.contains("person:pj"), "nothing to tell: {detail}");
     }
 
-    async fn doc(&self) -> Arc<holon_loro::LoroDocument> {
+    async fn global_document(&self) -> Arc<holon_loro::LoroDocument> {
         self.injector
             .try_resolve::<holon_loro::LoroDocumentStore>()
             .expect("a LoroDocumentStore")
@@ -187,7 +187,7 @@ impl Device {
     }
 
     async fn line_names_the_person(&self) {
-        let doc = self.doc().await;
+        let doc = self.global_document().await;
         let blocks = doc
             .with_read(|d| Ok(holon_loro::loro_backend::snapshot_blocks_from_doc(d)))
             .expect("the blocks");
@@ -467,8 +467,12 @@ async fn join(own: bool, owner_type: bool) {
 
     // No live link runs in this test, so the update is carried by hand. The
     // owner's session has not declared the joined types; its next start does.
-    let update = joiner.doc().await.export_snapshot().expect("an update");
-    (owner.doc().await.apply_update(&update)).expect("the owner takes the update");
+    let update = joiner
+        .global_document()
+        .await
+        .export_snapshot()
+        .expect("an update");
+    (owner.global_document().await.apply_update(&update)).expect("the owner takes the update");
     let persons = wanted.iter().filter(|(id, _)| id.starts_with("person:"));
     owner
         .comes_to_hold_at_least("the owner while it runs", &persons.collect())

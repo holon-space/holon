@@ -51,6 +51,12 @@ slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
 filter = "binary_id(holon-integration-tests::integration) & test(/^dense_patch_engine_exact::/)"
 slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
 
+# Eight drawn joins, each with two whole vaults on disk: 25 s alone, over 80 s
+# beside the rest of the gate.
+[[profile.default.overrides]]
+filter = "binary_id(holon-integration-tests::integration) & test(/^a_join_blocks_no_action::/)"
+slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
+
 # The two-instance slice boots TWO full_headless sessions per case (~7s of boot
 # alone), and the two-writer convergence property drives a sync fixed point on
 # top. At 24 cases that is minutes, not seconds; the 2 min default killed it
