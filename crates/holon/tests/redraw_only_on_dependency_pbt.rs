@@ -275,6 +275,28 @@ async fn fresh_picture(engine: &Arc<BackendEngine>, block: &str) -> Picture {
     watch.picture()
 }
 
+/// A fresh picture that holds `sign` or not; a fresh watch can be ahead of the
+/// lookups of the profiles.
+async fn fresh_picture_with(
+    engine: &Arc<BackendEngine>,
+    block: &str,
+    sign: &str,
+    holds: bool,
+) -> Result<Picture, TestCaseError> {
+    let started = Instant::now();
+    loop {
+        let fresh = fresh_picture(engine, block).await;
+        if format!("{fresh:?}").contains(sign) == holds {
+            return Ok(fresh);
+        }
+        prop_assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a fresh watch holds {sign}: {}, after the write({holds}): {fresh:?}",
+            !holds
+        );
+    }
+}
+
 /// The drawing and its rows: the variants that its profile offers for each row,
 /// and the row without the id of its place in a view.
 type Picture = (RenderExpr, BTreeMap<String, String>);
@@ -465,8 +487,8 @@ fn source(id: &str, parent: &str, language: &str, content: &str) -> String {
 }
 
 /// `watched` stays the picture of a fresh watch while `write` switches one of
-/// its inputs; `write(false)` is the state of the setup. After `write(true)`
-/// the picture holds `sign`.
+/// its inputs, first on; `write(false)` is the state of the setup. After
+/// `write(true)` the picture holds `sign`.
 fn an_open_watch_follows(
     watched: &str,
     setup: Vec<String>,
@@ -501,27 +523,12 @@ fn an_open_watch_follows(
 
                 let first = fresh_picture(&engine, watched).await;
                 prop_assert!(!format!("{first:?}").contains(sign), "{:?}", first);
-                db.transaction(vec![sql(write(true))]).await.expect("write");
-                let mut other = fresh_picture(&engine, watched).await;
-                let started = Instant::now();
-                while !format!("{other:?}").contains(sign) && started.elapsed() < HANG_GUARD {
-                    other = fresh_picture(&engine, watched).await;
-                }
-                prop_assert!(format!("{other:?}").contains(sign), "{:?}", other);
-
                 let mut watch = Watch::open(&engine, watched).await;
-                watch.comes_to(&other).await;
-                prop_assert_eq!(&watch.picture(), &other, "wrong before the first step");
-                for step in steps {
+                watch.comes_to(&first).await;
+                prop_assert_eq!(&watch.picture(), &first, "wrong before the first step");
+                for step in std::iter::once(true).chain(steps) {
                     db.transaction(vec![sql(write(step))]).await.expect("write");
-                    // A fresh watch can be ahead of the lookups of the
-                    // profiles.
-                    let mut fresh = fresh_picture(&engine, watched).await;
-                    let started = Instant::now();
-                    while format!("{fresh:?}").contains(sign) != step {
-                        prop_assert!(started.elapsed() < HANG_GUARD, "{:?}", fresh);
-                        fresh = fresh_picture(&engine, watched).await;
-                    }
+                    let fresh = fresh_picture_with(&engine, watched, sign, step).await?;
                     watch.comes_to(&fresh).await;
                     prop_assert_eq!(watch.picture(), fresh, "after write({})", step);
                 }
@@ -678,21 +685,51 @@ fn a_page_follows_profiles_that_read_a_field_of_a_block() {
     }
 }
 
+fn query_child_of_a_line(on: bool) -> String {
+    if on {
+        source(
+            "block:line::query",
+            "block:line",
+            "holon_sql",
+            "SELECT * FROM block WHERE parent_id = 'block:other-page'",
+        )
+        .replace("INSERT INTO", "INSERT OR REPLACE INTO")
+    } else {
+        "DELETE FROM block_raw WHERE id = 'block:line::query'".to_string()
+    }
+}
+
 /// The bundled profile draws a block with a query child in another way, but
 /// the row of the block does not change when the child comes.
 #[test]
 fn a_page_follows_the_query_child_of_a_line() {
-    an_open_watch_follows(PAGE, focused_page(), 8, "query_block", |on| {
-        if on {
-            source(
-                "block:line::query",
-                "block:line",
-                "holon_sql",
-                "SELECT * FROM block WHERE parent_id = 'block:other-page'",
-            )
-            .replace("INSERT INTO", "INSERT OR REPLACE INTO")
-        } else {
-            "DELETE FROM block_raw WHERE id = 'block:line::query'".to_string()
-        }
-    });
+    let setup = focused_page();
+    an_open_watch_follows(PAGE, setup, 8, "query_block", query_child_of_a_line);
+}
+
+/// The same without an open page: only the lookup of the profile is asked.
+#[test]
+fn a_page_opened_later_knows_the_query_child_of_a_line() {
+    let config = ProptestConfig {
+        failure_persistence: None,
+        max_shrink_iters: 4,
+        ..ProptestConfig::with_cases(8)
+    };
+    let steps = proptest::collection::vec(any::<bool>(), 1..5);
+    proptest::test_runner::TestRunner::new(config)
+        .run(&steps, |steps| {
+            run(async {
+                let engine = create_test_engine().await.expect("boot an engine");
+                let db = engine.db_handle();
+                let setup = focused_page().into_iter().map(sql).collect();
+                db.transaction(setup).await.expect("write the setup");
+                for step in std::iter::once(true).chain(steps) {
+                    let write = sql(query_child_of_a_line(step));
+                    db.transaction(vec![write]).await.expect("write");
+                    fresh_picture_with(&engine, PAGE, "query_block", step).await?;
+                }
+                Ok(())
+            })
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
 }
