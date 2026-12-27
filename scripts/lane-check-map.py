@@ -8,6 +8,12 @@ The changed paths are those of the lane's own diff from the fork point of `<base
 Prints `run` when a changed path is in the check's scope, else
 `<check> skipped: diff touches none of <globs>`. A scope holds every path whose
 change can turn the check red. Only the lane maps checks; the gate runs them all.
+
+    scripts/lane-check-map.py accept-mentions
+
+A person runs this after a red "names ..., which the row of ... does not": it writes each path that a script of a row
+writes out, and the row does not name, into scripts/fixtures/lane-check-mentions.txt. Do it only when the check does not
+read that path; else name the path in the row. A script that is new there needs its reason written by hand.
 """
 import json
 import os
@@ -37,6 +43,12 @@ SCRIPTS = ("scripts/**", "justfile")
 RECIPES = ("cargo-free-checks", "gate-arch")
 RUNNER = ("scripts/side-by-side.sh", "scripts/side-by-side.py")
 MAX_AGE_S = 3 * 24 * 3600
+MENTIONS = Path(__file__).resolve().parent / "fixtures/lane-check-mentions.txt"
+MENTIONS_HEAD = """\
+# Paths that a script of a check writes out while the check does not read them, so its row in scripts/lane-check-map.py does
+# not name them. The recorded run of each check opened none of them. Written by `scripts/lane-check-map.py accept-mentions`; only the reasons are written by hand.
+# <script><tab><why its words are no input of these checks>, then below it: <tab><path><tab><the checks whose rows do not name it>
+"""
 CHECK_LINE = re.compile(r"\s*check (?:tree|scoped|script) (\S+) ")
 
 
@@ -332,21 +344,50 @@ def matcher(globs):
 
 
 def unnamed(entry, tree, text):
-    """The paths of the tree that the scripts of the entry write out and the entry does not name. `text` gives the text of a
-    path. A path that a script puts together from parts is not found; the record of the opened files shows those."""
+    """(script, path) for each path of the tree that a script of the entry writes out and the entry does not name. `text`
+    gives the text of a path. A path that a script puts together from parts is not found; the record of the opened files shows those."""
     own, named = matcher(entry.files), matcher((*entry.files, *entry.names))
     scripts = [path for path in tree if path.endswith((".py", ".sh")) and own(path)]
-    words = {word for path in scripts for word in re.findall(r"[\w.-]+(?:/[\w.-]+)+", text(path))}
-    return sorted(w for w in words if any((p == w or p.startswith(f"{w}/")) and not named(p) for p in tree))
+    words = {(path, word) for path in scripts for word in re.findall(r"[\w.-]+(?:/[\w.-]+)+", text(path))}
+    missing = {str(place) for path in tree if not named(path) for place in (path, *Path(path).parents)}
+    return sorted(pair for pair in words if pair[1] in missing)
+
+
+def mentions(root):
+    """{script: {path: the checks}} for what `unnamed` finds in the rows of the table."""
+    listed = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], check=True, stdout=subprocess.PIPE).stdout
+    tree, text, found = listed.decode().split("\0")[:-1], lru_cache(maxsize=None)(lambda path: Path(root, path).read_text()), {}
+    for check, entry in ENTRIES.items():
+        for script, path in unnamed(entry, tree, text) if not entry.always else ():
+            found.setdefault(script, {}).setdefault(path, set()).add(check)
+    return found
+
+
+def read_mentions(text):
+    """({script: {path: the checks}}, {script: reason}) of the fixture."""
+    accepted, reasons = {}, {}
+    for line in text.splitlines():
+        if line.startswith("#"):
+            continue
+        first, second, *checks = line.split("\t")
+        if first:
+            script, reasons[first], accepted[first] = first, second, {}
+        else:
+            accepted[script][second] = set(checks[0].split())
+    return accepted, reasons
+
+
+def write_mentions(found, reasons):
+    return MENTIONS_HEAD + "".join(f"{script}\t{reasons.get(script, '')}\n" + "".join(
+        f"\t{path}\t{' '.join(sorted(checks))}\n" for path, checks in sorted(paths.items())) for script, paths in sorted(found.items()))
 
 
 def decide(entry, now, runs, clock):
     """(the run whose result is kept, "") or (None, the reason to run). `entry` is None or a text when the check always
     runs; `now` holds its present inputs."""
-    if not isinstance(entry, Entry):
-        return None, f"it always runs: {entry or 'it has no entry'}"
-    if entry.always:
-        return None, f"it always runs: {entry.always}"
+    always = entry.always if isinstance(entry, Entry) else entry or "it has no entry"
+    if always:
+        return None, f"it always runs: {always}"
     for run in sorted(runs, key=lambda run: (-run.ended, run.verdict == "green")):
         if run.verdict != "green":
             # A run of a time when the check had no entry stored no value of its outside inputs: unknown is no difference.
@@ -470,6 +511,10 @@ def read_runs(store, git_dir, tip, check, entry):
 
 
 def main(argv):
+    if argv[1:] == ["accept-mentions"]:
+        found, reasons = mentions(MENTIONS.parents[2]), read_mentions(MENTIONS.read_text())[1]
+        MENTIONS.write_text(write_mentions(found, reasons))
+        sys.exit("\n".join(f"write the reason of {script} into {MENTIONS}" for script in sorted(found) if not reasons.get(script)) or 0)
     if len(argv) != 2 or argv[1] not in SCOPES:
         sys.exit(f"usage: {argv[0]} <{'|'.join(SCOPES)}> < changed paths")
     print(verdict(argv[1], [line.strip() for line in sys.stdin if line.strip()]))

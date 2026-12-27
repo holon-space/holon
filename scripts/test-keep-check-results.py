@@ -13,7 +13,8 @@ a lost log or store entry. A stand-in returns all that it really read, listed or
 - of use: a check is kept when its newest run is such a green one and only things changed that no check sees.
 A stand-in can start to read a file that its row does not name. The decision cannot see that: a wrong keep then passes only
 when the search of the sources (`unnamed`) reports the file.
-The real table has one row for each check of the two recipes.
+The real table has one row for each check of the two recipes. A script of a row names no path that the row does not name,
+unless scripts/fixtures/lane-check-mentions.txt accepts it.
 The runner, scripts/side-by-side.py, gets drawn lines of gates too, with real checks that end green or red or hang until the
 gate is stopped: it keeps a check exactly when its newest run was green on the same file, prints the log of that run, names
 its job, and stores each run once.
@@ -63,11 +64,11 @@ def justfile(just):
 class Stand:
     """A stand-in check: what it reads, and an entry that names all of it."""
 
-    def __init__(self, rng, check):
+    def __init__(self, rng, check, reads=(), recipes=()):
         self.check, self.script = check, f"scripts/{check}.py"
-        self.reads = rng.sample(POOL + NEW[:3], rng.randint(0, 2))
+        self.reads = [*reads] or rng.sample(POOL + NEW[:3], rng.randint(0, 2))
         self.lists = rng.sample(["docs", "docs/sub", "data"], rng.randint(0, 1))
-        self.recipes = rng.choice([(), (), ("one",), ("two",)])
+        self.recipes = recipes or rng.choice([(), (), ("one",), ("two",)])
         self.skill, self.main = rng.random() < 0.3, rng.random() < 0.2
         self.whole_justfile = rng.random() < 0.1
         files = [self.script, "scripts/lib/**", *self.reads]
@@ -184,6 +185,10 @@ FIXED = {
     "the newest result is lost": [("gate", 0, False, "green"), ("gate", 1, True, "green"), ("lose", 0, False, ""), ("gate", 1, False, "green")],
     # Each script reads FREE[0], which no row names, and commit 1 changes it.
     "a read that no row names": [("unnamed", 0, False, ""), ("gate", 0, False, "green"), ("gate", 1, False, "green")],
+    # Each check runs the recipe `one`. Commit 1 changes the recipe that `one` calls, commit 2 a variable of that recipe.
+    "a change behind a recipe": [("recipes", 0, False, ""), ("gate", 0, False, "green"), ("gate", 1, False, "green"), ("gate", 2, False, "green")],
+    # Each check asks for NEW[0], and the commits 1 and 2 add it.
+    "a file that was not there": [("new", 0, False, ""), ("gate", 0, False, "green"), ("gate", 1, False, "green")],
 }
 
 
@@ -194,12 +199,17 @@ def play(lcm, rng, folder, stats, script=()):
         tree, just = commits[0][1]
         if script[0][0] == "unnamed":
             tree = {**tree, **{path: ("100644", f"m1 0 {FREE[0]}") for path in SCRIPTS}}
-        commits = [(None, (tree, just))] + [(0, ({**tree, FREE[0]: ("100644", f"m1 {n}")}, just)) for n in (1, 2)]
+        path = NEW[0] if script[0][0] == "new" else FREE[0]
+        worlds = [({**tree, path: ("100644", f"m1 {n}")}, just) for n in (1, 2)]
+        if script[0][0] == "recipes":
+            worlds = [(tree, {**just, name: 1}) for name in ("two", "V")]
+        commits = [(None, (tree, just)), *((0, world) for world in worlds)]
     repo, store, skills = folder / "repo.git", folder / "store", folder / "skills"
     tips = write_history(repo, commits)
     (skills / "tool").mkdir(parents=True)
     skill, main, clock = {"tool/run.py": "0"}, 0, 1_800_000_000.0
-    stands = {check: Stand(rng, check) for check in CHECKS}
+    forced = {"new": {"reads": NEW[:1]}, "recipes": {"recipes": ("one",)}}.get(script[0][0], {}) if script else {}
+    stands = {check: Stand(rng, check, **forced) for check in CHECKS}
     table = {check: lcm.Entry(*stand.entry) for check, stand in stands.items()}
     rows = {}  # the other row of a check, which `row` puts into the table
     always = None if script else rng.choice([None, None, CHECKS[0]])
@@ -310,7 +320,7 @@ def play(lcm, rng, folder, stats, script=()):
 
 # (name, text of the map, its replacement). Each one must turn a law red.
 FAULTS = [
-    ("a missing entry is kept", 'if not isinstance(entry, Entry):\n        return None', 'if isinstance(entry, str):\n        return None'),
+    ("a missing entry is kept", 'entry or "it has no entry"', 'entry or ""'),
     ("a red result is kept", 'if run.verdict != "green":', 'if False:'),
     ("a changed file is not seen", 'if seen(path)}', 'if False}'),
     ("a new file in a listed folder is not seen", 'filter(matcher([g]), tree)', '()'),
@@ -326,7 +336,7 @@ FAULTS = [
     ("a result without a log is kept", 'if not run.log:', 'if False:'),
     ("a result of no ancestor is kept", 'if not run.ancestor:', 'if False:'),
     ("a red run of another gate is passed over", 'if run.ancestor or run.inputs is None or all(', 'if run.ancestor or False and all('),
-    ("a file that no row names is not reported", 'return sorted(w for w in words', 'return sorted(w for w in ()'),
+    ("a file that no row names is not reported", 'return sorted(pair for pair in words', 'return sorted(pair for pair in ()'),
     ("a red run while the row said all is passed over", '    unknown = {"entry", *', '    unknown = {*'),
     ("a lost result is passed over", 'runs.append(Run("gone"', '(Run("gone"'),
     ("every check always runs", '        return run, ""', '        return None, "never"'),
@@ -430,24 +440,45 @@ def runner_cases(runner, seed, count, stats):
     return None
 
 
-def table_problems(lcm):
-    """The table has one row for each check of the two recipes, and no other."""
+def table_problems(lcm, fixture):
+    """The table has one row for each check of the two recipes, and no other. `fixture` holds the accepted mentions."""
     dump = json.loads(subprocess.run(["just", "--justfile", str(REPO / "justfile"), "--dump", "--dump-format", "json"], check=True,
                                      stdout=subprocess.PIPE).stdout)
     lines = [line for name in lcm.RECIPES for line in lcm.body_lines(dump["recipes"][name])]
     checks = {found.group(1) for found in map(lcm.CHECK_LINE.match, lines) if found}
     problems = [f"the table and the recipes differ: {name}" for name in sorted(checks ^ (set(lcm.ENTRIES) - {"archlint", "deny"}))]
-    listed = {name: entry for name, entry in lcm.ENTRIES.items() if not entry.always}
-    if listed:
-        files = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z"], check=True, stdout=subprocess.PIPE).stdout.decode().split("\0")[:-1]
-        found = {name: lcm.unnamed(entry, files, lambda path: (REPO / path).read_text()) for name, entry in listed.items()}
-        problems += [f"the row of {name} does not name {paths}" for name, paths in found.items() if paths]
+    accepted, reasons = lcm.read_mentions(fixture)
+    problems += [f"{lcm.MENTIONS.name} gives no reason for {script}" for script in accepted if not reasons[script]]
+    return problems + [f"{script} names {path}, which the row of {check} does not: name it there, or accept the mention (see scripts/lane-check-map.py)"
+                       for script, paths in lcm.mentions(REPO).items() for path, checks in paths.items()
+                       for check in sorted(checks - accepted.get(script, {}).get(path, set()))]
+
+
+def fixture_problems(lcm, rng, count):
+    """A mention or a reason that the fixture does not hold makes the table red, for that one alone."""
+    text = lcm.MENTIONS.read_text()
+    problems = table_problems(lcm, text)
+    found, reasons = lcm.read_mentions(text)
+    if not problems and lcm.write_mentions(found, reasons) != text:
+        problems = [f"{lcm.MENTIONS.name} does not come back the same from read and write"]
+    triples = sorted((script, path, check) for script, paths in found.items() for path, checks in paths.items() for check in checks)
+    now = lcm.mentions(REPO)
+    lcm.mentions = lambda root: now
+    for script, path, check in rng.sample([t for t in triples if t[2] in now.get(t[0], {}).get(t[1], ())], count) if not problems else ():
+        found[script][path].remove(check)
+        without = table_problems(lcm, lcm.write_mentions(found, reasons))
+        found[script][path].add(check)
+        if len(without) != 1 or not without[0].startswith(f"{script} names {path}, which the row of {check} does not"):
+            problems.append(f"without {script}, {path}, {check} in the fixture: {without}")
+        without = table_problems(lcm, lcm.write_mentions(found, {**reasons, script: ""}))
+        if without != [f"{lcm.MENTIONS.name} gives no reason for {script}"]:
+            problems.append(f"without the reason of {script} in the fixture: {without}")
     return problems
 
 
 def main():
     seed, count = os.environ.get("SEED") or str(random.randrange(10**6)), int(os.environ.get("CASES", "40"))
-    failures, stats = table_problems(load(SOURCE)), collections.Counter()
+    failures, stats = fixture_problems(load(SOURCE), random.Random(f"fixture/{seed}"), 5), collections.Counter()
     problem = cases(load(SOURCE), seed, count, stats)
     failures += [problem] if problem else []
     for name, number in sorted(stats.items()):
