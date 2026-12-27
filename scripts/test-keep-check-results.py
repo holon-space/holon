@@ -177,6 +177,8 @@ FIXED = {
     "a red run while the row says all": [("gate", 0, False, "green"), ("row", 0, False, ""), ("gate", 1, False, "red"), ("row", 0, False, ""),
                                          ("gate", 2, False, "green")],
     "the newest result is lost": [("gate", 0, False, "green"), ("gate", 1, True, "green"), ("lose", 0, False, ""), ("gate", 1, False, "green")],
+    # Each script reads FREE[0], which no row names, and commit 1 changes it.
+    "a read that no row names": [("unnamed", 0, False, ""), ("gate", 0, False, "green"), ("gate", 1, False, "green")],
 }
 
 
@@ -185,6 +187,8 @@ def play(lcm, rng, folder, stats, script=()):
     commits = draw_history(rng, stats)
     if script:
         tree, just = commits[0][1]
+        if script[0][0] == "unnamed":
+            tree = {**tree, **{path: ("100644", f"m1 0 {FREE[0]}") for path in SCRIPTS}}
         commits = [(None, (tree, just))] + [(0, ({**tree, FREE[0]: ("100644", f"m1 {n}")}, just)) for n in (1, 2)]
     repo, store, skills = folder / "repo.git", folder / "store", folder / "skills"
     tips = write_history(repo, commits)

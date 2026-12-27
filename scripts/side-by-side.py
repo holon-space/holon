@@ -11,8 +11,14 @@ check, the longest first. A check is red when its exit is not 0, when it
 passes the time limit (exit 124), or when the last line of its output is not <last line>,
 where `*` stands for any text and `|` divides two forms.
 HOLON_CHECKS_AT_ONCE: how many checks run at once; 1 runs them in list order.
+HOLON_CHECK_STORE: a folder of results, which only a gate gives, with HOLON_CHECK_GIT (the git folder), HOLON_CHECK_TIP and
+HOLON_CHECK_JOB. The result of each check that ran goes there. With HOLON_CHECK_KEEP=1 a check whose green result still
+holds (scripts/lane-check-map.py) does not run: its old log is printed, then `KEPT <name> (...)`. HOLON_CHECK_KEPT names a
+file that then gets {name: job} of the kept checks.
 INT, TERM and HUP end every check with all processes below it.
 """
+import importlib.util
+import json
 import os
 import re
 import shutil
@@ -21,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 GRACE_SECONDS = 5
 TAIL_BYTES = 1 << 16
@@ -32,6 +39,45 @@ class Check:
     def __init__(self, name, log, last, words):
         self.name, self.log, self.last, self.words = name, log, last, words
         self.verdict = None if words else "skip"
+        self.kept = None
+
+
+class Store:
+    """The results of earlier gates, and the place for those of this run."""
+
+    def __init__(self, env):
+        spec = importlib.util.spec_from_file_location("lane_check_map", Path(__file__).resolve().with_name("lane-check-map.py"))
+        self.map = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.map)
+        self.place, self.git, self.tip, self.job = (env[f"HOLON_CHECK_{key}"] for key in ("STORE", "GIT", "TIP", "JOB"))
+        self.keep, self.kept_file, self.outside = env.get("HOLON_CHECK_KEEP") == "1", env.get("HOLON_CHECK_KEPT"), {}
+
+    def decide(self, checks, folder):
+        """Marks each check whose green result still holds, and gives it the log of that result."""
+        for check in checks:
+            if not check.words:
+                continue
+            entry = self.map.ENTRIES.get(check.name)
+            # Read before the check runs: a skill script that changes while it runs must count as a change.
+            self.outside[check.name] = self.map.outside_values(entry, self.git)
+            if not self.keep:
+                continue
+            run, why = self.map.judge(self.place, self.git, self.tip, check.name, entry, self.outside[check.name], time.time())
+            if not run:
+                print(f"RUNS {check.name}: {why}")
+                continue
+            link, check.log = check.log, os.path.join(folder, f"{check.name}.log")
+            shutil.copyfile(self.map.log_of(self.place, check.name, run), check.log)
+            replace_link(check.log, link)
+            check.kept, check.seconds = run, 0
+            check.verdict = f"KEPT {check.name} (green in {run.job} on {run.tip}, {(time.time() - run.ended) / 3600:.1f} h ago)"
+        kept = {check.name: check.kept.job for check in checks if check.kept}
+        if kept and self.kept_file:
+            Path(self.kept_file).write_text(json.dumps(kept))
+        sys.stdout.flush()
+
+    def write(self, check, verdict):
+        self.map.write_result(self.place, check.name, self.tip, self.job, verdict, time.time(), self.outside[check.name], check.log)
 
 
 def parse(args):
@@ -110,12 +156,16 @@ def end(running):
         print(f"side-by-side: ps gave no list, a process outside the groups of the checks may live: {error}", flush=True)
 
 
+def replace_link(log, link):
+    new = f"{link}.{os.path.basename(os.path.dirname(log))}"
+    os.link(log, new)
+    os.replace(new, link)
+
+
 def start(check, folder, seconds):
     link, check.log = check.log, os.path.join(folder, f"{check.name}.log")
     with open(check.log, "xb") as log:
-        new = f"{link}.{os.path.basename(folder)}"
-        os.link(check.log, new)
-        os.replace(new, link)
+        replace_link(check.log, link)
         check.process = subprocess.Popen(["bash", "-uo", "pipefail", "-c", '"$@"', "bash", *check.words],
                                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     check.started = time.monotonic()
@@ -163,9 +213,9 @@ def show(check):
     sys.stdout.buffer.flush()
 
 
-def run(recipe, checks, rows, at_once, seconds, folder):
-    """Runs and shows every check."""
-    waiting, running, shown = [check for check in checks if check.words], [], 0
+def run(recipe, checks, rows, at_once, seconds, folder, store):
+    """Runs and shows every check, and shows the kept ones."""
+    waiting, running, shown = [check for check in checks if not check.verdict], [], 0
     try:
         while shown < len(checks):
             if stopped_by:
@@ -181,6 +231,8 @@ def run(recipe, checks, rows, at_once, seconds, folder):
                 running.remove(check)
                 end_group(check)
                 settle(check, recipe, seconds, over_time)
+                if store:
+                    store.write(check, "green" if check.verdict.startswith("PASS") else "red")
             for check in list(waiting):
                 busy = {other.name for other in running}
                 if len(running) < at_once and not any(check.name in row and busy & row for row in rows):
@@ -194,6 +246,8 @@ def run(recipe, checks, rows, at_once, seconds, folder):
     finally:
         if running:
             end(running)
+            for check in running if store else ():
+                store.write(check, "stopped")
 
 
 def main():
@@ -205,17 +259,24 @@ def main():
         sys.exit(f"{recipe}: a row names no check: {' '.join(unknown)}")
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda got, _: stopped_by.append(got))
+    store = Store(os.environ) if "HOLON_CHECK_STORE" in os.environ else None
+    # A check that starts gates or recipes of its own must not write into the store of this gate.
+    for name in [name for name in os.environ if name.startswith("HOLON_CHECK_")]:
+        del os.environ[name]
     os.makedirs(RUNS, exist_ok=True)
     folder = tempfile.mkdtemp(prefix=time.strftime(f"{recipe}-%Y%m%dT%H%M%SZ-", time.gmtime()), dir=RUNS)
-    run(recipe, checks, rows, checks_at_once(), int(seconds), folder)
-    ran = sorted((check for check in checks if check.words), key=lambda check: -check.seconds)
+    if store:
+        store.decide(checks, folder)
+    run(recipe, checks, rows, checks_at_once(), int(seconds), folder, store)
+    ran = sorted((check for check in checks if check.words and not check.kept), key=lambda check: -check.seconds)
     print(f"{recipe}: seconds per check: {', '.join(f'{check.name} {check.seconds}' for check in ran)}")
     red = [check.name for check in checks if check.verdict.startswith("FAIL")]
     if red:
         print(f"{recipe}: {red_words}: {' '.join(red)}")
         return 1
     skipped = sum(check.verdict == "skip" for check in checks)
-    print(f"{recipe}: {len(checks) - skipped} passed, {skipped} skipped")
+    kept = sum(check.kept is not None for check in checks)
+    print(f"{recipe}: {len(checks) - skipped - kept} passed, {f'{kept} kept, ' if kept else ''}{skipped} skipped")
     return 0
 
 

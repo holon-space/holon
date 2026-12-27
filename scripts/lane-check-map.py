@@ -105,11 +105,13 @@ CHECK_LINE = re.compile(r"\s*check (?:tree|scoped|script) (\S+) ")
 class Entry(NamedTuple):
     """What a check can see. files: globs over the tree, with each path that it only asks for. names: globs of files of
     which only the names count, for a folder that it lists. recipes: the recipes that it runs or reads; what they reach counts too. outside: `skill:<path below
-    ~/.claude/skills>`, `program:<name>`, `commit:<ref>`."""
+    ~/.claude/skills>`, `program:<name>`, `commit:<ref>`. always: why the
+    gate runs the check each time all the same; the files then serve `just lane-checks` alone."""
     files: tuple = ()
     names: tuple = ()
     recipes: tuple = ()
     outside: tuple = ()
+    always: str = ""
 
 
 class Run(NamedTuple):
@@ -293,6 +295,8 @@ def decide(entry, now, runs, clock):
     runs; `now` holds its present inputs."""
     if not isinstance(entry, Entry):
         return None, f"it always runs: {entry or 'it has no entry'}"
+    if entry.always:
+        return None, f"it always runs: {entry.always}"
     for run in sorted(runs, key=lambda run: (-run.ended, run.verdict == "green")):
         if run.verdict != "green":
             # A run of a time when the check had no entry stored no value of its outside inputs: unknown is no difference.
@@ -383,12 +387,23 @@ def write_result(store, check, tip, job, verdict, ended, outside, log):
     os.rename(new, folder / f"{ended:.6f}-{job}")
 
 
+def log_of(store, check, run):
+    return Path(store, check, f"{run.ended:.6f}-{run.job}", "log")
+
+
+def judge(store, git_dir, tip, check, entry, outside, clock):
+    """`decide` for the tree of `tip` and the stored runs."""
+    listed = isinstance(entry, Entry) and not entry.always
+    now = inputs_at(git_dir, tip, check, entry, outside) if listed else {}
+    return decide(entry, now, read_runs(store, git_dir, tip, check, entry) if listed else [], clock)
+
+
 def read_runs(store, git_dir, tip, check, entry):
-    """The stored runs of the check, judged for `tip` by its present entry."""
+    """The stored runs of the check from the newest to the first green one on an ancestor, which `decide` never passes,
+    judged for `tip` by its present entry."""
     runs, folder = [], Path(store, check)
-    for place in sorted(folder.iterdir()) if folder.is_dir() else []:
-        if place.name.startswith(".new-"):
-            continue
+    places = [place for place in folder.iterdir() if not place.name.startswith(".new-")] if folder.is_dir() else []
+    for place in sorted(places, key=lambda place: -float(place.name.split("-", 1)[0])):
         ended, job = place.name.split("-", 1)
         try:
             result = json.loads((place / "result.json").read_text())
@@ -398,7 +413,9 @@ def read_runs(store, git_dir, tip, check, entry):
         old = result["tip"]
         there, ancestor = place_of(git_dir, old, tip)
         seen = inputs_at(git_dir, old, check, entry, result["outside"]) if there else None
-        runs.append(Run(result["verdict"], result["ended"], job, old, seen, ancestor, (place / "log").exists()))
+        runs.append(Run(result["verdict"], float(ended), job, old, seen, ancestor, (place / "log").exists()))
+        if ancestor and result["verdict"] == "green":
+            break
     return runs
 
 
