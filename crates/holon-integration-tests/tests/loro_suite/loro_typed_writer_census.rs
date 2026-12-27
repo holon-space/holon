@@ -91,12 +91,12 @@ async fn loro_row(env: &TestEnvironment, type_def: &TypeDefinition, id: &str) ->
         .unwrap_or_else(|| panic!("{id} is not an id of {entity}"));
     let stored = doc
         .with_read(|d| {
-            Ok(holon_loro::loro_entity_operations::read_entity(
+            holon_loro::loro_entity_operations::read_entity(
                 d,
                 &holon_loro::loro_entity_operations::entity_root_name(&entity),
                 &entity,
                 key,
-            ))
+            )
         })
         .expect("reading the Loro doc")
         .unwrap_or_else(|| panic!("Loro holds no {entity} '{id}'"));

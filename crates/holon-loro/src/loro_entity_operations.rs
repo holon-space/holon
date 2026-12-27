@@ -36,8 +36,8 @@ use loro::LoroMap;
 use loro::LoroValue;
 use loro::ValueOrContainer;
 
-use crate::loro_backend::decode_property_json;
 use crate::loro_backend::encode_property_value;
+use crate::loro_backend::parse_property_json;
 use crate::loro_document::LoroDocument;
 use crate::write_origin::WriteOrigin;
 
@@ -128,7 +128,7 @@ impl LoroEntityOperations {
         let root = self.store();
         Ok(self
             .doc
-            .with_read(|doc| Ok(read_entity(doc, &root, &self.entity, key)))?)
+            .with_read(|doc| read_entity(doc, &root, &self.entity, key))?)
     }
 
     fn read_live(&self, op: &str, id: &str) -> Result<StorageEntity> {
@@ -307,15 +307,15 @@ impl LoroEntityOperations {
                     let Some(store) = held_root(doc, &root) else {
                         return Ok(HashMap::new());
                     };
-                    let keys: Vec<String> = store.keys().map(|k| k.to_string()).collect();
-                    Ok(keys
-                        .into_iter()
-                        .filter_map(|key| {
-                            read_entity_in(&store, &root, &self.entity, &key)
-                                .filter(|stored| stored.live)
-                                .map(|stored| (key, stored.fields))
-                        })
-                        .collect())
+                    let mut live = HashMap::new();
+                    for key in store.keys() {
+                        if let Some(StoredEntity { live: true, fields }) =
+                            read_entity_in(&store, &root, &self.entity, &key)?
+                        {
+                            live.insert(key.to_string(), fields);
+                        }
+                    }
+                    Ok(live)
                 })
             })?;
         let mut writes = Vec::with_capacity(scope.rows.len());
@@ -525,48 +525,91 @@ pub fn read_entity(
     root: &str,
     entity: &EntityName,
     key: &str,
-) -> Option<StoredEntity> {
-    read_entity_in(&held_root(doc, root)?, root, entity, key)
+) -> anyhow::Result<Option<StoredEntity>> {
+    match held_root(doc, root) {
+        Some(store) => read_entity_in(&store, root, entity, key),
+        None => Ok(None),
+    }
 }
 
-/// [`read_entity`] against the already-resolved root map `store`.
+/// [`read_entity`] against the already-resolved root map `store`. An entity of
+/// a shape that this version does not write is an error, which names the place
+/// and tells no content: it reaches the log and the person's notices.
 pub fn read_entity_in(
     store: &LoroMap,
     root: &str,
     entity: &EntityName,
     key: &str,
-) -> Option<StoredEntity> {
-    let map = match store.get(key)? {
-        ValueOrContainer::Container(loro::Container::Map(m)) => m,
-        other => panic!("{root}: entity key {key:?} holds {other:?}, not a map"),
+) -> anyhow::Result<Option<StoredEntity>> {
+    let map = match store.get(key) {
+        None => return Ok(None),
+        Some(ValueOrContainer::Container(loro::Container::Map(m))) => m,
+        Some(other) => anyhow::bail!("{root}/{key} is {}, not a map", kind_of(&other)),
     };
     let mut fields: StorageEntity = HashMap::new();
     let mut live = true;
+    let mut unknown = Vec::new();
     map.for_each(|field, value| match value {
         ValueOrContainer::Value(v) if field == TOMBSTONE_KEY => live = v.is_null(),
-        ValueOrContainer::Value(v) => {
-            fields.insert(Arc::from(field), column_from_loro(field, &v));
-        }
+        ValueOrContainer::Value(v) => match column_from_loro(&v) {
+            Some(column) => {
+                fields.insert(Arc::from(field), column);
+            }
+            None => unknown.push(format!(
+                "field {field:?} is {}",
+                kind_of(&ValueOrContainer::Value(v))
+            )),
+        },
         ValueOrContainer::Container(loro::Container::Map(bag))
             if field == WriteSchema::OVERFLOW_COLUMN =>
         {
             bag.for_each(|k, v| match v {
                 ValueOrContainer::Value(LoroValue::String(json)) => {
-                    fields.insert(Arc::from(k), decode_property_json(k, &json));
+                    match parse_property_json(&json) {
+                        Ok(property) => {
+                            fields.insert(Arc::from(k), property);
+                        }
+                        // The parser's error quotes the text.
+                        Err(_) => unknown.push(format!("property {k:?} is no stored value")),
+                    }
                 }
-                other => panic!("{root}/{key}: bag key {k:?} holds {other:?}, not a JSON string"),
+                other => unknown.push(format!("property {k:?} is {}", kind_of(&other))),
             });
         }
-        other => panic!("{root}/{key}: field {field:?} holds {other:?}"),
+        other => unknown.push(format!("field {field:?} is {}", kind_of(&other))),
     });
+    anyhow::ensure!(
+        unknown.is_empty(),
+        "{root}/{key} has an unknown shape: {}",
+        unknown.join(", ")
+    );
     if fields.is_empty() && live {
-        return None;
+        return Ok(None);
     }
     fields.insert(
         Arc::from("id"),
         Value::String(format!("{}:{key}", entity.as_str())),
     );
-    Some(StoredEntity { live, fields })
+    Ok(Some(StoredEntity { live, fields }))
+}
+
+fn kind_of(held: &ValueOrContainer) -> String {
+    match held {
+        ValueOrContainer::Value(value) => {
+            let kind = match value {
+                LoroValue::Null => "null",
+                LoroValue::Bool(_) => "boolean",
+                LoroValue::Double(_) | LoroValue::I64(_) => "number",
+                LoroValue::Binary(_) => "binary",
+                LoroValue::String(_) => "text",
+                LoroValue::List(_) => "list",
+                LoroValue::Map(_) => "map",
+                LoroValue::Container(_) => "container",
+            };
+            format!("a {kind} value")
+        }
+        ValueOrContainer::Container(container) => format!("a {:?} container", container.get_type()),
+    }
 }
 
 fn column_to_loro(field: &str, value: &Value) -> anyhow::Result<LoroValue> {
@@ -581,15 +624,18 @@ fn column_to_loro(field: &str, value: &Value) -> anyhow::Result<LoroValue> {
     })
 }
 
-fn column_from_loro(field: &str, value: &LoroValue) -> Value {
-    match value {
+/// `None` for a kind that no column holds.
+fn column_from_loro(value: &LoroValue) -> Option<Value> {
+    Some(match value {
         LoroValue::String(s) => Value::String(s.to_string()),
         LoroValue::I64(i) => Value::Integer(*i),
         LoroValue::Double(f) => Value::Float(*f),
         LoroValue::Bool(b) => Value::Boolean(*b),
         LoroValue::Null => Value::Null,
-        other => panic!("column '{field}' holds {other:?}"),
-    }
+        LoroValue::List(_) | LoroValue::Map(_) | LoroValue::Binary(_) | LoroValue::Container(_) => {
+            return None;
+        }
+    })
 }
 
 #[async_trait]
@@ -700,12 +746,15 @@ impl holon_core::TypeWriteAuthority for LoroTypeWriteAuthority {
                 };
                 let mut keys = Vec::new();
                 store.for_each(|key, _| keys.push(key.to_string()));
-                Ok(keys
-                    .iter()
-                    .filter_map(|key| read_entity_in(&store, &root, &entity, key))
-                    .filter(|stored| stored.live)
-                    .map(|stored| stored.fields)
-                    .collect())
+                let mut rows = Vec::new();
+                for key in &keys {
+                    if let Some(StoredEntity { live: true, fields }) =
+                        read_entity_in(&store, &root, &entity, key)?
+                    {
+                        rows.push(fields);
+                    }
+                }
+                Ok(rows)
             })
         })?)
     }
@@ -803,13 +852,16 @@ pub fn changed_entities(event: &loro::event::DiffEvent) -> BTreeSet<(String, Str
 pub type ChangedRows = HashMap<EntityName, Vec<(String, Option<StorageEntity>)>>;
 
 /// The current row of each changed entity, per type: `None` when the store
-/// holds it no longer (purged, or under the store's own tombstone). A peer
-/// names the type roots, so a root that names no entity refuses the batch.
+/// holds it no longer (purged, or under the store's own tombstone). The second
+/// part says which rows have an unknown shape: a peer wrote them, and they do
+/// not keep the others back. A peer names the type roots too, and a root that
+/// names no entity refuses the batch.
 pub fn read_changed_rows(
     doc: &LoroDoc,
     changed: &BTreeSet<(String, String)>,
-) -> anyhow::Result<ChangedRows> {
+) -> anyhow::Result<(ChangedRows, Vec<String>)> {
     let mut out = ChangedRows::new();
+    let mut unreadable = Vec::new();
     let mut stores: HashMap<&str, Option<LoroMap>> = HashMap::new();
     for (root, key) in changed {
         let raw = root
@@ -820,15 +872,23 @@ pub fn read_changed_rows(
         let store = stores
             .entry(root.as_str())
             .or_insert_with(|| held_root(doc, root));
-        let row = store
-            .as_ref()
-            .and_then(|store| read_entity_in(store, root, &entity, key))
-            .filter(|stored| stored.live)
-            .map(|stored| stored.fields);
+        let stored = match store {
+            Some(store) => read_entity_in(store, root, &entity, key),
+            None => Ok(None),
+        };
+        let row = match stored {
+            Ok(stored) => stored
+                .filter(|stored| stored.live)
+                .map(|stored| stored.fields),
+            Err(e) => {
+                unreadable.push(format!("{e:#}"));
+                continue;
+            }
+        };
         let uri = format!("{}:{key}", entity.as_str());
         out.entry(entity).or_default().push((uri, row));
     }
-    Ok(out)
+    Ok((out, unreadable))
 }
 
 /// Each entity key the Global doc holds, as [`changed_entities`] names them.
@@ -902,7 +962,7 @@ pub fn take_over_typed(own: &LoroDocument, joined: &LoroDocument) -> anyhow::Res
             let replaced = (taken.replaced_types.iter())
                 .any(|name| EntityName::new(name.as_str()) == row.entity);
             let store = txn.get_map(row.root.as_str());
-            let theirs = read_entity_in(&store, &row.root, &row.entity, &row.key);
+            let theirs = read_entity_in(&store, &row.root, &row.entity, &row.key)?;
             if !replaced && theirs.is_none() {
                 copy_map(
                     &row.raw,
@@ -963,7 +1023,7 @@ fn stored_rows(doc: &LoroDoc) -> anyhow::Result<Vec<OwnRow>> {
         let entity = EntityName::parse_named(&root[ENTITY_ROOT_PREFIX.len()..])
             .map_err(|e| anyhow::anyhow!("typed-entity root `{root}`: {e}"))?;
         let store = held_root(doc, &root).expect("a root that holds a key");
-        let Some(stored) = read_entity_in(&store, &root, &entity, &key) else {
+        let Some(stored) = read_entity_in(&store, &root, &entity, &key)? else {
             continue;
         };
         let Some(ValueOrContainer::Container(loro::Container::Map(map))) = store.get(&key) else {
@@ -1165,10 +1225,11 @@ mod tests {
         let deep_before = local.get_deep_value();
         let version_before = local.oplog_vv();
 
-        let rows = read_changed_rows(&local, &changed).unwrap();
+        let (rows, unreadable) = read_changed_rows(&local, &changed).unwrap();
+        assert!(unreadable.is_empty(), "{unreadable:?}");
         let entity = EntityName::parse_named("gen_t").unwrap();
         assert_eq!(entity_root_name(&entity), ROOT);
-        let read = read_entity(&local, ROOT, &entity, "k1");
+        let read = read_entity(&local, ROOT, &entity, "k1").unwrap();
 
         let title = |fields: &StorageEntity| fields.get("title").cloned();
         match case.map {
@@ -1347,7 +1408,7 @@ mod tests {
             let format = holon_api::FieldFormat::named("tsl_count").unwrap();
             let cell = holon_api::QuantityCell::parse(format, text.clone()).unwrap();
             let stored = column_to_loro("count", &Value::Quantity(cell)).unwrap();
-            proptest::prop_assert_eq!(column_from_loro("count", &stored), Value::String(text));
+            proptest::prop_assert_eq!(column_from_loro(&stored), Some(Value::String(text)));
         }
     }
 }

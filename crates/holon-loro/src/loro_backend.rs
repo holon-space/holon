@@ -1336,15 +1336,17 @@ pub(crate) fn encode_property_value(key: &str, value: &Value) -> anyhow::Result<
 /// authored look-alike, so nothing legitimate can produce one — falling back
 /// would silently serve the wrong value for a key whose kind was declared.
 pub(crate) fn decode_property_json(key: &str, json: &str) -> Value {
-    let parsed: serde_json::Value = serde_json::from_str(json)
-        .unwrap_or_else(|e| panic!("Corrupt property JSON for {key:?}: {json:?}: {e}"));
+    parse_property_json(json)
+        .unwrap_or_else(|e| panic!("Corrupt property JSON for {key:?}: {json:?}: {e:#}"))
+}
+
+/// [`decode_property_json`] for text that another device may have written.
+pub(crate) fn parse_property_json(json: &str) -> anyhow::Result<Value> {
+    let parsed: serde_json::Value = serde_json::from_str(json)?;
     if holon_api::kind_envelope::claims_envelope(&parsed) {
-        return holon_api::kind_envelope::decode(&parsed).unwrap_or_else(|e| {
-            panic!("Corrupt kind envelope for property {key:?}: {json:?}: {e}")
-        });
+        return holon_api::kind_envelope::decode(&parsed).context("Corrupt kind envelope");
     }
-    serde_json::from_value(parsed)
-        .unwrap_or_else(|e| panic!("Corrupt property JSON for {key:?}: {json:?}: {e}"))
+    Ok(serde_json::from_value(parsed)?)
 }
 
 /// Decode the nested per-property `LoroMap` back into a property map. Each

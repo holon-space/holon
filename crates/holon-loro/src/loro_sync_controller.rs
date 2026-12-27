@@ -1896,15 +1896,16 @@ impl LoroProjection {
     /// The entity leg: lands every pending typed entity's current row in the
     /// sink. A failed pass keeps the entities pending for the next one. A type
     /// that another device declared has no table until the next start, which
-    /// then writes its rows.
+    /// then writes its rows. A row of an unknown shape is left out, too: it
+    /// must not stop the pass.
     async fn project_entities(&self, collab: &LoroDocument) -> Result<()> {
         let changed = std::mem::take(&mut *self.entity_pending.lock().unwrap());
         if changed.is_empty() {
             return Ok(());
         }
         let projected = match self.project_entity_rows(collab, &changed).await {
-            Ok(undeclared) if undeclared.is_empty() => Ok(()),
-            Ok(undeclared) => self.owe_typed_rows(&undeclared),
+            Ok(left_out) if left_out.is_empty() => Ok(()),
+            Ok(left_out) => self.owe_typed_rows(&left_out),
             Err(e) => Err(e),
         };
         if projected.is_err() {
@@ -1917,10 +1918,10 @@ impl LoroProjection {
         self.sidecar_path.with_file_name(TYPED_ROWS_OWED)
     }
 
-    fn owe_typed_rows(&self, undeclared: &[holon_api::EntityName]) -> Result<()> {
+    fn owe_typed_rows(&self, left_out: &[String]) -> Result<()> {
         tracing::warn!(
-            "[LoroProjection] another device declared {undeclared:?}; their rows are stored, and \
-             the next start shows them"
+            "[LoroProjection] rows of another device are stored and not shown, and the next start \
+             tries again: {left_out:?}"
         );
         let path = self.typed_rows_owed_path();
         if path.exists() {
@@ -1959,31 +1960,33 @@ impl LoroProjection {
         let _guard = self.lock_passes().await;
         let (collab, _) = self.docs().await?;
         let held = collab.with_read(|doc| Ok(crate::loro_entity_operations::held_entities(doc)))?;
-        let undeclared = if held.is_empty() {
+        let left_out = if held.is_empty() {
             Vec::new()
         } else {
             self.project_entity_rows(&collab, &held).await?
         };
         anyhow::ensure!(
-            undeclared.is_empty(),
-            "the rows of {undeclared:?} have no declared type"
+            left_out.is_empty(),
+            "stored rows that the database does not show: {}",
+            left_out.join("; ")
         );
         let path = self.typed_rows_owed_path();
         std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
     }
 
+    /// Lands the rows of `changed`; returns why the others are left out.
     async fn project_entity_rows(
         &self,
         collab: &LoroDocument,
         changed: &std::collections::BTreeSet<(String, String)>,
-    ) -> Result<Vec<holon_api::EntityName>> {
+    ) -> Result<Vec<String>> {
         let sink = self.entity_sink.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
                 "[LoroProjection] the Global doc holds typed entities {changed:?}, but this \
                  projection has no typed-entity sink"
             )
         })?;
-        let rows = collab
+        let (rows, mut left_out) = collab
             .with_read(|doc| crate::loro_entity_operations::read_changed_rows(doc, changed))?;
         // The rows are read, so the save holds them: the database never shows a
         // change that a killed process has not left on disk.
@@ -1993,11 +1996,10 @@ impl LoroProjection {
             .save_all()
             .await
             .context("save the Loro document before the database shows its typed rows")?;
-        let mut undeclared = Vec::new();
         let mut failed = Vec::new();
         for (entity, rows) in rows {
             if !sink.declares(&entity) {
-                undeclared.push(entity);
+                left_out.push(format!("the type '{entity}' is not declared"));
                 continue;
             }
             if let Err(e) = sink.project(&entity, rows).await {
@@ -2013,7 +2015,7 @@ impl LoroProjection {
             "[LoroProjection] projecting {}",
             failed.join("; ")
         );
-        Ok(undeclared)
+        Ok(left_out)
     }
 
     fn read_incremental(

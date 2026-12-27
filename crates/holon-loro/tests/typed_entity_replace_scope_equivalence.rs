@@ -71,7 +71,7 @@ fn stored(doc: &LoroDocument) -> HashMap<usize, Option<StoredEntity>> {
     let root = entity_root_name(&entity);
     doc.with_read(|d| {
         Ok((0..IDS)
-            .map(|n| (n, read_entity(d, &root, &entity, &key_of(n))))
+            .map(|n| (n, read_entity(d, &root, &entity, &key_of(n)).unwrap()))
             .collect())
     })
     .unwrap()

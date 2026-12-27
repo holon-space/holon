@@ -766,6 +766,7 @@ impl DocCommits {
             keys.iter()
                 .filter_map(|key| {
                     holon_loro::loro_entity_operations::read_entity(doc, &root, &entity, key)
+                        .unwrap()
                 })
                 .filter(|stored| stored.live)
                 .map(|stored| {
