@@ -42,7 +42,7 @@ line of a shared block in its file. The notice in the condition list says
 
 - The notice says where to edit and that the change is still in the file. The
   others say what stopped and warn before unsharing, with one shared sentence,
-  `UNSHARING_DELETES_GUEST_COPY`. An owner's page stays when the share ends, so the
+  `UNSHARING_DELETES_GUEST_COPY`. An owner's page stays after `unshare`, so the
   sentence says who keeps the page. A mount without a recorded side keeps its
   lines too, so `mount_role` names the unshare and has no warning.
 - The desktop window cuts a notice after 320 characters. So the warning is a
@@ -66,8 +66,8 @@ device. Read by hand: each message, operation description and frontend text.
 - Tell what happened, no next step: `LeftSharedPage`, `DeletedSharedPage`,
   `NestedShareRefusal::InsideShare`, the texts of an irreversible delete, the
   errors inside the teardown and the revoke of a peer.
-- The description of the operation `unshare` names what it deletes: the mount,
-  the rows and the snapshot. It is no advice.
+- The description of the operation `unshare` names what it deletes for a
+  guest: the mount, the rows and the snapshot. It is no advice.
 - Frontends: the share dialog shows `BEARER_CAPABILITY_WARNING`. It says that
   who gets the ticket can read and write "until the share is dropped". It is a
   statement about access and no advice, so it has no warning.
@@ -75,7 +75,7 @@ device. Read by hand: each message, operation description and frontend text.
 
 ## Not repaired here
 
-- Unsharing still deletes the page on the device of its owner. Card: holon-work
-  #2126.
+- The loss of the page on the device of its owner by `unshare`. Repaired with
+  holon-work #2126, see `2026-12-26-the-owner-of-a-shared-page-loses-it-on-unshare`.
 - The delete of one of two places of a share still ends the share. Card:
   holon-work #2444.

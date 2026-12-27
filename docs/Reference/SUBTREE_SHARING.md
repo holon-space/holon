@@ -397,14 +397,15 @@ subtree hangs here.
   - A mount without a recorded role ends like the owner's: the lines stay, and
     a `kept-page-of-unknown-sharer` notice says that Holon does not know who
     shared the page first.
-  - The end is refused while the file of the page is held, because the exits of
-    a hold work only on a shared page. The error names the page, the hold and
-    its exits, and nothing changes. After an exit the end works. The question
-    comes before the first step and again right before the lines are taken; a
-    hold that begins after that is not seen.
-  - The end is refused in the same way while Holon cannot read the page's file,
-    for example because of a syntax error: the error gives the reason, and the
-    end works after the file is corrected.
+  - An owner's `unshare` is refused while the file of the page is held, because
+    the exits of a hold work only on a shared page. The error names the page,
+    the hold and its exits, and nothing changes. After an exit it works. The
+    question comes before the first step and again before the last pass of the
+    share's projection; a hold that begins after that is not seen. A recipient's
+    `unshare` and a delete do not ask.
+  - It is refused in the same way while Holon cannot read the page's file, for
+    example because of a syntax error: the error gives the reason, and `unshare`
+    works after the file is corrected.
 - **Every delete that removes a mount goes through the share's exit**: a delete
   of the mount by its own id, of any block above it, or of the page it places,
   for either share kind and on either side. A recipient leaves the share, as
@@ -520,8 +521,9 @@ gets none of the share's.
      with other words, and SQL refuses it.
   4. End the saves of the share, then delete its file and its secret.
 
-  A failure before the end of step 2 leaves the page shared, with its network
-  and its projection running again. `ShareEndKeeps.tla` checks this order. An owner's bare
+  A failure of an owner's `unshare` before the end of step 2 leaves the page
+  shared, with its network and its projection running again. `ShareEndKeeps.tla`
+  checks this order. An owner's bare
   delete of its shared page asks that teardown to refuse, before anything is
   torn down, when the page has a child. `gc_orphans` deletes
   `shares/<id>.loro` and its `.peers.json` sidecar for shares with no
