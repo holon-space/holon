@@ -5,6 +5,8 @@
 (* what the last drawing of each watch has read (its note) and wakes the   *)
 (* watch on a hit. A drawing reads "main" and, when main is 1, also "dep", *)
 (* so what it reads depends on what it has read. No drawing reads "text".  *)
+(* Liveness is checked with one watch; the run with two watches checks     *)
+(* safety only, without a "text" write and without an ending listener.     *)
 (*                                                                         *)
 (* Design selects:                                                         *)
 (*   "held"      - a change that comes during a drawing is kept and        *)
