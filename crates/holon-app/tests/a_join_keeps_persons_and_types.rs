@@ -26,6 +26,8 @@ use holon_frontend::config::SessionConfig;
 use holon_frontend::config::VaultConfig;
 use holon_loro::pairing_swap;
 
+mod rows_of_the_table;
+
 struct Device {
     engine: Arc<BackendEngine>,
     injector: fluxdi::Injector,
@@ -337,6 +339,30 @@ const OWNER_PERSONS: &[(&str, &str)] = &[
 const OWNER_TYPED: &[(&str, &str)] = &[("gen-owner:r1", "o1"), ("gen-both:owner", "ob")];
 const OWN: &[(&str, &str)] = &[("person:pj", "pj@example.org"), ("gen-own:r1", "j1")];
 
+/// Pairs `joiner` with `owner` up to the copy; the next start joins.
+async fn copy_from(joiner: &Device, owner: &Device) {
+    let offer = owner
+        .run("device", "pair_offer", &[("capability", "write".into())])
+        .await
+        .expect("an offer")
+        .expect("the offer's response");
+    let offer: serde_json::Value =
+        serde_json::from_str(offer.as_string().expect("text")).expect("JSON");
+    let invite = offer["invite"].as_str().expect("an invite");
+    joiner
+        .run("device", "pair_with_owner", &[("invite", invite.into())])
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.to_string().replace(invite, "<invite>")));
+    let dir = joiner.store_dir();
+    for n in 0.. {
+        if pairing_swap::read_marker(&dir).unwrap().is_some() {
+            break;
+        }
+        assert!(n < 600, "the copy did not end within 60 s");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn join(own: bool, owner_type: bool) {
     let (own_dir, owner_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let owner = boot(owner_dir.path()).await;
@@ -393,26 +419,7 @@ async fn join(own: bool, owner_type: bool) {
         }
     }
 
-    let offer = owner
-        .run("device", "pair_offer", &[("capability", "write".into())])
-        .await
-        .expect("an offer")
-        .expect("the offer's response");
-    let offer: serde_json::Value =
-        serde_json::from_str(offer.as_string().expect("text")).expect("JSON");
-    let invite = offer["invite"].as_str().expect("an invite");
-    joiner
-        .run("device", "pair_with_owner", &[("invite", invite.into())])
-        .await
-        .unwrap_or_else(|e| panic!("{}", e.to_string().replace(invite, "<invite>")));
-    let dir = joiner.store_dir();
-    for n in 0.. {
-        if pairing_swap::read_marker(&dir).unwrap().is_some() {
-            break;
-        }
-        assert!(n < 600, "the copy did not end within 60 s");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    copy_from(&joiner, &owner).await;
     joiner.stop().await;
     drop(open_list);
 
