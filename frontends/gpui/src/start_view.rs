@@ -125,6 +125,9 @@ impl StartView {
                 if left.is_zero() {
                     break;
                 }
+                // ALLOW(physical_time): it only wakes the view, the clock
+                // decides. The clock's own sleep needs a tokio runtime; none
+                // runs here.
                 cx.background_executor().timer(left).await;
             }
             // A window that is gone needs no repaint.
