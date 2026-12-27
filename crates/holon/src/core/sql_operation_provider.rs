@@ -132,7 +132,12 @@ fn sql_literal_equals_value(column: &str, sql_literal: &str, db_val: Option<&Val
              removal sentinel must never be stored"
         );
         if column != "properties" {
-            return matches!(db, Value::String(s) if *s == unescaped);
+            return match db {
+                Value::String(s) => *s == unescaped,
+                // A column with a format reads back as its parsed cell.
+                Value::Quantity(cell) => cell.original() == unescaped,
+                _ => false,
+            };
         }
         return match db {
             Value::String(s) => {
