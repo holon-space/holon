@@ -21,6 +21,7 @@ How model checking, the Petri-net executor and the tests fit together:
 | `BlockCarriers.tla` | Devices that sync Loro batches and create one block id offline: the import path, the carrier merge step and delete; see [ModelVerification.md](ModelVerification.md#block-carriers-after-sync) |
 | `PeerHeal.tla` | A failed push to a peer and its later retry: today's forgotten push, the heal loop of [DeviceSyncReach.md](../../Architecture/DeviceSyncReach.md), and a planted bug |
 | `AdviceRuleWatch.tla` | The hand-over of one advice rule from its reconciler to the weaver, with the lock around the DROP and build of its view. A CREATE that waits for a table other than the rule's view is not in the model |
+| `BellWake.tla` | The wake of a page drawing: one shared listener compares each change with what the last drawing of each open page has read. Changes during a drawing, a listener that falls behind or ends, and a page that closes. The values of a change and the text of the pages are not in the model |
 | `OccurrenceRetention.tla` | When the net executor may drop its entry of a firing: attempts that answer late, a parked firing that a person resolves, a second fire of an id |
 | `DueWake.tla` | The wait of the owner of a net shell for the next due time, against calls on other threads that queue an effect or make an earlier time due |
 | `Writeback.qnt` | The pre-fix settle of `Writeback.tla` in Quint |

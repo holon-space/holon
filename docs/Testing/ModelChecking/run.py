@@ -23,7 +23,7 @@ that does not skip first checks that GENERATOR_INPUTS is what the build reads;
 --write-generator-inputs rewrites it from the build.
 
 Each row of the tables (EXPECTED, RED_TEST_ORACLES, INVARIANT_CHECKS, RI_ROWS,
-WORK_RUNTIME, INTEGRATION_SUPERVISOR, ADVICE_RULE_WATCH, NET_EXECUTOR, KEYSTROKE) is one property with its expected outcome. The rows of one
+WORK_RUNTIME, INTEGRATION_SUPERVISOR, ADVICE_RULE_WATCH, BELL_WAKE, NET_EXECUTOR, KEYSTROKE) is one property with its expected outcome. The rows of one
 config that must hold share one TLC run; a row that must be violated (a witness, a
 known defect) runs alone. TLC stops at the first violation: the other rows of that
 run are reported "not checked", which is a mismatch. Liveness is checked once on
@@ -561,6 +561,28 @@ ADVICE_RULE_WATCH = {
            "after": ("AdviceFollows",),
            "closed": ("AdviceFollows",),
            "stopped": ("NoFalseAlarm",),
+       }.items()},
+}
+BELL_WAKE = {
+    "BellWake_held": {
+        **{p: ("INVARIANT", False, "property") for p in ("RestIsFresh", "ClosedIsSilent")},
+        **{p: ("PROPERTY", False, "property")
+           for p in ("AppliedCatchesUp", "WakeEndsInDrawing", "StoppedWriterIsDrawn")},
+        "NeverRestsOnBoth": ("INVARIANT", True, "witness of RestIsFresh"),
+        "NeverHeldHit": ("INVARIANT", True, "witness of WakeEndsInDrawing"),
+    },
+    "BellWake_two": {p: ("INVARIANT", False, "property") for p in ("RestIsFresh", "ClosedIsSilent")},
+    "BellWake_letters": {"LettersWakeNothing": ("INVARIANT", False, "property")},
+    **{f"BellWake_{design}": {prop: ("PROPERTY" if prop in ("AppliedCatchesUp", "WakeEndsInDrawing") else "INVARIANT",
+                                     True, f"teeth: the design {design!r}")}
+       for design, prop in {
+           "noteafter": "RestIsFresh",
+           "lostwake": "RestIsFresh",
+           "silentfull": "RestIsFresh",
+           "wakefirst": "RestIsFresh",
+           "silentend": "AppliedCatchesUp",
+           "unapplied": "AppliedCatchesUp",
+           "abort": "WakeEndsInDrawing",
        }.items()},
 }
 NET_EXECUTOR = {
@@ -1160,7 +1182,7 @@ def all_rows() -> list[Row]:
     keystroke = {spec: with_witnesses(spec, r) for spec, r in KEYSTROKE.items()}
     out += [Row(f"{spec}.{prop}", spec, None, kind, (prop,), "violated" if v else "holds", why)
             for spec, props in {**WORK_RUNTIME, **INTEGRATION_SUPERVISOR,
-                                **ADVICE_RULE_WATCH, **NET_EXECUTOR, **keystroke}.items() for prop, (kind, v, why) in props.items()]
+                                **ADVICE_RULE_WATCH, **BELL_WAKE, **NET_EXECUTOR, **keystroke}.items() for prop, (kind, v, why) in props.items()]
     keys = [r.key for r in out]
     assert len(keys) == len(set(keys)), sorted(k for k in keys if keys.count(k) > 1)
     return out
