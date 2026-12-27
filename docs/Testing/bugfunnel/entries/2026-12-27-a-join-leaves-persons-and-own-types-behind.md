@@ -38,6 +38,6 @@ came with the store and were never shown, on a new device too.
 
 The join takes the types and typed rows over in the same step as the blocks. On
 one id or type name with other content the owner's stays, and the notice names
-what is only in the archive. The join leaves a mark, and the next start fills
-the typed tables from the document. The test
-`a_join_keeps_persons_and_types` pairs real sessions and reads the database.
+what is only in the archive. Each start fills the typed tables from the
+document. The test `a_join_keeps_persons_and_types` pairs real sessions and
+reads the database.
