@@ -422,7 +422,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `metamorphic-undo-facet-unchanged`
 - `metamorphic-undo-snapshot-missing`
 - `mirror-two-projections-side-by-side`
-- `mirrored-entity-authority-ops-missing`
 - `mount-retitled-in-hold-after-refused-write-stays`
 - `mount-save-after-exchange-loses-holon-change`
 - `multiline-property-create-block-missing-load`

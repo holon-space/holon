@@ -822,10 +822,7 @@ impl EntityConfig {
     ///
     /// The two are separate on purpose. Origin is always the connector; write
     /// authority is the connector's ONLY when it offers tools that mutate the
-    /// system of record. A consumer that cannot tell those apart either derives
-    /// local write machinery over a remotely-owned mirror (colliding with the
-    /// connector's authority) or withholds it from a read-only mirror that has
-    /// no other writer.
+    /// system of record. A mirror it only reads has no writer at all.
     ///
     /// The returned type declares the overflow pair whether or not the sidecar
     /// spelled it out, because a mirror row with nowhere to put the engine's
@@ -1125,7 +1122,7 @@ impl McpSidecar {
     }
 
     /// Who serves writes for `entity_key`: the connector when it declares a
-    /// mutating tool against that entity, otherwise the local mirror table.
+    /// mutating tool against that entity, otherwise nobody.
     ///
     /// Tool→entity resolution mirrors `McpOperationProvider`'s: an explicit
     /// `entity:` on the tool, else the sidecar's default entity.

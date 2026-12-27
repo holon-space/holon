@@ -882,6 +882,7 @@ mod tests {
         TableOwner {
             integration: integration.to_string(),
             display_name: display.to_string(),
+            writes: false,
             status,
             cause: "binary 'claude-history-mcp' not found on PATH".to_string(),
         }

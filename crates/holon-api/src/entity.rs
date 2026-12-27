@@ -773,8 +773,9 @@ impl SoftDelete {
 /// Who serves writes to a type.
 ///
 /// An integration owns them only when it offers operations that mutate the
-/// system of record. A mirror of a read-only feed does NOT: its rows live in a
-/// local table, and writes to that table are the only writes it can have.
+/// system of record. A mirror of a feed it only reads is [`Self::Local`] and
+/// still has no writer: a refresh would replace a local edit, so the
+/// dispatcher refuses it, naming the integration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WriteAuthority {
     /// Derived from the type's own columns, by whoever serializes it.

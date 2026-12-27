@@ -29,6 +29,9 @@ pub enum EditRefused {
         path.display()
     )]
     ReadOnlyFormat { format: String, path: PathBuf },
+    /// `connector` is the integration's display name.
+    #[error("This comes from {connector}. Change it there.")]
+    ReadOnlyMirror { connector: String },
 }
 
 /// The blocks ONE read-only file declares, as the file itself accounts for

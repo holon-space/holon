@@ -240,6 +240,8 @@ fn declare_entity_tables(
             holon_core::integration_attribution::TableOwner {
                 integration: provider.to_string(),
                 display_name: display_name.to_string(),
+                writes: config.sidecar().write_ownership(key)
+                    == holon_mcp_client::mcp_sidecar::WriteOwnership::Connector,
                 status: crate::integration_projection::IntegrationStatus::Pending,
                 cause: String::new(),
             },

@@ -396,13 +396,25 @@ impl OperationDispatcher {
         self.integration_attribution = attribution;
     }
 
-    /// Why no provider serves `entity`, when an integration owns it and has
-    /// not put its operations in the dispatcher.
-    fn integration_refusal(&self, entity: &str, op_name: &str) -> Option<String> {
+    /// Why no provider serves `entity`, when an integration owns it and either
+    /// has not put its operations in the dispatcher or only reads the entity.
+    /// `None` when the missing operation is a wiring error.
+    fn integration_refusal(
+        &self,
+        entity: &str,
+        op_name: &str,
+    ) -> Option<Box<dyn std::error::Error + Send + Sync>> {
         let owner = self
             .integration_attribution
-            .owner_of(&EntityName::new(entity).table_name())
-            .filter(|owner| !owner.status.serves_operations())?;
+            .owner_of(&EntityName::new(entity).table_name())?;
+        if owner.status.serves_operations() {
+            return (!owner.writes).then(|| {
+                holon_core::EditRefused::ReadOnlyMirror {
+                    connector: owner.display_name,
+                }
+                .into()
+            });
+        }
         let mut refusal = format!(
             "No provider serves {entity}.{op_name}: '{entity}' belongs to integration '{}' ({}), \
              status: {}",
@@ -413,7 +425,7 @@ impl OperationDispatcher {
         if !owner.cause.is_empty() {
             refusal.push_str(&format!(" ({})", owner.cause));
         }
-        Some(refusal)
+        Some(refusal.into())
     }
 
     /// Add an observer to this dispatcher
@@ -1963,8 +1975,9 @@ impl OperationDispatcher {
                     .iter()
                     .any(|op| op.entity_name == resolved_entity_name && op.name == op_name)
                 {
-                    // An integration that has not connected yet is a disclosed
-                    // state, not a wiring error.
+                    // An integration that has not connected yet, or that only
+                    // reads the entity, is a disclosed state, not a wiring
+                    // error.
                     if self
                         .unavailable_entities
                         .reason_for(resolved_entity_name)
@@ -1972,8 +1985,11 @@ impl OperationDispatcher {
                         && let Some(refusal) =
                             self.integration_refusal(resolved_entity_name, op_name)
                     {
-                        warn!("[OperationDispatcher] {refusal}");
-                        return Err(refusal.into());
+                        warn!(
+                            "[OperationDispatcher] {resolved_entity_name}.{op_name} refused: \
+                             {refusal}"
+                        );
+                        return Err(refusal);
                     }
                     let entity_names: std::collections::HashSet<_> =
                         available_ops.iter().map(|op| &op.entity_name).collect();

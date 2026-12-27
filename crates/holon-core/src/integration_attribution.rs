@@ -98,6 +98,9 @@ pub struct TableOwner {
     pub integration: String,
     /// The name the user sees in the Integrations section.
     pub display_name: String,
+    /// Whether the integration offers operations that write this table's
+    /// entity. `false` for a mirror it only reads: no local write is served.
+    pub writes: bool,
     pub status: IntegrationStatus,
     /// The recorded boot cause, e.g. `binary 'claude-history-mcp' not found on
     /// PATH (searched …)`. Empty when there is nothing to add.
@@ -274,6 +277,7 @@ mod tests {
         TableOwner {
             integration: integration.to_string(),
             display_name: display.to_string(),
+            writes: false,
             status,
             cause: "binary 'claude-history-mcp' not found on PATH".to_string(),
         }

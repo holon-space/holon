@@ -60,7 +60,9 @@ impl WriteTierAuthority for ReadOnlyFormatGate {
     }
 
     fn disclose(&self, refusal: &EditRefused) {
-        let EditRefused::ReadOnlyFormat { format, path } = refusal;
+        let EditRefused::ReadOnlyFormat { format, path } = refusal else {
+            unreachable!("this gate refuses only read-only formats, not: {refusal}");
+        };
         self.bus.emit(Condition {
             subject: path.display().to_string(),
             reason: ConditionKind::EditRefusedReadOnlyFormat {
