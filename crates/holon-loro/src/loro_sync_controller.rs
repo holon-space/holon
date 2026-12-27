@@ -1945,7 +1945,7 @@ impl LoroProjection {
     /// Writes every typed row of the Global doc into the database. A document
     /// that is loaded raises no event, so no pass names its rows.
     pub async fn pay_typed_rows(&self) -> Result<()> {
-        let _guard = self.project_lock.lock().await;
+        let _guard = self.lock_passes().await;
         let (collab, _) = self.docs().await?;
         let held = collab.with_read(|doc| Ok(crate::loro_entity_operations::held_entities(doc)))?;
         let undeclared = if held.is_empty() {
