@@ -2,11 +2,14 @@
 never the 1 that means an outcome differs. Its --if-touched gate runs the specs
 for a modelled file, skips otherwise, and never reads a broken anchor, a missing
 tool or an empty path list as "nothing touched".
-Without arguments it runs the tests that call no cargo; `--cargo` runs the others."""
+Without arguments it runs the tests that call no cargo, AT_ONCE at a time, each as its own program
+(`--test <name>`); `--cargo` runs the others."""
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
+import functools
 import importlib.util
 import io
 import itertools
@@ -41,17 +44,108 @@ def load_run():
     return module
 
 
-def gate(root: Path, paths: str | None, env_extra=None, tree: Path = ROOT):
-    """run.py --if-touched of `tree` with a stub TLC_JAVA and a missing TLC jar, from `tree`:
+def gate_args(root: Path, paths: str | None, tree: Path):
+    """(argv, the variables) of run.py --if-touched of `tree` with a stub TLC_JAVA and a missing TLC jar:
     a run that starts TLC ends with exit 2 naming the jar, so it is told apart from a skip."""
     bin_dir = root / "bin"
     bin_dir.mkdir(exist_ok=True)
-    env = dict(os.environ, TLC_JAVA=str(stub_java(bin_dir)), TLA2TOOLS_JAR=str(root / "no-jar"), **(env_extra or {}))
     changed = root / "changed.txt"
     if paths is not None:
         changed.write_text(paths)
-    return subprocess.run([sys.executable, str(tree / RUN.relative_to(ROOT)), "--out", str(root / "out"),
-                           "--if-touched", str(changed)], capture_output=True, text=True, env=env, cwd=tree)
+    return ([str(tree / RUN.relative_to(ROOT)), "--out", str(root / "out"), "--if-touched", str(changed)],
+            {"TLC_JAVA": str(stub_java(bin_dir)), "TLA2TOOLS_JAR": str(root / "no-jar")})
+
+
+@contextlib.contextmanager
+def placed(tree: Path, put: str | None):
+    """An empty file at `put` in `tree` for the time of one run, and the folders made for it."""
+    if put is None:
+        yield
+        return
+    target = tree / put
+    assert not target.exists(), f"{put} is a file of the decision tree, a run with it put there would change it"
+    made = next(p for p in [*reversed(target.parents), target] if not p.exists())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("")
+    try:
+        yield
+    finally:
+        shutil.rmtree(made) if made != target else target.unlink()
+
+
+def gate_process(root: Path, paths: str | None, tree: Path = ROOT, put: str | None = None):
+    """The gate run as its own program, for the cases about its exit code and to compare with `gate`."""
+    argv, variables = gate_args(root, paths, tree)
+    with placed(tree, put):
+        return subprocess.run([sys.executable, *argv], capture_output=True, text=True, env=dict(os.environ, **variables),
+                              cwd=tree)
+
+
+RUN_MODULES = {}
+GATE_CALLS = []
+
+
+def tree_run(tree: Path):
+    """One run module per tree, whose `modelled_files` is read once: no test changes a spec or an anchor of a tree."""
+    if tree not in RUN_MODULES:
+        spec = importlib.util.spec_from_file_location(f"run_{len(RUN_MODULES)}", tree / RUN.relative_to(ROOT))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.modelled_files = functools.cache(module.modelled_files)
+        RUN_MODULES[tree] = module
+    return RUN_MODULES[tree]
+
+
+def gate(root: Path, paths: str | None, tree: Path = ROOT, put: str | None = None):
+    """`gate_process` asked in this process: run.main() of `tree`'s run module with its argv, variables and folder.
+    `put` names an empty file put in `tree` for this run only; it must be no spec and no anchor, as those are read once."""
+    run = tree_run(tree)
+    argv, variables = gate_args(root, paths, tree)
+    saved = dict(os.environ), sys.argv, os.getcwd(), sys.stdout, sys.stderr
+    out, err = io.StringIO(), io.StringIO()
+    os.chdir(tree)
+    try:
+        if put is not None:
+            anchors = {a.path for a in run.modelled_files(run.HERE)}
+            assert not put.endswith(".tla") and put not in anchors, f"{put} is read once per tree, a run cannot change it"
+        os.environ.update(variables)
+        sys.argv = argv
+        sys.stdout, sys.stderr = out, err
+        with placed(tree, put):
+            try:
+                run.main()
+                code = 0
+            except SystemExit as e:
+                code = e.code
+    finally:
+        os.environ.clear()
+        os.environ.update(saved[0])
+        sys.argv = saved[1]
+        os.chdir(saved[2])
+        sys.stdout, sys.stderr = saved[3], saved[4]
+    done = subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+    GATE_CALLS.append((root, paths, tree, put, done))
+    return done
+
+
+DIFFERENTIAL = 1
+
+
+def compare_with_processes(rng: random.Random):
+    """DIFFERENTIAL gate calls of this process, drawn over its whole order of calls, run again as their own program in
+    the same folder: a state that an earlier call leaves in the run module shows as another exit or output."""
+    differ = []
+    for root, paths, tree, put, done in rng.sample(GATE_CALLS, min(DIFFERENTIAL, len(GATE_CALLS))):
+        root.mkdir()
+        try:
+            again = gate_process(root, paths, tree, put)
+        finally:
+            shutil.rmtree(root)
+        if (again.returncode, again.stdout, again.stderr) != (done.returncode, done.stdout, done.stderr):
+            differ.append((paths[:200] if paths else paths, put, (done.returncode, done.stdout, done.stderr),
+                           (again.returncode, again.stdout, again.stderr)))
+    assert not differ, f"(paths, put, in this process, as a program) of gate calls that differ: {differ}"
+    return len(GATE_CALLS)
 
 
 def crash_shapes(root: Path):
@@ -270,10 +364,10 @@ def test_a_clean_tree_skips_naming_its_reason():
 def test_a_missing_or_unreadable_path_list_is_an_error_not_a_skip():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        done = gate(root, None)
+        done = gate_process(root, None)
         assert done.returncode == 2 and "SKIP" not in done.stdout, (done.returncode, done.stdout, done.stderr)
         (root / "changed.txt").mkdir()
-        done = gate(root, None)
+        done = gate_process(root, None)
         assert done.returncode == 2 and "SKIP" not in done.stdout, (done.returncode, done.stdout, done.stderr)
 
 
@@ -507,16 +601,24 @@ def cargo_named_paths():
                 yield path, present, runs
 
 
+DECISION_TREE = []
+
+
+def shared_decision_tree() -> Path:
+    """One `decision_tree` per process, kept until its end, so that `compare_with_processes` can run its calls again."""
+    if not DECISION_TREE:
+        holder = tempfile.TemporaryDirectory()
+        decision_tree(Path(holder.name) / "tree")
+        DECISION_TREE.extend((holder, Path(holder.name) / "tree"))
+    return DECISION_TREE[1]
+
+
 def test_every_file_cargo_reads_by_name_runs_the_drift_check_present_or_absent():
     wrong = []
+    tree = shared_decision_tree()
     for path, present, runs in cargo_named_paths():
         with tempfile.TemporaryDirectory() as tmp:
-            tree = Path(tmp) / "tree"
-            decision_tree(tree)
-            if present:
-                (tree / path).parent.mkdir(parents=True, exist_ok=True)
-                (tree / path).write_text("")
-            done = gate(Path(tmp), f"{path}\n", tree=tree)
+            done = gate(Path(tmp), f"{path}\n", tree=tree, put=path if present else None)
             got = ("no check" if (done.returncode, done.stdout.strip()) == (0, "SKIP: no modelled file touched")
                    else "drift check only" if done.returncode == 2 and done.stdout.startswith(f"RUN: {path} ")
                    and "(drift check only)" in done.stdout
@@ -1134,15 +1236,43 @@ def test_a_simulated_row_is_red_only_when_one_seeded_worker_reaches_the_violatio
 # tests that build with cargo: `--cargo` runs them; the cargo-free gate runs the others
 NEEDS_CARGO = ("test_a_drift_only_change_with_fresh_modules_runs_no_spec",)
 
+AT_ONCE = 4
+
+
+def run_test(name: str, folder: Path):
+    """(name, seconds, exit code, output) of one test function as its own program, with its own TMPDIR and TLC cache."""
+    (folder / "tmp").mkdir(parents=True)
+    env = dict(os.environ, TMPDIR=str(folder / "tmp"), TLC_CACHE_DIR=str(folder / "tlc-cache"))
+    start = time.monotonic()
+    done = subprocess.run([sys.executable, __file__, "--test", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, env=env)
+    return name, time.monotonic() - start, done.returncode, done.stdout
+
+
+def run_tests(cargo: bool):
+    names = sorted(n for n in globals() if n.startswith("test_") and (n in NEEDS_CARGO) == cargo)
+    with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(AT_ONCE) as pool:
+        ran = list(pool.map(lambda name: run_test(name, Path(tmp) / name), names))
+    red = []
+    for name, seconds, code, output in ran:
+        print(output, end="")
+        if code != 0 or output.splitlines()[-1:] != [f"PASS {name}"]:
+            red.append(name)
+    print(f"seconds per test: {', '.join(f'{n} {s:.1f}' for n, s, _, _ in sorted(ran, key=lambda r: -r[1]))}")
+    print(f"{len(names)} tests, red: {' '.join(red) or 'none'}")
+    return not red
+
+
 if __name__ == "__main__":
-    assert sys.argv[1:] in ([], ["--cargo"]), f"usage: {sys.argv[0]} [--cargo]"
-    cache = tempfile.TemporaryDirectory(prefix="tlc-cache-test-")
-    os.environ["TLC_CACHE_DIR"] = cache.name
-    cargo = sys.argv[1:] == ["--cargo"]
-    if not cargo:
-        test_a_crash_before_any_tool_exits_2()
-    for name, test in sorted(globals().items()):
-        if (name.startswith("test_") and name != "test_a_crash_before_any_tool_exits_2"
-                and (name in NEEDS_CARGO) == cargo):
-            test()
+    if sys.argv[1:2] == ["--test"]:
+        name = sys.argv[2]
+        seed = random.randrange(2**32)
+        globals()[name]()
+        calls = compare_with_processes(random.Random(seed))
+        print(f"{name}: {calls} gate calls, differential seed {seed}")
+        print(f"PASS {name}")
+        sys.exit(0)
+    assert sys.argv[1:] in ([], ["--cargo"]), f"usage: {sys.argv[0]} [--cargo] | --test <name>"
+    if not run_tests(sys.argv[1:] == ["--cargo"]):
+        sys.exit(1)
     print("PASS")
