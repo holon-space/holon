@@ -5,6 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -338,21 +340,30 @@ impl Watch {
         }
     }
 
+    fn apply(&mut self, event: UiEvent) {
+        let seq = event.seq();
+        match &event {
+            UiEvent::Structure { .. } => self.structures += 1,
+            UiEvent::Data { batch, .. } => self.rows += batch.inner.items.len(),
+        }
+        self.ui.apply_event(event);
+        self.cursor.applied_through(seq);
+    }
+
+    /// Applies events until a drawing holds `sign`.
+    async fn draws(&mut self, sign: &str) {
+        while !format!("{:?}", self.ui.render_expr()).contains(sign) {
+            let event = self.handle.recv().await.expect("the watch goes on");
+            self.apply(event);
+        }
+    }
+
     /// Applies events until the watch is quiet and owes no batch.
     async fn settle(&mut self) {
         let started = Instant::now();
         loop {
             match tokio::time::timeout(QUIET, self.handle.recv()).await {
-                Ok(event) => {
-                    let event = event.expect("the watch goes on");
-                    let seq = event.seq();
-                    match &event {
-                        UiEvent::Structure { .. } => self.structures += 1,
-                        UiEvent::Data { batch, .. } => self.rows += batch.inner.items.len(),
-                    }
-                    self.ui.apply_event(event);
-                    self.cursor.applied_through(seq);
-                }
+                Ok(event) => self.apply(event.expect("the watch goes on")),
                 Err(_) if !self.cursor.is_lagging() => return,
                 Err(_) => {}
             }
@@ -468,6 +479,105 @@ fn after_every_edit_the_picture_is_that_of_a_fresh_watch() {
             })
         })
         .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Another writer sets the text of one line of `written` after the other,
+/// without a pause. The watched page then gets a query child: its drawing with
+/// the query comes within 2 s, whether the page was open before or opens now.
+async fn draws_beside_a_writer(
+    written: &str,
+    lines: usize,
+    open_before: bool,
+) -> Result<(), TestCaseError> {
+    const SIGN: &str = "block:nowhere";
+    let mut page = Page::with_lines(0).await;
+    let line = |i: usize| format!("{written}-line-{i}");
+    let inserts = (0..lines).map(|i| sql(block(&line(i), written, "line", "{}")));
+    page.write(inserts.collect()).await;
+    let mut watch = None;
+    if open_before {
+        let mut open = page.watch().await;
+        while open.structures == 0 {
+            open.settle().await;
+        }
+        watch = Some(open);
+    }
+
+    let writes = Arc::new(AtomicUsize::new(0));
+    let updates: Vec<_> = (0..lines).map(line).collect();
+    let writer = tokio::spawn({
+        let (engine, writes) = (page.engine.clone(), writes.clone());
+        async move {
+            loop {
+                let n = writes.fetch_add(1, Ordering::Relaxed);
+                let id = &updates[n % updates.len()];
+                let update = format!("UPDATE block_raw SET content = 'text {n}' WHERE id = '{id}'");
+                let update = vec![sql(update)];
+                engine.db_handle().transaction(update).await.expect("write");
+            }
+        }
+    });
+    while writes.load(Ordering::Relaxed) < 10 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    let query = "SELECT * FROM block WHERE parent_id = 'block:nowhere'";
+    let statements = page.statements(&Edit::Query(Some(query)));
+    page.write(statements).await;
+    let written_before = writes.load(Ordering::Relaxed);
+    let started = Instant::now();
+    let mut watch = match watch {
+        Some(watch) => watch,
+        None => page.watch().await,
+    };
+    let in_time = tokio::time::timeout(
+        Duration::from_secs(2).saturating_sub(started.elapsed()),
+        watch.draws(SIGN),
+    )
+    .await
+    .is_ok();
+    let waited = started.elapsed();
+    let beside = writes.load(Ordering::Relaxed) - written_before;
+    writer.abort();
+    let stopped = Instant::now();
+    let later = tokio::time::timeout(Duration::from_secs(20), watch.draws(SIGN)).await;
+    let case = format!("{lines} lines of {written}, open before: {open_before}");
+    println!("{case}: in time {in_time}, waited {waited:?}, {beside} writes meanwhile");
+    prop_assert!(
+        in_time,
+        "{}: no drawing in {:?} beside {} writes; {:?} after the writer stopped: {:?}",
+        case,
+        waited,
+        beside,
+        stopped.elapsed(),
+        later.map(|()| "drawn")
+    );
+    Ok(())
+}
+
+fn every_page_draws_beside_a_writer_of(written: &str) {
+    let config = ProptestConfig {
+        failure_persistence: None,
+        max_shrink_iters: 4,
+        ..ProptestConfig::with_cases(12)
+    };
+    proptest::test_runner::TestRunner::new(config)
+        .run(&(1..100usize, any::<bool>()), |(lines, open_before)| {
+            run(draws_beside_a_writer(written, lines, open_before))
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_page_draws_beside_a_writer_of_its_lines() {
+    every_page_draws_beside_a_writer_of(PAGE);
+}
+
+/// The same load without a change of the page: it shows that a red of the test
+/// above is not the load of the writer.
+#[test]
+fn a_page_draws_beside_a_writer_of_another_page() {
+    every_page_draws_beside_a_writer_of(OTHER_PAGE);
 }
 
 fn block(id: &str, parent: &str, content: &str, properties: &str) -> String {
