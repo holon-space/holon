@@ -254,6 +254,7 @@ pub trait BuilderServices: Send + Sync {
     /// that float over the main panel) start closed — an open-by-default
     /// overlay would obscure the content on first paint.
     fn drawer_open(&self, id: &str, mode: crate::view_model::DrawerMode) -> bool {
+        note_read(ViewInput::widget_open(id));
         self.widget_state_explicit(id)
             .map(|s| s.open)
             .unwrap_or_else(|| mode.default_open())
@@ -527,6 +528,12 @@ pub trait BuilderServices: Send + Sync {
         None
     }
 
+    /// The clock of the view inputs, for services that own a view state;
+    /// without one nothing a making reads ever changes.
+    fn view_changes(&self) -> Option<ViewChanges> {
+        None
+    }
+
     /// Shared handle to the reaper's registry of empty blocks born from a
     /// creation affordance. `None` for stub/headless services, which mount no
     /// affordance and so have nothing to reap.
@@ -624,10 +631,10 @@ pub trait BuilderServices: Send + Sync {
         let (expr, rows) = self.get_block_data(block_id);
         let ctx = RenderContext {
             data_rows: rows.into(),
-            available_space: self.viewport_snapshot(),
             context_entity: Some(block_id.to_string()),
             ..Default::default()
-        };
+        }
+        .with_optional_space(self.viewport_snapshot());
         let rvm = self.interpret(&expr, &ctx);
         rvm.snapshot_resolved(&|bid| self.snapshot_resolved(bid))
     }
@@ -2112,7 +2119,7 @@ pub struct UiState {
     /// changes trigger re-interpretation of affected blocks (breakpoint
     /// updates). View mode and expand state are now handled by node-owned
     /// `Mutable`s (no engine-level caches).
-    viewport_generation: Mutable<u64>,
+    view_changes: ViewChanges,
     /// Root viewport allocation. The platform shell pushes updates here on
     /// resize / keyboard / rotation events; the root `ReactiveView`'s
     /// `space` Mutable mirrors this, which starts the container-query
@@ -2202,12 +2209,159 @@ pub struct UiState {
     detached_dispatch: std::sync::atomic::AtomicBool,
 }
 
+/// A value of the view state that the making of a view reads.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ViewInput {
+    WindowSize,
+    /// A drawer or other widget, by its id without the `block:` scheme.
+    WidgetOpen(String),
+    /// The fold of an `expand_toggle`, by its target id without the scheme.
+    Expanded(String),
+}
+
+impl ViewInput {
+    pub fn widget_open(id: &str) -> Self {
+        Self::WidgetOpen(id.strip_prefix("block:").unwrap_or(id).to_string())
+    }
+
+    pub fn expanded(id: &str) -> Self {
+        Self::Expanded(id.strip_prefix("block:").unwrap_or(id).to_string())
+    }
+}
+
+/// The view inputs one view, or the rows of one list, read.
+pub type ReadSink = Arc<Mutex<BTreeSet<ViewInput>>>;
+
+thread_local! {
+    static READ_FRAMES: std::cell::RefCell<Vec<Vec<ReadSink>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes `input` into the sinks of the making that runs on this thread. A
+/// read outside any making (a snapshot) is noted nowhere: nothing wakes it.
+pub fn note_read(input: ViewInput) {
+    READ_FRAMES.with(|frames| {
+        if let Some(top) = frames.borrow().last() {
+            for sink in top {
+                sink.lock().unwrap().insert(input.clone());
+            }
+        }
+    });
+}
+
+/// Runs `make` with every read noted into `sinks`, and into no outer frame.
+pub fn reading_into<R>(sinks: Vec<ReadSink>, make: impl FnOnce() -> R) -> R {
+    struct Pop;
+    impl Drop for Pop {
+        fn drop(&mut self) {
+            READ_FRAMES.with(|frames| frames.borrow_mut().pop());
+        }
+    }
+    READ_FRAMES.with(|frames| frames.borrow_mut().push(sinks));
+    let _pop = Pop;
+    make()
+}
+
+/// The sinks the making on this thread notes into; empty outside a making.
+pub fn current_reads() -> Vec<ReadSink> {
+    READ_FRAMES.with(|frames| frames.borrow().last().cloned().unwrap_or_default())
+}
+
+/// One clock over all view inputs, and the tick at which each last changed.
+#[derive(Clone, Default)]
+pub struct ViewChanges {
+    clock: Mutable<u64>,
+    changed: Arc<Mutex<HashMap<ViewInput, u64>>>,
+}
+
+impl ViewChanges {
+    /// Call after the new value is stored: a making that runs after the tick
+    /// reads it.
+    fn changed(&self, input: ViewInput) {
+        let mut changed = self.changed.lock().unwrap();
+        let now = self.clock.get() + 1;
+        changed.insert(input, now);
+        self.clock.set(now);
+    }
+
+    /// Ticks on every change of any view input.
+    pub fn signal(&self) -> impl Signal<Item = u64> + Send + 'static {
+        self.clock.signal()
+    }
+
+    pub fn now(&self) -> u64 {
+        self.clock.get()
+    }
+
+    /// Whether an input in `reads` changed after tick `since`.
+    pub fn any_changed(&self, reads: &BTreeSet<ViewInput>, since: u64) -> bool {
+        let changed = self.changed.lock().unwrap();
+        reads
+            .iter()
+            .any(|input| changed.get(input).is_some_and(|&at| at > since))
+    }
+}
+
+/// What the latest making of one view read, and whether a change since then
+/// owes a new making.
+pub struct ViewReads {
+    changes: ViewChanges,
+    sink: ReadSink,
+    seen: std::sync::atomic::AtomicU64,
+}
+
+impl ViewReads {
+    pub fn new(changes: ViewChanges, sink: ReadSink) -> Arc<Self> {
+        let seen = std::sync::atomic::AtomicU64::new(changes.now());
+        Arc::new(Self {
+            changes,
+            sink,
+            seen,
+        })
+    }
+
+    /// A whole making: what it reads replaces what the last one read.
+    pub fn making<R>(&self, make: impl FnOnce() -> R) -> R {
+        self.sink.lock().unwrap().clear();
+        reading_into(vec![self.sink.clone()], make)
+    }
+
+    fn woken(&self) -> bool {
+        let changed = self.changes.changed.lock().unwrap();
+        let seen = self.seen.swap(
+            self.changes.clock.get(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        self.sink
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|input| changed.get(input).is_some_and(|&at| at > seen))
+    }
+
+    /// Counts the changes of an input the view read; the view is made again
+    /// on each new count.
+    pub fn wakes(self: &Arc<Self>) -> impl Signal<Item = u64> + Send + 'static {
+        let reads = self.clone();
+        let mut wakes = 0u64;
+        self.changes
+            .signal()
+            .map(move |_| {
+                if reads.woken() {
+                    wakes += 1;
+                }
+                wakes
+            })
+            .dedupe()
+    }
+}
+
 impl UiState {
     fn new() -> Self {
         Self {
             focused_block: Mutable::new(None),
             user_caret_generation: Mutable::new(0),
-            viewport_generation: Mutable::new(0),
+            view_changes: ViewChanges::default(),
             viewport: Mutable::new(None),
             pending_caret_seed: Mutable::new(None),
             pending_authority_reseed: Mutable::new(None),
@@ -2272,6 +2426,7 @@ impl UiState {
         // id reaches the same entry. Node LOOKUP is not: `find_expand_toggle`
         // compares against the builder's schemed `target_id` prop verbatim.
         let key = target_id.strip_prefix("block:").unwrap_or(target_id);
+        note_read(ViewInput::expanded(key));
         self.expanded_view_observed
             .lock()
             .unwrap()
@@ -2279,9 +2434,8 @@ impl UiState {
         self.expanded_view.lock().unwrap().get(key).copied()
     }
 
-    /// Record view-local expansion intent for `target_id` and bump
-    /// `viewport_generation` so mounted frontends re-render (the same
-    /// invalidation breakpoint/viewport changes use). Clears the observed flag
+    /// Record view-local expansion intent for `target_id` and wake the views
+    /// that read it. Clears the observed flag
     /// so a subsequent re-render can confirm the toggle actually re-rendered.
     pub(crate) fn set_block_expanded_view(&self, target_id: &str, expanded: bool) {
         let key = target_id.strip_prefix("block:").unwrap_or(target_id);
@@ -2290,16 +2444,16 @@ impl UiState {
             .unwrap()
             .insert(key.to_string(), expanded);
         self.expanded_view_observed.lock().unwrap().remove(key);
-        self.bump_viewport_generation();
+        self.view_changed(ViewInput::expanded(key));
     }
 
-    /// Invalidate every mounted frontend's interpretation. The one signal
-    /// structural view-state changes ride on — viewport/breakpoint changes,
-    /// expand/collapse intent, and drawer open/close all bump it so the next
-    /// re-interpretation reads the new store value.
-    pub(crate) fn bump_viewport_generation(&self) {
-        self.viewport_generation
-            .set(self.viewport_generation.get() + 1);
+    /// Wakes the views that read `input`; call after storing its new value.
+    pub(crate) fn view_changed(&self, input: ViewInput) {
+        self.view_changes.changed(input);
+    }
+
+    pub fn view_changes(&self) -> &ViewChanges {
+        &self.view_changes
     }
 
     /// Whether an `expand_toggle` builder has read a seed for `target_id` since
@@ -2369,7 +2523,7 @@ impl UiState {
     /// signal combinators to trigger re-interpretation on window resize and
     /// breakpoint changes.
     pub fn generation_signal(&self) -> impl Signal<Item = u64> {
-        self.viewport_generation.signal()
+        self.view_changes.signal()
     }
 
     /// Set the currently focused block. Pass `None` to clear focus.
@@ -2547,16 +2701,13 @@ impl UiState {
     /// Update the root viewport. Called by the platform shell on window
     /// resize, keyboard show/hide, orientation change, etc.
     ///
-    /// Bumps `viewport_generation` because breakpoint changes alter the
-    /// selected variant and therefore the render expression (structural
-    /// change). `Mutable::set_neq` dedups equal values — no-op updates
-    /// never fire the signal graph.
+    /// Wakes the views that read the window size. An equal value wakes none.
     pub fn set_viewport(&self, info: ViewportInfo) {
         if self.viewport.get_cloned() == Some(info) {
             return;
         }
         self.viewport.set(Some(info));
-        self.bump_viewport_generation();
+        self.view_changed(ViewInput::WindowSize);
     }
 
     /// Get a snapshot of the current viewport.
@@ -2575,7 +2726,7 @@ impl UiState {
             return;
         }
         self.viewport.set(previous);
-        self.bump_viewport_generation();
+        self.view_changed(ViewInput::WindowSize);
     }
 
     /// Get a signal for the current viewport — used by the root
@@ -2613,6 +2764,7 @@ impl UiState {
         // evaluate their `viewport_*` predicates against. Per-subtree
         // `available_*` values written by `pick_active_variant` shadow
         // these (they're merged *after* `context_for`).
+        note_read(ViewInput::WindowSize);
         if let Some(vp) = self.viewport.get_cloned() {
             ctx.insert(
                 "viewport_width_px".to_string(),
@@ -2947,10 +3099,15 @@ impl ReactiveEngine {
         block_id: &EntityUri,
     ) -> Pin<Box<dyn Signal<Item = ReactiveViewModel> + Send>> {
         let results = self.ensure_watching(block_id);
+        let reads = ViewReads::new(self.ui_state.view_changes().clone(), ReadSink::default());
+        let interpret = self.interpret_fn.clone();
+        let wakes = reads.wakes();
         results
             .reactive_signal_with_ui_gen(
-                self.interpret_fn.clone(),
-                self.ui_state.generation_signal(),
+                Arc::new(move |expr: &RenderExpr, rows: &[Arc<DataRow>]| {
+                    reads.making(|| interpret(expr, rows))
+                }),
+                wakes,
             )
             .boxed()
     }
@@ -3053,14 +3210,13 @@ impl ReactiveEngine {
             data_source: Some(results.clone()),
             // Width-derived defaults (the accordion's collapse rule,
             // `if_space`) resolve here too, so this path needs the same
-            // measured space `snapshot_resolved` reads. The structural signal
-            // re-fires on `viewport_generation`, so a resize re-interprets with
-            // the new one.
-            available_space: services.viewport_snapshot(),
+            // measured space `snapshot_resolved` reads.
             context_entity: Some(block_id.to_string()),
             ..Default::default()
-        };
-        let tree = services.interpret(&expr, &ctx);
+        }
+        .with_optional_space(services.viewport_snapshot());
+        let reads = ViewReads::new(self.ui_state.view_changes().clone(), ReadSink::default());
+        let tree = reads.making(|| services.interpret(&expr, &ctx));
         // ReactiveView nodes inside the tree self-manage their drivers
         crate::reactive_view::start_reactive_views(&tree, &services, &self.runtime_handle);
 
@@ -3070,18 +3226,19 @@ impl ReactiveEngine {
         let results_for_signal = results.clone();
         let services_for_signal = services.clone();
         let block_id_for_signal = block_id.clone();
+        let wakes = reads.wakes();
         let structural = results.structural_signal_with_ui_gen(
             Arc::new(move |expr: &RenderExpr, rows: &[Arc<DataRow>]| {
                 let ctx = RenderContext {
                     data_rows: rows.to_vec().into(),
                     data_source: Some(results_for_signal.clone()),
-                    available_space: services_for_signal.viewport_snapshot(),
                     context_entity: Some(block_id_for_signal.to_string()),
                     ..Default::default()
-                };
-                services_for_signal.interpret(expr, &ctx)
+                }
+                .with_optional_space(services_for_signal.viewport_snapshot());
+                reads.making(|| services_for_signal.interpret(expr, &ctx))
             }),
-            self.ui_state.generation_signal(),
+            wakes,
         );
         let structural_stream = Box::pin(structural.to_stream());
 
@@ -3836,9 +3993,9 @@ impl ReactiveEngine {
         let ctx = RenderContext {
             data_rows: provider.rows_snapshot().into(),
             data_source: Some(provider),
-            available_space: services.viewport_snapshot(),
             ..Default::default()
-        };
+        }
+        .with_optional_space(services.viewport_snapshot());
         let tree = services.interpret(&render_expr, &ctx);
         crate::reactive_view::start_reactive_views(&tree, &services, &self.runtime_handle);
         LiveBlock {
@@ -3875,27 +4032,29 @@ impl ReactiveEngine {
         let ctx = RenderContext {
             data_rows: rows.into(),
             data_source: Some(results.clone()),
-            available_space: services.viewport_snapshot(),
             context_entity: context_entity.clone(),
             ..Default::default()
-        };
-        let tree = services.interpret(&expr, &ctx);
+        }
+        .with_optional_space(services.viewport_snapshot());
+        let reads = ViewReads::new(self.ui_state.view_changes().clone(), ReadSink::default());
+        let tree = reads.making(|| services.interpret(&expr, &ctx));
         crate::reactive_view::start_reactive_views(&tree, &services, &self.runtime_handle);
 
         let results_for_signal = results.clone();
         let services_for_signal = services.clone();
+        let wakes = reads.wakes();
         let structural = results.structural_signal_with_ui_gen(
             Arc::new(move |expr: &RenderExpr, rows: &[Arc<DataRow>]| {
                 let ctx = RenderContext {
                     data_rows: rows.to_vec().into(),
                     data_source: Some(results_for_signal.clone()),
-                    available_space: services_for_signal.viewport_snapshot(),
                     context_entity: context_entity.clone(),
                     ..Default::default()
-                };
-                services_for_signal.interpret(expr, &ctx)
+                }
+                .with_optional_space(services_for_signal.viewport_snapshot());
+                reads.making(|| services_for_signal.interpret(expr, &ctx))
             }),
-            self.ui_state.generation_signal(),
+            wakes,
         );
         let structural_stream = Box::pin(structural.to_stream());
 
@@ -4324,7 +4483,7 @@ impl BuilderServices for ReactiveEngine {
         // The snapshot's `ViewKind::Drawer.open` is stamped at interpretation
         // time, so a store write that does not invalidate leaves every
         // snapshot-driven frontend rendering the pre-toggle state forever.
-        self.ui_state.bump_viewport_generation();
+        self.ui_state.view_changed(ViewInput::widget_open(id));
     }
 
     fn set_widget_width(&self, id: &str, width: f32, persist: bool) {
@@ -4949,6 +5108,10 @@ impl BuilderServices for ReactiveEngine {
         tier_admits(&*self.write_tier, subject)
     }
 
+    fn view_changes(&self) -> Option<ViewChanges> {
+        Some(self.ui_state.view_changes().clone())
+    }
+
     fn focused_block_mutable(&self) -> Option<Mutable<Option<EntityUri>>> {
         Some(self.ui_state.focused_block_mutable())
     }
@@ -5178,6 +5341,9 @@ pub struct StubBuilderServices {
     /// unset id keeps reading `WidgetState::default()` exactly as before; tests
     /// that need a CLOSED drawer set one entry.
     widget_states: std::collections::HashMap<String, WidgetState>,
+    /// The view state a test of what wakes a view changes; `None` keeps the
+    /// stub stateless.
+    view_state: Option<StubViewState>,
     /// The profile `resolve_profile` answers with, so a test can drive the
     /// profile/variant path (`render_entity`) that a profile-less stub leaves
     /// unreachable. `None` keeps the stub's documented "no profile" answer.
@@ -5209,7 +5375,27 @@ fn stub_runtime_handle() -> tokio::runtime::Handle {
     .clone()
 }
 
+/// The view state of a stub: the window, the drawers and the folds.
+#[derive(Clone)]
+pub struct StubViewState {
+    pub ui: Arc<UiState>,
+    widgets: Arc<Mutex<HashMap<String, bool>>>,
+}
+
 impl StubBuilderServices {
+    /// A stub whose window, drawers and folds a test can change.
+    pub fn with_view_state(mut self) -> Self {
+        self.view_state = Some(StubViewState {
+            ui: Arc::new(UiState::new()),
+            widgets: Arc::default(),
+        });
+        self
+    }
+
+    pub fn view_state(&self) -> &StubViewState {
+        self.view_state.as_ref().expect("a stub with a view state")
+    }
+
     pub fn new() -> Self {
         let rt_handle =
             tokio::runtime::Handle::try_current().unwrap_or_else(|_| stub_runtime_handle());
@@ -5223,6 +5409,7 @@ impl StubBuilderServices {
             provider_cache: None,
             focused: None,
             block_virtual_child: None,
+            view_state: None,
         }
     }
 
@@ -5237,6 +5424,7 @@ impl StubBuilderServices {
             provider_cache: None,
             focused: None,
             block_virtual_child: None,
+            view_state: None,
         }
     }
 
@@ -5328,7 +5516,54 @@ impl BuilderServices for StubBuilderServices {
             provider_cache: self.provider_cache.clone(),
             focused: self.focused.clone(),
             block_virtual_child: self.block_virtual_child.clone(),
+            view_state: self.view_state.clone(),
         })
+    }
+
+    fn widget_state_explicit(&self, id: &str) -> Option<WidgetState> {
+        match &self.view_state {
+            Some(state) => state
+                .widgets
+                .lock()
+                .unwrap()
+                .get(id)
+                .map(|&open| WidgetState {
+                    open,
+                    ..WidgetState::default()
+                }),
+            None => Some(self.widget_state(id)),
+        }
+    }
+
+    fn block_expanded_view(&self, target_id: &str) -> Option<bool> {
+        self.view_state
+            .as_ref()
+            .and_then(|state| state.ui.block_expanded_view(target_id))
+    }
+
+    fn set_block_expanded_view(&self, target_id: &str, expanded: bool) {
+        let state = self.view_state.as_ref().expect("a stub with a view state");
+        state.ui.set_block_expanded_view(target_id, expanded);
+    }
+
+    fn viewport_snapshot(&self) -> Option<crate::render_context::AvailableSpace> {
+        let state = self.view_state.as_ref()?;
+        state
+            .ui
+            .viewport()
+            .map(|v| crate::render_context::AvailableSpace {
+                width_px: v.width_px,
+                height_px: v.height_px,
+                width_physical_px: v.width_px * v.scale_factor,
+                height_physical_px: v.height_px * v.scale_factor,
+                scale_factor: v.scale_factor,
+            })
+    }
+
+    fn view_changes(&self) -> Option<ViewChanges> {
+        self.view_state
+            .as_ref()
+            .map(|state| state.ui.view_changes().clone())
     }
 
     fn focused_block(&self) -> Option<EntityUri> {
@@ -5389,8 +5624,11 @@ impl BuilderServices for StubBuilderServices {
         self.widget_states.get(id).cloned().unwrap_or_default()
     }
 
-    fn set_widget_open(&self, _: &str, _: bool) {
-        // Stub services don't persist widget state.
+    fn set_widget_open(&self, id: &str, open: bool) {
+        if let Some(state) = &self.view_state {
+            state.widgets.lock().unwrap().insert(id.to_string(), open);
+            state.ui.view_changed(ViewInput::widget_open(id));
+        }
     }
 
     fn set_widget_width(&self, _: &str, _: f32, _: bool) {
@@ -6008,9 +6246,9 @@ pub fn interpret_pure(
 ) -> ReactiveViewModel {
     let ctx = RenderContext {
         data_rows: rows.to_vec().into(),
-        available_space: services.viewport_snapshot(),
         ..Default::default()
-    };
+    }
+    .with_optional_space(services.viewport_snapshot());
     services.interpret(expr, &ctx)
 }
 

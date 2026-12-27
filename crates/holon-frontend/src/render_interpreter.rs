@@ -1113,7 +1113,7 @@ fn pick_active_variant(
     // Merge container-query allocation AFTER services.ui_state so per-subtree
     // ALLOW(fallback): describing the global-viewport merge in UiState
     // refinement shadows any global viewport fallback stored in UiState.
-    if let Some(space) = ctx.available_space {
+    if let Some(space) = ctx.available_space() {
         ui_state.insert(
             "available_width_px".to_string(),
             holon_api::Value::Float(space.width_px as f64),

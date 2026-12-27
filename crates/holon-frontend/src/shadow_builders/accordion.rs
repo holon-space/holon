@@ -120,7 +120,7 @@ holon_macros::widget_builder! {
         // start expanded.
         let narrow = ba
             .ctx
-            .available_space
+            .available_space()
             .is_some_and(|s| s.width_px < ACCORDION_MIN_EXPANDED_WIDTH_PX);
         let collapsed = ba.args.get_bool("collapsed").unwrap_or(narrow);
         let hide_when_empty = ba.args.get_bool("hide_when_empty").unwrap_or(false);

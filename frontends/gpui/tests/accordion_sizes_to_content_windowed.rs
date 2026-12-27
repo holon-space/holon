@@ -155,9 +155,8 @@ fn interpret_panel(
         holon_api::QueryLanguage::HolonSql,
     );
     let ctx = RenderContext {
-        available_space: Some(space),
         ..Default::default()
-    };
+    }.with_optional_space(Some(space));
     let interp = holon_frontend::shadow_builders::build_shadow_interpreter();
     let panel_vm = interp.interpret(&panel_expr, &ctx, &**services);
 

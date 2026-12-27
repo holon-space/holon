@@ -28,7 +28,7 @@ holon_macros::widget_builder! {
             Err(msg) => return ViewModel::error("outline", msg),
         };
 
-        let __parent_space = ba.ctx.available_space;
+        let __parent_space = ba.ctx.available_space();
         match (__template, ba.ctx.data_source.clone()) {
             (Some(tmpl), Some(ds)) => {
                 let virtual_child = match virtual_child_slot_from_arg(&ba) {

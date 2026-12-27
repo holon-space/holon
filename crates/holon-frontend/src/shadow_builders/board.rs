@@ -155,7 +155,7 @@ holon_macros::widget_builder! {
                     lane_label_default.clone(),
                     lane_order_pref.clone(),
                     Some(sort_key),
-                    ba.ctx.available_space,
+                    ba.ctx.available_space(),
                     rules,
                 );
                 tracing::info!("[BOARD_INTERP] grouped view created (single-driver path)");

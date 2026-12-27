@@ -3,7 +3,7 @@ use crate::reactive_view_model::CollectionData;
 
 holon_macros::widget_builder! {
     fn list(children: Collection) {
-        let __parent_space = ba.ctx.available_space;
+        let __parent_space = ba.ctx.available_space();
         // `horizontal: true` lays the items along a row — an integration row's
         // op buttons sit on one baseline so each reads as belonging to its row;
         // `wrap: "wrap"` lets that row continue on a second line, which a

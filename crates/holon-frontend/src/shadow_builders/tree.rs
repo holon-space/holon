@@ -30,7 +30,7 @@ holon_macros::widget_builder! {
             Err(msg) => return ViewModel::error("tree", msg),
         };
 
-        let __parent_space = ba.ctx.available_space;
+        let __parent_space = ba.ctx.available_space();
         match (__template, ba.ctx.data_source.clone()) {
             (Some(tmpl), Some(ds)) => {
                 // Streaming path: the creation placeholder is injected as a

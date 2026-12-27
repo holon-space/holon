@@ -179,6 +179,7 @@ pub struct RenderContext {
     /// container; the
     // ALLOW(fallback): describing the global-viewport merge in pick_active_variant
     /// global viewport is merged in as a fallback by `pick_active_variant`.
+    /// Read it only through [`Self::available_space`], which notes the read.
     pub available_space: Option<AvailableSpace>,
     /// What the immediate parent container offers this child — see
     /// [`ContainerCapability`]. Set by the container via [`Self::offering`],
@@ -393,6 +394,22 @@ impl RenderContext {
         }
     }
 
+    /// The window space a root making starts from; `None` before the window
+    /// has a size.
+    pub fn with_optional_space(self, space: Option<AvailableSpace>) -> Self {
+        Self {
+            available_space: space,
+            ..self
+        }
+    }
+
+    /// The space of this subtree. A making that reads it is made again when
+    /// the window size changes.
+    pub fn available_space(&self) -> Option<AvailableSpace> {
+        crate::reactive::note_read(crate::reactive::ViewInput::WindowSize);
+        self.available_space
+    }
+
     /// Declare what this container can honour for the child about to be built.
     ///
     /// Every direct child gets the same offer — the container describes its own
@@ -448,7 +465,7 @@ mod tests {
         let ctx = RenderContext::default()
             .with_available_space(space)
             .with_row(row.clone(), &crate::reactive::StubBuilderServices::new());
-        assert_eq!(ctx.available_space, Some(space));
+        assert_eq!(ctx.available_space(), Some(space));
         assert!(ctx.current_row.is_some());
     }
 
@@ -457,13 +474,13 @@ mod tests {
         let space = sample_space();
         let row: Arc<DataRow> = Arc::new(HashMap::new());
         let ctx = RenderContext::for_row(row).with_available_space(space);
-        assert_eq!(ctx.available_space, Some(space));
+        assert_eq!(ctx.available_space(), Some(space));
         assert!(ctx.current_row.is_some());
     }
 
     #[test]
     fn default_context_has_no_available_space() {
-        assert!(RenderContext::default().available_space.is_none());
+        assert!(RenderContext::default().available_space().is_none());
     }
 
     /// D46 at the one point every widget reads its offers from: the write tier

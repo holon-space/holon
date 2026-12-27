@@ -57,7 +57,7 @@ holon_macros::widget_builder! {
         //   no streams or watchers are set up until watch_live() fires later).
         if !ba.args.positional_exprs.is_empty() {
             let exprs = &ba.args.positional_exprs;
-            match ba.ctx.available_space {
+            match ba.ctx.available_space() {
                 Some(parent) => {
                     // Phase 1 — interpret all children to discover layout hints.
                     let phase1: Vec<ViewModel> =
@@ -168,7 +168,7 @@ holon_macros::widget_builder! {
                 // Streaming: hand the partition fn + parent_space to the
                 // streaming_collection path. The flat driver re-fires
                 // partitioning through row_render_context on space change.
-                let parent_space = ba.ctx.available_space;
+                let parent_space = ba.ctx.available_space();
                 let child_space_fn: Option<Arc<ChildSpaceFn>> =
                     Some(Arc::new(move |p, c| partition(p, c, gap)));
                 ViewModel::streaming_collection(
@@ -200,7 +200,7 @@ holon_macros::widget_builder! {
                             return ViewModel::refused_row(&refusal);
                         }
                         let row_ctx = ba.ctx.with_row(row, ba.services);
-                        let row_ctx = match row_ctx.available_space {
+                        let row_ctx = match row_ctx.available_space() {
                             Some(p) => row_ctx.with_available_space(partition(p, count, gap)),
                             None => row_ctx,
                         };

@@ -42,7 +42,7 @@ holon_macros::widget_builder! {
         // Missing `available_space` → desktop-first: choose the wider branch.
         let is_narrow = ba
             .ctx
-            .available_space
+            .available_space()
             .map(|s| s.width_px < threshold)
             .unwrap_or(false);
 

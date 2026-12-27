@@ -276,7 +276,7 @@ fn row_template(columns: &[ColumnDef]) -> RenderExpr {
 
 holon_macros::widget_builder! {
     fn table(children: Collection) {
-        let __parent_space = ba.ctx.available_space;
+        let __parent_space = ba.ctx.available_space();
         let virtual_child = match virtual_child_slot_from_arg(&ba) {
                     Ok(slot) => slot,
                     Err(msg) => return ViewModel::error("table", msg),

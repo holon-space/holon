@@ -177,9 +177,8 @@ fn space(w: f32, h: f32) -> AvailableSpace {
 fn interpret_at(expr: &RenderExpr, w: f32, h: f32) -> ReactiveViewModel {
     let services = StubBuilderServices::new();
     let ctx = RenderContext {
-        available_space: Some(space(w, h)),
         ..Default::default()
-    };
+    }.with_optional_space(Some(space(w, h)));
     services.interpret(expr, &ctx)
 }
 

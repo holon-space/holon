@@ -113,6 +113,17 @@ pub struct ReactiveView {
     /// position.
     pub notice: Mutable<Option<Arc<ReactiveViewModel>>>,
     driver_handle: Mutex<Option<AbortHandle>>,
+    /// The view inputs the rows read; the list answers their changes itself,
+    /// so the view around it is not made again for them.
+    row_reads: crate::reactive::ReadSink,
+    /// The making a partitioned view is part of: its children are made in it,
+    /// so their reads are noted into it.
+    partition_frame: Vec<crate::reactive::ReadSink>,
+    /// Counts the changes of an input in `row_reads`; the drivers make their
+    /// rows again on each new count.
+    row_wakes: Mutable<u64>,
+    /// The clock of the view inputs when the driver started.
+    rows_since: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "pbt"))]
     pub(crate) probe: Arc<DriverProbe>,
 }
@@ -780,6 +791,10 @@ impl ReactiveView {
             items: MutableVec::new(),
             notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
+            row_reads: Default::default(),
+            partition_frame: Vec::new(),
+            row_wakes: Mutable::new(0),
+            rows_since: Default::default(),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
         }
@@ -808,6 +823,10 @@ impl ReactiveView {
             items: MutableVec::new(),
             notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
+            row_reads: Default::default(),
+            partition_frame: Vec::new(),
+            row_wakes: Mutable::new(0),
+            rows_since: Default::default(),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
         }
@@ -885,6 +904,10 @@ impl ReactiveView {
             items: MutableVec::new_with_values(arced),
             notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
+            row_reads: Default::default(),
+            partition_frame: crate::reactive::current_reads(),
+            row_wakes: Mutable::new(0),
+            rows_since: Default::default(),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
         }
@@ -920,6 +943,10 @@ impl ReactiveView {
             items: MutableVec::new(),
             notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
+            row_reads: Default::default(),
+            partition_frame: Vec::new(),
+            row_wakes: Mutable::new(0),
+            rows_since: Default::default(),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
         }
@@ -933,6 +960,10 @@ impl ReactiveView {
             items: MutableVec::new_with_values(arced),
             notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
+            row_reads: Default::default(),
+            partition_frame: Vec::new(),
+            row_wakes: Mutable::new(0),
+            rows_since: Default::default(),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
         }
@@ -949,6 +980,10 @@ impl ReactiveView {
             items: MutableVec::new_with_values(arced),
             notice: Mutable::new(None),
             driver_handle: Mutex::new(None),
+            row_reads: Default::default(),
+            partition_frame: Vec::new(),
+            row_wakes: Mutable::new(0),
+            rows_since: Default::default(),
             #[cfg(any(test, feature = "pbt"))]
             probe: Arc::new(DriverProbe::default()),
         }
@@ -1082,8 +1117,36 @@ impl ReactiveView {
         // Stop any existing driver first
         self.stop();
 
+        let wakes: futures::future::BoxFuture<'static, ()> = match services.view_changes() {
+            Some(changes) => {
+                self.rows_since
+                    .store(changes.now(), std::sync::atomic::Ordering::SeqCst);
+                let row_wakes = self.row_wakes.clone();
+                let reads = crate::reactive::ViewReads::new(changes, self.row_reads.clone());
+                Box::pin(reads.wakes().for_each(move |n| {
+                    if n > 0 {
+                        row_wakes.replace_with(|w| *w + 1);
+                    }
+                    async {}
+                }))
+            }
+            None => Box::pin(std::future::pending()),
+        };
         let notice = self.create_notice_driver(services.clone());
-        let driver = futures::future::join(self.create_driver(services), notice);
+        let mut driver = Box::pin(futures::future::join3(
+            self.create_driver(services),
+            notice,
+            wakes,
+        ));
+        let sinks = match &self.inner {
+            ReactiveViewInner::PartitionedStatic { .. } => self.partition_frame.clone(),
+            _ => vec![self.row_reads.clone()],
+        };
+        let driver = futures::future::poll_fn(move |cx| {
+            crate::reactive::reading_into(sinks.clone(), || {
+                std::future::Future::poll(driver.as_mut(), cx)
+            })
+        });
         let (abort_handle, abort_reg) = AbortHandle::new_pair();
         let abortable = futures::future::Abortable::new(driver, abort_reg);
 
@@ -1934,8 +1997,42 @@ impl ReactiveView {
                 None => Box::pin(std::future::pending()),
             };
 
+        // A change of a view input the rows read makes every row again.
+        let view_driver = {
+            use futures_signals::signal::SignalExt;
+            let tree = tree.clone();
+            let row_map = row_map.clone();
+            let interpret_unrecorded = interpret_unrecorded.clone();
+            let get_sort_key = get_sort_key.clone();
+            let mut shown = self.row_wakes.get();
+            self.row_wakes.signal().for_each(move |wakes| {
+                if wakes != shown {
+                    shown = wakes;
+                    let updates: Vec<crate::mutable_tree::TreeEntry<TreeRank>> = {
+                        let rm = row_map.lock().unwrap();
+                        rm.iter()
+                            .map(|(key, row)| {
+                                let parent = extract_parent_id(row)
+                                    .map(|p| (p, holon_api::Occurrence::Canonical));
+                                let depth = rowset_depth(&rm, row);
+                                let sk = get_sort_key(row, depth);
+                                let (w, ov) =
+                                    interpret_unrecorded(row.clone(), depth, key.1.clone());
+                                (key.clone(), parent, sk, w, ov)
+                            })
+                            .collect()
+                    };
+                    let mut t = tree.lock().unwrap();
+                    for (id, parent, sk, w, ov) in updates {
+                        t.update(&id, parent, sk, w, ov);
+                    }
+                }
+                async {}
+            })
+        };
+
         Box::pin(async move {
-            futures::future::join(data_driver, focus_driver).await;
+            futures::future::join3(data_driver, focus_driver, view_driver).await;
         })
     }
 
@@ -1967,7 +2064,12 @@ impl ReactiveView {
         };
         let has_sort = sort_key.is_some();
         let report = DriverReport::register(data_source, &services, "flat");
-        let inputs = Arc::new(RowInputs::register(space, &services, &report.label("flat")));
+        let inputs = Arc::new(RowInputs::register(
+            space,
+            &self.row_wakes,
+            &services,
+            &report.label("flat"),
+        ));
 
         let target = self.items.clone();
         let space_handle = space.clone();
@@ -2260,6 +2362,7 @@ impl ReactiveView {
         let report = DriverReport::register(&ds, &services, "grouped");
         let inputs = Arc::new(RowInputs::register(
             space,
+            &self.row_wakes,
             &services,
             &report.label("grouped"),
         ));
@@ -2559,10 +2662,8 @@ impl ReactiveView {
                                         width_physical_px: width * parent.scale_factor,
                                         ..parent
                                     };
-                                    let ctx = crate::RenderContext {
-                                        available_space: Some(child_space),
-                                        ..Default::default()
-                                    };
+                                    let ctx = crate::RenderContext::default()
+                                        .with_available_space(child_space);
                                     Arc::new(services.interpret(expr, &ctx))
                                 })
                                 .collect()
@@ -2982,16 +3083,20 @@ struct RowInputs {
     space: InputReport<Option<AvailableSpace>>,
     profiles: InputReport<Arc<holon_api::entity_profile::ProfileCache>>,
     focus: Option<InputReport<Option<EntityUri>>>,
+    /// The view inputs the rows read; see [`ReactiveView::row_wakes`].
+    view: InputReport<u64>,
 }
 
 impl RowInputs {
     /// `driver` is the driver's label.
     fn register(
         space: &Mutable<Option<AvailableSpace>>,
+        row_wakes: &Mutable<u64>,
         services: &Arc<dyn crate::reactive::BuilderServices>,
         driver: &str,
     ) -> Self {
         Self {
+            view: InputReport::register(row_wakes, services, format!("view of {driver}")),
             space: InputReport::register(space, services, format!("space of {driver}")),
             profiles: InputReport::register(
                 &services.profile_signal(),
@@ -3008,9 +3113,11 @@ impl RowInputs {
     /// space.
     fn interpreting<R>(&self, interpret: impl FnOnce(Option<AvailableSpace>) -> R) -> R {
         self.space.interpreting(|space| {
-            self.profiles.interpreting(|_| match &self.focus {
-                Some(focus) => focus.interpreting(|_| interpret(space)),
-                None => interpret(space),
+            self.view.interpreting(|_| {
+                self.profiles.interpreting(|_| match &self.focus {
+                    Some(focus) => focus.interpreting(|_| interpret(space)),
+                    None => interpret(space),
+                })
             })
         })
     }
@@ -3018,6 +3125,7 @@ impl RowInputs {
     fn pass(&self) -> RowPass<'_> {
         RowPass {
             space: self.space.pass(),
+            view: self.view.pass(),
             profiles: self.profiles.pass(),
             focus: self.focus.as_ref().map(InputReport::pass),
         }
@@ -3037,9 +3145,10 @@ impl RowInputs {
                 None => std::future::pending().await,
             }
         };
-        futures::future::join3(
+        futures::future::join4(
             self.space.drive(&rows_shown, rebuild),
             self.profiles.drive(&rows_shown, rebuild),
+            self.view.drive(&rows_shown, rebuild),
             focus,
         )
         .await;
@@ -3049,6 +3158,7 @@ impl RowInputs {
 /// [`InputPass`] for every input of [`RowInputs`].
 struct RowPass<'a> {
     space: InputPass<'a, Option<AvailableSpace>>,
+    view: InputPass<'a, u64>,
     profiles: InputPass<'a, Arc<holon_api::entity_profile::ProfileCache>>,
     focus: Option<InputPass<'a, Option<EntityUri>>>,
 }
@@ -3057,19 +3167,23 @@ impl RowPass<'_> {
     fn row<R>(&mut self, interpret: impl FnOnce(Option<AvailableSpace>) -> R) -> R {
         let Self {
             space,
+            view,
             profiles,
             focus,
         } = self;
         space.row(|space| {
-            profiles.row(|_| match focus {
-                Some(focus) => focus.row(|_| interpret(space)),
-                None => interpret(space),
+            view.row(|_| {
+                profiles.row(|_| match focus {
+                    Some(focus) => focus.row(|_| interpret(space)),
+                    None => interpret(space),
+                })
             })
         })
     }
 
     fn finish(self) {
         self.space.finish();
+        self.view.finish();
         self.profiles.finish();
         if let Some(focus) = self.focus {
             focus.finish();
@@ -4757,7 +4871,7 @@ mod tests {
                     Some((n, w)) => *armed = Some((n - 1, w)),
                     None => {}
                 }
-                let shown = ba.ctx.available_space.map(|s| s.width_px);
+                let shown = ba.ctx.available_space().map(|s| s.width_px);
                 ReactiveViewModel::from_widget(
                     "text",
                     HashMap::from([("content".to_string(), Value::String(format!("{shown:?}")))]),
@@ -5925,6 +6039,434 @@ mod tests {
                     ..at_start(0, &[(1, 0)], 1)
                 }],
             );
+        }
+    }
+
+    /// A change of a view input makes again exactly what it changes: the
+    /// panel, or the list whose row it is. Fixed cases first, then drawn ones,
+    /// through one check.
+    mod view_wakes {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use futures::FutureExt;
+        use futures::StreamExt;
+        use futures_signals::signal::SignalExt;
+        use holon_api::Value;
+        use holon_api::widget_spec::DataRow;
+        use proptest::prelude::*;
+
+        use crate::reactive::BuilderServices;
+        use crate::reactive::ReadSink;
+        use crate::reactive::StubBuilderServices;
+        use crate::reactive::ViewReads;
+        use crate::reactive::ViewportInfo;
+        use crate::reactive_view_model::ReactiveViewModel;
+
+        const IF_SPACE_PX: f32 = 550.0;
+        const SIDE: &str = "block:side";
+        const VIEW_ROW: &str = "block:view-row";
+        const ROWS: [&str; 2] = ["block:r1", "block:r2"];
+
+        /// What the lazy content of a panel's `expand_toggle` reads.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Content {
+            Plain,
+            Size,
+            Drawer,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Piece {
+            Text,
+            IfSpace,
+            Drawer,
+            Toggle(Content),
+            ListOfToggles,
+        }
+
+        #[derive(Clone, Debug)]
+        enum Change {
+            Sidebar(bool),
+            Size(f32),
+            /// `None` folds the panel's own toggle, `Some(i)` the toggle of
+            /// row `i`.
+            Fold(Option<usize>, bool),
+            /// The panel is made again, as for new data, and the change lands
+            /// after the making read its inputs and before it ends.
+            DuringMaking(Box<Change>),
+        }
+
+        #[derive(Clone, Debug)]
+        struct Case {
+            pieces: Vec<Piece>,
+            steps: Vec<Change>,
+        }
+
+        fn dsl(piece: Piece) -> String {
+            let if_space = |narrow: &str, wide: &str| {
+                format!(r#"if_space({IF_SPACE_PX:.1}, text("{narrow}"), text("{wide}"))"#)
+            };
+            match piece {
+                Piece::Text => r#"text("plain")"#.to_string(),
+                Piece::IfSpace => if_space("narrow", "wide"),
+                Piece::Drawer => format!(r#"drawer("{SIDE}", text("side"))"#),
+                Piece::Toggle(content) => {
+                    let content = match content {
+                        Content::Plain => r#"text("body")"#.to_string(),
+                        Content::Size => if_space("narrow body", "wide body"),
+                        Content::Drawer => format!(r#"drawer("{SIDE}", text("drawer body"))"#),
+                    };
+                    format!(r#"expand_toggle(#{{header: text("head"), content: {content}}})"#)
+                }
+                Piece::ListOfToggles => concat!(
+                    r#"list(#{item_template: expand_toggle(#{header: text(col("content")), "#,
+                    r#"content: text("row body")})})"#
+                )
+                .to_string(),
+            }
+        }
+
+        fn viewport(width_px: f32) -> ViewportInfo {
+            ViewportInfo {
+                width_px,
+                height_px: 800.0,
+                scale_factor: 1.0,
+            }
+        }
+
+        /// The lines around the first line where `shown` and `fresh` differ.
+        fn difference(shown: &str, fresh: &str) -> String {
+            let (a, b): (Vec<&str>, Vec<&str>) = (shown.lines().collect(), fresh.lines().collect());
+            let first = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+            let around = |lines: &[&str]| {
+                lines[first.saturating_sub(6)..(first + 6).min(lines.len())].join("\n")
+            };
+            format!(
+                "first difference at line {first}\nshown:\n{}\nfresh:\n{}",
+                around(&a),
+                around(&b)
+            )
+        }
+
+        fn shown_state(tree: &ReactiveViewModel) -> String {
+            format!("{:#?}", tree.snapshot())
+        }
+
+        fn stop_all(tree: &ReactiveViewModel) {
+            if let Some(view) = &tree.collection {
+                view.stop();
+            }
+            crate::reactive_view::walk_children(tree, &|child| stop_all(child));
+        }
+
+        async fn settle() {
+            // ALLOW(physical_time): the test runtime's clock is paused, so this
+            // only lets the drivers run.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        struct Harness {
+            stub: Arc<StubBuilderServices>,
+            services: Arc<dyn BuilderServices>,
+            rows: Arc<dyn holon_api::ReactiveRowProvider>,
+            expr: holon_api::render_types::RenderExpr,
+            reads: Arc<ViewReads>,
+            wakes: std::pin::Pin<Box<dyn futures::Stream<Item = u64> + Send>>,
+            shown: ReactiveViewModel,
+        }
+
+        impl Harness {
+            fn ctx(&self) -> crate::RenderContext {
+                let mut row = DataRow::new();
+                row.insert("id".into(), Value::String(VIEW_ROW.into()));
+                let mut ctx = crate::RenderContext::for_row(Arc::new(row));
+                ctx.data_source = Some(self.rows.clone());
+                ctx.with_optional_space(self.services.viewport_snapshot())
+            }
+
+            fn apply(&self, change: &Change) {
+                match change {
+                    Change::Sidebar(open) => self.stub.set_widget_open(SIDE, *open),
+                    Change::Size(width) => self.stub.view_state().ui.set_viewport(viewport(*width)),
+                    Change::Fold(target, open) => self
+                        .stub
+                        .set_block_expanded_view(target.map_or(VIEW_ROW, |i| ROWS[i]), *open),
+                    Change::DuringMaking(_) => unreachable!("a making does not nest"),
+                }
+            }
+
+            fn make(&self, during: Option<&Change>) -> ReactiveViewModel {
+                let ctx = self.ctx();
+                let tree = self.reads.making(|| {
+                    let tree = self.services.interpret(&self.expr, &ctx);
+                    if let Some(change) = during {
+                        self.apply(change);
+                    }
+                    tree
+                });
+                crate::reactive_view::start_reactive_views(
+                    &tree,
+                    &self.services,
+                    &tokio::runtime::Handle::current(),
+                );
+                tree
+            }
+
+            /// What a making of the current state shows; its reads wake
+            /// nothing.
+            async fn fresh(&self) -> String {
+                let ctx = self.ctx();
+                let tree = crate::reactive::reading_into(Vec::new(), || {
+                    self.services.interpret(&self.expr, &ctx)
+                });
+                crate::reactive_view::start_reactive_views(
+                    &tree,
+                    &self.services,
+                    &tokio::runtime::Handle::current(),
+                );
+                settle().await;
+                let shown = shown_state(&tree);
+                stop_all(&tree);
+                shown
+            }
+
+            /// The new making is merged into the shown tree, as the window
+            /// merges a structural emission.
+            async fn remake(&mut self, during: Option<&Change>) {
+                let fresh = self.make(during);
+                stop_all(&self.shown);
+                self.shown.apply_update(&fresh);
+                settle().await;
+            }
+
+            fn woken(&mut self) -> bool {
+                let mut woken = false;
+                while let Some(Some(_)) = self.wakes.next().now_or_never() {
+                    woken = true;
+                }
+                woken
+            }
+        }
+
+        fn reads_drawer(pieces: &[Piece]) -> bool {
+            pieces
+                .iter()
+                .any(|p| matches!(p, Piece::Drawer | Piece::Toggle(Content::Drawer)))
+        }
+
+        fn reads_size(pieces: &[Piece]) -> bool {
+            pieces
+                .iter()
+                .any(|p| !matches!(p, Piece::Text | Piece::Toggle(Content::Plain)))
+        }
+
+        /// Whether `change` must wake no panel made of `pieces`.
+        fn wakes_no_panel(pieces: &[Piece], change: &Change) -> bool {
+            match change {
+                Change::Sidebar(_) => !reads_drawer(pieces),
+                Change::Size(_) => !reads_size(pieces),
+                Change::Fold(Some(_), _) => true,
+                Change::Fold(None, _) => !pieces.iter().any(|p| matches!(p, Piece::Toggle(_))),
+                Change::DuringMaking(inner) => wakes_no_panel(pieces, inner),
+            }
+        }
+
+        async fn check(case: &Case) -> Result<(), String> {
+            let stub = Arc::new(StubBuilderServices::new().with_view_state());
+            stub.view_state().ui.set_viewport(viewport(1200.0));
+            let services: Arc<dyn BuilderServices> = stub.clone();
+            let row_set = crate::reactive::ReactiveRowSet::new();
+            row_set.set_generation(1);
+            for (id, content) in ROWS.iter().zip(["one", "two"]) {
+                row_set.apply_change(
+                    holon_api::Change::Created {
+                        data: super::enriched(super::make_row(id, content)),
+                        origin: super::remote_origin(),
+                    },
+                    1,
+                );
+            }
+            let source = format!(
+                "column({})",
+                case.pieces
+                    .iter()
+                    .map(|p| dsl(*p))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let expr = holon_api::render_dsl::parse_render_dsl(&source).expect("the panel parses");
+            let reads = ViewReads::new(
+                services.view_changes().expect("the stub has a view state"),
+                ReadSink::default(),
+            );
+            let mut wakes: std::pin::Pin<Box<dyn futures::Stream<Item = u64> + Send>> =
+                Box::pin(reads.wakes().to_stream());
+            assert_eq!(
+                wakes.next().now_or_never(),
+                Some(Some(0)),
+                "no wake before a making"
+            );
+            let mut h = Harness {
+                stub,
+                services,
+                rows: Arc::new(row_set),
+                expr,
+                reads,
+                wakes,
+                shown: ReactiveViewModel::empty(),
+            };
+            h.shown = h.make(None);
+            settle().await;
+            let first = shown_state(&h.shown);
+            let fresh = h.fresh().await;
+            if first != fresh {
+                return Err(format!(
+                    "two makings of one state differ; the oracle needs them equal\n\
+                     {}",
+                    difference(&first, &fresh)
+                ));
+            }
+            for (n, change) in case.steps.iter().enumerate() {
+                match change {
+                    Change::DuringMaking(inner) => h.remake(Some(&**inner)).await,
+                    plain => {
+                        h.apply(plain);
+                        settle().await;
+                    }
+                }
+                let woken = h.woken();
+                let before = shown_state(&h.shown);
+                let fresh = h.fresh().await;
+                if woken {
+                    if wakes_no_panel(&case.pieces, change) {
+                        return Err(format!(
+                            "step {n} {change:?}: woke a panel that reads nothing it changed"
+                        ));
+                    }
+                    h.remake(None).await;
+                }
+                let after = shown_state(&h.shown);
+                if after != fresh {
+                    return Err(format!(
+                        "step {n} {change:?}: asleep (panel woken: {woken}, shown changed by \
+                         the step's own list or wake: {})\n{}",
+                        before != after,
+                        difference(&after, &fresh)
+                    ));
+                }
+            }
+            stop_all(&h.shown);
+            Ok(())
+        }
+
+        fn run(case: &Case) -> Result<(), String> {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("a test runtime")
+                .block_on(check(case))
+        }
+
+        fn piece() -> impl Strategy<Value = Piece> {
+            prop_oneof![
+                Just(Piece::Text),
+                Just(Piece::IfSpace),
+                Just(Piece::Drawer),
+                prop_oneof![
+                    Just(Content::Plain),
+                    Just(Content::Size),
+                    Just(Content::Drawer)
+                ]
+                .prop_map(Piece::Toggle),
+                Just(Piece::ListOfToggles),
+            ]
+        }
+
+        fn plain_change() -> impl Strategy<Value = Change> {
+            prop_oneof![
+                any::<bool>().prop_map(Change::Sidebar),
+                proptest::sample::select(vec![400.0f32, 700.0, 1200.0]).prop_map(Change::Size),
+                (proptest::option::of(0..ROWS.len()), any::<bool>())
+                    .prop_map(|(target, open)| Change::Fold(target, open)),
+            ]
+        }
+
+        fn case() -> impl Strategy<Value = Case> {
+            let change = prop_oneof![
+                4 => plain_change(),
+                1 => plain_change().prop_map(|c| Change::DuringMaking(Box::new(c))),
+            ];
+            (
+                proptest::collection::vec(piece(), 1..4),
+                proptest::collection::vec(change, 1..7),
+            )
+                .prop_map(|(pieces, steps)| Case { pieces, steps })
+        }
+
+        fn fixed_cases() -> Vec<Case> {
+            use Change::*;
+            let case = |pieces: Vec<Piece>, steps: Vec<Change>| Case { pieces, steps };
+            vec![
+                case(
+                    vec![Piece::Text],
+                    vec![Sidebar(false), Size(400.0), Fold(None, true)],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Plain)],
+                    vec![Fold(None, true), Size(400.0), Sidebar(false)],
+                ),
+                case(
+                    vec![Piece::ListOfToggles],
+                    vec![
+                        Fold(Some(0), true),
+                        Fold(Some(1), true),
+                        Fold(Some(0), false),
+                    ],
+                ),
+                case(vec![Piece::IfSpace], vec![Size(400.0), Size(1200.0)]),
+                case(vec![Piece::Drawer], vec![Sidebar(false), Sidebar(true)]),
+                case(
+                    vec![Piece::IfSpace],
+                    vec![DuringMaking(Box::new(Size(400.0)))],
+                ),
+                case(
+                    vec![Piece::Drawer],
+                    vec![DuringMaking(Box::new(Sidebar(false)))],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Size)],
+                    vec![Fold(None, true), Size(400.0)],
+                ),
+                case(
+                    vec![Piece::Toggle(Content::Drawer)],
+                    vec![Fold(None, true), Sidebar(false)],
+                ),
+                case(
+                    vec![Piece::ListOfToggles, Piece::Text],
+                    vec![Fold(Some(0), true), Size(400.0)],
+                ),
+            ]
+        }
+
+        #[test]
+        fn a_change_wakes_exactly_what_it_changes() {
+            crate::shadow_builders::register_render_dsl_widget_names();
+            let mut failures: Vec<String> = fixed_cases()
+                .iter()
+                .filter_map(|case| run(case).err().map(|e| format!("fixed {case:?}: {e}")))
+                .collect();
+            let mut runner =
+                proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+                    cases: 48,
+                    failure_persistence: None,
+                    ..proptest::test_runner::Config::default()
+                });
+            if let Err(e) = runner.run(&case(), |case| run(&case).map_err(TestCaseError::fail)) {
+                failures.push(format!("drawn: {e}"));
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n\n"));
         }
     }
 }

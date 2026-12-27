@@ -3141,7 +3141,7 @@ fn spawn_root_layout_signal(
 /// Keyed on `main_view_generation` rather than on the focused block, because
 /// placing the caret in a row also writes the focus — an overlay sidebar must
 /// survive typing, and close only when the page under it changes. It needs a
-/// pump of its own because neither counter bumps `viewport_generation`, so a
+/// pump of its own because neither counter is a view input, so a
 /// page tap in the sidebar wakes no other loop this window runs. Bound to one
 /// engine like [`spawn_root_layout_signal`], and self-suppressing after a
 /// rebind the same way.

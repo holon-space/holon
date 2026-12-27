@@ -61,7 +61,7 @@ holon_macros::widget_builder! {
         // Give the child its own space budget equal to the drawer width so
         // that if_space() / pick_active_variant() inside the drawer evaluate
         // against the drawer's actual allocation, not the parent's width.
-        let child_ctx = match ba.ctx.available_space {
+        let child_ctx = match ba.ctx.available_space() {
             Some(parent) => ba.ctx.with_available_space(AvailableSpace {
                 width_px: width,
                 width_physical_px: width * parent.scale_factor,
