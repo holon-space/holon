@@ -13,21 +13,44 @@ pub enum StartStep {
     ReadingFiles,
 }
 
+#[derive(Debug, Default)]
+struct Steps {
+    named: Vec<StartStep>,
+    ended: bool,
+}
+
 /// Empty while no start runs. Clones share the place.
 #[derive(Clone, Debug, Default)]
-pub struct Starting(Mutable<Option<StartStep>>);
+pub struct Starting(Mutable<Steps>);
 
 impl Starting {
     pub fn runs(&self, step: StartStep) {
-        self.0.set_neq(Some(step));
+        let mut steps = self.0.lock_mut();
+        if steps.ended {
+            *steps = Steps::default();
+        }
+        if steps.named.last() != Some(&step) {
+            steps.named.push(step);
+        }
     }
 
     /// The pages are there, or the start failed.
     pub fn ended(&self) {
-        self.0.set_neq(None);
+        self.0.lock_mut().ended = true;
     }
 
+    /// The step that runs now. A reader can miss a short one.
     pub fn signal(&self) -> impl Signal<Item = Option<StartStep>> + Unpin + use<> {
-        self.0.signal()
+        self.0.signal_ref(|steps| {
+            let now = steps.named.last().copied();
+            now.filter(|_| !steps.ended)
+        })
+    }
+
+    /// Every step of the latest start in its order, once that start ended.
+    pub fn all_steps(&self) -> impl Signal<Item = Option<Vec<StartStep>>> + Unpin + use<> {
+        self.0.signal_ref(|steps| {
+            (steps.ended && !steps.named.is_empty()).then(|| steps.named.clone())
+        })
     }
 }

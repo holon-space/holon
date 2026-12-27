@@ -212,15 +212,12 @@ pub(crate) fn boot_in(root: &Path, starting: Starting) -> Result<RunningSession,
 
 /// The steps that the next start names, in their order.
 pub(crate) fn record_steps(starting: &Starting) -> std::thread::JoinHandle<Vec<StartStep>> {
-    let steps = starting.signal().to_stream();
+    let mut all = starting
+        .all_steps()
+        .to_stream()
+        .filter_map(std::future::ready);
     std::thread::spawn(move || {
-        futures::executor::block_on(
-            steps
-                .skip_while(|step| std::future::ready(step.is_none()))
-                .take_while(|step| std::future::ready(step.is_some()))
-                .filter_map(std::future::ready)
-                .collect(),
-        )
+        futures::executor::block_on(all.next()).expect("the place of the steps lives")
     })
 }
 
@@ -1021,4 +1018,64 @@ fn windows_one_after_another_on_one_session() {
         run_case(&windows, case.get(), &mut draws.borrow_mut());
     });
     eprintln!("rig G draws: {:?}", draws.into_inner());
+}
+
+fn named_steps() -> impl proptest::strategy::Strategy<Value = Vec<StartStep>> {
+    use proptest::prelude::*;
+    let step = prop_oneof![
+        Just(StartStep::Opening),
+        Just(StartStep::Joining),
+        Just(StartStep::ReadingFiles)
+    ];
+    proptest::collection::vec(step, 1..5).prop_map(|mut steps| {
+        steps.dedup();
+        steps
+    })
+}
+
+/// The recorder that two tests take their steps from reads each step once,
+/// however short the step is.
+#[test]
+fn the_recorder_reads_each_step_once() {
+    use proptest::strategy::Strategy;
+    use proptest::strategy::ValueTree;
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let mut cases = vec![vec![
+        StartStep::Opening,
+        StartStep::Joining,
+        StartStep::ReadingFiles,
+        StartStep::Joining,
+    ]];
+    cases.extend((0..60).map(|_| {
+        named_steps()
+            .new_tree(&mut runner)
+            .expect("a case")
+            .current()
+    }));
+    let mut wrong = vec![];
+    for (n, case) in cases.iter().enumerate() {
+        let pause = [0, 20, 200, 1000][n % 4];
+        let starting = Starting::default();
+        let read = record_steps(&starting);
+        for step in case {
+            starting.runs(*step);
+            std::thread::sleep(Duration::from_micros(pause));
+        }
+        starting.ended();
+        let ended = poll_until(HANG_DEADLINE.at_most(Duration::from_secs(1)), || {
+            read.is_finished()
+        });
+        // A recorder that met no step waits for ever.
+        let read = ended.then(|| read.join().expect("the recorder"));
+        if read.as_ref() != Some(case) {
+            wrong.push((pause, case, read));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} recorded lists are not the steps that ran, (pause in µs, ran, read) {:?}",
+        wrong.len(),
+        cases.len(),
+        wrong
+    );
 }
