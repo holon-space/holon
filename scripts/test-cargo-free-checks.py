@@ -107,9 +107,13 @@ sources_closing: End.
 }
 
 
-def copied_files():
-    """The files of COPY_ROWS and the registry in this tree, read from its disk."""
-    globs = sorted({g for row in COPY_ROWS for g in lane_check_map.SCOPES[row]} | {str(REGISTRY)})
+def listed():
+    """The globs and paths of the files that the real checks of the runs read."""
+    return sorted({g for row in COPY_ROWS for g in lane_check_map.SCOPES[row]} | {str(REGISTRY)})
+
+
+def copy_tree(dest, globs):
+    """Copies the files of this tree that `globs` match to `dest`, read from its disk; returns them."""
     found = set()
     for g in globs:
         if "**" in g:
@@ -118,17 +122,16 @@ def copied_files():
             found |= {p for p in below.rglob("*") if regex.match(p.relative_to(REPO).as_posix())}
         else:
             found |= set(REPO.glob(g))
-    return globs, sorted(p.relative_to(REPO) for p in found
-                         if (p.is_file() or p.is_symlink()) and "__pycache__" not in p.parts)
-
-
-def copy_tree(dest):
-    """The listed files of this tree and the feature map world, committed in a git repository of their own (the
-    feature map is rendered there once, and `share_sink_docs` asks git for the changed paths)."""
-    globs, files = copied_files()
+    files = sorted(p.relative_to(REPO) for p in found if (p.is_file() or p.is_symlink()) and "__pycache__" not in p.parts)
     for rel in files:
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / rel, dest / rel, follow_symlinks=False)
+    return files
+
+
+def make_world(dest):
+    """The feature map world beside the copied files, rendered once, all committed in a git repository of their own
+    (`share_sink_docs` asks git for the changed paths)."""
     for rel, text in FEATURE_WORLD.items():
         assert not (dest / rel).exists(), f"{rel} is a copied file, the feature map world would replace it"
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -137,7 +140,6 @@ def copy_tree(dest):
     for args in (["init", "-q", "-b", "main"], ["add", "-A", "-f"],
                  ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "tree"]):
         subprocess.run(["git", *args], cwd=dest, check=True)
-    return globs, files
 
 
 def cargo_stub(stubs, calls):
@@ -247,7 +249,9 @@ def main():
     with tempfile.TemporaryDirectory() as scratch:
         scratch = Path(scratch)
         tree, calls = scratch / "tree", scratch / "cargo-calls"
-        globs, files = copy_tree(tree)
+        globs = listed()
+        files = copy_tree(tree, globs)
+        make_world(tree)
         print(f"copied {len(files)} files of {' '.join(globs)}")
         cargo_stub(scratch / "stubs", calls)
         untouched = scratch / "changed-paths"
