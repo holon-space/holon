@@ -3,9 +3,12 @@
 
 use holon_api::EntityUri;
 use holon_api::QueryLanguage;
+use holon_api::Region;
+use holon_integration_tests::pbt::composed::boot_phases::measure;
 use holon_integration_tests::pbt::composed::harness::ComposedSut;
 use holon_integration_tests::pbt::composed::wide_e2e::WideE2E;
 use holon_integration_tests::pbt::composed::wide_e2e::WideE2EMachine;
+use holon_integration_tests::pbt::composed::wide_e2e::boot_filler_page;
 use holon_integration_tests::pbt::composed::wide_e2e::wide_e2e_ref;
 use holon_integration_tests::pbt::composed::wide_e2e::wide_e2e_ref_for;
 use holon_integration_tests::pbt::query::QuerySource;
@@ -15,6 +18,7 @@ use holon_integration_tests::pbt::transitions::CreateBlockUnderFocus;
 use holon_integration_tests::pbt::transitions::CreateDocument;
 use holon_integration_tests::pbt::transitions::E2ETransition;
 use holon_integration_tests::pbt::transitions::FocusEditableText;
+use holon_integration_tests::pbt::transitions::NavigateFocus;
 use holon_integration_tests::pbt::transitions::SetupWatch;
 use holon_integration_tests::pbt::transitions::TypeChars;
 use holon_integration_tests::test_tracing::SpanCollector;
@@ -162,4 +166,74 @@ fn whole_line_as_an_operation() {
 #[test]
 fn whole_line_one_view_five_more_pages() {
     typing_step(EditorLeg::Dispatch, 1, 5);
+}
+
+/// One letter at a time on a page of `lines` lines, with the desktop app's
+/// way of saving.
+fn letters_on_a_page(lines: usize) {
+    // One process for each test: nothing else reads the variable.
+    unsafe { std::env::set_var("HOLON_BOOT_FILLER_BLOCKS", lines.to_string()) };
+    let mut wiring = wide_e2e_ref().harness.wiring.clone();
+    wiring.editor_leg = EditorLeg::Dispatch;
+    let mut state = wide_e2e_ref_for(&wiring);
+    let mut sut = <ComposedSut<WideE2E> as StateMachineTest>::init_test(&state);
+    let host = EntityUri::parse("block:long-page-host").expect("a block uri");
+    let mut steps = vec![
+        E2ETransition::NavigateFocus(NavigateFocus {
+            region: Region::Main,
+            block_id: boot_filler_page(),
+        }),
+        E2ETransition::CreateBlockUnderFocus(CreateBlockUnderFocus {
+            content: "long page host".to_string(),
+            id: Some(host.clone()),
+        }),
+        E2ETransition::FocusEditableText(FocusEditableText { block_id: host }),
+    ];
+    steps.extend(["x", "a", "b", "c", "abcde"].map(|text| {
+        E2ETransition::TypeChars(TypeChars {
+            text: text.to_string(),
+        })
+    }));
+    for step in steps {
+        assert!(
+            WideE2EMachine::preconditions(&state, &step),
+            "{step:?} is not allowed here"
+        );
+        let name = match &step {
+            E2ETransition::TypeChars(t) => format!("type {}", t.text),
+            E2ETransition::NavigateFocus(_) => "open the page".to_string(),
+            E2ETransition::CreateBlockUnderFocus(_) => "new line".to_string(),
+            _ => "focus the line".to_string(),
+        };
+        state = WideE2EMachine::apply(state, &step);
+        SpanCollector::global().reset();
+        println!("[typing]\tpage\t{lines}\tbegin\t{name}");
+        let (after, costs) =
+            measure(|| <ComposedSut<WideE2E> as StateMachineTest>::apply(sut, &state, step));
+        sut = after;
+        println!(
+            "[typing]\tpage\t{lines}\tend\t{name}\t{}\t{} watchers",
+            SpanCollector::global().snapshot().sql_read_count,
+            sut.handle()
+                .reactive()
+                .expect("a frontend")
+                .active_watcher_count()
+        );
+        print!("{}", costs.lines(&format!("{lines} {name}")));
+    }
+}
+
+#[test]
+fn page_of_10_lines() {
+    letters_on_a_page(10);
+}
+
+#[test]
+fn page_of_100_lines() {
+    letters_on_a_page(100);
+}
+
+#[test]
+fn page_of_1000_lines() {
+    letters_on_a_page(1000);
 }

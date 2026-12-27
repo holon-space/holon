@@ -1077,9 +1077,15 @@ impl BackendEngine {
         self.bind_context_params(&mut params, &ctx);
         self.bind_page_param(&sql, &mut params, &ctx).await?;
 
-        query_retrying_schema_change(&self.db_handle, &sql, params)
+        let rows = query_retrying_schema_change(&self.db_handle, &sql, params)
             .await
-            .map_err(|e| self.unserved.explain(e))
+            .map_err(|e| self.unserved.explain(e))?;
+        println!(
+            "[typing]\trows\tquery\t{}\t{}",
+            rows.len(),
+            sql.split_whitespace().take(14).collect::<Vec<_>>().join(" ")
+        );
+        Ok(rows)
     }
 
     /// `e` with why, when it is a query of a type this session does not serve.

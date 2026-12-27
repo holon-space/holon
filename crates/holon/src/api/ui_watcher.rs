@@ -672,6 +672,10 @@ async fn forward_data_stream(
             batch_with_metadata.inner.items.len(),
             generation
         );
+        println!(
+            "[typing]\trows\twatcher\t{}\tgeneration {generation}",
+            batch_with_metadata.inner.items.len()
+        );
         let metadata = batch_with_metadata.metadata.clone();
         // `watch_ui` renders each row through its own entity profile
         // (`BlockDomain::render_entity`), so the profile answers for itself.

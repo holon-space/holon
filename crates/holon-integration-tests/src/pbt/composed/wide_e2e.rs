@@ -1356,7 +1356,9 @@ pub fn wide_seed_files(
 /// draw, whose oracle carries it ([`seed_boot_filler`]).
 pub const BOOT_FILLER_FILE: &str = "Archive.org";
 
-const BOOT_FILLER_BLOCKS: usize = 120;
+fn boot_filler_blocks() -> usize {
+    std::env::var("HOLON_BOOT_FILLER_BLOCKS").map_or(120, |n| n.parse().expect("a number"))
+}
 
 pub fn boot_filler_page() -> EntityUri {
     EntityUri::block("archive")
@@ -1369,7 +1371,7 @@ fn boot_filler_block(i: usize) -> EntityUri {
 pub fn boot_filler_org() -> &'static str {
     static BODY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         let mut body = String::from("#+ID: archive\n");
-        for i in 0..BOOT_FILLER_BLOCKS {
+        for i in 0..boot_filler_blocks() {
             body.push_str(&format!(
                 "* archived {i}\n:PROPERTIES:\n:ID: archive-{i}\n:END:\n"
             ));
@@ -1398,7 +1400,7 @@ pub fn seed_boot_filler(state: &mut ReferenceState) {
         .files
         .documents
         .insert(page.clone(), BOOT_FILLER_FILE.to_string());
-    for i in 0..BOOT_FILLER_BLOCKS {
+    for i in 0..boot_filler_blocks() {
         let id = boot_filler_block(i);
         let mut block = Block::new_text(id.clone(), page.clone(), format!("archived {i}"));
         block.set_sequence(i as i64);
