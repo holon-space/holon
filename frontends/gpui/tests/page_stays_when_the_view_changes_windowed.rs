@@ -63,6 +63,11 @@ const ROWS_IN_SIGHT: usize = 8;
 /// Pictures after which the page must stand still once the window settled.
 const MAX_PAINTS: usize = 8;
 const KEYBOARD_PX: f32 = 280.0;
+/// Between the widths of the main panel in a window 700 and 1200 wide; both
+/// stay above the 600 px limit of the root layout.
+const IF_SPACE_PX: f32 = 550.0;
+/// Only the wide branch of the page's own render spaces its lines this far.
+const WIDE_GAP_PX: f32 = 12.0;
 const SIZES: [(f32, f32); 4] = [
     (360.0, 760.0),
     (500.0, 760.0),
@@ -162,7 +167,12 @@ impl Step {
 #[derive(Debug, Clone)]
 struct Case {
     page: Page,
+    /// Brings the window to the state the case starts from; not judged.
+    setup: Vec<Step>,
     steps: Vec<Step>,
+    /// The first step takes the page's own `if_space` render to its narrow
+    /// branch.
+    switches_branch: bool,
 }
 
 fn step_strategy(page: &Page) -> BoxedStrategy<Step> {
@@ -223,7 +233,9 @@ fn case_strategy() -> impl Strategy<Value = Case> {
         .prop_flat_map(|page| {
             prop::collection::vec(step_strategy(&page), 1..6).prop_map(move |steps| Case {
                 page: page.clone(),
+                setup: vec![],
                 steps,
+                switches_branch: false,
             })
         })
 }
@@ -267,8 +279,8 @@ fn page_org(page: &Page) -> String {
         org += &format!(
             "#+BEGIN_SRC holon_prql :id {PAGE}::src::0\nfrom children\n#+END_SRC\n\
              #+BEGIN_SRC render :id {PAGE}::render::0\n\
-             if_space(500, list(#{{item_template: render_entity()}}), \
-             list(#{{gap: 12, item_template: render_entity()}}))\n#+END_SRC\n"
+             if_space({IF_SPACE_PX}, list(#{{item_template: render_entity()}}), \
+             list(#{{gap: {WIDE_GAP_PX}, item_template: render_entity()}}))\n#+END_SRC\n"
         );
     }
     for row in 0..=page.lines {
@@ -929,7 +941,44 @@ fn judge_store(
     Ok(())
 }
 
-fn run_step(run: &mut Run, n: usize, step: &Step, cursor: Option<&str>) -> Result<usize, String> {
+/// The smallest space between two full lines that follow each other.
+fn least_gap(picture: &Picture) -> Option<f32> {
+    let mut rects: Vec<[f32; 4]> = picture
+        .lines
+        .values()
+        .filter(|l| l.full)
+        .map(|l| l.rect)
+        .collect();
+    rects.sort_by(|a, b| a[1].total_cmp(&b[1]));
+    rects
+        .windows(2)
+        .map(|w| w[1][1] - (w[0][1] + w[0][3]))
+        .min_by(f32::total_cmp)
+}
+
+/// The page's own render painted its wide branch before the step and its
+/// narrow one after it.
+fn judge_branch(n: usize, step: &Step, before: &Picture, after: &Picture) -> Result<(), String> {
+    let widths = |p: &Picture| p.lines.values().map(|l| l.rect[2]).fold(0.0, f32::max);
+    match (least_gap(before), least_gap(after)) {
+        (Some(wide), Some(narrow)) if wide - narrow >= WIDE_GAP_PX - 2.0 => Ok(()),
+        (wide, narrow) => Err(format!(
+            "step {n} {step:?}: the page's own if_space render did not go from its wide \
+             to its narrow branch: least gap {wide:?} before, {narrow:?} after; widest line \
+             {} before, {} after",
+            widths(before),
+            widths(after)
+        )),
+    }
+}
+
+fn run_step(
+    run: &mut Run,
+    n: usize,
+    step: &Step,
+    cursor: Option<&str>,
+    switches_branch: bool,
+) -> Result<usize, String> {
     if matches!(step, Step::Type(_)) && (cursor.is_none() || run.overlay_open()) {
         return Ok(0);
     }
@@ -948,6 +997,9 @@ fn run_step(run: &mut Run, n: usize, step: &Step, cursor: Option<&str>) -> Resul
     }
     let day = run.journal_day.clone();
     let hidden = |uri: &str| step.hides(uri, day.as_deref());
+    if switches_branch {
+        judge_branch(n, step, &before, &after)?;
+    }
     judge(n, step, &hidden, &before, &film, &after).map_err(|e| format!("{e}\n  [{tally}]"))?;
     judge_store(
         n,
@@ -964,6 +1016,10 @@ fn run_step(run: &mut Run, n: usize, step: &Step, cursor: Option<&str>) -> Resul
 fn run_case(case: &Case) -> Result<Vec<usize>, String> {
     let mut run = Run::boot(&case.page);
     let verdict = (|| -> Result<Vec<usize>, String> {
+        for step in &case.setup {
+            run.perform(step)?;
+            run.come_to_rest()?;
+        }
         let cursor = case
             .page
             .cursor
@@ -972,7 +1028,10 @@ fn run_case(case: &Case) -> Result<Vec<usize>, String> {
         case.steps
             .iter()
             .enumerate()
-            .map(|(n, step)| run_step(&mut run, n, step, cursor.as_deref()))
+            .map(|(n, step)| {
+                let switches = case.switches_branch && n == 0;
+                run_step(&mut run, n, step, cursor.as_deref(), switches)
+            })
             .collect()
     })();
     run.window.shutdown();
@@ -991,68 +1050,82 @@ fn page(shape: Shape, lines: usize) -> Page {
 }
 
 fn fixed_cases() -> Vec<(&'static str, Case)> {
+    let case = |page: Page, setup: Vec<Step>, steps: Vec<Step>| Case {
+        page,
+        setup,
+        steps,
+        switches_branch: false,
+    };
     vec![
         (
             "a long page and one closing of the sidebar",
-            Case {
-                page: page(Shape::Phone, 250),
-                steps: vec![Step::SidebarOpens, Step::SidebarCloses],
-            },
+            case(
+                page(Shape::Phone, 250),
+                vec![Step::SidebarOpens],
+                vec![Step::SidebarCloses],
+            ),
         ),
         (
             "the sidebar opens over a line with the cursor",
-            Case {
-                page: Page {
+            case(
+                Page {
                     cursor: Some(2),
                     ..page(Shape::Desktop, 40)
                 },
-                steps: vec![Step::SidebarCloses, Step::SidebarOpens, Step::Type("q")],
-            },
+                vec![Step::SidebarCloses],
+                vec![Step::SidebarOpens, Step::Type("q")],
+            ),
         ),
         (
             "a page with if_space across its limit",
             Case {
-                page: Page {
-                    if_space: true,
-                    ..page(Shape::Desktop, 60)
-                },
-                steps: vec![
-                    Step::Resize {
-                        width: 400.0,
-                        height: 800.0,
+                switches_branch: true,
+                ..case(
+                    Page {
+                        if_space: true,
+                        ..page(Shape::Desktop, 60)
                     },
-                    Step::Resize {
-                        width: 1200.0,
-                        height: 800.0,
-                    },
-                ],
+                    vec![],
+                    vec![
+                        Step::Resize {
+                            width: 700.0,
+                            height: 800.0,
+                        },
+                        Step::Resize {
+                            width: 1200.0,
+                            height: 800.0,
+                        },
+                    ],
+                )
             },
         ),
         (
             "a page inside the page folded and unfolded below a long page",
-            Case {
-                page: Page {
+            case(
+                Page {
                     nested_at: Some(80),
                     ..page(Shape::Desktop, 80)
                 },
-                steps: vec![
+                vec![],
+                vec![
                     Step::NestedPageExpanded(true),
                     Step::NestedPageExpanded(false),
                 ],
-            },
+            ),
         ),
         (
             "a day of a long Journal folded and unfolded",
-            Case {
-                page: Page {
+            case(
+                Page {
                     journal_days: 40,
                     ..page(Shape::Desktop, 0)
                 },
-                steps: vec![
+                vec![],
+                vec![
                     Step::JournalDayExpanded(false),
                     Step::JournalDayExpanded(true),
                 ],
-            },
+            ),
         ),
     ]
 }
