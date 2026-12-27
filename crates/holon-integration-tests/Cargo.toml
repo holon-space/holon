@@ -249,3 +249,7 @@ path = "tests/snapshot_boot_pbt.rs"
 [[test]]
 name = "typing_reads"
 path = "tests/typing_reads.rs"
+
+[[test]]
+name = "page_change_views"
+path = "tests/page_change_views.rs"
