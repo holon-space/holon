@@ -42,7 +42,7 @@ def spec_sources():
 SCRIPTS = ("scripts/**", "justfile")
 RECIPES = ("cargo-free-checks", "gate-arch")
 RUNNER = ("scripts/side-by-side.sh", "scripts/side-by-side.py")
-MAX_AGE_S = 3 * 24 * 3600
+MAX_AGE_S = 24 * 3600
 MENTIONS = Path(__file__).resolve().parent / "fixtures/lane-check-mentions.txt"
 MENTIONS_HEAD = """\
 # Paths that a script of a check writes out while the check does not read them, so its row in scripts/lane-check-map.py does
@@ -394,11 +394,7 @@ def decide(entry, now, runs, clock):
         return None, f"it always runs: {always}"
     for run in sorted(runs, key=lambda run: (-run.ended, run.verdict == "green")):
         if run.verdict != "green":
-            # A run of a time when the check had no entry stored no value of its outside inputs: unknown is no difference.
-            unknown = {"entry", *(key for key in entry.outside if run.inputs and run.inputs[key] is None)}
-            if run.ancestor or run.inputs is None or all(now.get(k) == run.inputs.get(k) for k in {**now, **run.inputs} if k not in unknown):
-                return None, f"its newest result is {run.verdict}: {run.job}"
-            continue
+            return None, f"a newer result is {run.verdict}: {run.job}"
         if not run.ancestor:
             continue
         if not run.log:

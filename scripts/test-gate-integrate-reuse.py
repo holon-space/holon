@@ -106,6 +106,8 @@ else:
         ids = [c for c in os.environ.get("HOLON_HAND_AUTHORED_CASE", "").split(",") if c]
     if call == "windowed-gate":
         ids = [u for u in os.environ.get("WINDOWED_GATE_UNITS", "").split("\n") if u]
+if call == "cargo-free-checks":
+    open(os.environ["HOLON_CHECK_KEPT"], "w").write(json.dumps({"stand-in": {"job": "old-job", "tip": "old-tip"}}))
 for record in RECORDS.get(call, []):
     path = os.path.join(os.environ["GATE_ATTEST_DIR"], record)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -338,7 +340,7 @@ def check_gate(home, repo, line, case):
         if got != want_got:
             bad.append(f"{step}: {rows[step]}: expected {want_got}, got {got}")
             continue
-        taken = [r for r in new if r["name"] == step and r.get("skipped")]
+        taken = [r for r in new if r["name"] == step and r.get("skipped") and r["reason"] != "kept"]
         if want == "run":
             if taken:
                 bad.append(f"{step}: ran in full and has a skipped row {taken}")
@@ -358,6 +360,9 @@ def check_gate(home, repo, line, case):
             bad.append(f"{step}: its log part does not name the tip {old}: {parts.get(step)!r}")
         if other and got != "kept" and not re.search(rf"(?m)^reuse: {step} .*{old}", text):
             bad.append(f"{step}: the log does not name the tip {old} of the narrowed run")
+    left_out = re.findall(r"(?m)^LEFT OUT .*", text)
+    if left_out != ["LEFT OUT stand-in: green in old-job on old-tip"] * ("featuremap" in ran):
+        bad.append(f"the checks that featuremap left out are named as {left_out}")
     for step in ("hand-authored", "extra-nextest"):
         if step in ran and f"classifier list: {contents[-1][LIST]}\n" not in parts.get(step, "") and not gone:
             bad.append(f"{step}: the classifier did not read the list of the new tip: {parts.get(step)!r}")

@@ -14,7 +14,7 @@ HOLON_CHECKS_AT_ONCE: how many checks run at once; 1 runs them in list order.
 HOLON_CHECK_STORE: a folder of results, which only a gate gives, with HOLON_CHECK_GIT (the git folder), HOLON_CHECK_TIP and
 HOLON_CHECK_JOB. The result of each check that ran goes there. With HOLON_CHECK_KEEP=1 a check whose green result still
 holds (scripts/lane-check-map.py) does not run: its old log is printed, then `KEPT <name> (...)`. HOLON_CHECK_KEPT names a
-file that then gets {name: job} of the kept checks.
+file that then gets {name: {"job", "tip"}} of the kept checks.
 With and without a store, a check that can be kept gets only the variables that its row names, so a name that the row
 lacks shows in `just lane-checks` too. SEED and CASES do not reach such a check: run its script alone to replay a seed.
 INT, TERM and HUP end every check with all processes below it.
@@ -71,7 +71,7 @@ class Store:
             replace_link(check.log, link)
             check.kept, check.seconds = run, 0
             check.verdict = f"KEPT {check.name} (green in {run.job} on {run.tip}, {(time.time() - run.ended) / 3600:.1f} h ago)"
-        kept = {check.name: check.kept.job for check in checks if check.kept}
+        kept = {check.name: {"job": check.kept.job, "tip": check.kept.tip} for check in checks if check.kept}
         if kept and self.kept_file:
             Path(self.kept_file).write_text(json.dumps(kept))
         sys.stdout.flush()

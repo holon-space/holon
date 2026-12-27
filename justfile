@@ -31,6 +31,8 @@ CANON := "--workspace --features " + CANON_FEATURES
 # its span current on the worker thread and panics an unrelated task. That
 # lint is allow-by-default, so it needs its own `-D` next to `-D warnings`.
 CLIPPY_LINTS := "-D warnings -D clippy::await_holding_invalid_type"
+# uv with a fixed Python and with packages as of one day, so that this line names every version that a test gets.
+UV_RUN := "uv run --no-project --python 3.14.9 --exclude-newer 2026-12-27T00:00:00Z"
 
 # The other half of the shape is the build-script env: a variable a build
 # script reruns on (RUST_FONTCONFIG_DLOPEN, HOLON_BUILD_SHA) must hold one value
@@ -1664,8 +1666,8 @@ cargo-free-checks *skip:
     check script twin-own-red-names target/gate-logs/gate-arch-twin-own-red-names.log 'PASS *' ./scripts/python311 scripts/test-twin-own-red.py
     check script planted-fault-verdict target/gate-logs/gate-arch-planted-fault-verdict.log 'PASS *' ./scripts/python311 scripts/test-planted-fault.py
     check tree featuremap target/gate-logs/landing-featuremap.log 'docs/Architecture/FeatureMap.md is up to date' /usr/bin/python3 scripts/featuremap.py check
-    check script bugfunnel-pbt target/gate-logs/gate-arch-bugfunnel-pbt.log 'OK' uv run --no-project --with pyyaml --with hypothesis python scripts/test_bugfunnel.py
-    check script wait-profile-pbt target/gate-logs/gate-arch-wait-profile-pbt.log 'OK' uv run --no-project --with hypothesis python scripts/test_wait_profile.py
+    check script bugfunnel-pbt target/gate-logs/gate-arch-bugfunnel-pbt.log 'OK' {{UV_RUN}} --with pyyaml --with hypothesis python scripts/test_bugfunnel.py
+    check script wait-profile-pbt target/gate-logs/gate-arch-wait-profile-pbt.log 'OK' {{UV_RUN}} --with hypothesis python scripts/test_wait_profile.py
     check script just-calls-once target/gate-logs/gate-arch-just-calls-once.log 'ok: *' ./scripts/test-just-calls-once.py
     check tree keep-check-results target/gate-logs/gate-arch-keep-check-results.log 'test-keep-check-results: 0 failure(s)' ./scripts/test-keep-check-results.py
     check script lane-check-map target/gate-logs/gate-arch-lane-check-map.log 'test-lane-check-map: 0 failure(s) *' ./scripts/python311 scripts/test-lane-check-map.py
@@ -1680,8 +1682,8 @@ cargo-free-checks *skip:
     check script side-by-side target/gate-logs/gate-arch-side-by-side.log 'test-side-by-side: 0 failure(s) *' ./scripts/test-side-by-side.py
     check script two-recipe-runs target/gate-logs/gate-arch-two-recipe-runs.log 'two-recipes: 0 verdict differences, 0 text differences *' ./scripts/test-two-recipe-runs.py .
     check script android target/gate-logs/gate-arch-android.log '* passed*' ./scripts/test-android.sh
-    check script arch-gaps-items target/gate-logs/gate-arch-arch-gaps-items.log 'ok' uv run --no-project --with pyyaml --with hypothesis python scripts/flow-checks/test-arch-gaps-items.py
-    check script arch-gaps-errors target/gate-logs/gate-arch-arch-gaps-errors.log 'ok' uv run --no-project --with pyyaml --with hypothesis python scripts/flow-checks/test-arch-gaps-errors.py
+    check script arch-gaps-items target/gate-logs/gate-arch-arch-gaps-items.log 'ok' {{UV_RUN}} --with pyyaml --with hypothesis python scripts/flow-checks/test-arch-gaps-items.py
+    check script arch-gaps-errors target/gate-logs/gate-arch-arch-gaps-errors.log 'ok' {{UV_RUN}} --with pyyaml --with hypothesis python scripts/flow-checks/test-arch-gaps-errors.py
     check script check-gate-attestations target/gate-logs/gate-arch-check-gate-attestations.log '[check-gate-attestations] PASS: *' ./scripts/test-check-gate-attestations.py
     check script copy-tree target/gate-logs/gate-arch-copy-tree.log 'seed *: * cases, 0 failure(s)' ./scripts/test-copy-tree-tracks-tree-under-test.py
     check script merged-test-list target/gate-logs/gate-arch-merged-test-list.log 'self-check PASS' ./scripts/check-merged-test-list.py --self-check
@@ -1801,7 +1803,7 @@ gate-arch:
     check tree known-reds-draw-floor target/gate-logs/gate-arch-known-reds-draw-floor.log '[draw-floor] PASS: *|SKIP: *' \
         if_changed 'scripts/(keystone-known-reds|known[-_]reds|test-known-reds)' env RUNS=0 python3 ./scripts/test-known-reds-draw-floor.py
     check tree test-input-key target/gate-logs/gate-arch-test-input-key.log '0 of * tests failed|SKIP: *' \
-        if_changed 'scripts/(test-|fixtures/)?test-input-key|rust-toolchain' uv run --no-project --with hypothesis python scripts/test-test-input-key.py
+        if_changed 'scripts/(test-|fixtures/)?test-input-key|rust-toolchain' {{UV_RUN}} --with hypothesis python scripts/test-test-input-key.py
     check tree architecture_rules target/gate-logs/gate-arch.log 'Summary [*' cargo nextest run {{CANON}} --test architecture_rules --no-tests=fail
     run_checks "red checks"
 

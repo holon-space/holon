@@ -516,6 +516,14 @@ for entry in "${STEPS[@]}"; do
   if [ "$name" = extra-nextest ]; then extra_red=$rc; [ "$rc" != 12 ] || echo "EXTRA NEXTEST NOVEL RED"
   else red=${red:-$rc}; fi
 done
+python3 - "$ROWS" "$GATE" "${GATE_JOB_ID:-${FLOW_JOB_ID:-}}" <<'PY'
+import json, sys
+rows, gate, job = sys.argv[1:]
+for row in map(json.loads, open(rows)):
+    if (row["gate"], row.get("job"), row.get("reason")) == (gate, job, "kept"):
+        for name, old in row["kept"].items():
+            print(f"LEFT OUT {name}: green in {old['job']} on {old['tip']}")
+PY
 # A red half ends the gate here, so it prints the breach summary gate-timing.sh would print.
 [ -z "$fail$red$extra_red" ] || python3 "$(dirname "$0")/timing-breaches.py" "$GATE" || echo "TIMING BREACHES NOT SUMMARIZED (exit $?)"
 [ -z "$fail" ] || exit "$fail"

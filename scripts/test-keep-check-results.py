@@ -6,10 +6,10 @@ Run: `scripts/test-keep-check-results.py` (SEED=<n>, CASES=<n>, default 40). It 
 source of the map and must go red on it.
 
 A case is a throw-away git history with stand-in checks and a line of events: gates on drawn tips (a gate decides each
-check, and runs and stores those that it does not keep), a changed skill file, a moved main, a changed entry, passed time,
+check, and runs and stores those that it does not keep), a changed skill file, a new version of a program, a moved main, a changed entry, passed time,
 a lost log or store entry. A stand-in returns all that it really read, listed or asked for. Two laws:
-- safe: a kept result is green, at most 3 days old, has its log, is from an ancestor, has no newer run beside it that is
-  not green, and the stand-in reads the same there and now;
+- safe: a kept result is green, at most 24 hours old, has its log, is from an ancestor, has no newer run that is not
+  green, on any tip, and the stand-in reads the same there and now;
 - of use: a check is kept when its newest run is such a green one and only things changed that no check sees.
 A stand-in can start to read a file that its row does not name. The decision cannot see that: a wrong keep then passes only
 when the search of the sources (`unnamed`) reports the file.
@@ -65,19 +65,19 @@ def justfile(just):
 class Stand:
     """A stand-in check: what it reads, and an entry that names all of it."""
 
-    def __init__(self, rng, check, reads=(), recipes=()):
+    def __init__(self, rng, check, program, reads=(), recipes=()):
         self.check, self.script = check, f"scripts/{check}.py"
         self.reads = [*reads] or rng.sample(POOL + NEW[:3], rng.randint(0, 2))
         self.lists = rng.sample(["docs", "docs/sub", "data"], rng.randint(0, 1))
         self.recipes = recipes or rng.choice([(), (), ("one",), ("two",)])
-        self.skill, self.main = rng.random() < 0.3, rng.random() < 0.2
+        self.skill, self.main, self.program = rng.random() < 0.3, rng.random() < 0.2, rng.random() < 0.3
         self.whole_justfile = rng.random() < 0.1
         files = [self.script, "scripts/lib/**", *self.reads]
         files += ["justfile"] * self.whole_justfile
-        outside = ["skill:tool/**"] * self.skill + ["commit:main"] * self.main
+        outside = ["skill:tool/**"] * self.skill + ["commit:main"] * self.main + [f"program:{program}"] * self.program
         self.entry = (tuple(files), tuple(f"{folder}/**" for folder in self.lists), self.recipes, tuple(outside))
 
-    def run(self, world, skills, main):
+    def run(self, world, skills, main, version):
         """What the check sees. Its script names the module that it imports."""
         tree, just = world
         script = tree.get(self.script)
@@ -87,7 +87,7 @@ class Stand:
         if self.recipes:
             seen.append([just["two"], just["V"]] + [just["one"]] * ("one" in self.recipes))
         seen.append([tree.get(path) for path in extra])
-        return repr(seen + [justfile(just)] * self.whole_justfile + [sorted(skills.items())] * self.skill + [main] * self.main)
+        return repr(seen + [justfile(just)] * self.whole_justfile + [sorted(skills.items())] * self.skill + [main] * self.main + [version] * self.program)
 
 
 def change(rng, world, stats):
@@ -180,6 +180,7 @@ def reason(why):
 # (event, tip, full, verdict of each run). The commits 1 and 2 are the same batch, built two times on commit 0.
 FIXED = {
     "a red run on the first build of the batch": [("gate", 0, False, "green"), ("gate", 1, True, "red"), ("gate", 2, False, "green")],
+    "a red run on another tip, whose files are others": [("gate", 0, False, "green"), ("gate", 1, True, "red"), ("gate", 0, False, "green")],
     "a stopped run between the green one and now": [("gate", 0, False, "green"), ("gate", 1, True, "stopped"), ("gate", 1, False, "green")],
     "a red run while the row says all": [("gate", 0, False, "green"), ("row", 0, False, ""), ("gate", 1, False, "red"), ("row", 0, False, ""),
                                          ("gate", 2, False, "green")],
@@ -188,8 +189,8 @@ FIXED = {
     "a read that no row names": [("unnamed", 0, False, ""), ("gate", 0, False, "green"), ("gate", 1, False, "green")],
     # Each check runs the recipe `one`. Commit 1 changes the recipe that `one` calls, commit 2 a variable of that recipe.
     "a change behind a recipe": [("recipes", 0, False, ""), ("gate", 0, False, "green"), ("gate", 1, False, "green"), ("gate", 2, False, "green")],
-    # `age` puts the next gate at 3 days and that many seconds after the newest run of each check.
-    "the edge of the 3 days": [("gate", 0, False, "green"), ("age", -1, False, ""), ("gate", 0, False, "green"), ("age", 0, False, ""),
+    # `age` puts the next gate at 24 hours and that many seconds after the newest run of each check.
+    "the edge of the 24 hours": [("gate", 0, False, "green"), ("age", -1, False, ""), ("gate", 0, False, "green"), ("age", 0, False, ""),
                                ("gate", 0, False, "green"), ("age", 1, False, ""), ("gate", 0, False, "green")],
     # Each check asks for NEW[0], and the commits 1 and 2 add it.
     "a file that was not there": [("new", 0, False, ""), ("gate", 0, False, "green"), ("gate", 1, False, "green")],
@@ -211,9 +212,11 @@ def play(lcm, rng, folder, stats, script=()):
     repo, store, skills = folder / "repo.git", folder / "store", folder / "skills"
     tips = write_history(repo, commits)
     (skills / "tool").mkdir(parents=True)
-    skill, main, clock = {"tool/run.py": "0"}, 0, 1_800_000_000.0
+    skill, main, version, clock = {"tool/run.py": "0"}, 0, 0, 1_800_000_000.0
+    program = folder / "program"
+    program.touch(0o755)
     forced = {"new": {"reads": NEW[:1]}, "recipes": {"recipes": ("one",)}}.get(script[0][0], {}) if script else {}
-    stands = {check: Stand(rng, check, **forced) for check in CHECKS}
+    stands = {check: Stand(rng, check, program, **forced) for check in CHECKS}
     table = {check: lcm.Entry(*stand.entry) for check, stand in stands.items()}
     rows = {}  # the other row of a check, which `row` puts into the table
     always = None if script else rng.choice([None, None, CHECKS[0]])
@@ -224,15 +227,17 @@ def play(lcm, rng, folder, stats, script=()):
     log.write_text("ok\n")
     position, age = 0, None
     for step in range(len(script) or rng.randint(4, 12)):
-        event = script[step][0] if script else rng.choice(["gate"] * 9 + ["skill", "main", "time", "log", "entry", "table", "half", "row", "row"])
+        event = script[step][0] if script else rng.choice(["gate"] * 9 + ["skill", "version", "main", "time", "log", "entry", "table", "half", "row", "row"])
         clock += rng.choice([60, 3600])
         runs = [run for check in CHECKS for run in ran[check]]
         if event == "skill":
             skill[rng.choice(["tool/run.py", "tool/new.py"])] = str(rng.random())
+        elif event == "version":
+            version += 1
         elif event == "main":
             main = rng.randrange(len(commits))
         elif event == "time":
-            clock += rng.choice([1, 2, 3, 4]) * DAY
+            clock += rng.choice([11, 23, 25]) * 3600
         elif event == "log" and runs:
             run = rng.choice(runs)
             (run["place"] / "log").unlink(missing_ok=True)
@@ -269,6 +274,7 @@ def play(lcm, rng, folder, stats, script=()):
         position = rng.randrange(len(commits)) if rng.random() < 0.25 else min(position + rng.choice([0, 1, 1, 2]), len(commits) - 1)
         for path, text in skill.items():
             (skills / path).write_text(text)
+        program.write_text(f"#!/bin/sh\necho {version}\n")
         subprocess.run(["git", "--git-dir", str(repo), "update-ref", "refs/heads/main", tips[main]], check=True)
         full = rng.random() < 0.3  # GATE_FULL=1: it runs and stores all, and keeps nothing
         if script:
@@ -276,8 +282,8 @@ def play(lcm, rng, folder, stats, script=()):
         world, line = commits[position][1], set(ancestors(commits, position))
         for check in CHECKS:
             stand, entry = stands[check], table[check]
-            clock = clock + 1 if age is None else ran[check][-1]["ended"] + 3 * DAY + age
-            sees = stand.run(world, skill, main)
+            clock = clock + 1 if age is None else ran[check][-1]["ended"] + DAY + age
+            sees = stand.run(world, skill, main, version)
             proven = isinstance(entry, lcm.Entry)
             outside = lcm.outside_values(entry, repo, skills)
             now = lcm.inputs_at(repo, tips[position], check, entry, outside) if proven else {}
@@ -288,10 +294,7 @@ def play(lcm, rng, folder, stats, script=()):
             kept = None if full else kept
             if kept and not proven:
                 return f"step {step}, {check} is kept, but it always runs: {entry}"
-            same = {"world": world, "skill": dict(skill), "main": main}
-            stopping = [run for run in ran[check] if run["verdict"] != "green"
-                        and (run["verdict"] == "gone" or run["at"] in line or not stand.whole_justfile and proven and (run["entry"] == entry or not isinstance(run["entry"], lcm.Entry))
-                             and invisible(run["world"], world) and (run["skill"], run["main"]) == (skill, main))]
+            same = {"world": world, "skill": dict(skill), "main": main, "version": version}
             where = f"step {step}, {check} on c{position}"
             if kept:
                 run = next(run for run in ran[check] if run["ended"] == kept.ended)
@@ -300,9 +303,9 @@ def play(lcm, rng, folder, stats, script=()):
                 stats["kept on a tip of an earlier gate"] += run["at"] != position
                 run["kept"] = 1
                 faults = {"it was not green": run["verdict"] != "green", "its log is gone": not run["log"],
-                          "it is too old": not 0 <= clock - run["ended"] <= 3 * DAY, "its tip is no ancestor": run["at"] not in line,
+                          "it is too old": not 0 <= clock - run["ended"] <= DAY, "its tip is no ancestor": run["at"] not in line,
                           "the check saw something else": run["sees"] != sees, "its entry was another": run["entry"] != entry,
-                          "a newer run is not green": any(other["ended"] > run["ended"] for other in stopping)}
+                          "a newer run is not green": any(other["ended"] > run["ended"] and other["verdict"] != "green" for other in ran[check])}
                 if faults["the check saw something else"] and lcm.unnamed(entry, world[0], lambda path: world[0][path][1]):
                     stats["kept wrongly, and the search names the unnamed file"] += 1
                     faults["the check saw something else"] = False
@@ -311,8 +314,8 @@ def play(lcm, rng, folder, stats, script=()):
                 continue
             stats[f"runs again: {reason(why)}"] += not full
             last = ran[check][-1] if ran[check] else None
-            if (not full and proven and last and last["verdict"] == "green" and last["log"] and clock - last["ended"] <= 3 * DAY and last["at"] in line
-                    and last["entry"] == entry and last["skill"] == skill and last["main"] == main and not stand.whole_justfile
+            if (not full and proven and last and last["verdict"] == "green" and last["log"] and clock - last["ended"] <= DAY and last["at"] in line
+                    and last["entry"] == entry and last["skill"] == skill and (last["main"], last["version"]) == (main, version) and not stand.whole_justfile
                     and invisible(last["world"], world)):
                 return f"{where} runs again ({why}), but nothing changed that a check can see since c{last['at']}"
             verdict = forced if script else rng.choice(["green"] * 6 + ["red", "red", "stopped"])
@@ -339,12 +342,13 @@ FAULTS = [
     ("a changed entry is not seen", 'values = {"entry": repr(tuple(entry))}', 'values = {"entry": ""}'),
     ("a result of any age is kept", '<= MAX_AGE_S', '< 1e12'),
     ("a result is kept a second too long", '<= MAX_AGE_S', '<= MAX_AGE_S + 1'),
-    ("a result of exactly 3 days is not kept", '<= MAX_AGE_S', '< MAX_AGE_S'),
+    ("a result of exactly 24 hours is not kept", '<= MAX_AGE_S', '< MAX_AGE_S'),
     ("a result without a log is kept", 'if not run.log:', 'if False:'),
     ("a result of no ancestor is kept", 'if not run.ancestor:', 'if False:'),
-    ("a red run of another gate is passed over", 'if run.ancestor or run.inputs is None or all(', 'if run.ancestor or False and all('),
+    ("a red run on another tip is passed over", 'if run.verdict != "green":', 'if run.verdict != "green" and run.ancestor:'),
+    ("a new version of a program is not seen", 'values[key] = subprocess.run(', 'values[key] = "" and subprocess.run('),
+    ("a result of 3 days is kept", '<= MAX_AGE_S', '<= 3 * MAX_AGE_S'),
     ("a file that no row names is not reported", 'return sorted(pair for pair in words', 'return sorted(pair for pair in ()'),
-    ("a red run while the row said all is passed over", '    unknown = {"entry", *', '    unknown = {*'),
     ("a lost result is passed over", 'runs.append(Run("gone"', '(Run("gone"'),
     ("every check always runs", '        return run, ""', '        return None, "never"'),
 ]
@@ -366,7 +370,7 @@ def run_gates(runner, rng, folder, stats):
     for place in ("scripts", "target", "docs/Testing/ModelChecking"):  # the map lists the last one
         (tree / place).mkdir(parents=True)
     git = ["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@t"]
-    names = CHECKS[:3]
+    names = CHECKS[:4]  # the last one has no row
     rows = f"{names[0]!r}: Entry(files=('{names[0]}.txt',), outside=('env:SHARE',)), {names[1]!r}: Entry(files=('{names[1]}.txt',)), "
     (tree / "scripts/lane-check-map.py").write_text(f"{SOURCE}\nENTRIES = {{{rows}{names[2]!r}: 'it reads the date'}}\n")
     (tree / "scripts/side-by-side.py").write_text(runner)
@@ -388,7 +392,7 @@ def run_gates(runner, rng, folder, stats):
             (tree / f"target/hang-{names[0]}").touch()
         drawn = {key: value for key in ("SHARE", "OTHER") if (value := rng.choice([None, "1", "1", "2"]))}
         share, other = (drawn.get(key, "none") for key in ("SHARE", "OTHER"))
-        sees = {names[0]: f"{share} none", names[1]: "none none", names[2]: f"{share} {other}"}
+        sees = {names[0]: f"{share} none", names[1]: "none none", names[2]: f"{share} {other}", names[3]: f"{share} {other}"}
         texts = {name: f"{(tree / f'{name}.txt').read_text()} {sees[name]}" for name in names}
         subprocess.run([*git, "add", "-A"], check=True)
         subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
@@ -401,10 +405,10 @@ def run_gates(runner, rng, folder, stats):
         with open(folder / "out", "wb") as out:
             gate = subprocess.Popen([sys.executable, "scripts/side-by-side.py", "cargo-free-checks", "red checks", "50", "", *args], cwd=tree, env=env,
                                     stdout=out, stderr=subprocess.STDOUT)
-        old = last.get(names[0], ("", "", ""))
+        old = last.get(names[0], ("", "", "", ""))
         stats["runner: runs again for its variable alone"] += (how == "keep" and old[0] == "green" and old[1] != texts[names[0]]
                                                                and old[1].split()[:2] == texts[names[0]].split()[:2])
-        kept = {n: last[n][2] for n in names[:2] if how == "keep" and last.get(n, ("",))[0] == "green" and last[n][1] == texts[n]}
+        kept = {n: {"job": last[n][2], "tip": last[n][3]} for n in names[:2] if how == "keep" and last.get(n, ("",))[0] == "green" and last[n][1] == texts[n]}
         ran = [n for n in names if n not in kept]
         stored = lambda n: len([p for p in (store / n).iterdir() if not p.name.startswith(".")]) if (store / n).is_dir() else 0
         if stop:  # the other checks end first, so only the hanging one is stopped
@@ -416,7 +420,7 @@ def run_gates(runner, rng, folder, stats):
         (tree / f"target/hang-{names[0]}").unlink(missing_ok=True)
         output, verdict = (folder / "out").read_text(), {n: "stopped" if stop and n == names[0] else texts[n].split()[0] for n in ran}
         for n in ran if how != "lane" else ():
-            last[n] = (verdict[n], texts[n], job)
+            last[n] = (verdict[n], texts[n], job, tip)
             count[n] += 1
         stats["runner: kept"] += len(kept)
         stats["runner: a red check"] += "red" in verdict.values()
@@ -428,7 +432,7 @@ def run_gates(runner, rng, folder, stats):
         faults["the file of the kept checks"] = (json.loads(kept_file.read_text()) if kept_file.exists() else {}) != kept
         faults["the runs in the store"] = any(stored(n) != count[n] for n in names)
         if not stop:
-            blocks = [f"{texts[n]}\nok\nKEPT {n} \\(green in {kept[n]} on [0-9a-f]+, 0.0 h ago\\)\n" if n in kept
+            blocks = [f"{texts[n]}\nok\nKEPT {n} \\(green in {kept[n]['job']} on {kept[n]['tip']}, 0.0 h ago\\)\n" if n in kept
                       else f"{texts[n]}\nok\nPASS {n}\n" if verdict[n] == "green" else f"{texts[n]}\nFAIL {n} \\(exit 1\\)\n" for n in names]
             whole = "(?:RUNS .*\n)*" + "".join(blocks) + "cargo-free-checks: seconds per check: .*\n"
             whole += f"cargo-free-checks: red checks: {' '.join(red)}\n" if red else f"cargo-free-checks: {len(ran)} passed, {f'{len(kept)} kept, ' if kept else ''}0 skipped\n"
@@ -447,6 +451,7 @@ RUNNER_FAULTS = [
     ("a stopped check is stored as green", 'store.write(check, "stopped")', 'store.write(check, "green")'),
     ("a red check is stored as green", 'if check.verdict.startswith("PASS") else "red"', 'if check.verdict else "red"'),
     ("a full gate keeps", 'env.get("HOLON_CHECK_KEEP") == "1"', 'True'),
+    ("a check without a row is kept", "self.map.ENTRIES.get(check.name)\n", "self.map.ENTRIES.get(check.name, self.map.Entry())\n"),
     ("a kept check is named PASS", 'check.verdict = f"KEPT {check.name} (', 'check.verdict = f"PASS {check.name} ('),
 ]
 
@@ -473,15 +478,36 @@ READ_KNOWN_REDS = {"known-reds-fixture", "known-reds-property-checks", "featurem
                    "select-tests-nextest-line"}
 
 
-def table_problems(lcm, fixture):
-    """The table has one row for each check of the two recipes, and no other. `fixture` holds the accepted mentions."""
+def the_tree():
+    """The recipes of this tree, and its files."""
     dump = json.loads(subprocess.run(["just", "--justfile", str(REPO / "justfile"), "--dump", "--dump-format", "json"], check=True,
                                      stdout=subprocess.PIPE).stdout)
+    files = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z"], check=True, stdout=subprocess.PIPE).stdout.decode().split("\0")[:-1]
+    return dump, dict.fromkeys(files, "old")
+
+
+def row_problems(lcm):
+    """A change of a file that the line of a check starts, or of an input outside the tree, makes the check run."""
+    (dump, tree), problems = the_tree(), []
+    for name, entry in lcm.ENTRIES.items():
+        if entry.always:
+            continue
+        line = " ".join(line for recipe in lcm.RECIPES for line in lcm.own_and_rest(dump["recipes"][recipe], name)[0])
+        started = {word.removeprefix("./") for word in re.findall(r"[\w./-]+", line)} & set(tree)
+        old = lcm.inputs(name, entry, tree, dump, dict.fromkeys(entry.outside, "old"))
+        problems += [f"{name} starts {path}, but a change of it does not make it run" for path in sorted(started)
+                     if lcm.inputs(name, entry, {**tree, path: "new"}, dump, dict.fromkeys(entry.outside, "old")) == old]
+        problems += [f"a change of {key} does not make {name} run" for key in entry.outside
+                     if lcm.inputs(name, entry, tree, dump, {**dict.fromkeys(entry.outside, "old"), key: "new"}) == old]
+    return problems
+
+
+def table_problems(lcm, fixture):
+    """The table has one row for each check of the two recipes, and no other. `fixture` holds the accepted mentions."""
+    dump, tree = the_tree()
     lines = [line for name in lcm.RECIPES for line in lcm.body_lines(dump["recipes"][name])]
     checks = {found.group(1) for found in map(lcm.CHECK_LINE.match, lines) if found}
     problems = [f"the table and the recipes differ: {name}" for name in sorted(checks ^ (set(lcm.ENTRIES) - {"archlint", "deny"}))]
-    files = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z"], check=True, stdout=subprocess.PIPE).stdout.decode().split("\0")[:-1]
-    tree = dict.fromkeys(files, "old")
     assert KNOWN_REDS in tree, KNOWN_REDS
     sees = {name for name, entry in lcm.ENTRIES.items() if not entry.always
             and lcm.inputs(name, entry, tree, dump, {}) != lcm.inputs(name, entry, {**tree, KNOWN_REDS: "new"}, dump, {})}
@@ -518,6 +544,7 @@ def fixture_problems(lcm, rng, count):
 def main():
     seed, count = os.environ.get("SEED") or str(random.randrange(10**6)), int(os.environ.get("CASES", "40"))
     failures, stats = fixture_problems(load(SOURCE), random.Random(f"fixture/{seed}"), 5), collections.Counter()
+    failures += row_problems(load(SOURCE))
     problem = cases(load(SOURCE), seed, count, stats)
     failures += [problem] if problem else []
     for name, number in sorted(stats.items()):
