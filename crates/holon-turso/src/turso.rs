@@ -2596,17 +2596,28 @@ impl TursoBackend {
         db_path: P,
     ) -> std::result::Result<(Arc<Database>, crate::db_open::OpenOutcome), crate::db_open::OpenFailed>
     {
-        Self::open_database_reporting_outcome_when_held(db_path, crate::db_open::WhenHeld::Wait)
+        Self::open_database_reporting_outcome_when_held(
+            db_path,
+            crate::db_open::WhenHeld::Wait,
+            &mut |_, _| (),
+        )
     }
 
     /// [`Self::open_database_reporting_outcome`], with what the open does when
-    /// another process holds the file.
+    /// another process holds the file. `progress` gets the lines done and all
+    /// lines while the open copies them into a new file.
     pub fn open_database_reporting_outcome_when_held<P: AsRef<Path>>(
         db_path: P,
         when_held: crate::db_open::WhenHeld,
+        progress: &mut dyn FnMut(u64, u64),
     ) -> std::result::Result<(Arc<Database>, crate::db_open::OpenOutcome), crate::db_open::OpenFailed>
     {
-        let opened = crate::db_open::open(db_path.as_ref(), crate::scalar_fns::ALL, when_held)?;
+        let opened = crate::db_open::open(
+            db_path.as_ref(),
+            crate::scalar_fns::ALL,
+            when_held,
+            progress,
+        )?;
         tracing::info!("Turso database opened at: {}", db_path.as_ref().display());
         Ok(opened)
     }
@@ -2784,8 +2795,12 @@ impl TursoBackend {
         fns: &[crate::scalar_fns::ScalarFn],
         timings: &holon_api::Timings,
     ) -> Result<(Self, DbHandle)> {
-        let (db, _) =
-            crate::db_open::open(Path::new(":memory:"), fns, crate::db_open::WhenHeld::Wait)?;
+        let (db, _) = crate::db_open::open(
+            Path::new(":memory:"),
+            fns,
+            crate::db_open::WhenHeld::Wait,
+            &mut |_, _| (),
+        )?;
         let (cdc_tx, _cdc_rx) = broadcast::channel(1024);
         Self::new_with_timings(db, cdc_tx, timings, Arc::new(holon_api::SystemClock))
     }

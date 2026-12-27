@@ -46,7 +46,7 @@ use crate::watch_view_rebuild::ViewRebuild;
 /// from its AST — comments gone, its own spacing (`COUNT (*)`, `(SELECT`) — so
 /// two spellings of one definition agree only below the text. Unquoted words
 /// compare case-insensitively; literals and quoted identifiers exactly.
-fn view_sql_tokens(sql: &str) -> Result<Vec<String>> {
+pub(crate) fn view_sql_tokens(sql: &str) -> Result<Vec<String>> {
     use sqlparser::tokenizer::Token;
     let tokens = sqlparser::tokenizer::Tokenizer::new(&sqlparser::dialect::SQLiteDialect {}, sql)
         .tokenize()

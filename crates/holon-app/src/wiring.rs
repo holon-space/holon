@@ -560,6 +560,9 @@ impl FrontendInjectorExt for Injector {
                                 views: views.clone(),
                             }
                         }
+                        OpenChange::NotRenewed { why } => {
+                            holon_conditions::ConditionKind::DatabaseNotRenewed { why: why.clone() }
+                        }
                         OpenChange::LockWaited { waited_ms } => {
                             holon_conditions::ConditionKind::DatabaseLockWaited {
                                 waited_ms: *waited_ms,

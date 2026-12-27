@@ -16,6 +16,13 @@
 //! else every file of the database. Every engine error of the open, from the
 //! file open to the last read, is classified the same way; any failure other
 //! than damage or a foreign format leaves the files where they are.
+//! A usable file that holds lines but not the fixed views of this build gives
+//! its place to a new file with the same rows, because adding a view over many
+//! lines is slower than copying them under it. A file that cannot be replaced
+//! stays, and the schema step makes the views in it.
+//!
+//! Known gap: in the browser the file is never replaced, so a changed view is
+//! made over all lines there.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -43,6 +50,32 @@ use crate::scalar_fns::ScalarFn;
 
 #[cfg(target_family = "unix")]
 pub mod next_file;
+#[cfg(target_family = "unix")]
+mod swap;
+/// A browser file cannot be renamed, so it is never replaced.
+#[cfg(not(target_family = "unix"))]
+mod swap {
+    use super::*;
+
+    pub fn finish(_: &str) -> Step<Option<OpenChange>> {
+        Ok(None)
+    }
+
+    pub fn views_are_stale(_: &Arc<Database>) -> Step<bool> {
+        Ok(false)
+    }
+
+    pub fn renew(
+        _: Arc<Database>,
+        path: &str,
+        _: &[ScalarFn],
+        _: &mut dyn FnMut(u64, u64),
+    ) -> Result<()> {
+        unreachable!("{path}: no view is reported stale here")
+    }
+
+    pub fn count_good_start(_: &str) {}
+}
 
 /// What an open did to the database files, in the order it did it. Empty when
 /// it kept them as they were.
@@ -74,7 +107,8 @@ pub enum OpenChange {
     /// The engine could not use the file at all, or the file is in an engine
     /// format this binary does not maintain. It was renamed to `backup`; the
     /// next change says whether a copy of it or a fresh database took its
-    /// place.
+    /// place. Also a database another Holon created where a new file was about
+    /// to go: that file took its place, and no change follows.
     MovedAside {
         reason: String,
         backup: std::path::PathBuf,
@@ -99,6 +133,10 @@ pub enum OpenChange {
     /// Another process held the file's lock. The open waited `waited_ms` for
     /// it and then got the file; nothing was changed.
     LockWaited { waited_ms: u64 },
+    /// The file holds lines but not this build's fixed views, and no new file
+    /// could take its place (`why`). It stays, whole, and the schema step
+    /// makes the views in it.
+    NotRenewed { why: String },
 }
 
 impl std::fmt::Display for OpenChange {
@@ -149,6 +187,10 @@ impl std::fmt::Display for OpenChange {
                 f,
                 "waited {:.1} s for the lock another process held",
                 *waited_ms as f64 / 1000.0
+            ),
+            Self::NotRenewed { why } => write!(
+                f,
+                "kept the database file, because no new file could take its place ({why})"
             ),
         }
     }
@@ -221,18 +263,20 @@ pub enum WhenHeld {
     Fail,
 }
 
-/// The opened database, and what this open did to the file.
+/// The opened database, and what this open did to the file. `progress` gets
+/// the lines done and all lines while the rows go into a new file.
 pub(crate) fn open(
     db_path: &Path,
     fns: &[ScalarFn],
     when_held: WhenHeld,
+    progress: &mut dyn FnMut(u64, u64),
 ) -> std::result::Result<(Arc<Database>, OpenOutcome), OpenFailed> {
     let lock_tries = match when_held {
         WhenHeld::Wait => LOCK_TRIES,
         WhenHeld::Fail => 1,
     };
     let mut changes = Vec::new();
-    match open_recording(db_path, fns, lock_tries, &mut changes) {
+    match open_recording(db_path, fns, lock_tries, &mut changes, progress) {
         Ok(db) => Ok((db, OpenOutcome(changes))),
         Err(error) => Err(OpenFailed {
             changed: OpenOutcome(changes),
@@ -248,6 +292,7 @@ fn open_recording(
     fns: &[ScalarFn],
     lock_tries: u32,
     changes: &mut Vec<OpenChange>,
+    progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Arc<Database>> {
     let path = db_path
         .to_str()
@@ -258,17 +303,37 @@ fn open_recording(
     }
     let mut stem = None;
     let mut tries = 0;
+    let mut renewed = false;
     // Each failed pass moves one more existing file aside or uses one of the
-    // bounded lock tries, so the loop ends.
+    // bounded lock tries, and one pass at most renews the file, so the loop
+    // ends.
     loop {
-        let Failed { leg, error, db } = match attempt(path, fns) {
-            Ok((db, change)) => {
+        let Failed { leg, error, db } = match attempt(path, fns, changes) {
+            Ok((db, change, stale)) => {
                 if tries > 0 {
                     changes.push(OpenChange::LockWaited {
                         waited_ms: (LOCK_RETRY * tries).as_millis() as u64,
                     });
                 }
                 changes.extend(change);
+                // Another holder in this process went through this open first.
+                if stale && !renewed && Arc::strong_count(&db) == 1 {
+                    renewed = true;
+                    tries = 0;
+                    if let Err(error) = swap::renew(db, path, fns, progress) {
+                        tracing::warn!(
+                            "[open_database] {path}: no new file took its place: {error}. It \
+                             stays, and its views are made in it"
+                        );
+                        changes.push(OpenChange::NotRenewed {
+                            why: error.to_string(),
+                        });
+                    }
+                    continue;
+                }
+                if !stale && !renewed {
+                    swap::count_good_start(path);
+                }
                 return Ok(db);
             }
             Err(failed) => failed,
@@ -479,6 +544,12 @@ impl OpenError {
     }
 }
 
+impl From<StorageError> for OpenError {
+    fn from(error: StorageError) -> Self {
+        Self::Other(error)
+    }
+}
+
 type Step<T> = std::result::Result<T, OpenError>;
 
 fn engine(doing: impl std::fmt::Display) -> impl FnOnce(LimboError) -> OpenError {
@@ -492,11 +563,18 @@ fn invalid(message: String) -> OpenError {
     OpenError::Other(StorageError::DatabaseError(message))
 }
 
-/// One try to open `path` and make it usable by this binary.
+/// One try to open `path` and make it usable by this binary. Also returns
+/// whether the file holds lines but not this build's fixed views.
 fn attempt(
     path: &str,
     fns: &[ScalarFn],
-) -> std::result::Result<(Arc<Database>, Option<OpenChange>), Failed> {
+    changes: &mut Vec<OpenChange>,
+) -> std::result::Result<(Arc<Database>, Option<OpenChange>, bool), Failed> {
+    changes.extend(swap::finish(path).map_err(|error| Failed {
+        leg: Leg::Open,
+        error,
+        db: None,
+    })?);
     let db = open_file(path, fns).map_err(|error| Failed {
         leg: Leg::Open,
         error,
@@ -518,8 +596,10 @@ fn attempt(
             db: Some(db),
         });
     }
-    match admit(&db, path, fns) {
-        Ok(change) => Ok((db, change)),
+    let admitted =
+        admit(&db, path, fns).and_then(|change| Ok((change, swap::views_are_stale(&db)?)));
+    match admitted {
+        Ok((change, stale)) => Ok((db, change, stale)),
         Err(error) => Err(Failed {
             leg: Leg::Use,
             error,
@@ -1007,6 +1087,16 @@ mod fault {
         Committed,
         /// Between the DELETE and the INSERT of a signature write.
         SignatureDeleted,
+        /// The new file is built and checked, the stored one still open.
+        Built,
+        /// Both files are closed, without a log.
+        Closed,
+        /// The files are exchanged; the replaced one has not got its name.
+        Exchanged,
+        /// Before the first of two renames.
+        Readied,
+        /// Between the two renames.
+        Halfway,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1033,6 +1123,19 @@ mod fault {
         let before = PLANTED.replace(Some((cut, fault)));
         assert_eq!(before, None, "a fault is already planted on this thread");
         Planted(())
+    }
+
+    thread_local! {
+        static REFUSED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Lets the system refuse to exchange two files on this thread, or not.
+    pub fn refuse_exchange(refused: bool) {
+        REFUSED.set(refused);
+    }
+
+    pub fn exchange_is_refused() -> bool {
+        REFUSED.get()
     }
 
     pub fn at(cut: Cut) -> super::Step<()> {
@@ -1369,6 +1472,14 @@ mod tests {
 
     use super::*;
     use crate::turso::TursoBackend;
+
+    fn open(
+        path: &Path,
+        fns: &[ScalarFn],
+        when_held: WhenHeld,
+    ) -> std::result::Result<(Arc<Database>, OpenOutcome), OpenFailed> {
+        super::open(path, fns, when_held, &mut |_, _| ())
+    }
 
     fn double(args: &[Value]) -> std::result::Result<Value, String> {
         match args {

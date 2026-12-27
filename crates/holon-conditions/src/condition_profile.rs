@@ -644,6 +644,24 @@ const DATABASE_LOCK_WAITED: ConditionProfile = ConditionProfile::new(
     &[],
 );
 
+const DATABASE_RENEWING: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Info,
+    "Holon prepares the database for this version",
+    icons::INFO,
+    ConditionPlacement::Banner,
+    AllClear::RaisingOperationEnds,
+    &[],
+);
+
+const DATABASE_NOT_RENEWED: ConditionProfile = ConditionProfile::new(
+    ConditionSeverity::Warning,
+    "The database was updated the slow way",
+    icons::WARN,
+    ConditionPlacement::Banner,
+    AllClear::UntilRestart,
+    &[],
+);
+
 const DATABASE_HELD: ConditionProfile = ConditionProfile::new(
     ConditionSeverity::Warning,
     "Holon runs on a temporary database",
@@ -1242,6 +1260,8 @@ impl ConditionKind {
             }
             Self::DatabaseViewsDropped { .. } => DATABASE_VIEWS_DROPPED,
             Self::DatabaseLockWaited { .. } => DATABASE_LOCK_WAITED,
+            Self::DatabaseRenewing { .. } => DATABASE_RENEWING,
+            Self::DatabaseNotRenewed { .. } => DATABASE_NOT_RENEWED,
             Self::DatabaseHeld { .. } => DATABASE_HELD,
             Self::DatabaseWatchStopped { .. } => DATABASE_WATCH_STOPPED,
             Self::PairingReimportedLocalContent { .. } => PAIRING_REIMPORTED_LOCAL_CONTENT,

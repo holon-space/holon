@@ -220,8 +220,18 @@ pub fn open_and_register_core(
                 DatabaseRole::DurableStore => WhenHeld::Wait,
                 DatabaseRole::Projection => WhenHeld::Fail,
             };
+            let renewing = |done, all| holon_conditions::Condition {
+                subject: DATABASE_SUBJECT.to_string(),
+                reason: holon_conditions::ConditionKind::DatabaseRenewing { done, all },
+            };
+            let opened = TursoBackend::open_database_reporting_outcome_when_held(
+                &db_path,
+                when_held,
+                &mut |done, all| conditions.emit(renewing(done, all)),
+            );
+            conditions.clear(&renewing(0, 0).condition_key());
             let (db, outcome, db_path) =
-                match TursoBackend::open_database_reporting_outcome_when_held(&db_path, when_held) {
+                match opened {
                     Ok((db, outcome)) => (db, outcome, db_path),
                     Err(failed) if is_held(&failed) => {
                         assert_eq!(role, DatabaseRole::Projection);

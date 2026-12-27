@@ -389,6 +389,18 @@ pub enum ConditionKind {
     ///
     /// All-clear: none — it is a one-shot notice about this boot.
     DatabaseLockWaited { waited_ms: u64 },
+    /// The boot copies the database into a new file: `done` of `all` rows are
+    /// there. The boot blocks its thread meanwhile, so a frontend reads this
+    /// from another one.
+    ///
+    /// All-clear: the open of the database returns.
+    DatabaseRenewing { done: u64, all: u64 },
+    /// This version's views need a new database file at boot, and none could
+    /// take the place of the stored one (`why`). That one stays with every
+    /// row, and its views were made in it.
+    ///
+    /// All-clear: none — it is a one-shot notice about this boot.
+    DatabaseNotRenewed { why: String },
     /// Another process held the database file at `path` when a CRDT-mode boot
     /// opened it, so this session projects into an in-memory database. The
     /// CRDT store keeps every edit; the database is only its projection.
@@ -966,6 +978,8 @@ impl ConditionKind {
         "database-coordination-file-moved-aside";
     pub const DATABASE_VIEWS_DROPPED: &'static str = "database-views-dropped";
     pub const DATABASE_LOCK_WAITED: &'static str = "database-lock-waited";
+    pub const DATABASE_RENEWING: &'static str = "database-renewing";
+    pub const DATABASE_NOT_RENEWED: &'static str = "database-not-renewed";
     pub const DATABASE_HELD: &'static str = "database-held";
     pub const DATABASE_WATCH_STOPPED: &'static str = "database-watch-stopped";
     pub const SHARED_SUBTREE_NOT_MATERIALIZED: &'static str = "shared-subtree-not-materialized";
@@ -1069,6 +1083,8 @@ impl ConditionKind {
             }
             Self::DatabaseViewsDropped { .. } => Self::DATABASE_VIEWS_DROPPED,
             Self::DatabaseLockWaited { .. } => Self::DATABASE_LOCK_WAITED,
+            Self::DatabaseRenewing { .. } => Self::DATABASE_RENEWING,
+            Self::DatabaseNotRenewed { .. } => Self::DATABASE_NOT_RENEWED,
             Self::DatabaseHeld { .. } => Self::DATABASE_HELD,
             Self::DatabaseWatchStopped { .. } => Self::DATABASE_WATCH_STOPPED,
             Self::SnapshotSaveFailed(_) => Self::SNAPSHOT_SAVE_FAILED,

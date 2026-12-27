@@ -447,6 +447,17 @@ impl ConditionKind {
                     .collect(),
             ),
 
+            Self::DatabaseRenewing { done, all } => ConditionDetail::prose(format!(
+                "Holon copies the database into a new file for this version: {done} of {all} rows. \
+                 If you quit now, the next start begins again and nothing is lost"
+            )),
+
+            Self::DatabaseNotRenewed { why } => ConditionDetail::with_body(
+                "Holon could not build a new database file for this version, so it keeps the \
+                 stored one and built the views in it, which takes longer; every table row is kept",
+                vec![why.clone()],
+            ),
+
             Self::DatabaseLockWaited { waited_ms } => ConditionDetail::prose(format!(
                 "Holon waited {:.1} s for the database lock held by another process",
                 *waited_ms as f64 / 1000.0
