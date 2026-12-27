@@ -895,7 +895,7 @@ impl HeadlessFrontendComponent {
                 .get()
                 .expect("DI injector captured during build"),
             &reactive,
-            loro_enabled,
+            loro_enabled && std::env::var_os("HOLON_TYPING_READS_DISPATCH").is_none(),
         )
         .await
         .expect("installing the editor-cell registry for a loro-enabled slice");

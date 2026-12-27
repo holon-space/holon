@@ -21,10 +21,20 @@ use holon_pbt_core::capabilities::RefSqlCardinality;
 use proptest_state_machine::ReferenceStateMachine;
 use proptest_state_machine::StateMachineTest;
 
+#[derive(Debug, PartialEq)]
+enum EditorLeg {
+    Cell,
+    Dispatch,
+}
+
 const TEXTS: [&str; 9] = ["x", "a", "b", "ab", "cd", "abc", "def", "abcde", "fghij"];
 
-fn typing_step(watches: usize, extra_pages: usize) {
+fn typing_step(leg: EditorLeg, watches: usize, extra_pages: usize) {
     let collector = SpanCollector::global();
+    if leg == EditorLeg::Dispatch {
+        // One process for each test: nothing else reads the variable.
+        unsafe { std::env::set_var("HOLON_TYPING_READS_DISPATCH", "1") };
+    }
     let mut state = wide_e2e_ref();
     let mut sut = <ComposedSut<WideE2E> as StateMachineTest>::init_test(&state);
     let host = EntityUri::parse("block:typing-reads-host").expect("a block uri");
@@ -84,7 +94,7 @@ fn typing_step(watches: usize, extra_pages: usize) {
                 .map_or(1, |d| d.distinct_bindings)
         };
         let cell = format!(
-            "{}\t{}\t{}\t{}",
+            "{leg:?}\t{}\t{}\t{}\t{}",
             state.active_watch_count(),
             state.document_count(),
             i - setup,
@@ -109,29 +119,53 @@ fn typing_step(watches: usize, extra_pages: usize) {
                 text.split_whitespace().collect::<Vec<_>>().join(" ")
             );
         }
-        println!(
-            "[typing]\torigins\t{cell}\n{}",
-            collector.queries_by_origin()
-        );
+        for (origin, text) in reads_in_order(collector) {
+            println!("[typing]\tsent\t{cell}\t{origin}\t{text}");
+        }
     }
 }
 
-#[test]
-fn no_view_few_pages() {
-    typing_step(0, 0);
+/// Every query span since the last reset, the test's own included: the spans
+/// around it from the outside in, and its text.
+fn reads_in_order(collector: &SpanCollector) -> Vec<(String, String)> {
+    let spans = collector.finished_spans();
+    let mut queries: Vec<_> = spans.iter().filter(|s| s.name == "query").collect();
+    queries.sort_by_key(|s| s.start_time);
+    queries
+        .into_iter()
+        .map(|query| {
+            let mut chain = Vec::new();
+            let mut parent = query.parent_span_id;
+            while let Some(span) = spans.iter().find(|s| s.span_context.span_id() == parent) {
+                chain.insert(0, span.name.to_string());
+                parent = span.parent_span_id;
+            }
+            let text = query
+                .attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == "sql")
+                .expect("a query span carries its text")
+                .value
+                .to_string();
+            (
+                chain.join(" > "),
+                text.split_whitespace().collect::<Vec<_>>().join(" "),
+            )
+        })
+        .collect()
 }
 
 #[test]
-fn one_view_few_pages() {
-    typing_step(1, 0);
+fn letters_into_the_cell() {
+    typing_step(EditorLeg::Cell, 0, 0);
 }
 
 #[test]
-fn no_view_five_more_pages() {
-    typing_step(0, 5);
+fn whole_line_as_an_operation() {
+    typing_step(EditorLeg::Dispatch, 0, 0);
 }
 
 #[test]
-fn one_view_five_more_pages() {
-    typing_step(1, 5);
+fn whole_line_one_view_five_more_pages() {
+    typing_step(EditorLeg::Dispatch, 1, 5);
 }
