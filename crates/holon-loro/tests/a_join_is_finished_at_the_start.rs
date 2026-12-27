@@ -22,6 +22,8 @@ use holon_loro::join_at_start::finish_ready_join;
 use holon_loro::loro_backend::LoroBackend;
 use holon_loro::loro_backend::NewBlockWithProperties;
 use holon_loro::loro_backend::snapshot_blocks_from_doc;
+use holon_loro::loro_entity_operations::ENTITY_ROOT_PREFIX;
+use holon_loro::loro_entity_operations::TOMBSTONE_KEY;
 use holon_loro::loro_sync_controller::SIDECAR_FILENAME;
 use holon_loro::pairing_swap;
 use holon_loro::pairing_swap::PairingMarker;
@@ -31,6 +33,7 @@ use holon_loro::shared_tree::SharedTreeId;
 use holon_loro::shared_tree::create_mount_node;
 use holon_loro::update_log;
 use holon_pbt_core::part_runner::part_runner;
+use loro::LoroValue;
 use proptest::prelude::*;
 
 const OWNER: u64 = 7;
@@ -208,7 +211,11 @@ async fn empty_session(dir: &Path) {
 async fn ready(dir: &Path, owner_is_cut: bool) -> PathBuf {
     let owner = tempfile::tempdir().expect("the owner's folder");
     session(owner.path(), "owner").await;
-    let (doc, _) = update_log::read_persisted(&pairing_swap::global_snapshot(owner.path()))
+    ready_from(owner.path(), dir, owner_is_cut).await
+}
+
+async fn ready_from(owner: &Path, dir: &Path, owner_is_cut: bool) -> PathBuf {
+    let (doc, _) = update_log::read_persisted(&pairing_swap::global_snapshot(owner))
         .expect("the owner's store");
     let form = if owner_is_cut {
         loro::ExportMode::shallow_snapshot_owned(doc.oplog_frontiers())
@@ -556,4 +563,211 @@ fn a_device_with_an_open_share_keeps_its_own_store() {
         assert!(files(dir.path()) == before);
         assert!(staging.exists(), "the copy waits");
     });
+}
+
+/// What can stand under one key of a stored map.
+#[derive(Debug, Clone)]
+enum Held {
+    Value(LoroValue),
+    Map,
+    List,
+    MovableList,
+    Text,
+    Tree,
+    Counter,
+}
+
+impl Held {
+    fn put(&self, map: &loro::LoroMap, key: &str) -> anyhow::Result<()> {
+        match self {
+            Held::Value(value) => map.insert(key, value.clone())?,
+            Held::Map => drop(map.insert_container(key, loro::LoroMap::new())?),
+            Held::List => drop(map.insert_container(key, loro::LoroList::new())?),
+            Held::MovableList => drop(map.insert_container(key, loro::LoroMovableList::new())?),
+            Held::Text => drop(map.insert_container(key, loro::LoroText::new())?),
+            Held::Tree => drop(map.insert_container(key, loro::LoroTree::new())?),
+            Held::Counter => drop(map.insert_container(key, loro::LoroCounter::new())?),
+        }
+        Ok(())
+    }
+}
+
+/// Where in a stored row the drawn thing stands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Place {
+    Row,
+    Field,
+    Tombstone,
+    Properties,
+    Property,
+}
+
+/// One stored person. Every version of Holon that can pair may have written it.
+#[derive(Debug, Clone)]
+struct Row {
+    place: Place,
+    held: Held,
+}
+
+const PROPERTY_TEXTS: [(&str, bool); 5] = [
+    ("\"Bo\"", true),
+    ("{\"a\":[1]}", true),
+    ("Bo", false),
+    ("", false),
+    ("{\"__holon_kind\":\"unheard-of\",\"v\":\"Bo\"}", false),
+];
+
+impl Row {
+    fn any() -> impl Strategy<Value = Row> {
+        let place = proptest::sample::select(vec![
+            Place::Row,
+            Place::Field,
+            Place::Tombstone,
+            Place::Properties,
+            Place::Property,
+        ]);
+        let text = proptest::sample::select(PROPERTY_TEXTS.map(|(text, _)| text).to_vec());
+        let value = prop_oneof![
+            Just(LoroValue::Null),
+            any::<bool>().prop_map(LoroValue::from),
+            any::<i64>().prop_map(LoroValue::from),
+            any::<i32>().prop_map(|n| LoroValue::from(f64::from(n) / 4.0)),
+            text.prop_map(LoroValue::from),
+            Just(LoroValue::from(vec![LoroValue::from(1)])),
+            Just(LoroValue::from(HashMap::from([(
+                "a".to_string(),
+                LoroValue::from(1)
+            )]))),
+            Just(LoroValue::from(vec![1u8, 2])),
+        ];
+        let held = prop_oneof![
+            3 => value.prop_map(Held::Value),
+            2 => proptest::sample::select(vec![
+                Held::Map,
+                Held::List,
+                Held::MovableList,
+                Held::Text,
+                Held::Tree,
+                Held::Counter,
+            ]),
+        ];
+        (place, held).prop_map(|(place, held)| Row { place, held })
+    }
+
+    fn is_known(&self) -> bool {
+        let is_cell = |value: &LoroValue| {
+            !matches!(
+                value,
+                LoroValue::List(_) | LoroValue::Map(_) | LoroValue::Binary(_)
+            )
+        };
+        match (self.place, &self.held) {
+            (Place::Row | Place::Properties, Held::Map) => true,
+            (Place::Row, _) => false,
+            (Place::Tombstone, Held::Value(_)) => true,
+            (Place::Field | Place::Properties, Held::Value(value)) => is_cell(value),
+            (Place::Property, Held::Value(LoroValue::String(text))) => {
+                PROPERTY_TEXTS.contains(&(text.as_str(), true))
+            }
+            _ => false,
+        }
+    }
+
+    async fn store(&self, dir: &Path, key: &str) {
+        let store = LoroDocumentStore::new(dir.to_path_buf());
+        let doc = store.get_doc(DocScope::Global).await.expect("the document");
+        doc.with_write(holon_loro::WriteOrigin::BlockOps, |txn| {
+            let persons = txn.get_map(format!("{ENTITY_ROOT_PREFIX}person").as_str());
+            if self.place == Place::Row {
+                return self.held.put(&persons, key);
+            }
+            let person = holon_loro::mergeable_child::ensure_map(&persons, key)?;
+            person.insert("email", "someone@example.org")?;
+            match self.place {
+                Place::Row => unreachable!(),
+                Place::Field => self.held.put(&person, "phone"),
+                Place::Tombstone => self.held.put(&person, TOMBSTONE_KEY),
+                Place::Properties => self.held.put(&person, "properties"),
+                Place::Property => {
+                    let bag = holon_loro::mergeable_child::ensure_map(&person, "properties")?;
+                    self.held.put(&bag, "nickname")
+                }
+            }
+        })
+        .expect("the person");
+        store.save_all().await.expect("the save");
+    }
+}
+
+/// The document whose row the drawn thing stands in. The other document holds
+/// a plain person of the same id, or no person.
+#[derive(Debug, Clone)]
+struct RowCase {
+    row: Row,
+    of_the_owner: bool,
+    both_hold_it: bool,
+}
+
+async fn check_row(case: RowCase) {
+    let (own, owner) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dir = own.path();
+    session(dir, "first").await;
+    session(owner.path(), "owner").await;
+    let (with, without) = if case.of_the_owner {
+        (owner.path(), dir)
+    } else {
+        (dir, owner.path())
+    };
+    case.row.store(with, "drawn").await;
+    if case.both_hold_it {
+        let plain = Row {
+            place: Place::Field,
+            held: Held::Value("1".into()),
+        };
+        plain.store(without, "drawn").await;
+    }
+    ready_from(owner.path(), dir, false).await;
+    let before = files(dir);
+
+    let is_read = !case.of_the_owner || case.both_hold_it;
+    if case.row.is_known() || !is_read {
+        let end = start(dir, None);
+        assert!(
+            matches!(end, Some(AtStart::Joined { .. })),
+            "{end:?}: {case:?}"
+        );
+        return;
+    }
+    for n in 1..=2 {
+        let Some(AtStart::Failed(why)) = start(dir, None) else {
+            panic!("start {n} did not end as failed: {case:?}");
+        };
+        let why = format!("{why:#}");
+        assert!(why.contains("person/drawn"), "{why}: {case:?}");
+        assert!(!why.contains("example.org"), "{why} tells content");
+        assert!(files(dir) == before, "start {n} changed a file: {case:?}");
+    }
+}
+
+#[test]
+fn a_stored_row_of_an_unknown_shape_ends_the_join_and_keeps_the_own_store() {
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(96)
+    };
+    let case =
+        (Row::any(), any::<bool>(), any::<bool>()).prop_map(|(row, of_the_owner, both_hold_it)| {
+            RowCase {
+                row,
+                of_the_owner,
+                both_hold_it,
+            }
+        });
+    let result = part_runner(config, 0).run(&case, |case| {
+        runtime().block_on(check_row(case));
+        Ok(())
+    });
+    if let Err(red) = result {
+        panic!("{red}");
+    }
 }
