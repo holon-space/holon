@@ -207,10 +207,9 @@ impl SqlBlockOperations {
 
     async fn sibling_rows(&self, parent_id: &str) -> Result<Vec<EntityUri>> {
         let siblings = self.sibling_keys(parent_id).await?;
-        // ALLOW(entity_uri_from_raw): sibling ids read back from sibling_keys()
-        // rows
         Ok(siblings
             .iter()
+            // ALLOW(entity_uri_from_raw): sibling ids read back from SQL rows
             .map(|(id, _)| EntityUri::from_raw(id))
             .collect())
     }
