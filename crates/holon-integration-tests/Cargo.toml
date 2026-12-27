@@ -245,3 +245,7 @@ path = "tests/hand_authored_refusals.rs"
 [[test]]
 name = "snapshot_boot"
 path = "tests/snapshot_boot_pbt.rs"
+
+[[test]]
+name = "typing_reads"
+path = "tests/typing_reads.rs"
