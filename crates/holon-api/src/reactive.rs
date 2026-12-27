@@ -443,12 +443,14 @@ where
     pub fn apply_change(&mut self, change: crate::Change<HashMap<K, crate::Value>>) {
         let partial = matches!(change, crate::Change::FieldsChanged { .. });
         let diff = Self::change_to_diff(change);
-        if partial && let MapDiff::Update { ref key, ref value } = diff {
-            if let Some(existing) = self.state.get_mut(key) {
-                for (k, v) in value {
-                    existing.insert(k.clone(), v.clone());
+        if partial {
+            if let MapDiff::Update { ref key, ref value } = diff {
+                if let Some(existing) = self.state.get_mut(key) {
+                    for (k, v) in value {
+                        existing.insert(k.clone(), v.clone());
+                    }
+                    return;
                 }
-                return;
             }
         }
         self.apply_diff(diff);
