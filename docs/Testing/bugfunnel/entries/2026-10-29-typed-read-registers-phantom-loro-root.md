@@ -40,6 +40,10 @@ The read paths find the root through `LoroDoc::get_by_path`, which never
 registers it, and `replace_scope` commits nothing when it has no row to write
 and no entity to tombstone. Pinned by
 `crates/holon-loro/tests/typed_reads_register_no_root.rs` (a two-peer PBT
-over scope replacements, reads and syncs, red before the fix). The base known
-red `two-instance-loro-docs-no-common-state` fails the same assertion class;
-its cause is not measured here.
+over scope replacements, reads and syncs, red before the fix). The known red
+`two-instance-loro-docs-no-common-state` failed the same assertion through a
+test reader: `loro_typed_entity_rows`
+(`crates/holon-integration-tests/src/pbt/typed_entity_sut.rs`) opened the root
+of a type without entities with `get_map`. It now looks the root up with
+`get_by_path` first. Pinned by the fixed case
+`a-shared-container-is-equal-after-a-round` of `two_instance_composed_pbt`.

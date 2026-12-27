@@ -481,7 +481,6 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `tui-refused-write-back-missing-from-log`
 - `turso-block-query-source-round-trip`
 - `twin-key-children-out-of-reach`
-- `two-instance-loro-docs-no-common-state`
 - `two-instance-one-way-share-receiver-org-missing`
 - `two-instance-receiver-outside-sanctioned-audience`
 - `two-instance-viewmodel-stale-displayed-text`

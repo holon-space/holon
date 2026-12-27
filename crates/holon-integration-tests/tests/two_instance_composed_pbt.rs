@@ -113,7 +113,29 @@ fn outside_edits_of_a_shared_page(
 
 /// Fixed cases the property runs before its random draws.
 fn two_instance_static_examples() -> Vec<(&'static str, ReferenceState, Vec<E2ETransition>)> {
-    vec![outside_edit_of_a_shared_page_reaches_the_receiver()]
+    vec![
+        outside_edit_of_a_shared_page_reaches_the_receiver(),
+        a_shared_container_is_equal_after_a_round(),
+    ]
+}
+
+/// The owner shares the whole vault and one round runs: a type without an
+/// entity must not make the two documents differ.
+fn a_shared_container_is_equal_after_a_round() -> (&'static str, ReferenceState, Vec<E2ETransition>)
+{
+    (
+        "a-shared-container-is-equal-after-a-round",
+        wide_e2e_ref(),
+        vec![
+            E2ETransition::ShareContainer(ShareContainer {
+                selector: ROOT_SELECTOR.to_string(),
+                principal: RECEIVER_PRINCIPAL.to_string(),
+            }),
+            E2ETransition::SyncNow(SyncNow {
+                owner_to_receiver: true,
+            }),
+        ],
+    )
 }
 
 /// The owner shares a page, an outside editor adds a headline to that page's
