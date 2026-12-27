@@ -975,7 +975,9 @@ pub fn take_over_typed(own: &LoroDocument, joined: &LoroDocument) -> anyhow::Res
                 if row.stored.live {
                     *taken.rows.entry(row.entity.to_string()).or_default() += 1;
                 }
-            } else if row.stored.live && (replaced || theirs.as_ref() != Some(&row.stored)) {
+            } else if row.stored.live
+                && (replaced || theirs.as_ref().map(seen) != Some(seen(&row.stored)))
+            {
                 taken
                     .kept_rows
                     .push(format!("{}:{}", row.entity.as_str(), row.key));
@@ -983,6 +985,13 @@ pub fn take_over_typed(own: &LoroDocument, joined: &LoroDocument) -> anyhow::Res
         }
         Ok(taken)
     })
+}
+
+/// What a person sees of a row: its stamp holds the time of the write.
+fn seen(row: &StoredEntity) -> (bool, StorageEntity) {
+    let mut fields = row.fields.clone();
+    fields.remove(holon_api::PROVENANCE_PROPERTY);
+    (row.live, fields)
 }
 
 fn declarations(doc: &LoroDoc) -> anyhow::Result<Vec<(String, String)>> {
@@ -1429,7 +1438,7 @@ mod tests {
                 }
                 if let Some(at) = at {
                     let stamp = format!("{{\"at\":{at}}}");
-                    bag.insert(holon_api::provenance::PROVENANCE_PROPERTY, stamp)?;
+                    bag.insert(holon_api::PROVENANCE_PROPERTY, stamp)?;
                 }
                 if !live {
                     row.insert(TOMBSTONE_KEY, "gone")?;
