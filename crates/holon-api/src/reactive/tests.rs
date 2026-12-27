@@ -195,3 +195,103 @@ fn test_cdc_accumulator_fields_changed_patches() {
     // tags should be preserved
     assert_eq!(row.get("tags").unwrap().as_string(), Some("a,b"));
 }
+
+/// One change of one of three rows, as a store sends it.
+#[derive(Clone, Debug)]
+enum RowChange {
+    /// The whole row with these fields.
+    Set(&'static str, HashMap<String, i64>),
+    /// Only the changed fields.
+    Patch(&'static str, HashMap<String, i64>),
+    Delete(&'static str),
+}
+
+fn row_change() -> impl proptest::strategy::Strategy<Value = RowChange> {
+    use proptest::prelude::*;
+    let id = || proptest::sample::select(vec!["a", "b", "c"]);
+    let fields = || proptest::collection::hash_map("[xyz]", 0..3i64, 0..4);
+    prop_oneof![
+        3 => (id(), fields()).prop_map(|(id, fields)| RowChange::Set(id, fields)),
+        1 => (id(), fields()).prop_map(|(id, fields)| RowChange::Patch(id, fields)),
+        1 => id().prop_map(RowChange::Delete),
+    ]
+}
+
+/// A page replaces a row that arrives whole, so a field that the new row does
+/// not have is gone; it patches a row only with single fields.
+fn accumulated_rows_are_those_of_a_page(changes: Vec<RowChange>) {
+    use crate::Change;
+    use crate::ChangeOrigin;
+    use crate::Value;
+
+    let origin = || ChangeOrigin::Local {
+        operation_id: None,
+        trace_id: None,
+    };
+    let row = |id: &str, fields: &HashMap<String, i64>| -> HashMap<String, Value> {
+        let id = ("id".to_string(), Value::String(id.to_string()));
+        let fields = fields.iter().map(|(k, v)| (k.clone(), Value::Integer(*v)));
+        fields.chain([id]).collect()
+    };
+    let mut page: HashMap<String, HashMap<String, Value>> = HashMap::new();
+    let mut acc = CdcAccumulator::from_rows(vec![]);
+    for change in changes {
+        let sent = match &change {
+            RowChange::Set(id, fields) => {
+                let data = row(id, fields);
+                if page.insert(id.to_string(), data.clone()).is_none() {
+                    Change::Created {
+                        data,
+                        origin: origin(),
+                    }
+                } else {
+                    Change::Updated {
+                        id: id.to_string(),
+                        data,
+                        origin: origin(),
+                    }
+                }
+            }
+            // A store patches only a row it has sent.
+            RowChange::Patch(id, fields) => {
+                let Some(held) = page.get_mut(*id) else {
+                    continue;
+                };
+                let fields = fields
+                    .iter()
+                    .map(|(name, new)| {
+                        let new = Value::Integer(*new);
+                        let old = held.insert(name.clone(), new.clone());
+                        (name.clone(), old.unwrap_or(Value::Null), new)
+                    })
+                    .collect();
+                Change::FieldsChanged {
+                    entity_id: id.to_string(),
+                    fields,
+                    origin: origin(),
+                }
+            }
+            RowChange::Delete(id) => {
+                page.remove(*id);
+                Change::Deleted {
+                    id: id.to_string(),
+                    origin: origin(),
+                }
+            }
+        };
+        acc.apply_change(sent);
+        assert_eq!(acc.state(), &page, "after {change:?}");
+    }
+}
+
+#[test]
+fn a_removed_field_is_gone_from_the_accumulated_row() {
+    let field = HashMap::from([("x".to_string(), 1)]);
+    accumulated_rows_are_those_of_a_page(vec![
+        RowChange::Set("a", field),
+        RowChange::Set("a", HashMap::new()),
+    ]);
+    proptest::proptest!(|(changes in proptest::collection::vec(row_change(), 1..12))| {
+        accumulated_rows_are_those_of_a_page(changes);
+    });
+}
