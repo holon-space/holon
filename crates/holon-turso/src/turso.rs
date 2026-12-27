@@ -60,6 +60,8 @@ use holon_api::BatchWithMetadata;
 use holon_api::CHANGE_ORIGIN_COLUMN;
 use holon_api::Change;
 use holon_api::ChangeOrigin;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use holon_api::ClockExt as _;
 use holon_api::FieldFormat;
 use holon_api::FormatError;
 use holon_api::NotJson;
@@ -1583,7 +1585,12 @@ impl DbHandle {
             let idle_before = self.watch.idle();
             let mut waited = std::time::Duration::ZERO;
             loop {
-                if let Ok(reply) = tokio::time::timeout(limit - waited, &mut response_rx).await {
+                if let Ok(reply) = self
+                    .watch
+                    .clock()
+                    .timeout(limit - waited, &mut response_rx)
+                    .await
+                {
                     return reply.map_err(|_| StorageError::OutcomeUnknown { request })?;
                 }
                 // The actor answers in order, so this ends after the work that
@@ -2361,14 +2368,20 @@ impl TursoBackend {
         db: Arc<Database>,
         cdc_broadcast: broadcast::Sender<BatchWithMetadata<RowChange>>,
     ) -> Result<(Self, DbHandle)> {
-        Self::new_with_timings(db, cdc_broadcast, &holon_api::Timings::default())
+        Self::new_with_timings(
+            db,
+            cdc_broadcast,
+            &holon_api::Timings::default(),
+            Arc::new(holon_api::SystemClock),
+        )
     }
 
-    /// [`Self::new`] with the actor-hang bound of `timings`.
+    /// [`Self::new`] with `timings`, whose waits `clock` measures.
     pub fn new_with_timings(
         db: Arc<Database>,
         cdc_broadcast: broadcast::Sender<BatchWithMetadata<RowChange>>,
         timings: &holon_api::Timings,
+        clock: Arc<dyn holon_api::Clock>,
     ) -> Result<(Self, DbHandle)> {
         // Create connection for actor
         let (conn, core_conn) = Self::create_connection_internal(&db)?;
@@ -2429,7 +2442,7 @@ impl TursoBackend {
         .map_err(|e| StorageError::DatabaseError(format!("Failed to set CDC callback: {}", e)))?;
 
         let (tx, rx) = ActorSender::channel(256);
-        let watch = ActorWatch::start(&tx, timings);
+        let watch = ActorWatch::start(&tx, timings, clock);
 
         // Spawn actor loop. On wasm32 tokio's single-threaded runtime is
         // not actually polled (Dioxus-web drives futures via
@@ -2519,7 +2532,7 @@ impl TursoBackend {
         let (db, _) =
             crate::db_open::open(Path::new(":memory:"), fns, crate::db_open::WhenHeld::Wait)?;
         let (cdc_tx, _cdc_rx) = broadcast::channel(1024);
-        Self::new_with_timings(db, cdc_tx, timings)
+        Self::new_with_timings(db, cdc_tx, timings, Arc::new(holon_api::SystemClock))
     }
 
     /// Get a handle to send commands to the database actor.

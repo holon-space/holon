@@ -30,6 +30,9 @@ use std::time::Duration;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::time::Instant;
 
+use holon_api::Clock;
+use holon_api::ClockExt as _;
+use holon_api::Mono;
 use holon_conditions::Condition;
 use holon_conditions::ConditionBus;
 use holon_conditions::ConditionKind;
@@ -109,6 +112,8 @@ pub(crate) struct ActorWatch {
     /// Weak, so the watch never keeps the actor's queue open.
     queue: mpsc::WeakSender<Envelope>,
     commands: Mutex<Commands>,
+    /// Measures the pauses between commands.
+    clock: Arc<dyn Clock>,
     bus: OnceLock<Arc<ConditionBus>>,
     /// Held only to copy it out and to store it back, so no panic poisons it.
     disclosure: Mutex<Disclosure>,
@@ -130,7 +135,7 @@ struct Commands {
     /// How long no command ran, without the present pause.
     idle: Duration,
     /// Since when no command runs. `None` while one runs, and before the first.
-    idle_since: Option<Instant>,
+    idle_since: Option<Mono>,
 }
 
 #[derive(Clone)]
@@ -177,13 +182,22 @@ struct Disclosure {
 impl ActorWatch {
     /// A watch over the actor whose queue `tx` feeds, bounded by
     /// `timings.actor_hang`, already watched by the process's watchdog.
-    pub(crate) fn start(tx: &ActorSender, timings: &holon_api::Timings) -> Arc<Self> {
-        let watch = Self::new(timings.actor_hang, timings.actor_first_warning, tx);
+    pub(crate) fn start(
+        tx: &ActorSender,
+        timings: &holon_api::Timings,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<Self> {
+        let watch = Self::new(timings.actor_hang, timings.actor_first_warning, tx, clock);
         watchdog::watch(&watch);
         watch
     }
 
-    fn new(bound: Duration, first_warning: Duration, tx: &ActorSender) -> Arc<Self> {
+    fn new(
+        bound: Duration,
+        first_warning: Duration,
+        tx: &ActorSender,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<Self> {
         static NEXT_ACTOR: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
             subject: format!(
@@ -203,6 +217,7 @@ impl ActorWatch {
                 idle: Duration::ZERO,
                 idle_since: None,
             }),
+            clock,
             bus: OnceLock::new(),
             disclosure: Mutex::new(Disclosure::default()),
             failed: Mutex::new(None),
@@ -290,17 +305,24 @@ impl ActorWatch {
         Watching(self)
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn clock(&self) -> &dyn Clock {
+        &*self.clock
+    }
+
     /// How long the actor had no command to run, from its first command on.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn idle(&self) -> Duration {
         let c = self.commands();
-        c.idle + c.idle_since.map_or(Duration::ZERO, |since| since.elapsed())
+        c.idle
+            + c.idle_since
+                .map_or(Duration::ZERO, |since| self.clock.since(since))
     }
 
     fn begin(&self, envelope: &Envelope) {
         let mut c = self.commands();
         if let Some(since) = c.idle_since.take() {
-            c.idle += since.elapsed();
+            c.idle += self.clock.since(since);
         }
         let seq = c.next_seq;
         c.next_seq += 1;
@@ -329,6 +351,7 @@ impl ActorWatch {
             .expect("a statement runs only in a command")
             .building = sql.map(|sql| Building {
             head: sql[..floor_char_boundary(sql, COPIED_SQL_BYTES)].to_string(),
+            // ALLOW(physical_time): an age in a report, it decides nothing
             started: Instant::now(),
         });
     }
@@ -341,7 +364,7 @@ impl ActorWatch {
                 .take()
                 .expect("the actor ends only a command it began");
             let took = running.started.elapsed();
-            c.idle_since = Some(Instant::now());
+            c.idle_since = Some(self.clock.now());
             let mut finished = if c.recent.len() == RECENT_COMMANDS {
                 c.recent.pop_front().expect("the ring is full")
             } else {
@@ -916,7 +939,7 @@ mod tests {
 
     fn watched_on(bus: &Arc<ConditionBus>) -> (Arc<ActorWatch>, ActorSender) {
         let (tx, _rx) = ActorSender::channel(4);
-        let watch = ActorWatch::new(BOUND, BOUND, &tx);
+        let watch = ActorWatch::new(BOUND, BOUND, &tx, Arc::new(holon_api::SystemClock));
         watch.disclose_on(bus.clone());
         (watch, tx)
     }
@@ -1065,7 +1088,7 @@ mod tests {
     #[test]
     fn a_watch_that_failed_before_its_bus_was_attached_raises_on_attach() {
         let (tx, _rx) = ActorSender::channel(4);
-        let watch = ActorWatch::new(BOUND, BOUND, &tx);
+        let watch = ActorWatch::new(BOUND, BOUND, &tx, Arc::new(holon_api::SystemClock));
         watch.poison();
         let began = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             watch.begin(&envelope("SELECT 1 AS any_command"))

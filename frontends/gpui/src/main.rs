@@ -61,7 +61,7 @@ fn main() -> Result<()> {
         tracing::info!("Starting GPUI frontend...");
 
         let mut app = fluxdi::Application::new(module);
-        finish_boot(SAY_EVERY, app.bootstrap()).await?;
+        finish_boot(Arc::new(holon_api::SystemClock), SAY_EVERY, app.bootstrap()).await?;
         Ok::<_, BootError>(app)
     });
 

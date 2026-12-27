@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 
+use holon_api::SystemClock;
 use holon_app::boot_wait::finish_boot;
 use holon_app::stop_signal::StopSignal;
 use holon_app::stop_signal::StopSignals;
@@ -212,7 +213,7 @@ fn check(start: Start) {
         let began = Instant::now();
 
         let booting = boot(start.clone(), database, log.clone(), ended.clone());
-        let result = finish_boot(SHORT, booting).await;
+        let result = finish_boot(Arc::new(SystemClock), SHORT, booting).await;
 
         match (&result, start.fails) {
             (Ok(()), false) => {}

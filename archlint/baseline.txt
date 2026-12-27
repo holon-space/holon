@@ -251,17 +251,12 @@ physical_time	crates/holon-turso/src/actor_watch.rs	started: Instant::now(),
 physical_time	crates/holon-turso/src/db_open.rs	chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ")
 physical_time	crates/holon-turso/src/db_open.rs	std::thread::sleep(LOCK_RETRY);
 physical_time	crates/holon-turso/src/table_shape.rs	turso::Value::Text(chrono::Utc::now().to_rfc3339()),
-physical_time	crates/holon-turso/src/turso.rs	// so tokio::time::timeout would panic — await directly there.
 physical_time	crates/holon-turso/src/turso.rs	/// fixed `tokio::time::sleep(50ms)` "let CDC settle" pattern.
 physical_time	crates/holon-turso/src/turso.rs	let t_ddl = std::time::Instant::now();
 physical_time	crates/holon-turso/src/turso.rs	let ts = chrono::DateTime::from_timestamp_millis(holon_api::clock::now_millis())
 physical_time	crates/holon-turso/src/turso.rs	let ts = chrono::DateTime::from_timestamp_millis(holon_api::clock::now_millis())
 physical_time	crates/holon-turso/src/turso.rs	let ts = chrono::DateTime::from_timestamp_millis(holon_api::clock::now_millis())
 physical_time	crates/holon-turso/src/turso.rs	let ts = chrono::DateTime::from_timestamp_millis(holon_api::clock::now_millis())
-physical_time	crates/holon-turso/src/turso.rs	match tokio::time::timeout(DEPENDENCY_TIMEOUT, response_rx).await {
-physical_time	crates/holon-turso/src/turso.rs	match tokio::time::timeout(DEPENDENCY_TIMEOUT, response_rx).await {
-physical_time	crates/holon-turso/src/turso.rs	match tokio::time::timeout(DEPENDENCY_TIMEOUT, response_rx).await {
-physical_time	crates/holon-turso/src/turso.rs	match tokio::time::timeout(timeout, conn.execute(sql, ())).await {
 physical_time	crates/holon-turso/src/turso.rs	std::time::Instant::now(),
 physical_time	crates/holon-turso/src/turso_actor_stats.rs	let mut tick = tokio::time::interval(interval);
 physical_time	crates/holon/src/api/backend_engine.rs	tokio::time::sleep(std::time::Duration::from_millis(
@@ -302,7 +297,6 @@ physical_time	frontends/gpui/src/lib.rs	.timer(std::time::Duration::from_millis(
 physical_time	frontends/gpui/src/lib.rs	let now = std::time::Instant::now();
 physical_time	frontends/gpui/src/lib.rs	let prewarm_start = std::time::Instant::now();
 physical_time	frontends/gpui/src/lib.rs	let timeout = bg_executor.timer(prewarm_max - elapsed);
-physical_time	frontends/gpui/src/main.rs	match tokio::time::timeout(timeout, app.bootstrap()).await {
 physical_time	frontends/gpui/src/render/builders/answer_form.rs	cx.background_executor().timer(POLL_EVERY).await;
 physical_time	frontends/gpui/src/render/builders/input_box.rs	chrono::Local::now().format("%H:%M").to_string()
 physical_time	frontends/gpui/src/render/builders/tree_item.rs	let t_toggle = std::time::Instant::now();

@@ -196,7 +196,7 @@ pub fn open_and_register_core(
     injector.provide::<holon_api::InjectedTimings>(fluxdi::Provider::root(move |_| {
         fluxdi::Shared::new(injected_timings.clone())
     }));
-    let injected_clock = holon_api::InjectedClock(clock);
+    let injected_clock = holon_api::InjectedClock(clock.clone());
     injector.provide::<holon_api::InjectedClock>(fluxdi::Provider::root(move |_| {
         fluxdi::Shared::new(injected_clock.clone())
     }));
@@ -248,13 +248,13 @@ pub fn open_and_register_core(
             let (cdc_tx, _) = tokio::sync::broadcast::channel(1024);
 
             tracing::debug!("[DI] Creating TursoBackend...");
-            let (backend_inner, db_handle) = TursoBackend::new_with_timings(db, cdc_tx, &timings)
-                .map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed to create TursoBackend for {}: {e}",
-                    db_path.display()
-                )
-            })?;
+            let (backend_inner, db_handle) =
+                TursoBackend::new_with_timings(db, cdc_tx, &timings, clock).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to create TursoBackend for {}: {e}",
+                        db_path.display()
+                    )
+                })?;
             tracing::debug!("[DI] TursoBackend created");
 
             let backend = Arc::new(RwLock::new(backend_inner));

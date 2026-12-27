@@ -97,7 +97,8 @@ fn a_command_past_the_hang_bound_reaches_the_containers_condition_bus() {
         let db = TursoBackend::open_database(":memory:").expect("in-memory db");
         let (cdc_tx, _) = tokio::sync::broadcast::channel(1024);
         let (backend, handle) =
-            TursoBackend::new_with_timings(db, cdc_tx, &timings).expect("backend");
+            TursoBackend::new_with_timings(db, cdc_tx, &timings, Arc::new(holon_api::SystemClock))
+                .expect("backend");
         register_core_services_with_backend(
             &injector,
             dir.path().join("unused.db"),
