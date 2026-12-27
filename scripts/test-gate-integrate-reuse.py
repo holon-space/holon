@@ -649,6 +649,7 @@ def check_red_rows_without_log(home, repo, line):
 
 
 def main():
+    os.environ.pop("NEXTEST_TEST_THREADS", None)  # a gate that runs this test sets it; the cases look for the one of the gate they start
     found = reader_modules_in_the_sources()
     assert found == READER_MODULES.keys(), \
         f"the sources and the table of reader modules differ: only in the sources {sorted(found - READER_MODULES.keys())}, " \
