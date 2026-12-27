@@ -272,6 +272,8 @@ fn a_corrupt_sidecar_fails_the_boot() {
         sidecar.display()
     );
     std::fs::write(&sidecar, GARBAGE).expect("corrupt the sidecar");
+    // The app names its folder without the links on the way there.
+    let sidecar = std::fs::canonicalize(&sidecar).expect("the sidecar is there");
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         rt.block_on(env.start_app(true))

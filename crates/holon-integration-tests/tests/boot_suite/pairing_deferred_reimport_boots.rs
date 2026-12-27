@@ -121,7 +121,11 @@ fn a_pair_whose_reimport_has_no_home_boots_and_raises_the_banner() {
         .try_resolve::<Arc<ConditionBus>>()
         .expect("the degraded bus is registered on every Loro boot");
     let raised = bus.subscribe().current;
-    let archive = marker.archive.display().to_string();
+    // The app names its folder without the links on the way there.
+    let archive = std::fs::canonicalize(&marker.archive)
+        .expect("the archive is still there")
+        .display()
+        .to_string();
     assert!(
         raised.iter().any(|c| matches!(
             &c.reason,
