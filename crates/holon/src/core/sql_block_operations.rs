@@ -2124,10 +2124,11 @@ mod tests {
     }
 
     /// Count matview-maintenance passes = broadcast batches on the `block`
-    /// matview CDC channel. Turso emits CDC per matview per transaction commit
-    /// (base tables emit none — see `cdc_base_vs_matview_repro`), so one batch
-    /// == one IVM maintenance pass. Waits up to `first` for the first pass,
-    /// then drains until the channel stays quiet for `quiet`.
+    /// matview. Turso emits CDC per matview per transaction commit (base tables
+    /// emit none — see `cdc_base_vs_matview_repro`), so one batch of `block`
+    /// == one IVM maintenance pass; the channel also carries the batches of the
+    /// views below it. Waits up to `first` for the first pass, then until no
+    /// other comes for `quiet`.
     async fn count_matview_passes(
         cdc: &mut tokio::sync::broadcast::Receiver<
             holon_api::streaming::WithMetadata<
@@ -2139,13 +2140,15 @@ mod tests {
         quiet: std::time::Duration,
     ) -> usize {
         let mut n = 0usize;
-        if tokio::time::timeout(first, cdc.recv()).await.is_ok() {
+        let mut wait = first;
+        while tokio::time::timeout(wait, async {
+            while cdc.recv().await.expect("cdc batch").metadata.relation_name != "block" {}
+        })
+        .await
+        .is_ok()
+        {
             n += 1;
-        } else {
-            return n;
-        }
-        while tokio::time::timeout(quiet, cdc.recv()).await.is_ok() {
-            n += 1;
+            wait = quiet;
         }
         n
     }
