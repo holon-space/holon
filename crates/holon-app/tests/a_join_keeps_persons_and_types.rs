@@ -25,6 +25,10 @@ use holon_frontend::config::HolonConfig;
 use holon_frontend::config::SessionConfig;
 use holon_frontend::config::VaultConfig;
 use holon_loro::pairing_swap;
+use proptest::prelude::Just;
+use proptest::prelude::Strategy;
+use proptest::prelude::any;
+use proptest::prop_oneof;
 
 mod rows_of_the_table;
 
@@ -942,5 +946,358 @@ mod killed_sessions {
         if let Err(red) = result {
             panic!("{red}");
         }
+    }
+}
+
+/// One column of an own type.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Column {
+    Text,
+    TextWithDefault,
+    WholeWithDefault,
+    RealWithDefault,
+    Count,
+    CountWithDefault,
+}
+
+impl Column {
+    const ALL: [Column; 6] = [
+        Column::Text,
+        Column::TextWithDefault,
+        Column::WholeWithDefault,
+        Column::RealWithDefault,
+        Column::Count,
+        Column::CountWithDefault,
+    ];
+
+    fn schema(self, name: &str) -> FieldSchema {
+        let count = || {
+            let format = serde_json::from_str("\"tsl_count\"").expect("a known format");
+            FieldSchema {
+                format: Some(format),
+                ..FieldSchema::new(name, "TEXT").nullable()
+            }
+        };
+        match self {
+            Column::Text => FieldSchema::new(name, "TEXT").nullable(),
+            Column::TextWithDefault => FieldSchema::new(name, "TEXT").default_value("'it''s'"),
+            Column::WholeWithDefault => FieldSchema::new(name, "INTEGER").default_value("7"),
+            Column::RealWithDefault => FieldSchema::new(name, "REAL").default_value("-1.5"),
+            Column::Count => count(),
+            Column::CountWithDefault => count().default_value("5"),
+        }
+    }
+
+    fn written(self) -> Value {
+        match self {
+            Column::Text | Column::TextWithDefault => "written".into(),
+            Column::WholeWithDefault => Value::Integer(3),
+            Column::RealWithDefault => Value::Float(2.25),
+            Column::Count | Column::CountWithDefault => "3".into(),
+        }
+    }
+
+    /// What the database shows of a cell that the person wrote, or did not.
+    fn shown(self, is_written: bool) -> String {
+        if is_written {
+            return shown(&self.written());
+        }
+        match self {
+            Column::Text | Column::Count => shown(&Value::Null),
+            Column::TextWithDefault => "it's".to_string(),
+            Column::WholeWithDefault => "7".to_string(),
+            Column::RealWithDefault => "-1.5".to_string(),
+            Column::CountWithDefault => "5".to_string(),
+        }
+    }
+}
+
+fn shown(cell: &Value) -> String {
+    match cell {
+        Value::Null => "nothing".to_string(),
+        Value::String(text) => text.clone(),
+        Value::Quantity(cell) => cell.original().to_string(),
+        Value::Integer(n) => n.to_string(),
+        Value::Float(n) => n.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Which columns the person fills, and whether the row has a property too.
+type Written = (Vec<bool>, bool);
+
+#[derive(Debug, Clone)]
+enum Later {
+    Stays,
+    Goes,
+    IsMadeAgain(Written),
+}
+
+#[derive(Debug, Clone)]
+struct OwnType {
+    columns: Vec<Column>,
+    rows: Vec<(Written, Later)>,
+}
+
+/// The database at the last start, compared with the document.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Database {
+    Kept,
+    Lost,
+    /// As it stood after the first session.
+    Older,
+}
+
+#[derive(Debug, Clone)]
+struct Life {
+    types: Vec<OwnType>,
+    database: Database,
+    /// Another version of Holon also stored a person that this one cannot read.
+    has_unknown_row: bool,
+}
+
+fn life() -> impl Strategy<Value = Life> {
+    let written = |columns: usize| {
+        (
+            proptest::collection::vec(any::<bool>(), columns),
+            any::<bool>(),
+        )
+    };
+    let own_type = proptest::collection::vec(proptest::sample::select(Column::ALL.to_vec()), 1..5)
+        .prop_flat_map(move |columns| {
+            let later = prop_oneof![
+                1 => Just(Later::Stays),
+                1 => Just(Later::Goes),
+                2 => written(columns.len()).prop_map(Later::IsMadeAgain),
+            ];
+            let rows = proptest::collection::vec((written(columns.len()), later), 0..4);
+            (Just(columns), rows)
+        })
+        .prop_map(|(columns, rows)| OwnType { columns, rows });
+    let database = prop_oneof![
+        1 => Just(Database::Kept),
+        2 => Just(Database::Lost),
+        2 => Just(Database::Older),
+    ];
+    (
+        proptest::collection::vec(own_type, 0..3),
+        database,
+        any::<bool>(),
+    )
+        .prop_map(|(types, database, has_unknown_row)| Life {
+            types,
+            database,
+            has_unknown_row,
+        })
+}
+
+type Shown = BTreeMap<String, Vec<String>>;
+
+fn row_shown(columns: &[Column], (cells, has_property): &Written) -> Vec<String> {
+    let property = if *has_property { "Bo" } else { "" };
+    (columns.iter().zip(cells))
+        .map(|(column, is_written)| column.shown(*is_written))
+        .chain([property.to_string()])
+        .collect()
+}
+
+impl Device {
+    async fn typed_row(&self, of: usize, n: usize, columns: &[Column], row: &Written) {
+        let id = format!("gen-{of}:{n}");
+        let names: Vec<_> = (0..columns.len()).map(|c| format!("c{c}")).collect();
+        let mut params = vec![("id", id.as_str().into())];
+        for (c, column) in columns.iter().enumerate().filter(|(c, _)| row.0[*c]) {
+            params.push((names[c].as_str(), column.written()));
+        }
+        if row.1 {
+            params.push(("nickname", "Bo".into()));
+        }
+        let params = params.into_iter().map(|(k, v)| (k.into(), v)).collect();
+        let entity = EntityName::new(format!("gen_{of}"));
+        // As a person's write goes: with the engine's stamp.
+        (self.engine)
+            .execute_operation(&entity, "create", params, holon_api::OpOrigin::User)
+            .await
+            .expect("create a typed row");
+    }
+
+    async fn all_shown(&self, life: &Life) -> Shown {
+        let db = self.engine.db_handle();
+        let mut all = Shown::new();
+        let persons = db.query("SELECT id, email FROM person", Default::default());
+        for row in persons.await.expect("the persons") {
+            all.insert(shown(&row["id"]), vec![shown(&row["email"])]);
+        }
+        for (of, own) in life.types.iter().enumerate() {
+            let sql = format!("SELECT * FROM gen_{of}");
+            for row in db.query(&sql, Default::default()).await.expect("the rows") {
+                let cells = (0..own.columns.len()).map(|c| shown(&row[format!("c{c}").as_str()]));
+                let properties = format!("{:?}", row.get("properties"));
+                let property = if properties.contains("Bo") { "Bo" } else { "" };
+                let cells = cells.chain([property.to_string()]).collect();
+                all.insert(shown(&row["id"]), cells);
+            }
+        }
+        all
+    }
+
+    async fn comes_to_show(&self, at: &str, life: &Life, wanted: &Shown) {
+        let mut all = Shown::new();
+        for _ in 0..50 {
+            all = self.all_shown(life).await;
+            if all == *wanted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "{at}: the database shows {all:?}, wanted {wanted:?}; failed steps {:?}",
+            self.session.boot_report().failed()
+        );
+    }
+}
+
+fn database_files(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .expect("the device's folder")
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| {
+            let name = path.file_name().expect("a name").to_string_lossy();
+            path.is_file() && name.starts_with("holon.db")
+        })
+        .collect()
+}
+
+async fn check_life(life: Life) {
+    let (dir, aside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let device = boot(dir.path()).await;
+    let mut wanted = Shown::new();
+    device.person("person:first", "first@example.org").await;
+    wanted.insert("person:first".into(), vec!["first@example.org".into()]);
+    for (of, own) in life.types.iter().enumerate() {
+        let mut def = runtime_type(&format!("gen_{of}"), &[]);
+        let columns = own.columns.iter().enumerate();
+        def.fields
+            .extend(columns.map(|(c, column)| column.schema(&format!("c{c}"))));
+        let def = serde_json::to_string(&def).expect("serializes");
+        device
+            .run(
+                holon_app::type_admission::TYPE_ENTITY,
+                holon_app::type_admission::DECLARE_TYPE_OP,
+                &[("definition", def.as_str().into())],
+            )
+            .await
+            .expect("declare a type");
+        for (n, (row, _)) in own.rows.iter().enumerate() {
+            device.typed_row(of, n, &own.columns, row).await;
+            wanted.insert(format!("gen-{of}:{n}"), row_shown(&own.columns, row));
+        }
+    }
+    device
+        .comes_to_show("the first session", &life, &wanted)
+        .await;
+    device.stop().await;
+    for file in database_files(dir.path()) {
+        std::fs::copy(&file, aside.path().join(file.file_name().unwrap())).expect("a copy");
+    }
+
+    let device = boot(dir.path()).await;
+    if life.has_unknown_row {
+        device
+            .global_document()
+            .await
+            .with_write(holon_loro::WriteOrigin::BlockOps, |txn| {
+                let persons = txn.get_map("entity:person");
+                Ok(persons.insert("unknown", "a text and no map")?)
+            })
+            .expect("a row of an unknown shape");
+    }
+    for (of, own) in life.types.iter().enumerate() {
+        for (n, (_, later)) in own.rows.iter().enumerate() {
+            let id = format!("gen-{of}:{n}");
+            if matches!(later, Later::Stays) {
+                continue;
+            }
+            device
+                .run(
+                    &format!("gen_{of}"),
+                    "delete",
+                    &[("id", id.as_str().into())],
+                )
+                .await
+                .expect("delete a typed row");
+            wanted.remove(&id);
+            if let Later::IsMadeAgain(row) = later {
+                device.typed_row(of, n, &own.columns, row).await;
+                wanted.insert(id, row_shown(&own.columns, row));
+            }
+        }
+    }
+    device.person("person:later", "later@example.org").await;
+    wanted.insert("person:later".into(), vec!["later@example.org".into()]);
+    device
+        .comes_to_show("the second session", &life, &wanted)
+        .await;
+    device.page("after-the-rows").await;
+    device.shows_page("after-the-rows").await;
+    device.stop().await;
+
+    if life.database != Database::Kept {
+        for file in database_files(dir.path()) {
+            std::fs::remove_file(file).expect("the database goes");
+        }
+    }
+    if life.database == Database::Older {
+        for file in database_files(aside.path()) {
+            std::fs::copy(&file, dir.path().join(file.file_name().unwrap())).expect("the copy");
+        }
+    }
+
+    let device = boot(dir.path()).await;
+    device.comes_to_show("the last start", &life, &wanted).await;
+    let failed = format!("{:?}", device.session.boot_report().failed());
+    assert_eq!(
+        failed.contains("person/unknown"),
+        life.has_unknown_row,
+        "the start tells of the row that it does not show: {failed}"
+    );
+    assert!(life.has_unknown_row || failed == "[]", "{failed}");
+    device.shows_page("after-the-rows").await;
+    device.stop().await;
+}
+
+/// The person made a row again with less, and the database is from before that.
+fn a_row_made_again_with_less() -> Life {
+    let columns = Column::ALL.to_vec();
+    let all = vec![true; columns.len()];
+    let none = vec![false; columns.len()];
+    Life {
+        types: vec![OwnType {
+            columns,
+            rows: vec![((all, true), Later::IsMadeAgain((none, false)))],
+        }],
+        database: Database::Older,
+        has_unknown_row: false,
+    }
+}
+
+#[test]
+fn each_start_shows_the_typed_rows_of_the_document() {
+    let config = proptest::test_runner::Config {
+        failure_persistence: None,
+        max_shrink_iters: 12,
+        ..proptest::test_runner::Config::with_cases(12)
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(check_life(a_row_made_again_with_less()));
+    let result = proptest::test_runner::TestRunner::new(config).run(&life(), |life| {
+        runtime.block_on(check_life(life));
+        Ok(())
+    });
+    if let Err(red) = result {
+        panic!("{red}");
     }
 }

@@ -176,7 +176,7 @@ impl Device {
             .collect()
     }
 
-    async fn comes_to_show(
+    async fn table_comes_to_show(
         &self,
         table: &str,
         wanted: &BTreeMap<String, String>,
@@ -277,7 +277,7 @@ async fn differences(case: &Case) -> Vec<String> {
             owner.declare(name, theirs).await;
             owner.row(name, &owners_row, "owner").await;
             let raw = format!("{name}_raw");
-            let reached = joiner.comes_to_show(&raw, shown).await;
+            let reached = joiner.table_comes_to_show(&raw, shown).await;
             assert_eq!(reached, None, "before join {join}");
             for (id, title) in of.only_in_table(name, join) {
                 joiner
@@ -335,7 +335,7 @@ async fn differences(case: &Case) -> Vec<String> {
                 let new = id(name, &format!("new{join}{n}"));
                 joiner.row(name, &new, "new").await;
                 shown.insert(new, "new".to_string());
-                let missing = joiner.comes_to_show(name, shown).await;
+                let missing = joiner.table_comes_to_show(name, shown).await;
                 red.extend(missing.map(|missing| format!("{at}, a new row: {missing}")));
             }
         }
@@ -356,7 +356,7 @@ impl Expected<'_> {
     ) -> Vec<String> {
         let (name, of) = (&self.name, self.of);
         let mut red = Vec::new();
-        red.extend(joiner.comes_to_show(name, &self.shown).await);
+        red.extend(joiner.table_comes_to_show(name, &self.shown).await);
         let raw = format!("{name}_raw");
         // The one field that is indexed is the title.
         let indexes = joiner.indexes(&raw).await;
