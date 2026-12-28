@@ -337,6 +337,9 @@ pub struct TestEnvironment {
     /// The clock of every boot of this environment, the first and each
     /// `start_app`.
     pub boot_clock: Arc<dyn holon_api::Clock>,
+
+    /// See `Signals::database_follows`.
+    database_follows: bool,
 }
 
 /// Ends the tasks of a session that a test drops without a quit. A file sync
@@ -627,9 +630,9 @@ impl TestEnvironmentBuilder {
             .await?;
         let debug_services =
             holon_mcp::di::populate_debug_services(&injector, Some(reactive_engine.clone())).await;
-        let sync_handle = if enable_loro
-            && boot_step_fault != Some(holon_pbt_core::BootStepFault::SyncController)
-        {
+        let database_follows =
+            boot_step_fault != Some(holon_pbt_core::BootStepFault::SyncController);
+        let sync_handle = if enable_loro && database_follows {
             Some(loro_sync_handle(&injector).await)
         } else {
             None
@@ -642,6 +645,7 @@ impl TestEnvironmentBuilder {
                 Some(&injector),
                 (!os_file_watcher).then_some(&org_emitted),
                 org_scanned_through,
+                database_follows,
                 SETTLE_HANG_DEADLINE,
             )
             .await
@@ -655,6 +659,7 @@ impl TestEnvironmentBuilder {
 
         Ok(TestEnvironment {
             boot_clock: clock,
+            database_follows,
             org_fs,
             org_root,
             on_disk: false,
@@ -703,6 +708,7 @@ async fn converge_session(
     injector: Option<&fluxdi::Injector>,
     org_emitted: Option<&crate::pbt::convergence::EmittedChanges>,
     scanned_through: u64,
+    database_follows: bool,
     deadline: std::time::Duration,
 ) -> std::result::Result<(), crate::pbt::convergence::GaveUp> {
     let org_files = org_emitted.map(|emitted| crate::pbt::convergence::OrgFiles {
@@ -732,6 +738,7 @@ async fn converge_session(
             shares: injector.and_then(built_share_backend),
             org_files,
             file_sync,
+            database_follows,
             block_feed,
         },
         crate::pbt::convergence::Patience::Budget(deadline),
@@ -1117,6 +1124,7 @@ impl TestEnvironment {
 
         Ok(Self {
             boot_clock: Arc::new(holon_api::SystemClock),
+            database_follows: true,
             org_fs,
             org_root,
             on_disk: false,
@@ -1864,6 +1872,7 @@ impl TestEnvironment {
             self.injector.get(),
             (!self.on_disk).then_some(&self.org_emitted),
             self.org_scanned_through.get(),
+            self.database_follows,
             deadline,
         )
         .await

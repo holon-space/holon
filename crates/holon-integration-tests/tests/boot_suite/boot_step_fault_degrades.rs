@@ -225,6 +225,18 @@ async fn boot_and_use(
         .map_err(|hung| format!("the new block was not written back: {hung}"))?;
     }
     env.settle().await;
+    let sync = env
+        .injector()
+        .expect("a built session has an injector")
+        .resolve_async::<holon_app::file_sync::FileSyncStarted>()
+        .await;
+    let owed = sync.handle.state().borrow().not_at_rest.clone();
+    let database_stays_behind = fault == BootStepFault::SyncController;
+    if owed != vec!["the database is behind a page"; usize::from(database_stays_behind)] {
+        return Err(format!(
+            "the sync is at rest, or says that the database does not follow: {owed:?}"
+        ));
+    }
     Ok(())
 }
 

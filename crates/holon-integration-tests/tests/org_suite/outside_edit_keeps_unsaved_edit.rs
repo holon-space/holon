@@ -1085,8 +1085,8 @@ impl Vault {
         pages.map(|(at, _)| self.conflict_copies(*at)).collect()
     }
 
-    /// Until the file sync has taken in each save. Not [`Self::saved`]: that
-    /// one waits for the projector too, which the caller holds.
+    /// Until the file sync has taken in each save. Not [`Self::saved`], and not
+    /// at rest: both wait for the projector too, which the caller holds.
     async fn taken_in_by_the_file_sync(&self) {
         let limit = Duration::from_secs(60);
         let saves = self.env.org_fs.last_change_seq();
@@ -1097,7 +1097,7 @@ impl Vault {
             .await
             .unwrap_or_else(|_| panic!("RIG: the file sync did not hear of save {saves}"))
             .expect("the file sync runs");
-        tokio::time::timeout(limit, sync.handle.wait_at_rest())
+        tokio::time::timeout(limit, sync.handle.wait_for(|s| s.no_more_comes()))
             .await
             .expect("RIG: the file sync takes in no save while the projector is held")
             .expect("the file sync runs");

@@ -1482,6 +1482,7 @@ impl HeadlessFrontendComponent {
                 shares: None,
                 org_files: Some(org_files),
                 file_sync,
+                database_follows: true,
                 block_feed: injector
                     .try_resolve::<holon_api::live_data::BlockFeed>()
                     .ok() // ALLOW(ok): optional DI service — absent without a block matview
@@ -5148,6 +5149,7 @@ impl HeadlessFrontendComponent {
             shares: None,
             org_files: Some(self.org_files()),
             file_sync: self.file_sync(),
+            database_follows: true,
             block_feed: self.block_feed(),
         };
         if let Err(gave_up) = crate::pbt::convergence::converge_signals(signals, patience).await {

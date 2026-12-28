@@ -54,6 +54,11 @@ const HANGS_AFTER: Duration = Duration::from_secs(60);
 /// With the work after it, shorter than the 10 s after which a quit gives up to
 /// hear the edits, and the sync a take-in.
 const SEAL_IS_HEARD: Duration = Duration::from_secs(4);
+/// Longer than the work of the test during a quit. The hold must end by
+/// itself: the quit waits for this lock, and the test for the end of the quit.
+const HELD: Duration = Duration::from_secs(8);
+/// How often a case runs whose hold ended by itself.
+const TRIES: usize = 3;
 /// Both orders of the look at an outside change and an edit are allowed.
 const LOOK_COMES: Duration = Duration::from_secs(1);
 
@@ -216,7 +221,7 @@ async fn hears_all(app: &Booted, loro: bool) {
 }
 
 /// The router of the store changes waits for a lock after its next batch, until
-/// the result is dropped.
+/// the result is dropped, or for [`HELD`].
 fn hold_router(app: &Booted) -> std::sync::mpsc::Sender<()> {
     let delivered = app.engine.matview_manager().delivery_changed();
     let (release, released) = std::sync::mpsc::channel::<()>();
@@ -224,7 +229,7 @@ fn hold_router(app: &Booted) -> std::sync::mpsc::Sender<()> {
     std::thread::spawn(move || {
         let _lock = delivered.borrow();
         locks.send(()).expect("the test waits");
-        let _ended = released.recv();
+        let _let_go = released.recv_timeout(HELD);
     });
     locked.recv().expect("the lock");
     let batch = BatchWithMetadata {
@@ -253,7 +258,19 @@ fn texts_of_the_vault(folder: &Path) -> String {
     texts.collect()
 }
 
+/// A hold that ended by itself says nothing of the quit: a thread that waits
+/// for the lock can keep the loop of the sync from hearing the seal.
 async fn check(quit: Quit) -> Result<(), TestCaseError> {
+    for _ in 1..TRIES {
+        match check_once(&quit, false).await {
+            Err(TestCaseError::Reject(why)) => eprintln!("== {quit:?} runs once more: {why}"),
+            judged => return judged,
+        }
+    }
+    check_once(&quit, true).await
+}
+
+async fn check_once(quit: &Quit, last: bool) -> Result<(), TestCaseError> {
     let vault = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let (vault, state) = (vault.path(), state.path());
@@ -313,10 +330,13 @@ async fn check(quit: Quit) -> Result<(), TestCaseError> {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
-        drop(router);
+        router.send(()).is_ok()
     });
     let stopped = holon_app::shutdown_session(&app.injector).await;
-    meanwhile.await.expect("the acts during the quit");
+    let held = meanwhile.await.expect("the acts during the quit");
+    if !held && !last {
+        return Err(TestCaseError::reject("the hold ended by itself"));
+    }
     prop_assert!(stopped.is_ok(), "{quit:?}: {stopped:?}");
     let before = gate.made();
     prop_assert!(

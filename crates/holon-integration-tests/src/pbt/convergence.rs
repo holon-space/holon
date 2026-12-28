@@ -225,7 +225,11 @@ impl EmittedChanges {
 
 /// `None` at rest. Panics when the file sync does not run any more: that never
 /// counts as settled.
-fn file_sync_owes(sync: &FileSyncStarted, files: Option<&OrgFiles>) -> Option<FileSyncOwes> {
+fn file_sync_owes(
+    sync: &FileSyncStarted,
+    files: Option<&OrgFiles>,
+    database_follows: bool,
+) -> Option<FileSyncOwes> {
     let state = sync.handle.state();
     let (heard, watched) = {
         let state = state.borrow();
@@ -241,7 +245,7 @@ fn file_sync_owes(sync: &FileSyncStarted, files: Option<&OrgFiles>) -> Option<Fi
         Some(Err(e)) => panic!("converge_signals: {e:#}"),
         None => {
             let state = sync.handle.state().borrow().clone();
-            Some(FileSyncOwes {
+            (database_follows || !state.no_more_comes()).then(|| FileSyncOwes {
                 told: waits_with_a_notice(
                     &state,
                     holon_filesystem::crash_injection::any_change_fails(),
@@ -289,6 +293,9 @@ pub(crate) struct Signals<'a> {
     pub(crate) shares: Option<Arc<LoroShareBackend>>,
     pub(crate) org_files: Option<OrgFiles<'a>>,
     pub(crate) file_sync: Option<Arc<FileSyncStarted>>,
+    /// `false`: the test made the start of the Loro projection fail, so the
+    /// file sync says for ever that the database is behind.
+    pub(crate) database_follows: bool,
     pub(crate) block_feed: Option<Arc<holon_api::live_data::LiveData<holon_api::Block>>>,
 }
 
@@ -332,7 +339,7 @@ impl Signals<'_> {
         let file_sync_owes = self
             .file_sync
             .as_deref()
-            .and_then(|sync| file_sync_owes(sync, self.org_files.as_ref()));
+            .and_then(|sync| file_sync_owes(sync, self.org_files.as_ref(), self.database_follows));
         Progress {
             loro_settled,
             shares_idle,
@@ -674,6 +681,7 @@ mod tests {
             shares: None,
             org_files: None,
             file_sync: None,
+            database_follows: true,
             block_feed: None,
         }
     }

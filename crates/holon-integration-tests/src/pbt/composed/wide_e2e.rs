@@ -316,6 +316,7 @@ fn signals_of(handle: &WideHandle) -> crate::pbt::convergence::Signals<'_> {
             shares: None,
             org_files: Some(comp.org_files()),
             file_sync: comp.file_sync(),
+            database_follows: true,
             block_feed: comp.block_feed(),
         },
         None => crate::pbt::convergence::Signals {
@@ -324,6 +325,7 @@ fn signals_of(handle: &WideHandle) -> crate::pbt::convergence::Signals<'_> {
             shares: None,
             org_files: None,
             file_sync: None,
+            database_follows: true,
             block_feed: None,
         },
     }
