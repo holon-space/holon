@@ -33,6 +33,9 @@ use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::launch_holon_window_rebindable;
 use holon_gpui::navigation_state::NavigationState;
 use holon_gpui::share_ui::DEGRADED_TOAST_STACK;
+use holon_gpui::share_ui::NotifyShareUi;
+use holon_gpui::share_ui::ShareTicket;
+use holon_gpui::share_ui::ShareUiState;
 use holon_integration_tests::pbt::composed::builder::ComposedSut;
 use holon_integration_tests::pbt::composed::builder::compose_sut_windowed_base_seeded;
 use holon_integration_tests::pbt::op_write_cap::IdResolver;
@@ -314,39 +317,47 @@ impl Booted {
         match input {
             Input::Key => unreachable!("handled above"),
             Input::Tap => touch_tap(&mut app, window, at),
-            Input::Click => app.update(|cx| {
-                window
-                    .update(cx, |_, win, cx| {
-                        for event in [
-                            gpui::MouseMoveEvent {
-                                position: at,
-                                pressed_button: None,
-                                modifiers: Default::default(),
-                            }
-                            .to_platform_input(),
-                            gpui::MouseDownEvent {
-                                position: at,
-                                button: gpui::MouseButton::Left,
-                                modifiers: Default::default(),
-                                click_count: 1,
-                                first_mouse: false,
-                            }
-                            .to_platform_input(),
-                            gpui::MouseUpEvent {
-                                position: at,
-                                button: gpui::MouseButton::Left,
-                                modifiers: Default::default(),
-                                click_count: 1,
-                            }
-                            .to_platform_input(),
-                        ] {
-                            win.dispatch_event(event, cx);
-                        }
-                    })
-                    .unwrap_or_else(|e| panic!("window alive for the {id} click: {e}"))
-            }),
+            Input::Click => {
+                drop(app);
+                self.click(at);
+            }
         }
         Ok(())
+    }
+
+    fn click(&self, at: gpui::Point<gpui::Pixels>) {
+        let window = self.rebind.window();
+        self.app.borrow_mut().update(|cx| {
+            window
+                .update(cx, |_, win, cx| {
+                    for event in [
+                        gpui::MouseMoveEvent {
+                            position: at,
+                            pressed_button: None,
+                            modifiers: Default::default(),
+                        }
+                        .to_platform_input(),
+                        gpui::MouseDownEvent {
+                            position: at,
+                            button: gpui::MouseButton::Left,
+                            modifiers: Default::default(),
+                            click_count: 1,
+                            first_mouse: false,
+                        }
+                        .to_platform_input(),
+                        gpui::MouseUpEvent {
+                            position: at,
+                            button: gpui::MouseButton::Left,
+                            modifiers: Default::default(),
+                            click_count: 1,
+                        }
+                        .to_platform_input(),
+                    ] {
+                        win.dispatch_event(event, cx);
+                    }
+                })
+                .unwrap_or_else(|e| panic!("window alive for the click: {e}"))
+        });
     }
 
     /// Dispatch one key; returns whether gpui handled it and the key contexts
@@ -584,7 +595,7 @@ impl Booted {
             ));
         }
         if item.metadata().map(String::as_str) != Some("sensitive") {
-            return Err(format!("{what} did not mark the invite as sensitive"));
+            return Err(format!("{what} did not mark the text as sensitive"));
         }
         Ok(())
     }
@@ -1055,4 +1066,86 @@ fn the_devices_section_offers_copies_cancels_and_joins_in_drawn_sequences() {
             })
             .map_err(|e| e.to_string())
     });
+}
+
+impl Booted {
+    fn share_dialogs(&self, change: impl FnOnce(&mut ShareUiState)) {
+        self.app.borrow_mut().update(|cx| {
+            self.rebind.share_state(cx).update(cx, |s, cx| {
+                change(s);
+                cx.emit(NotifyShareUi);
+                cx.notify();
+            })
+        });
+        self.settle(OP_SETTLE);
+    }
+
+    /// Click down the lower half of the open share dialog, over its left
+    /// button, until `answered`. The dialog's parts record no bounds.
+    fn click_left_button(&self, answered: impl Fn(&Self) -> bool) -> Result<(), String> {
+        for below_middle in (0..120).step_by(8) {
+            self.click(gpui::point(
+                gpui::px(WINDOW_W / 2.0 - 250.0),
+                gpui::px(WINDOW_H / 2.0 + below_middle as f32),
+            ));
+            if answered(self) {
+                return Ok(());
+            }
+        }
+        Err("no click on the left button of the dialog had an effect".to_string())
+    }
+
+    fn accept_error(&self) -> Option<String> {
+        self.app
+            .borrow_mut()
+            .update(|cx| self.rebind.share_state(cx).read(cx).accept_error.clone())
+    }
+}
+
+fn copy_a_ticket(booted: &Booted) -> Result<(), String> {
+    const TICKET: &str = "a-ticket-that-lets-its-holder-in";
+    booted.set_clipboard("before");
+    booted.share_dialogs(|s| {
+        s.open_share(ShareTicket {
+            ticket: TICKET.to_string(),
+            shared_tree_id: "tree".to_string(),
+            mount_block_id: "block:mount".to_string(),
+        })
+    });
+    booted.click_left_button(|b| {
+        let item = b.app.borrow_mut().update(|cx| cx.read_from_clipboard());
+        item.and_then(|item| item.text()).as_deref() != Some("before")
+    })?;
+    booted.expect_secret_copy(TICKET, "Copy ticket")?;
+    booted.share_dialogs(ShareUiState::close_share);
+    Ok(())
+}
+
+fn accept_without_a_ticket(booted: &Booted, cause: &str) -> Result<(), String> {
+    booted.share_dialogs(ShareUiState::open_accept);
+    booted.click_left_button(|b| b.accept_error().is_some())?;
+    let shown = booted.accept_error().unwrap_or_default();
+    booted.share_dialogs(ShareUiState::close_accept);
+    if shown != cause {
+        return Err(format!("Paste & accept must say {cause:?}, not {shown:?}"));
+    }
+    Ok(())
+}
+
+/// An example, not a property: the two dialogs have one button each and no
+/// inputs beside these three states of the clipboard.
+#[test]
+fn a_share_ticket_is_copied_as_sensitive_and_a_paste_without_one_says_why() {
+    let (booted, _) = boot();
+    let verdict = copy_a_ticket(&booted)
+        .and_then(|()| {
+            booted.set_clipboard_picture();
+            accept_without_a_ticket(&booted, "Nothing pasted: the clipboard holds no text")
+        })
+        .and_then(|()| {
+            booted.set_clipboard("  ");
+            accept_without_a_ticket(&booted, "Nothing pasted: copy a ticket first")
+        });
+    booted.shutdown();
+    verdict.unwrap_or_else(|e| panic!("{e}"));
 }
