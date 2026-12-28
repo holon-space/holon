@@ -65,10 +65,10 @@ def justfile(just):
 class Stand:
     """A stand-in check: what it reads, and an entry that names all of it."""
 
-    def __init__(self, rng, check, program, reads=(), recipes=()):
+    def __init__(self, rng, check, program, reads=(), recipes=(), lists=()):
         self.check, self.script = check, f"scripts/{check}.py"
         self.reads = [*reads] or rng.sample(POOL + NEW[:3], rng.randint(0, 2))
-        self.lists = rng.sample(["docs", "docs/sub", "data"], rng.randint(0, 1))
+        self.lists = lists or rng.sample(["docs", "docs/sub", "data"], rng.randint(0, 1))
         self.recipes = recipes or rng.choice([(), (), ("one",), ("two",)])
         self.skill, self.main, self.program = rng.random() < 0.3, rng.random() < 0.2, rng.random() < 0.3
         self.whole_justfile = rng.random() < 0.1
@@ -189,6 +189,8 @@ FIXED = {
     "a read that no row names": [("unnamed", 0, False, ""), ("gate", 0, False, "green"), ("gate", 1, False, "green")],
     # The same read, and commit 1 deletes the file, so only the search in commit 0 can name it.
     "a read that no row names, of a deleted file": [("unnamed", 0, True, ""), ("gate", 0, False, "green"), ("gate", 1, False, "green")],
+    # Each row lists the names in `docs` only; each script reads the content of docs/a.md, and commit 1 changes that.
+    "a read of a file of which the row has the name only": [("name only", 0, False, ""), ("gate", 0, False, "green"), ("gate", 1, False, "green")],
     # Each check runs the recipe `one`. Commit 1 changes the recipe that `one` calls, commit 2 a variable of that recipe.
     "a change behind a recipe": [("recipes", 0, False, ""), ("gate", 0, False, "green"), ("gate", 1, False, "green"), ("gate", 2, False, "green")],
     # `age` puts the next gate at 24 hours and that many seconds after the newest run of each check.
@@ -204,9 +206,9 @@ def play(lcm, rng, folder, stats, script=()):
     commits = draw_history(rng, stats)
     if script:
         tree, just = commits[0][1]
-        if script[0][0] == "unnamed":
-            tree = {**tree, **{path: ("100644", f"m1 0 {FREE[0]}") for path in SCRIPTS}}
-        path = NEW[0] if script[0][0] == "new" else FREE[0]
+        path = {"new": NEW[0], "name only": "docs/a.md"}.get(script[0][0], FREE[0])
+        if script[0][0] in ("unnamed", "name only"):
+            tree = {**tree, **{name: ("100644", f"m1 0 {path}") for name in SCRIPTS}}
         worlds = [({**tree, path: ("100644", f"m1 {n}")}, just) for n in (1, 2)]
         if script[0][0] == "unnamed" and script[0][2]:
             worlds[0][0].pop(path)
@@ -219,7 +221,7 @@ def play(lcm, rng, folder, stats, script=()):
     skill, main, version, clock = {"tool/run.py": "0"}, 0, 0, 1_800_000_000.0
     program = folder / "program"
     program.touch(0o755)
-    forced = {"new": {"reads": NEW[:1]}, "recipes": {"recipes": ("one",)}}.get(script[0][0], {}) if script else {}
+    forced = {"new": {"reads": NEW[:1]}, "recipes": {"recipes": ("one",)}, "name only": {"reads": ["data/x"], "lists": ["docs"]}}.get(script[0][0], {}) if script else {}
     stands = {check: Stand(rng, check, program, **forced) for check in CHECKS}
     table = {check: lcm.Entry(*stand.entry) for check, stand in stands.items()}
     rows = {}  # the other row of a check, which `row` puts into the table
@@ -467,7 +469,7 @@ RUNNER_NEEDED = ("runner: kept", "runner: a red check", "runner: a stopped gate"
 
 def runner_cases(runner, seed, count, stats, needed=()):
     """The first broken law, or None. It draws `count` cases, and more while no case has a needed one."""
-    for number in range(5 * count):
+    for number in range(20 * count):
         if number >= count and all(stats[name] for name in needed):
             break
         with tempfile.TemporaryDirectory(prefix="test-keep-") as folder:
@@ -563,7 +565,7 @@ def main():
             if SOURCE.count(old) != 1:
                 failures.append(f"planted fault {name!r}: its text stands {SOURCE.count(old)} times in the map")
                 continue
-            found = cases(load(SOURCE.replace(old, new)), seed, 10 * count, collections.Counter())
+            found = cases(load(SOURCE.replace(old, new)), seed, 40 * count, collections.Counter())
             print(f"planted fault {name!r}: {found or 'NOT FOUND'}")
             failures += [] if found else [f"planted fault {name!r} stays green"]
     runner = (REPO / "scripts/side-by-side.py").read_text()
@@ -574,7 +576,7 @@ def main():
         print(f"{number:6} {name}")
     for name, old, new in RUNNER_FAULTS if not problem else ():
         assert runner.count(old) == 1, f"planted fault {name!r}: its text stands {runner.count(old)} times in the runner"
-        found = runner_cases(runner.replace(old, new), seed, 5 * count, collections.Counter())
+        found = runner_cases(runner.replace(old, new), seed, 20 * count, collections.Counter())
         print(f"planted fault {name!r}: {(found or 'NOT FOUND').splitlines()[0]}")
         failures += [] if found else [f"planted fault {name!r} stays green"]
     for failure in failures:

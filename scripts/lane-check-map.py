@@ -348,12 +348,12 @@ def matcher(globs):
 
 
 def unnamed(entry, tree, text):
-    """(script, path) for each path of the tree that a script of the entry writes out and the entry does not name. `text`
-    gives the text of a path. A path that a script puts together from parts is not found; the record of the opened files shows those."""
-    own, named = matcher(entry.files), matcher((*entry.files, *entry.names, *RUNNER))
+    """(script, path) for each path of the tree that a script of the entry writes out and the entry does not name. A file
+    needs its content in the entry, a folder its names. `text` gives the text of a path. A path that a script puts together from parts is not found; the record of the opened files shows those."""
+    own, read, named = matcher(entry.files), matcher((*entry.files, *RUNNER)), matcher((*entry.files, *entry.names, *RUNNER))
     scripts = [path for path in tree if path.endswith((".py", ".sh")) and own(path)]
     words = {(path, word) for path in scripts for word in re.findall(r"[\w.-]+(?:/[\w.-]+)+", text(path))}
-    missing = {str(place) for path in tree if not named(path) for place in (path, *Path(path).parents)}
+    missing = {path for path in tree if not read(path)} | {str(folder) for path in tree if not named(path) for folder in Path(path).parents}
     return sorted(pair for pair in words if pair[1] in missing)
 
 
