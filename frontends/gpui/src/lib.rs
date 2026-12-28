@@ -4163,7 +4163,7 @@ pub fn setup_interaction_pump(
 /// local `entity_cache` for cached list-mode `ReactiveShell`s and ask
 /// each one directly for the entity's row index
 /// ([`ReactiveShell::visible_index_of`]); on a hit, call
-/// `list_state.scroll_to_reveal_item(ix); cx.notify();`.
+/// `shell.scroll_to_reveal_line(ix); cx.notify();`.
 ///
 /// The shells are queried directly — NOT looked up via
 /// `CacheKey::ReactiveShell(view.stable_cache_key())` of a fresh
@@ -4245,8 +4245,8 @@ fn scroll_entity_into_view(
     Ok(false)
 }
 
-/// Scroll a virtualized panel list by a pixel `dy`, driving its
-/// `ListState::scroll_by` directly. Counterpart to [`scroll_entity_into_view`]
+/// Scroll a virtualized panel list by a pixel `dy` through its shell's
+/// [`ReactiveShell::scroll_by`]. Counterpart to [`scroll_entity_into_view`]
 /// (which reveals a specific row); this applies a relative wheel/trackpad-style
 /// delta without going through the platform `ScrollWheel` path, which no-ops
 /// for a synthetic off-cursor event (gpui's `should_handle_scroll` hover gate).

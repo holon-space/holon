@@ -162,6 +162,8 @@ enum Change {
     ReplaceAddAtTopLine(Line),
     RemoveAt(usize),
     RemoveTopLine,
+    /// The line at this index is delivered anew with another id.
+    UpdateAt(usize, Line),
     Push(Line),
     Pop,
     Clear,
@@ -204,6 +206,10 @@ enum DrawnChange {
     },
     RemoveAt {
         at: u8,
+    },
+    UpdateAt {
+        at: u8,
+        dup: bool,
     },
     Push {
         dup: bool,
@@ -423,6 +429,13 @@ impl Model {
                 }
                 Change::RemoveAt(free[pick(at, free.len())])
             }
+            D::UpdateAt { at, dup } => {
+                let free = self.movable();
+                if free.is_empty() {
+                    return None;
+                }
+                Change::UpdateAt(free[pick(at, free.len())], self.new_line(dup, at as usize))
+            }
             D::Push { dup } => Change::Push(self.new_line(dup, self.lines.len())),
             D::Pop => match self.lines.last() {
                 Some(&l) if !self.in_fold_block(l) => Change::Pop,
@@ -517,6 +530,7 @@ impl Model {
             Change::RemoveAt(i) => {
                 self.lines.remove(*i);
             }
+            Change::UpdateAt(i, l) => self.lines[*i] = *l,
             Change::Push(l) => self.lines.push(*l),
             Change::Pop => {
                 self.lines.pop();
@@ -781,6 +795,7 @@ impl<'a> Rig<'a> {
             Change::RemoveAt(i) => {
                 items.remove(*i);
             }
+            Change::UpdateAt(i, l) => items.set_cloned(*i, self.vm(*l)),
             Change::Push(l) => items.push_cloned(self.vm(*l)),
             Change::Pop => {
                 items.pop();
@@ -897,8 +912,20 @@ fn count_change(kinds: &mut Kinds, model: &Model, change: &Change) {
 const CHANGES: &str = "changes checked";
 const FROM_THE_END: &str = "change after which the list fills the view from its end";
 const JUMPS: &str = "jumps";
+const JUMPS_OUT_OF_VIEW: &str = "jump down after a change to a line that is not painted";
 const MISSED_JUMP: &str = "jump down after a change that missed its line";
 const ONLY_EMPTY_SPACE: &str = "change with only the empty space of the top line in view";
+
+/// GPUI may miss a line now and then; a jump that does nothing misses most.
+fn judge_missed_jumps(name: &str, kinds: &Kinds) {
+    let n = |k| kinds.get(k).copied().unwrap_or(0);
+    let (missed, of) = (n(MISSED_JUMP), n(JUMPS_OUT_OF_VIEW));
+    eprintln!("{name}: {missed} of {of} jumps down after a change missed their line");
+    assert!(
+        missed <= 2 + of / 10,
+        "{name}: {missed} of {of} jumps down after a change missed their line"
+    );
+}
 
 /// Runs `steps` from `first` (drawn) and checks the place after each step.
 fn run_case(
@@ -1070,6 +1097,10 @@ fn run_steps(
                 let ix = (*ix).min(model.lines.len() - 1);
                 let down = ix > model.top_index();
                 *kinds.entry(JUMPS).or_default() += 1;
+                let painted_before = before_pic.rows.iter().any(|r| r.line == model.lines[ix]);
+                if down && ever_changed && !painted_before {
+                    *kinds.entry(JUMPS_OUT_OF_VIEW).or_default() += 1;
+                }
                 let uri = holon_api::EntityUri::parse(&line_uri(model.lines[ix]))
                     .expect("a line uri parses");
                 let shell = rig.shell();
@@ -2068,12 +2099,41 @@ fn fixed_case(n: u32) -> (&'static str, Layout, Vec<Line>, Vec<Step>) {
                 Jump(60),
             ],
         ),
+        47 => (
+            "47 the top line goes, and the next line has the id of a line further down",
+            sixty.clone(),
+            vec![
+                Wheel(-429.0),
+                Wheel(13.0),
+                Write(Drawn(DrawnChange::InsertBelowTopLine { dup: true })),
+                Write(RemoveTopLine),
+            ],
+        ),
+        48 => (
+            "48 a line gets another id in place, then a jump to it",
+            sixty.clone(),
+            vec![Write(UpdateAt(20, 100)), Jump(20)],
+        ),
+        49 => (
+            "49 jumps down, each after a line put in above the view",
+            sixty.clone(),
+            (0..4)
+                .flat_map(|n| {
+                    [
+                        ScrollToTop,
+                        Wheel(WHEEL_TO_MIDDLE),
+                        Write(InsertAt(0, 100 + n)),
+                        Jump(55),
+                    ]
+                })
+                .collect(),
+        ),
         _ => panic!("no fixed case {n}"),
     };
     (name, Layout::List, first, steps)
 }
 
-const FIXED_CASES: u32 = 46;
+const FIXED_CASES: u32 = 49;
 
 // ── Drawn cases ────────────────────────────────────────────────────────
 
@@ -2090,6 +2150,7 @@ fn drawn_change(fold_weight: u32) -> impl Strategy<Value = DrawnChange> {
         1 => any::<u64>().prop_map(|seed| D::ReplaceReorder { seed }),
         1 => (any::<u8>(), dup()).prop_map(|(at, dup)| D::InsertAt { at, dup }),
         1 => any::<u8>().prop_map(|at| D::RemoveAt { at }),
+        1 => (any::<u8>(), dup()).prop_map(|(at, dup)| D::UpdateAt { at, dup }),
         1 => dup().prop_map(|dup| D::Push { dup }),
         1 => Just(D::Pop),
         1 => Just(D::Clear),
@@ -2145,6 +2206,7 @@ fn lines_keep_their_place(cx: &mut TestAppContext) {
         .into_iter()
         .map(|l| (l, learn_heights(cx, l)))
         .collect();
+    let mut fixed_kinds = Kinds::new();
     for n in 1..=FIXED_CASES {
         let (name, layout, first, steps) = fixed_case(n);
         if let Err(e) = run_case(
@@ -2154,11 +2216,12 @@ fn lines_keep_their_place(cx: &mut TestAppContext) {
             &first,
             &steps,
             &heights[&layout],
-            &mut Kinds::new(),
+            &mut fixed_kinds,
         ) {
             panic!("{e}");
         }
     }
+    judge_missed_jumps("fixed cases", &fixed_kinds);
     let kinds = RefCell::new(Kinds::new());
     let cx = RefCell::new(cx);
     let seed = std::env::var("PROPTEST_RNG_SEED").map_or_else(
@@ -2194,6 +2257,7 @@ fn lines_keep_their_place(cx: &mut TestAppContext) {
     }
     let kinds = kinds.into_inner();
     eprintln!("kinds of the drawn cases: {kinds:?}");
+    judge_missed_jumps("drawn cases", &kinds);
     let missing: Vec<&str> = KINDS
         .into_iter()
         .filter(|k| kinds.get(k).copied().unwrap_or(0) == 0)
