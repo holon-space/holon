@@ -171,6 +171,66 @@ impl Obs {
         }
         lines
     }
+
+    /// The items of one field. A test changes them to show the comparison.
+    pub fn items_mut(&mut self, field: &'static str) -> &mut BTreeMap<String, String> {
+        self.fields.entry(field).or_default()
+    }
+
+    /// For two first starts of one vault: its files come in side by side, so
+    /// each start gives the top pages other places. Only which of them has
+    /// which place is free.
+    pub fn with_free_places_of_top_pages(&self) -> Obs {
+        let top = format!("parent={} order=", EntityUri::no_parent());
+        let mut free = self.clone();
+        let mut places = BTreeMap::new();
+        for (id, row) in free.fields.get_mut("block_row").expect("the rows") {
+            if let Some(shown) = row.strip_prefix(&top) {
+                let (place, rest) = shown.split_once(' ').expect("the content follows");
+                places.insert(id.clone(), place.to_string());
+                *row = format!("{top}<free> {rest}");
+            }
+        }
+        let tree = free.fields.get_mut("loro_tree");
+        if let Some(tree) = tree.and_then(|docs| docs.get_mut("blocks")) {
+            let mut pages: Vec<serde_json::Value> = serde_json::from_str(tree).expect("the nodes");
+            name_nodes(&mut pages, &serde_json::Value::Null, &mut BTreeSet::new());
+            for page in &mut pages {
+                let id = page["id"].as_str().expect("a named node").to_string();
+                let place = format!("{:?}", page["fractional_index"].take().as_str());
+                assert_eq!(
+                    places.get(&id),
+                    Some(&place),
+                    "[snapshot boot] the row of {id}"
+                );
+                page["index"].take();
+            }
+            pages.sort_by_key(|page| page["id"].to_string());
+            *tree = serde_json::to_string_pretty(&pages).expect("json prints");
+        }
+        let mut places: Vec<_> = places.into_values().collect();
+        places.sort();
+        let places = BTreeMap::from([("all".to_string(), places.join(" "))]);
+        free.fields.insert("top_page_places", places);
+        free
+    }
+}
+
+/// Names each node by its block: the number of a node tells when it was made.
+fn name_nodes(
+    nodes: &mut [serde_json::Value],
+    parent: &serde_json::Value,
+    named: &mut BTreeSet<String>,
+) {
+    for node in nodes {
+        assert_eq!(node["parent"].take(), *parent, "a node names its parent");
+        let block = node["meta"]["id"].as_str().expect("a node has a block");
+        let name = EntityUri::block(block).to_string();
+        assert!(named.insert(name.clone()), "{name} has two nodes");
+        let number = std::mem::replace(&mut node["id"], name.into());
+        let children = node["children"].as_array_mut().expect("the children");
+        name_nodes(children, &number, named);
+    }
 }
 
 /// Panics with [`Obs::diff`] unless the two are equal.

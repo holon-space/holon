@@ -1,10 +1,14 @@
 #![cfg(feature = "pbt")]
 //! A keystone case booted from its key's template must be indistinguishable
-//! from a fresh boot, whatever ran in the process before it.
+//! from a fresh boot, whatever ran in the process before it. Only which top
+//! page has which place is free.
+
+use std::collections::BTreeSet;
 
 use holon_integration_tests::pbt::composed::harness::ComposedSut;
 use holon_integration_tests::pbt::composed::snapshot_boot::BootKey;
 use holon_integration_tests::pbt::composed::snapshot_boot::BootTemplate;
+use holon_integration_tests::pbt::composed::snapshot_boot::Obs;
 use holon_integration_tests::pbt::composed::snapshot_boot::assert_obs_eq;
 use holon_integration_tests::pbt::composed::snapshot_boot::observe;
 use holon_integration_tests::pbt::composed::snapshot_boot::template_for;
@@ -89,10 +93,134 @@ fn restore_matches_fresh(state: &ReferenceState) {
             template
         });
     assert_obs_eq(
-        &fresh_obs,
-        template.obs(),
+        &fresh_obs.with_free_places_of_top_pages(),
+        &template.obs().with_free_places_of_top_pages(),
         &format!("restore of {} vs a fresh boot", BootKey::of(state)),
     );
+}
+
+/// Changes the row of a top page (`top`) or of a line.
+fn change_row(obs: &mut Obs, top: bool, from: &str, to: &str) {
+    let rows = obs.items_mut("block_row").values_mut();
+    let row = rows
+        .filter(|row| row.starts_with("parent=sentinel:no_parent ") == top)
+        .find(|row| row.contains(from))
+        .expect("the start has such a row");
+    *row = row.replacen(from, to, 1);
+}
+
+/// Changes the top pages of the Loro tree, when the start has one.
+fn change_tree(obs: &mut Obs, change: impl FnOnce(&mut Vec<serde_json::Value>)) {
+    if let Some(tree) = obs.items_mut("loro_tree").get_mut("blocks") {
+        let mut pages = serde_json::from_str(tree).expect("the nodes");
+        change(&mut pages);
+        *tree = serde_json::to_string_pretty(&pages).expect("json prints");
+    }
+}
+
+fn lines_of(page: &mut serde_json::Value) -> &mut Vec<serde_json::Value> {
+    page["children"].as_array_mut().expect("the lines")
+}
+
+fn first_line(pages: &mut [serde_json::Value]) -> &mut serde_json::Value {
+    let mut lines = pages.iter_mut().flat_map(lines_of);
+    lines.next().expect("a page has a line")
+}
+
+/// A change, the words of the refusal, and whether only a Loro tree has it.
+type Planted = (&'static str, bool, fn(&mut Obs));
+
+const PLANTED: [Planted; 9] = [
+    ("content=\\\"changed", false, |obs| {
+        change_row(obs, true, "content=\"", "content=\"changed");
+    }),
+    ("block_row[block:journals]: expected", false, |obs| {
+        let rows = obs.items_mut("block_row");
+        rows.remove("block:journals").expect("the journals page");
+        change_tree(obs, |pages| {
+            pages.retain(|page| page["meta"]["id"] != "journals");
+        });
+    }),
+    ("order=Some(\\\"changed", false, |obs| {
+        change_row(obs, false, "order=Some(\"", "order=Some(\"changed");
+    }),
+    ("top_page_places[all]", false, |obs| {
+        let place = |row: &String| {
+            let place = row.strip_prefix("parent=sentinel:no_parent order=Some(\"")?;
+            Some(place.split_once('"')?.0.to_string())
+        };
+        let places: Vec<_> = obs
+            .items_mut("block_row")
+            .values()
+            .filter_map(place)
+            .collect();
+        change_row(obs, true, &places[0], &places[1]);
+        change_tree(obs, |pages| {
+            let page = pages
+                .iter_mut()
+                .find(|page| page["fractional_index"] == *places[0]);
+            page.expect("the page of the row")["fractional_index"] = places[1].clone().into();
+        });
+    }),
+    ("the row of block:", true, |obs| {
+        change_tree(obs, |pages| pages[0]["fractional_index"] = "changed".into());
+    }),
+    ("loro_tree[blocks]: expected", true, |obs| {
+        change_tree(obs, |pages| {
+            first_line(pages)["meta"]["content_type"] = "changed".into()
+        });
+    }),
+    ("loro_tree[blocks]: expected", true, |obs| {
+        change_tree(obs, |pages| {
+            first_line(pages)["fractional_index"] = "changed".into()
+        });
+    }),
+    ("has two nodes", true, |obs| {
+        change_tree(obs, |pages| {
+            let mut second = first_line(pages).clone();
+            second["id"] = "9@peer9".into();
+            let page = pages.iter_mut().find(|page| page["id"] == second["parent"]);
+            lines_of(page.expect("the page of the line")).push(second);
+        });
+    }),
+    ("a node names its parent", true, |obs| {
+        change_tree(obs, |pages| {
+            let other = pages.last().expect("a page")["id"].clone();
+            let line = first_line(pages);
+            assert_ne!(line["parent"], other, "two pages");
+            line["parent"] = other;
+        });
+    }),
+];
+
+/// Not drawn: each change is one kind of thing that the free places must not
+/// hide, on a real start of each kind of store.
+#[test]
+fn only_the_places_of_the_top_pages_are_free() {
+    let mut stores = BTreeSet::new();
+    for state in sidecar_states().filter(restorable) {
+        let mut real = observe(&ComposedSut::<WideE2E>::init_test(&state));
+        let loro = !real.items_mut("loro_tree").is_empty();
+        if !stores.insert(loro) {
+            continue;
+        }
+        for (words, _, change) in PLANTED
+            .iter()
+            .filter(|(_, in_a_tree, _)| loro || !in_a_tree)
+        {
+            let mut changed = real.clone();
+            change(&mut changed);
+            let refusal = panic_message(|| {
+                let changed = changed.with_free_places_of_top_pages();
+                assert_obs_eq(&real.with_free_places_of_top_pages(), &changed, "planted");
+            });
+            assert!(refusal.contains(words), "loro {loro}: {words}: {refusal}");
+        }
+        if stores.len() == 2 {
+            return;
+        }
+    }
+    panic!("only the stores {stores:?} have a start");
 }
 
 /// The wall time of each boot phase of this process, read from its spans.

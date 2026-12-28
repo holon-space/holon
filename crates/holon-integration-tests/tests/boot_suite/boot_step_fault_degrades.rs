@@ -231,8 +231,9 @@ async fn boot_and_use(
         .resolve_async::<holon_app::file_sync::FileSyncStarted>()
         .await;
     let owed = sync.handle.state().borrow().not_at_rest.clone();
-    let database_stays_behind = fault == BootStepFault::SyncController;
-    if owed != vec!["the database is behind a page"; usize::from(database_stays_behind)] {
+    // Nothing, too, when no write-out has met the database behind a page.
+    let may_be_behind = fault == BootStepFault::SyncController;
+    if !owed.is_empty() && !(may_be_behind && owed == ["the database is behind a page"]) {
         return Err(format!(
             "the sync is at rest, or says that the database does not follow: {owed:?}"
         ));
