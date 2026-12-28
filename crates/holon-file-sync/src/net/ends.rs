@@ -5649,6 +5649,11 @@ impl FileSync {
                             damaged.as_ref().map_or_else(String::new, |d| d.0.clone()),
                         ),
                         (
+                            "beside",
+                            (end.waits_beside.as_ref())
+                                .map_or_else(String::new, |old| old.as_str().to_string()),
+                        ),
+                        (
                             "damaged_no",
                             damaged.as_ref().map_or_else(String::new, |d| d.1.clone()),
                         ),

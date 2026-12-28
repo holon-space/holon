@@ -24,6 +24,7 @@ use super::places::*;
 use super::whereis::WhereIs;
 use crate::decide::Asked;
 use crate::decide::Job;
+use crate::decide::cut_in;
 use crate::decide::new_text;
 use crate::file_port::FileChange;
 use crate::file_port::SlotName;
@@ -380,6 +381,25 @@ impl FileSync {
         self.text_of(ON_DISK, file, "seen")
             .is_some_and(|seen| seen.starts_with("t:") || seen.starts_with("cut:"))
             && !self.damage_waits(file, &self.field_of(ON_DISK, file, "look"))
+            && !self.waits_beside_a_section(file)
+    }
+
+    /// Only a save can end this wait: of the file, or of the one beside it.
+    pub(super) fn waits_beside_a_section(&self, file: &str) -> bool {
+        let Some(wait) = self.token(WAITED_FILE, file) else {
+            return false;
+        };
+        let old = field(&wait, "beside");
+        let page = self.field_of(ON_DISK, file, "page");
+        planted_faults::fault!(
+            "holon-file-sync::a-title-file-beside-its-section-keeps-the-core-from-its-rest",
+            !old.is_empty()
+                && !page.is_empty()
+                && field(&wait, "look") == self.field_of(ON_DISK, file, "look")
+                && (self.records.get(&super::file_key(&old)))
+                    .is_some_and(|old| !cut_in(&old.lines, &super::page_id(&page))),
+            false
+        )
     }
 
     /// The text in the slot can be taken in only after its page is repaired.

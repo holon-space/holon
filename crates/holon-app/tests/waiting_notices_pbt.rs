@@ -42,6 +42,7 @@ use holon_file_sync::types::Stamp;
 use holon_file_sync::types::TextHash;
 use holon_file_sync::types::WallTime;
 use holon_file_sync_ports::disk::DiskFiles;
+use holon_frontend::config::CrdtPreferences;
 use holon_frontend::config::HolonConfig;
 use holon_frontend::config::SessionConfig;
 use holon_frontend::config::VaultConfig;
@@ -49,7 +50,9 @@ use holon_orgmode::di::OrgModeConfig;
 use proptest::prelude::*;
 use tokio_stream::StreamExt;
 
+use crate::first_start_shows_home::JOURNALS;
 use crate::first_start_shows_home::LATE_TEXT;
+use crate::first_start_shows_home::main_shows;
 use crate::first_start_shows_home::start;
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -106,6 +109,43 @@ struct Case {
     /// One more file is read only after that many of `writes`; 0: no such file.
     held_writes: usize,
 }
+
+/// The vault and the store at the start of a case.
+#[derive(Debug, Clone, Copy)]
+struct Start {
+    crdt: bool,
+    title_file: TitleFile,
+}
+
+/// Since when [`TITLE_FILE`] stands beside [`OLD_TEXT`], which shows the lines.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TitleFile {
+    None,
+    /// Holon ran before and has all other files of the vault.
+    Restart,
+    /// The database is new. The files are read in the order of their names.
+    FirstStart {
+        title_first: bool,
+    },
+}
+
+impl TitleFile {
+    fn old_file(self) -> &'static str {
+        match self {
+            Self::FirstStart { title_first: true } => "Z old.org",
+            _ => "A old.org",
+        }
+    }
+}
+
+const FRESH: Start = Start {
+    crdt: true,
+    title_file: TitleFile::None,
+};
+
+const OLD_TEXT: &str = "#+ID: old\n* Part 1\n:PROPERTIES:\n:ID: part-1\n:END:\n\
+                        ** word\n:PROPERTIES:\n:ID: part-word\n:END:\n";
+const TITLE_FILE: (&str, &str) = ("Part 1.org", "#+ID: part-1\n#+TITLE: Part 1\n");
 
 fn write_to(files: &mut [File], write: &Write) {
     let list = &mut files[write.file];
@@ -640,41 +680,43 @@ impl FilePort for HeldFiles {
     }
 }
 
-/// The save of the write `crossed` comes just before a write of Holon into the
-/// same file. Answers how many saves kept the line of Holon.
-async fn check(case: &Case, crossed: Option<usize>) -> usize {
-    let dir = tempfile::tempdir().unwrap();
-    let mut files = vec![File::new(); FILES];
-    for write in &case.before {
-        write_to(&mut files, write);
-    }
-    for (file, list) in files.iter().enumerate() {
-        std::fs::write(dir.path().join(file_name(file)), org(file, list, 0)).unwrap();
-    }
-    let bus = Arc::new(ConditionBus::new());
-    let mut changes = bus.subscribe().changes;
-    let held_writes = case.held_writes;
-    let (release, released) = tokio::sync::watch::channel(false);
-    if held_writes > 0 {
-        std::fs::write(dir.path().join(HELD), "* Held\n").unwrap();
-    }
-    let crossings = Arc::new(Crossings::default());
-    let port_crossings = Arc::clone(&crossings);
-    let (_session, engine, injector) = crate::isolated_boot::new_from_config_with_di(
+async fn boot(
+    root: &Path,
+    start: Start,
+    bus: &Arc<ConditionBus>,
+    crossings: &Arc<Crossings>,
+    released: &tokio::sync::watch::Receiver<bool>,
+) -> (
+    Arc<holon_frontend::FrontendSession>,
+    Arc<holon::api::BackendEngine>,
+    fluxdi::Injector,
+) {
+    let port_crossings = Arc::clone(crossings);
+    let released = released.clone();
+    let session_config = SessionConfig::new(
+        holon_api::UiInfo::permissive(),
+        Arc::new(holon_api::SystemClock),
+    );
+    crate::isolated_boot::new_from_config_with_di(
         HolonConfig {
-            db_path: Some(dir.path().join("waiting-notices.db")),
+            db_path: Some(root.join("waiting-notices.db")),
             vault: VaultConfig {
-                root: Some(dir.path().to_path_buf()),
+                root: Some(root.to_path_buf()),
+            },
+            crdt: CrdtPreferences {
+                enabled: Some(start.crdt),
+                ..Default::default()
             },
             ..Default::default()
         },
-        SessionConfig::new(
-            holon_api::UiInfo::permissive(),
-            Arc::new(holon_api::SystemClock),
-        ),
-        dir.path().to_path_buf(),
+        match start.title_file {
+            TitleFile::None => session_config,
+            // As in the shipped app: the check says what does not come.
+            TitleFile::Restart | TitleFile::FirstStart { .. } => session_config.without_wait(),
+        },
+        root.to_path_buf(),
         HashSet::new(),
-        Arc::clone(&bus),
+        Arc::clone(bus),
         move |injector| {
             injector.override_provider::<dyn FilePort>(fluxdi::Provider::root(move |r| {
                 let root = &r.resolve::<OrgModeConfig>().root_directory;
@@ -690,7 +732,51 @@ async fn check(case: &Case, crossed: Option<usize>) -> usize {
         |injector| injector.clone(),
     )
     .await
-    .expect("session boots");
+    .expect("session boots")
+}
+
+/// The save of the write `crossed` comes just before a write of Holon into the
+/// same file. Answers how many saves kept the line of Holon.
+async fn check(case: &Case, start: Start, crossed: Option<usize>) -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    let mut files = vec![File::new(); FILES];
+    for write in &case.before {
+        write_to(&mut files, write);
+    }
+    for (file, list) in files.iter().enumerate() {
+        std::fs::write(dir.path().join(file_name(file)), org(file, list, 0)).unwrap();
+    }
+    let bus = Arc::new(ConditionBus::new());
+    let mut changes = bus.subscribe().changes;
+    let held_writes = case.held_writes;
+    let (release, released) = tokio::sync::watch::channel(false);
+    let crossings = Arc::new(Crossings::default());
+    if start.title_file != TitleFile::None {
+        std::fs::write(dir.path().join(start.title_file.old_file()), OLD_TEXT).unwrap();
+    }
+    if start.title_file == TitleFile::Restart {
+        let first = Start {
+            title_file: TitleFile::None,
+            ..start
+        };
+        let bus = Arc::new(ConditionBus::new());
+        let (_session, _, injector) = boot(dir.path(), first, &bus, &crossings, &released).await;
+        let sync = injector
+            .resolve_async::<holon_app::file_sync::FileSyncStarted>()
+            .await;
+        tokio::time::timeout(DEADLINE, sync.handle.wait_at_rest())
+            .await
+            .expect("the first session comes to rest")
+            .unwrap();
+        holon_app::shutdown_session(&injector).await.unwrap();
+    }
+    if start.title_file != TitleFile::None {
+        std::fs::write(dir.path().join(TITLE_FILE.0), TITLE_FILE.1).unwrap();
+    }
+    if held_writes > 0 {
+        std::fs::write(dir.path().join(HELD), "* Held\n").unwrap();
+    }
+    let (_session, engine, injector) = boot(dir.path(), start, &bus, &crossings, &released).await;
     let sync = injector
         .resolve_async::<holon_app::file_sync::FileSyncStarted>()
         .await;
@@ -757,14 +843,17 @@ async fn check(case: &Case, crossed: Option<usize>) -> usize {
             assert_true_notices(&mut changes, &[Notices::new()]);
             release.send_replace(true);
         }
+        let home = Some(Value::String(JOURNALS.into()));
         while shown(&bus) != new
+            || main_shows(&engine).await != home
             || by_order(stored_files(&engine).await) != by_order(files.iter().cloned())
             || !(0..FILES).all(|file| parts(&on_disk(dir.path(), file)).1 == texts[file])
         {
             assert!(
                 start.elapsed() < DEADLINE,
-                "after {write:?} the notices are {:?}, not {new:?}\nthe store holds {:?}, not \
+                "after {write:?} Main shows {:?}, the notices are {:?}, not {new:?}\nthe store holds {:?}, not \
                  {files:?}\n{:?}\n{:?}\n{}",
+                main_shows(&engine).await,
                 shown(&bus),
                 stored_files(&engine).await,
                 sync.handle.state().borrow(),
@@ -803,6 +892,13 @@ async fn check(case: &Case, crossed: Option<usize>) -> usize {
         assert_eq!(parts(&on_disk).1, text, "{:?}", file_notices(&bus));
     }
     assert_true_notices(&mut changes, &[old]);
+    if start.title_file != TitleFile::None {
+        holon_app::shutdown_session(&injector).await.unwrap();
+        for (file, text) in [(start.title_file.old_file(), OLD_TEXT), TITLE_FILE] {
+            let on_disk = std::fs::read_to_string(dir.path().join(file)).unwrap();
+            assert_eq!(on_disk, text, "{file} is not as it was");
+        }
+    }
     assert!(
         crossings.next.lock().unwrap().is_none(),
         "Holon wrote nothing that the save could cross"
@@ -832,15 +928,15 @@ async fn edit_in_holon(engine: &holon::api::BackendEngine, task: usize) {
 }
 
 fn run(case: &Case) -> usize {
-    run_with(case, None)
+    run_with(case, FRESH, None)
 }
 
-fn run_with(case: &Case, crossed: Option<usize>) -> usize {
+fn run_with(case: &Case, start: Start, crossed: Option<usize>) -> usize {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(check(case, crossed))
+        .block_on(check(case, start, crossed))
 }
 
 fn put(slot: usize, state: State, requires: &[usize]) -> Change {
@@ -889,7 +985,7 @@ fn a_save_without_a_line_crosses_a_write_of_holon() {
         ],
         held_writes: 0,
     };
-    run_with(&case, Some(0));
+    run_with(&case, FRESH, Some(0));
 }
 
 /// Another task already waits for the target, so it is known as missing when
@@ -1038,6 +1134,62 @@ fn a_target_in_a_file_that_is_imported_later_has_no_notice() {
     });
 }
 
+/// The three kinds of notices before the start, and one more after it.
+fn notices_beside_a_waiting_title_file(crdt: bool, title_file: TitleFile) {
+    let case = Case {
+        before: vec![
+            write(
+                0,
+                vec![
+                    put(0, State::Todo, &[3]),
+                    put(1, State::Todo, &[2]),
+                    put(2, State::NoTask, &[]),
+                ],
+            ),
+            write(
+                1,
+                vec![put(1, State::Todo, &[5]), put(2, State::Todo, &[4])],
+            ),
+        ],
+        writes: vec![
+            write(0, vec![put(2, State::Todo, &[3])]),
+            write(1, vec![put(0, State::Todo, &[]), put(1, State::Todo, &[])]),
+        ],
+        held_writes: 0,
+    };
+    run_with(&case, Start { crdt, title_file }, None);
+}
+
+#[test]
+fn a_waiting_title_file_holds_no_notice_back_after_a_restart_loro() {
+    notices_beside_a_waiting_title_file(true, TitleFile::Restart);
+}
+
+#[test]
+fn a_waiting_title_file_holds_no_notice_back_after_a_restart_sql() {
+    notices_beside_a_waiting_title_file(false, TitleFile::Restart);
+}
+
+#[test]
+fn a_title_file_before_its_old_file_holds_no_first_start_back_loro() {
+    notices_beside_a_waiting_title_file(true, TitleFile::FirstStart { title_first: true });
+}
+
+#[test]
+fn a_title_file_before_its_old_file_holds_no_first_start_back_sql() {
+    notices_beside_a_waiting_title_file(false, TitleFile::FirstStart { title_first: true });
+}
+
+#[test]
+fn a_title_file_after_its_old_file_holds_no_first_start_back_loro() {
+    notices_beside_a_waiting_title_file(true, TitleFile::FirstStart { title_first: false });
+}
+
+#[test]
+fn a_title_file_after_its_old_file_holds_no_first_start_back_sql() {
+    notices_beside_a_waiting_title_file(false, TitleFile::FirstStart { title_first: false });
+}
+
 /// The database has the task and its target, and each later pass from the
 /// documents fails. An example, not a PBT: the input is one state.
 #[tokio::test(flavor = "multi_thread")]
@@ -1114,7 +1266,14 @@ proptest! {
                 (before, writes)
             }),
         held in prop::bool::weighted(0.3),
+        crdt in any::<bool>(),
+        title_file in prop_oneof![
+            Just(TitleFile::None),
+            Just(TitleFile::Restart),
+            any::<bool>().prop_map(|title_first| TitleFile::FirstStart { title_first }),
+        ],
     ) {
-        run(&Case { before, writes, held_writes: held.into() });
+        let case = Case { before, writes, held_writes: held.into() };
+        run_with(&case, Start { crdt, title_file }, None);
     }
 }

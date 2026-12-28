@@ -378,10 +378,7 @@ impl Case {
             .view(&[uri(SHARED), uri(PRIVATE), uri(LAST)])
             .await
             .unwrap();
-        let of_global = Wants {
-            pages: vec![uri(PRIVATE)],
-            ..Wants::default()
-        };
+        let of_global = wants(&[uri(PRIVATE)], &[uri(LAST)], None);
         let seen = self.device.store.inner.view(&of_global).await.unwrap();
         assert_eq!(
             seen.holds.len(),
@@ -389,7 +386,12 @@ impl Case {
             "it names only the document of its page"
         );
         assert!(seen.has_shares, "and says that there is another one");
-        let [shared, private, last] = <[PageView; 3]>::try_from(views).unwrap().map(loaded);
+        let [shared, private, line] = <[PageView; 3]>::try_from(views).unwrap();
+        assert_eq!(line, PageView::Absent, "a line is no page");
+        let [shared, private] = [shared, private].map(loaded);
+        let LineNow::Elsewhere { block: last, .. } = &seen.lines[&uri(LAST)] else {
+            panic!("{:?}", seen.lines);
+        };
         let in_home = |after: &str| Place {
             parent: uri(HOME),
             after: Some(uri(after)),
@@ -400,7 +402,7 @@ impl Case {
             "the mount keeps its place"
         );
         assert_eq!(private.0, None, "a private page has no mount");
-        assert_eq!(last.1[0].place, in_home(SHARED), "the line after the mount");
+        assert_eq!(last.place, in_home(SHARED), "the line after the mount");
         match self.direction {
             Direction::SharedToPrivate => (shared.1, private.1),
             Direction::PrivateToShared => (private.1, shared.1),
@@ -1796,6 +1798,29 @@ fn a_mount_is_no_parent_for_a_write() {
     });
 }
 
+/// Two fixed blocks, not a property: a block without a page above it, and the
+/// one below it, have no other file.
+#[test]
+fn a_block_with_no_page_above_it_is_shown_as_a_page() {
+    runtime().block_on(async {
+        let dir = TempDir::new().unwrap();
+        let sql = Arc::new(RecordingSql::default());
+        let device = open_device(dir.path(), &sql, &mut Seen::default(), None);
+        let node = |id: &str, parent: Option<&str>| {
+            (id.to_string(), parent.map(str::to_string), word(id), false)
+        };
+        seed(
+            &*device.global().await,
+            &[node("free", None), node("below", Some("free"))],
+        );
+        let ids = ["free", "below"].map(uri);
+        let views = device.store.view(&ids).await.unwrap();
+        for (id, view) in ids.iter().zip(views) {
+            assert_eq!(loaded(view).1[0].block.id, *id);
+        }
+    });
+}
+
 /// Exhaustive over the writes that change a block in place, not a property.
 #[test]
 fn a_mount_is_no_target_of_a_write() {
@@ -2297,7 +2322,12 @@ fn a_page_below_a_line_of_a_share_has_every_block_above_it() {
 // ---- a stored value that nobody can read ----
 
 /// Puts `value` under `key` of the block `id`; the value before.
-fn plant(doc: &LoroDocument, id: &str, key: &str, value: Option<LoroValue>) -> Option<LoroValue> {
+pub fn plant(
+    doc: &LoroDocument,
+    id: &str,
+    key: &str,
+    value: Option<LoroValue>,
+) -> Option<LoroValue> {
     let node = doc.find_by_stable_id(id).unwrap().expect("the block lives");
     doc.with_write(WriteOrigin::BlockOps, |txn| {
         let meta = txn.doc().get_tree(TREE_NAME).get_meta(node)?;

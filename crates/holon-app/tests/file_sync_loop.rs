@@ -181,6 +181,10 @@ enum Edit {
     /// Only in the store: an agent proposes a new text for this line. No file
     /// may show it.
     Propose(usize, usize),
+    /// Only in the store: an agent takes the page mark of this page away. It
+    /// writes the whole tag list (`true`) or removes the one tag. The block
+    /// stands below nothing, so its file stays its own.
+    Unmark(usize, bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +240,8 @@ enum StoreKind {
     Sql,
     Loro,
 }
+
+const NOT_DRAWN: &str = "NOT DRAWN: a page that loses its mark, because it is an open fault: a line that then moves to or from this page can stay on the old page or in its file too";
 
 fn edit() -> impl Strategy<Value = Edit> {
     let n = || 0..60usize;
@@ -472,6 +478,11 @@ struct Saves {
     /// A program saves this file again after each read of it. Who has it holds
     /// each write of Holon, so no save of the program goes over one.
     busy: tokio::sync::Mutex<Option<PathBuf>>,
+    /// After each change of a file by Holon, a file of this vault shows each of
+    /// these lines.
+    shown: std::sync::Mutex<Option<(PathBuf, BTreeSet<String>)>>,
+    /// The changes after which one of them was in no file.
+    not_shown: std::sync::Mutex<Vec<String>>,
     program_failed: std::sync::Mutex<Option<String>>,
 }
 
@@ -569,6 +580,15 @@ impl FilePort for HeldFiles {
         self.saves.changes.pass().await;
         let _no_save = self.saves.busy.lock().await;
         let end = self.inner.change(change, slot).await;
+        if let Some((root, lines)) = &*self.saves.shown.lock().unwrap() {
+            let shows = shown_in(root);
+            let gone = lines.iter().filter(|line| !shows.contains_key(*line));
+            let gone: Vec<String> = gone.cloned().collect();
+            if !gone.is_empty() {
+                let what = format!("{gone:?} after {change:?}");
+                self.saves.not_shown.lock().unwrap().push(what);
+            }
+        }
         let mut ended = self.saves.removals.ended.lock().unwrap();
         ended.push(Turn::Write);
         end
@@ -827,6 +847,8 @@ struct World {
     stood: BTreeSet<String>,
     /// The feed opened again since: each page of that moment counts too.
     feed_ended: bool,
+    /// The pages at the top that lost their mark: each still has its file.
+    unmarked: BTreeSet<EntityUri>,
 }
 
 async fn start_app(root: &Path, db: &DbHandle, stored: &Stored) -> App {
@@ -943,7 +965,12 @@ impl World {
             stayed_later: 0,
             stood: BTreeSet::new(),
             feed_ended: false,
+            unmarked: BTreeSet::new(),
         }
+    }
+
+    fn has_a_file(&self, row: &Row) -> bool {
+        row.is_page || self.unmarked.contains(&row.id)
     }
 
     fn root(&self) -> PathBuf {
@@ -1029,6 +1056,7 @@ impl World {
             }
             Edit::NewLine(n) => (*n, None),
             Edit::Propose(..) => unreachable!("a proposal is no edit of a page"),
+            Edit::Unmark(..) => unreachable!("the page mark is in no file"),
             Edit::Below(n, at) | Edit::Word(n, at) | Edit::Move(n, at, _) => (*n, line(*n, *at)),
         };
         match (edit, at, page(n)) {
@@ -1145,10 +1173,21 @@ impl World {
                 .expect("the edit before is in the database");
             let there = self.in_store().await;
             self.settle_unread(&there);
-            let plan = self.plan(Side::Store, edit, &there);
             let rows = self.rows().await;
+            if let Edit::Unmark(n, list) = edit {
+                let page = there.keys().nth(n % there.len().max(1));
+                if let Some(page) = page {
+                    let row = (rows.iter())
+                        .find(|row| self.has_a_file(row) && row.text == *page)
+                        .expect("the page is in the store");
+                    self.unmark(row, *list).await;
+                    self.unmarked.insert(row.id.clone());
+                }
+                continue;
+            }
+            let plan = self.plan(Side::Store, edit, &there);
             let page_row = |page: &str| {
-                let row = rows.iter().find(|row| row.is_page && row.text == page);
+                let row = (rows.iter()).find(|row| self.has_a_file(row) && row.text == page);
                 row.expect("the page is in the store").id.clone()
             };
             let line_row = |line: &str| {
@@ -1196,6 +1235,21 @@ impl World {
                     }
                 }
             }
+        }
+    }
+
+    async fn unmark(&self, page: &Row, list: bool) {
+        eprintln!("UNMARK {}, it had the mark: {}", page.text, page.is_page);
+        let id = ("id".into(), page.id.to_string().into());
+        if list {
+            let tags = [("field".into(), "tags".to_string().into())];
+            let none = ("value".into(), Value::Array(vec![]));
+            let params = tags.into_iter().chain([id, none]).collect();
+            self.write("set_field", params).await;
+        } else {
+            let tag = ("tag".into(), "Page".to_string().into());
+            self.write("remove_tag", StorageEntity::from([id, tag]))
+                .await;
         }
     }
 
@@ -1323,7 +1377,7 @@ impl World {
     async fn in_store(&self) -> Pages {
         let mut rows = self.rows().await;
         rows.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
-        let pages = rows.iter().filter(|row| row.is_page);
+        let pages = rows.iter().filter(|row| self.has_a_file(row));
         pages
             .map(|page| {
                 let mut lines = Vec::new();
@@ -1744,7 +1798,8 @@ impl World {
                 self.goes_and_comes_back(page, late).await?;
             }
             let mut edits = round.file.iter().chain(&round.store);
-            let writes = edits.any(|edit| !matches!(edit, Edit::Move(..) | Edit::Propose(..)));
+            let writes = edits
+                .any(|edit| !matches!(edit, Edit::Move(..) | Edit::Propose(..) | Edit::Unmark(..)));
             let unsaved = round.unsaved && round.stop.is_none() && writes;
             self.stored.saves.refuse.store(unsaved, Ordering::SeqCst);
             let before = sorted(&self.expected);
@@ -2750,6 +2805,7 @@ fn a_new_line_below_a_moved_one_stands_once_on_one_of_two_pages() {
 
 #[test]
 fn what_is_written_on_one_side_arrives_on_the_other() {
+    eprintln!("{NOT_DRAWN}");
     for rounds in a_line_moves_in_a_locked_folder() {
         for kind in [StoreKind::Sql, StoreKind::Loro] {
             run(kind, &rounds).expect("each change that waits is told");
@@ -3534,4 +3590,482 @@ fn a_deleted_file_is_asked_about_only_when_holon_held_more() {
             rt.block_on(a_file_goes(kind, more));
         }
     }
+}
+
+/// Two pages, and the first loses its mark. Then lines are written on each
+/// side, one after the other, also while Holon is closed. At the end its file
+/// is deleted while Holon runs, comes back, and is deleted while it is closed.
+fn a_top_page_loses_its_mark(list: bool) -> Vec<Round> {
+    let round = |file, store| Round {
+        file,
+        store,
+        ..Round::default()
+    };
+    let unmark = || round(vec![], vec![Edit::Unmark(0, list)]);
+    vec![
+        round(vec![], vec![Edit::NewPage, Edit::NewPage, Edit::NewLine(0)]),
+        unmark(),
+        round(vec![], vec![Edit::Word(0, 0), Edit::NewLine(0)]),
+        round(vec![Edit::NewLine(0)], vec![]),
+        unmark(),
+        Round {
+            stop: Some(vec![Edit::Word(0, 0)]),
+            ..round(vec![], vec![Edit::Word(0, 1)])
+        },
+        unmark(),
+        Round {
+            away: Some((0, true)),
+            ..round(vec![], vec![])
+        },
+        unmark(),
+        Round {
+            stop: Some(vec![]),
+            gone: Some(0),
+            ..round(vec![], vec![])
+        },
+    ]
+}
+
+/// Assures that a page at the top still syncs with its own file after its page
+/// mark went.
+fn a_page_without_its_mark_keeps_its_file(kind: StoreKind) {
+    eprintln!("{NOT_DRAWN}");
+    for list in [true, false] {
+        run(kind, &a_top_page_loses_its_mark(list)).expect("the file is still its own");
+    }
+}
+
+#[test]
+fn a_page_without_its_mark_keeps_its_file_sql() {
+    a_page_without_its_mark_keeps_its_file(StoreKind::Sql);
+}
+
+#[test]
+fn a_page_without_its_mark_keeps_its_file_loro() {
+    a_page_without_its_mark_keeps_its_file(StoreKind::Loro);
+}
+
+/// The first word of each headline of the vault, with the files that show it.
+fn shown_in(root: &Path) -> BTreeMap<String, Vec<String>> {
+    let mut shown: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for path in files_below(root) {
+        let name = path.strip_prefix(root).expect("in the vault");
+        if name.starts_with(".holon") || path.extension().is_none_or(|ext| ext != "org") {
+            continue;
+        }
+        // An exchange can take the name away for a moment.
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for (_, title) in text.lines().filter_map(headline) {
+            let files = shown.entry(words(title)[0].clone()).or_default();
+            files.push(name.display().to_string());
+        }
+    }
+    shown
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TopMove {
+    /// A page that lost its mark goes below the other page.
+    Down,
+    /// As `Down`, and then it goes back to the top.
+    DownAndUp,
+    /// A line, with the one below it, goes from its page to the top.
+    Up,
+    /// As `Up`, and then it goes back to its page.
+    UpAndDown,
+    /// An agent makes a line at the top.
+    New,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TopCase {
+    /// As in [`Edit::Unmark`].
+    list: bool,
+    /// Holon comes to rest after each edit, not only after the last one.
+    rests: bool,
+    /// The last edit is directly followed by a stop and a start.
+    stop: bool,
+    /// The page that loses its mark has a page below it, and `list` holds:
+    /// `remove_tag` can refuse such a page.
+    sub: bool,
+}
+
+fn top_case() -> impl Strategy<Value = TopCase> {
+    any::<(bool, bool, bool)>().prop_map(|(list, rests, stop)| TopCase {
+        list,
+        rests,
+        stop,
+        sub: false,
+    })
+}
+
+/// The loop stays at rest, and not only between two of its steps.
+async fn stays_at_rest(world: &World) -> Result<(), TestCaseError> {
+    let settled = world.stored.settled().await;
+    settled.expect("the edits are in the database");
+    world.hear().await?;
+    let end = Instant::now() + ARRIVES;
+    let mut since = Instant::now();
+    while since.elapsed() < HELD {
+        if !world.app.handle.wait_at_rest().now_or_never_ok() {
+            since = Instant::now();
+        }
+        let state = world.app.handle.state().borrow().clone();
+        prop_assert!(Instant::now() < end, "no rest: {state:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+async fn held_row(world: &World, name: &str) -> Row {
+    let settled = world.stored.settled().await;
+    settled.expect("the edit before is in the database");
+    let rows = world.rows().await;
+    let row = rows.into_iter().find(|row| words(&row.text)[0] == name);
+    row.expect("Holon has it")
+}
+
+/// Below `page` comes the page "sub" with the line "deep".
+async fn page_below(world: &World, page: &str) -> Result<(), TestCaseError> {
+    let above = held_row(world, page).await.id;
+    let mut sub = Block::new_text(EntityUri::block("sub"), above, "sub");
+    sub.set_page(true);
+    let below = Block::new_text(EntityUri::block("deep"), sub.id.clone(), "deep");
+    world.create(sub, None).await;
+    world.create(below, None).await;
+    stays_at_rest(world).await
+}
+
+async fn top_moves(kind: StoreKind, how: TopMove, case: TopCase) -> Result<(), TestCaseError> {
+    let mut world = two_pages(kind).await;
+    world.edit_store(&[Edit::Below(0, 0)]).await;
+    world.arrives().await?;
+    let there = world.on_disk();
+    let mut names = there.keys().cloned();
+    let (page, other) = (names.next().expect("a page"), names.next().expect("two"));
+    let section = there[&page][0].words[0].clone();
+    let below = there[&page].iter().find(|line| line.under == section);
+    let below = below.expect("a line below it").words[0].clone();
+    let mut lines: BTreeSet<String> = (there.values().flatten())
+        .map(|line| line.words[0].clone())
+        .collect();
+    if case.sub {
+        page_below(&world, &page).await?;
+        lines.insert("deep".into());
+    }
+    let goes_out = |line: &String| *line == section || *line == below;
+    let stay: BTreeSet<String> = match how {
+        TopMove::Up | TopMove::UpAndDown => {
+            lines.iter().filter(|l| !goes_out(l)).cloned().collect()
+        }
+        _ => lines.clone(),
+    };
+    *world.stored.saves.shown.lock().unwrap() = Some((world.root(), stay.clone()));
+    let top = EntityUri::no_parent();
+    let first = |name: &str| Block::new_text(EntityUri::block(name), top.clone(), name);
+    let mut moves: Vec<(&String, EntityUri)> = Vec::new();
+    let (page_id, other_id) = (
+        held_row(&world, &page).await.id,
+        held_row(&world, &other).await.id,
+    );
+    match how {
+        TopMove::Down => moves.push((&page, other_id)),
+        TopMove::DownAndUp => moves.extend([(&page, other_id), (&page, top.clone())]),
+        TopMove::Up => moves.push((&section, top.clone())),
+        TopMove::UpAndDown => moves.extend([(&section, top.clone()), (&section, page_id)]),
+        TopMove::New => {
+            world.create(first("top"), None).await;
+            let id = held_row(&world, "top").await.id;
+            let child = Block::new_text(EntityUri::block("child"), id, "child");
+            world.create(child, None).await;
+            world
+                .type_word(&held_row(&world, "child").await, "more")
+                .await;
+        }
+    }
+    if matches!(how, TopMove::Down | TopMove::DownAndUp) {
+        world
+            .unmark(&held_row(&world, &page).await, case.list)
+            .await;
+    }
+    for (name, parent) in &moves {
+        if case.rests {
+            stays_at_rest(&world).await?;
+        }
+        world
+            .place(&held_row(&world, name).await, parent, None)
+            .await;
+    }
+    let settled = world.stored.settled().await;
+    settled.expect("the moves are in the database");
+    if case.stop {
+        world.stop().await?;
+        world.app = start_app(&world.root(), &world.db, &world.stored).await;
+    }
+    stays_at_rest(&world).await?;
+    let mut wrong = top_faults(&world, how, &lines, &stay, (&page, &other), "moved").await;
+
+    let line = held_row(&world, &there[&other][0].words[0]).await;
+    world.type_word(&line, "typed").await;
+    stays_at_rest(&world).await?;
+    let file = world.file(&other);
+    let text = std::fs::read_to_string(&file).expect("the file of the other page");
+    if !text.contains(" typed") {
+        wrong.push("the typed word is not in the file".into());
+    }
+    std::fs::write(&file, format!("{text}* saved\n")).expect("a program writes");
+    let end = Instant::now() + ARRIVES;
+    while !world.rows().await.iter().any(|row| row.text == "saved") {
+        prop_assert!(Instant::now() < end, "the saved line does not come");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stays_at_rest(&world).await?;
+    world.stop().await?;
+    world.app = start_app(&world.root(), &world.db, &world.stored).await;
+    stays_at_rest(&world).await?;
+    wrong.extend(top_faults(&world, how, &lines, &stay, (&page, &other), "end").await);
+    let not_shown = world.stored.saves.not_shown.lock().unwrap().clone();
+    wrong.extend(not_shown.iter().map(|what| format!("in no file: {what}")));
+    world.stop().await?;
+    prop_assert!(wrong.is_empty(), "{kind:?} {how:?} {case:?}: {wrong:#?}");
+    Ok(())
+}
+
+/// What is not as wanted. `stay`: the lines that a file must show.
+async fn top_faults(
+    world: &World,
+    how: TopMove,
+    lines: &BTreeSet<String>,
+    stay: &BTreeSet<String>,
+    (page, other): (&String, &String),
+    stage: &str,
+) -> Vec<String> {
+    let rows = world.rows().await;
+    let shown = shown_in(&world.root());
+    let files: BTreeSet<String> = (files_below(&world.root()).iter())
+        .map(|path| path.strip_prefix(world.root()).expect("in the vault"))
+        .filter(|name| !name.starts_with(".holon"))
+        .map(|name| name.display().to_string())
+        .filter(|name| name != "sub.org" && !name.ends_with("/sub.org"))
+        .collect();
+    let told = world.app.told.current();
+    eprintln!("TOP {how:?} {stage}: files {files:?}, shown {shown:?}, told {told:?}");
+    let mut wrong = Vec::new();
+    for line in lines {
+        let of = rows.iter().filter(|row| words(&row.text)[0] == *line);
+        let (held, files) = (of.count(), shown.get(line).map_or(0, Vec::len));
+        let least = usize::from(stay.contains(line) && how != TopMove::DownAndUp);
+        let back = usize::from(how == TopMove::UpAndDown);
+        if held != 1 || files > 1 || files < least.max(back) {
+            wrong.push(format!(
+                "{stage}: {line} is {held} times in Holon, in the files {:?}",
+                shown.get(line)
+            ));
+        }
+    }
+    let own = |page: &str| format!("{page}.org");
+    let wanted: &[BTreeSet<String>] = &match how {
+        TopMove::Down => vec![BTreeSet::from([own(other)])],
+        TopMove::DownAndUp => vec![
+            BTreeSet::from([own(other)]),
+            BTreeSet::from([own(page), own(other)]),
+        ],
+        _ => vec![BTreeSet::from([own(page), own(other)])],
+    };
+    if !wanted.contains(&files) {
+        wrong.push(format!("{stage}: the vault has the files {files:?}"));
+    }
+    let new = |name: &str| shown.contains_key(name);
+    if how == TopMove::New && (new("top") || new("child")) {
+        wrong.push(format!("{stage}: the line at the top is in a file"));
+    }
+    wrong
+}
+
+/// Assures that lines which go to the top or leave it stand once, and that no
+/// file goes before another one shows its lines.
+fn a_top_move(kind: StoreKind, how: TopMove) {
+    let run = |case| {
+        let rt = tokio::runtime::Runtime::new().expect("a runtime");
+        rt.block_on(top_moves(kind, how, case))
+    };
+    let slowly = TopCase {
+        list: true,
+        rests: true,
+        stop: false,
+        sub: false,
+    };
+    run(slowly).expect("a move with a rest after each edit");
+    if matches!(how, TopMove::Down | TopMove::DownAndUp) {
+        run(TopCase {
+            sub: true,
+            ..slowly
+        })
+        .expect("a move with a page below it");
+    }
+    let config = Config {
+        cases: 1,
+        max_shrink_iters: 0,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    TestRunner::new(config)
+        .run(&top_case(), run)
+        .expect("a drawn move");
+}
+
+macro_rules! top_moves {
+    ($($name:ident $how:ident),* $(,)?) => {
+        mod top_moves_sql {
+            $(#[test] fn $name() { super::a_top_move(super::StoreKind::Sql, super::TopMove::$how); })*
+        }
+        mod top_moves_loro {
+            $(#[test] fn $name() { super::a_top_move(super::StoreKind::Loro, super::TopMove::$how); })*
+        }
+    };
+}
+
+top_moves! {
+    a_page_without_its_mark_goes_below_another_page Down,
+    a_page_without_its_mark_goes_down_and_up DownAndUp,
+    a_section_goes_to_the_top Up,
+    a_section_goes_to_the_top_and_back UpAndDown,
+    a_new_line_at_the_top_gets_no_file New,
+}
+
+/// The files of the vault with their texts, and what the user is told.
+fn print_vault(world: &World, stage: &str) {
+    for path in files_below(&world.root()) {
+        let name = path.strip_prefix(world.root()).expect("in the vault");
+        if !name.starts_with(".holon/bases") && path.extension().is_some_and(|ext| ext == "org") {
+            let text = std::fs::read_to_string(&path).expect("a text");
+            eprintln!("BOTH {stage}: {} {text:?}", name.display());
+        }
+    }
+    eprintln!("BOTH {stage}: told {:?}", world.app.told.current());
+}
+
+/// A page and the page below it both lose their marks, and a line of the lower
+/// one is typed. Then an editor saves the file of the upper one from a text
+/// that never showed the lower one.
+async fn both_lose_their_marks(
+    kind: StoreKind,
+    upper_first: bool,
+    (list, rests): (bool, bool),
+) -> Result<(), TestCaseError> {
+    let mut world = two_pages(kind).await;
+    let page = world.on_disk().keys().next().expect("a page").clone();
+    page_below(&world, &page).await?;
+    let order = if upper_first {
+        [page.as_str(), "sub"]
+    } else {
+        ["sub", page.as_str()]
+    };
+    for name in order {
+        // `remove_tag` can refuse a page that has a page below it.
+        let whole = list || upper_first && name == page;
+        world.unmark(&held_row(&world, name).await, whole).await;
+        if rests {
+            stays_at_rest(&world).await?;
+        }
+    }
+    let line = held_row(&world, "deep").await;
+    world.type_word(&line, "typed").await;
+    stays_at_rest(&world).await?;
+    print_vault(&world, "typed");
+    let mut wrong = Vec::new();
+    let mut judge = |world: &World, rows: &[Row], stage: &str| {
+        let held = rows.iter().filter(|row| row.text == "deep typed").count();
+        let files = shown_in(&world.root()).remove("deep").unwrap_or_default();
+        let told = world.app.told.current().len();
+        eprintln!("BOTH {stage}: deep is {held} times in Holon, in {files:?}, {told} notices");
+        if stage != "typed" && !upper_first {
+            // The lower one is a line of the page above it, so the save deletes
+            // it.
+            if held != files.len() || rests && held != 0 {
+                wrong.push(format!("{stage}: Holon and the files do not agree"));
+            }
+            return;
+        }
+        if held != 1 && told == 0 {
+            wrong.push(format!(
+                "{stage}: the line went from Holon without a notice"
+            ));
+        }
+        if held == 1 && files.is_empty() {
+            wrong.push(format!("{stage}: no file shows the line"));
+        }
+    };
+    judge(&world, &world.rows().await, "typed");
+
+    let file = world.file(&page);
+    let text = std::fs::read_to_string(&file).expect("the file of the page");
+    let mut text: Vec<String> = text.lines().map(str::to_string).collect();
+    if text
+        .iter()
+        .filter_map(|l| headline(l))
+        .any(|(_, title)| title == "sub")
+    {
+        text.drain(section(&text, "sub"));
+    }
+    text.push("* saved".into());
+    world.save(&page, &text, false);
+    let end = Instant::now() + ARRIVES;
+    while !world.rows().await.iter().any(|row| row.text == "saved") {
+        prop_assert!(Instant::now() < end, "the saved line does not come");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stays_at_rest(&world).await?;
+    print_vault(&world, "saved");
+    judge(&world, &world.rows().await, "saved");
+    world.stop().await?;
+    world.app = start_app(&world.root(), &world.db, &world.stored).await;
+    stays_at_rest(&world).await?;
+    print_vault(&world, "started again");
+    judge(&world, &world.rows().await, "started again");
+    world.stop().await?;
+    prop_assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Assures that no line of two pages without marks, one below the other, goes
+/// without a notice, but for a line that the save of its own file deletes.
+fn each_both_lose_their_marks(kind: StoreKind, upper_first: bool) {
+    let config = Config {
+        cases: 1,
+        max_shrink_iters: 0,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let run = |how| {
+        eprintln!("BOTH {kind:?}, the upper one first: {upper_first}, (list, rests) {how:?}");
+        let rt = tokio::runtime::Runtime::new().expect("a runtime");
+        rt.block_on(both_lose_their_marks(kind, upper_first, how))
+    };
+    run((true, true)).expect("a rest after each mark");
+    TestRunner::new(config)
+        .run(&any::<(bool, bool)>(), run)
+        .expect("a drawn case");
+}
+
+#[test]
+fn both_marks_go_the_upper_one_first_sql() {
+    each_both_lose_their_marks(StoreKind::Sql, true);
+}
+
+#[test]
+fn both_marks_go_the_upper_one_first_loro() {
+    each_both_lose_their_marks(StoreKind::Loro, true);
+}
+
+#[test]
+fn both_marks_go_the_lower_one_first_sql() {
+    each_both_lose_their_marks(StoreKind::Sql, false);
+}
+
+#[test]
+fn both_marks_go_the_lower_one_first_loro() {
+    each_both_lose_their_marks(StoreKind::Loro, false);
 }

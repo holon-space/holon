@@ -81,6 +81,7 @@ use holon_integration_tests::pbt::composed::span_metrics::ComposedBudget;
 use holon_integration_tests::pbt::composed::span_metrics::ComposedSpanMetrics;
 use holon_integration_tests::pbt::composed::span_metrics::SutMetricsLifecycle;
 use holon_integration_tests::pbt::composed::wide_e2e::WideE2E;
+use holon_integration_tests::pbt::composed::wide_e2e::WideE2EMachine;
 use holon_integration_tests::pbt::composed::wide_e2e::wide_e2e_ref;
 use holon_integration_tests::pbt::hand_authored::Boot;
 use holon_integration_tests::pbt::hand_authored::CheckScope;
@@ -102,6 +103,7 @@ use holon_integration_tests::pbt::reference_state::ReferenceState;
 use holon_integration_tests::pbt::transitions::E2ETransition;
 use holon_integration_tests::pbt::transitions::UndoLastMutation;
 use proptest::test_runner::Config;
+use proptest_state_machine::ReferenceStateMachine;
 use proptest_state_machine::StateMachineTest;
 
 use crate::hand_authored_fakes::CountingRef;
@@ -188,6 +190,35 @@ fn replay_case(case: HandAuthoredCase, checkpoints: &Checkpoints, locks: &Locks,
         locks,
         boot,
     );
+}
+
+/// A template instance has a child line with bold and italic words; an external
+/// editor pastes the instance into a second file. Example-based: the line on
+/// disk is spelled here as literal text, which no writer has a hand in.
+#[test]
+fn a_pasted_copy_keeps_the_marks_of_its_lines() {
+    let line = r#"{"name": "a-pasted-copy-keeps-the-marks-of-its-lines", "description": "A template instance has a child line with bold and italic words. An external editor pastes the instance into a second file. Both files hold the child line with its words and its marks.", "locks": ["inv-blocks-match-ref/org", "inv-copies-stay-on-disk"], "initial_state": {"wiring": {"storage_adapters": ["Org", "Turso"], "sync_adapters": [], "actors": ["ActionEngine"]}}, "transitions": [{"InstantiateTemplate": {"parent_id": "block:archive-75", "date": "ntkuon", "mood": "kscddy"}}, {"PasteBlockCopy": {"block_id": "block:9b7cd0fc-d36e-5997-9d5d-62c0b5339d8f", "source_doc": "block:archive", "target_doc": "block:368857d2-b6f5-4a8d-5c03-a6daedd2100f"}}]}"#;
+    let case = parse_case(std::path::Path::new("<inline>"), 1, line);
+    let mut state = case_reference_state(&case);
+    let mut sut = ComposedSut::<WideE2E>::init_test(&state);
+    for transition in case.transitions {
+        assert!(
+            WideE2EMachine::preconditions(&state, &transition),
+            "the model rejects {transition:?}"
+        );
+        state = WideE2EMachine::apply(state, &transition);
+        sut = ComposedSut::<WideE2E>::apply(sut, &state, transition);
+    }
+    ComposedSut::<WideE2E>::check_invariants(&sut, &state);
+    for doc in ["archive", "368857d2-b6f5-4a8d-5c03-a6daedd2100f"] {
+        let text = sut.file_on_disk(&holon_api::EntityUri::block(doc));
+        assert!(
+            text.lines()
+                .any(|line| line.trim_start_matches('*') == " *see* /ntkuon now/"),
+            "{doc}: {text}"
+        );
+    }
+    ComposedSut::<WideE2E>::teardown(sut, state);
 }
 
 /// PARKED pin — echo-loop `BlockToPage` embedded-page child render-leak

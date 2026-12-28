@@ -643,6 +643,7 @@ const WRITE_TXN_DOC_SITES: &[(&str, usize)] = &[
         "crates/holon-file-sync-ports/tests/loro_store/two_devices_edit_one_store.rs",
         2,
     ),
+    ("crates/holon-file-sync-ports/tests/three_stores/mod.rs", 2),
     ("crates/holon-loro/src/loro_share_backend.rs", 5),
     // The batch that brings a share's lines home: the mount's place, and the
     // mount's delete.

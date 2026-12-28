@@ -31,6 +31,7 @@ use holon_conditions::file_sync_notice::FileSyncNotice;
 use holon_core::storage::BlockQuery as _;
 use holon_core::storage::BlockSnapshot;
 use holon_integration_tests::TestEnvironment;
+use holon_integration_tests::file_meter::JumpClock;
 use holon_integration_tests::test_tracing::SpanCollector;
 use holon_integration_tests::test_tracing::attach_scope_to_runtime;
 use holon_integration_tests::test_tracing::begin_test_scope;
@@ -53,6 +54,7 @@ mod new_title;
 mod old_leftovers;
 mod old_reader;
 mod old_recipes;
+mod own_page_file;
 mod pairing;
 mod program_saves;
 mod quit_at_once;
@@ -126,6 +128,12 @@ enum Act {
     NewNotText(Then),
     /// While Holon runs, whatever the side of the step.
     ProgramSaves(program_saves::Series),
+    /// While Holon runs, whatever the side of the step.
+    WritesInSteps(program_saves::InSteps),
+    /// A program makes a page out of a section, with the page's own file.
+    OwnPageFile(own_page_file::Story),
+    /// An agent makes a page a line, then the page's old file goes.
+    PageToLine(own_page_file::ToLine),
     /// One line, changed in Holon and outside at once; the side of the step is
     /// the first.
     BothSides(both_sides::Both),
@@ -696,6 +704,9 @@ struct Vault {
     refused: Option<(String, Vec<String>)>,
     /// The file that nobody has the right to read now, and its text.
     locked: Option<(String, String)>,
+    /// Holon could not read each file when it started, so the page that it
+    /// ships is not written before the next start.
+    shipped_page_waits: bool,
     /// The file that was changed while Holon got other records;
     /// `lost_records` judges its words, its copies and its notices.
     contested: Option<String>,
@@ -718,6 +729,16 @@ struct Vault {
     idle_steps: usize,
     /// The file of the shared page, and the id of its share.
     share: Option<(String, String)>,
+    /// Two files show the lines of one section.
+    shown: Option<own_page_file::Shown>,
+    /// Holon waits for an answer about an emptied file.
+    asks: Option<own_page_file::Asks>,
+    of_lines: Vec<own_page_file::OfALine>,
+    /// Words of an old section that its page does not have. A copy of them is
+    /// not owed.
+    old_words: Vec<String>,
+    /// The clock of Holon, in a case that jumps over a wait.
+    clock: Option<Arc<JumpClock>>,
 }
 
 impl Vault {
@@ -772,6 +793,7 @@ impl Vault {
             database_broke: false,
             refused: None,
             locked: None,
+            shipped_page_waits: false,
             contested: None,
             taken_out: Vec::new(),
             copied_and_changed: false,
@@ -784,6 +806,11 @@ impl Vault {
             broken: Vec::new(),
             idle_steps: 0,
             share: None,
+            shown: None,
+            asks: None,
+            of_lines: Vec::new(),
+            old_words: Vec::new(),
+            clock: None,
         }
     }
 
@@ -874,12 +901,23 @@ impl Vault {
         snapshot.map_err(|e| anyhow::anyhow!("read the store: {e}"))
     }
 
-    /// The page in the store that holds the first line of `page`.
+    /// The page in the store that holds the first line of `page`. The line can
+    /// stand twice, then the one below the page's title counts. A page without
+    /// a line has its title for an anchor.
     fn stored_page(store: &BlockSnapshot, page: &Page) -> Option<Block> {
-        let line = store
+        let title = page.name().trim_end_matches(".org");
+        let lines = store
             .iter_blocks()
-            .find(|block| words(&block.content).any(|word| word == page.anchor))?;
-        store.block_by_id(&line.parent_id)
+            .filter(|block| words(&block.content).any(|word| word == page.anchor));
+        let above: Vec<_> = lines
+            .filter_map(|line| store.block_by_id(&line.parent_id))
+            .collect();
+        let own = above.iter().find(|block| block.title() == title);
+        if let Some(found) = own.or(above.first()) {
+            return Some(found.clone());
+        }
+        let mut pages = store.iter_blocks().filter(|block| block.is_page());
+        pages.find(|block| block.title() == page.anchor).cloned()
     }
 
     /// The titles of the pages above the page and its own, from the top.
@@ -1025,9 +1063,35 @@ impl Vault {
 
     /// What is wrong now, one line each.
     async fn faults(&self) -> Result<Vec<String>> {
-        let files = self.files()?;
-        let store = self.store().await?;
+        let no_page_yet = (self.asks.as_ref()).is_some_and(own_page_file::Asks::no_page_yet);
+        let Some(shown) = self.shown.as_ref().filter(|_| !no_page_yet) else {
+            return self.faults_as(None).await;
+        };
         let mut faults = Vec::new();
+        for section in shown.may_be(self.awake()) {
+            let wrong = self.faults_as(Some(section)).await?;
+            if wrong.is_empty() {
+                return Ok(wrong);
+            }
+            let as_section = |fault| format!("{fault} (if {section:?})");
+            faults.extend(wrong.into_iter().map(as_section));
+        }
+        Ok(faults)
+    }
+
+    /// `section`: what Holon makes of a section that two files show.
+    async fn faults_as(&self, section: Option<own_page_file::Section>) -> Result<Vec<String>> {
+        let mut files = self.files()?;
+        let mut store = self.store().await?;
+        let mut faults = Vec::new();
+        let mut pages = self.pages.clone();
+        if let Some(asks) = &self.asks {
+            (store, faults) = asks.faults(self.shown.as_ref(), &mut files, &mut pages, &store);
+        }
+        if let (Some(shown), Some(section)) = (&self.shown, section) {
+            faults.extend(shown.faults(section, &mut files, &mut pages, &store));
+        }
+        let files = files;
         let mut in_files: BTreeMap<String, Vec<&String>> = BTreeMap::new();
         let copies = Self::copies(&files);
         for (name, file) in files.iter().filter(|(name, _)| !name.starts_with(KEPT)) {
@@ -1035,11 +1099,17 @@ impl Vault {
                 in_files.entry(word).or_default().push(name);
             }
         }
-        let in_store: BTreeSet<String> = store
-            .iter_blocks()
-            .flat_map(|block| typed(&block.content))
-            .collect();
-        for page in &self.pages {
+        let mut in_store: BTreeMap<String, usize> = BTreeMap::new();
+        for word in store.iter_blocks().flat_map(|block| typed(&block.content)) {
+            *in_store.entry(word).or_default() += 1;
+        }
+        for (word, times) in &in_store {
+            let wanted = pages.iter().flat_map(|page| &page.words);
+            if *times > wanted.filter(|w| *w == word).count().max(1) {
+                faults.push(format!("{word} IS {times} TIMES IN HOLON"));
+            }
+        }
+        for page in &pages {
             let contested = self.contested.as_ref() == Some(&page.file);
             let not_there = |found: &dyn Fn(&String) -> bool| -> Vec<&String> {
                 page.words.iter().filter(|word| !found(word)).collect()
@@ -1062,7 +1132,7 @@ impl Vault {
                 }
             }
             let refused = refused.is_some();
-            let not_stored = not_there(&|word| refused || contested || in_store.contains(word));
+            let not_stored = not_there(&|word| refused || contested || in_store.contains_key(word));
             if !not_stored.is_empty() {
                 faults.push(format!("NOT IN HOLON: {not_stored:?} of {:?}", page.file));
             }
@@ -1074,7 +1144,7 @@ impl Vault {
                 .collect();
             // After a move that Holon put back a word can belong to two pages.
             let belongs = |name: &String, word: &String| {
-                let mut there = self.pages.iter().filter(|p| p.file == *name);
+                let mut there = pages.iter().filter(|p| p.file == *name);
                 there.any(|p| p.words.contains(word))
             };
             let elsewhere = |word: &String| {
@@ -1084,11 +1154,11 @@ impl Vault {
             if page.words.iter().any(elsewhere) {
                 faults.push(format!("{:?} IS IN {holders:?}", page.file));
             }
-            let (Some(file), Some(stored), false) = (
-                files.get(&page.file),
-                Self::stored_page(&store, page),
-                refused,
-            ) else {
+            let stored = Self::stored_page(&store, page);
+            if !refused && !contested && !stored.as_ref().is_some_and(Block::is_page) {
+                faults.push(format!("NO PAGE IN HOLON: {:?}", page.file));
+            }
+            let (Some(file), Some(stored), false) = (files.get(&page.file), stored, refused) else {
                 continue;
             };
             let place = format!("{}.org", Self::titles(&store, &stored).join("/"));
@@ -1109,19 +1179,27 @@ impl Vault {
             if let Some(names) = in_files.get(word) {
                 faults.push(format!("DELETED {word} IS IN {names:?}"));
             }
-            if in_store.contains(word) {
+            if in_store.contains_key(word) {
                 faults.push(format!("DELETED {word} IS IN HOLON"));
             }
         }
         let bus = self.app.injector().expect("Holon runs");
         let bus = bus.resolve::<Arc<holon_conditions::ConditionBus>>();
-        let conditions = bus.current();
+        let conditions = self.without_expected(bus.current(), &mut faults);
         let named = Self::copies_named(&conditions);
         // `lost_records` judges the copies of a contested page.
         let needless = if self.contested.is_some() {
             copies.keys().cloned().collect()
         } else {
-            needless_copies(&copies, &self.went_closed, &self.may_be_kept).unwrap_or_else(|fault| {
+            let of_a_section = copies
+                .values()
+                .filter(|words| words.iter().any(|word| self.old_words.contains(word)));
+            let permitted = [
+                self.may_be_kept.clone(),
+                of_a_section.cloned().collect::<Vec<_>>(),
+            ]
+            .concat();
+            needless_copies(&copies, &self.went_closed, &permitted).unwrap_or_else(|fault| {
                 faults.push(fault);
                 BTreeSet::new()
             })
@@ -1203,8 +1281,7 @@ impl Vault {
                         if self.says_a_true_wait(notice, |word| in_files.contains_key(word)))
             })
             .filter(|condition| {
-                files.contains_key(SHIPPED)
-                    || self.locked.is_none()
+                !self.shipped_page_waits
                     || !matches!(condition.reason, ConditionKind::VaultStartIncomplete { .. })
             })
             // True by design after an edit and a start, and for each share.
@@ -1334,7 +1411,7 @@ impl Vault {
         self.give_free_names();
         let start = tokio::time::Instant::now();
         loop {
-            self.app.settle().await;
+            self.settle().await;
             let faults = self.faults().await?;
             let files = self.files()?;
             if !faults.is_empty() && start.elapsed() < LATE {
@@ -1372,7 +1449,7 @@ impl Vault {
     async fn stops_to_change(&mut self, after: &str) -> Result<()> {
         let start = tokio::time::Instant::now();
         loop {
-            self.app.settle().await;
+            self.settle().await;
             if self.stays(&self.files()?).await? {
                 return Ok(());
             }
@@ -1717,6 +1794,9 @@ impl Vault {
             | Act::Refused(..)
             | Act::NewNotText(_)
             | Act::ProgramSaves(_)
+            | Act::WritesInSteps(_)
+            | Act::OwnPageFile(_)
+            | Act::PageToLine(_)
             | Act::BothSides(_)
             | Act::Nothing
             | Act::KeepCopy
@@ -1951,7 +2031,7 @@ impl Vault {
     }
 
     /// Nobody has the right to read the notes at the first start of the vault.
-    async fn first_start_with_a_locked_file(&mut self) -> Result<()> {
+    async fn first_start_with_a_locked_file(&mut self, loro: bool) -> Result<()> {
         let page = self.pages.last().expect("the notes");
         let (file, words) = (page.file.clone(), page.words.clone());
         let path = self.app.org_root().join(&file);
@@ -1959,12 +2039,13 @@ impl Vault {
         lock(self.app.org_root(), &file, &text)?;
         self.locked = Some((file.clone(), text.clone()));
         self.refused = Some((file.clone(), Vec::new()));
+        self.shipped_page_waits = true;
         self.app.start_app(true).await?;
         let mut files = self.rest("the first start with a locked file").await?;
         self.show_refusal(&file, "the first start");
-        self.default_page_or_notice(&files, "the first start");
+        self.shipped_page_waits_and_is_told(loro, &file, &files, "the first start");
         files = self.restart(&files, "the locked file").await?;
-        self.default_page_or_notice(&files, "a restart");
+        self.shipped_page_waits_and_is_told(loro, &file, &files, "a restart");
         for side in [Side::Holon, Side::Outside] {
             let step = Step {
                 act: Act::Type(1, 0),
@@ -1979,23 +2060,54 @@ impl Vault {
         files = self.rest("the right to read the file").await?;
         let all: BTreeSet<_> = words.into_iter().collect();
         self.all_there(&all, "the right to read the file").await?;
-        self.restart(&files, "the right to read the file").await?;
+        self.shipped_page_waits_and_is_told(loro, &file, &files, "the right to read the file");
+        self.stop().await?;
+        self.same_files(
+            &files,
+            &self.files()?,
+            "the right to read the file, at the stop",
+        );
+        self.shipped_page_waits = false;
+        self.app.start_app(true).await?;
+        let now = self.rest("the start that reads each file").await?;
+        match now.get(SHIPPED) {
+            Some(shipped) => {
+                files
+                    .entry(SHIPPED.to_string())
+                    .or_insert_with(|| shipped.clone());
+            }
+            None => self
+                .broken
+                .push(format!("NO {SHIPPED:?} although Holon can read each file")),
+        }
+        self.same_files(&files, &now, "the start that reads each file");
+        self.restart(&now, "the page that Holon ships").await?;
         self.stop().await
     }
 
-    /// The page that Holon ships is in the vault, or a notice says why not.
-    fn default_page_or_notice(&mut self, files: &Files, after: &str) {
+    /// The page that Holon ships is not written while a file cannot be read,
+    /// and a notice says so. Without Loro the file sync writes it from the
+    /// store.
+    fn shipped_page_waits_and_is_told(
+        &mut self,
+        loro: bool,
+        unread: &str,
+        files: &Files,
+        after: &str,
+    ) {
         let there = files.contains_key(SHIPPED);
         let bus = self.app.injector().expect("Holon runs");
         let bus = bus.resolve::<Arc<holon_conditions::ConditionBus>>();
         let current = bus.current();
         let told = |condition: &holon_conditions::Condition| {
-            matches!(condition.reason, ConditionKind::VaultStartIncomplete { .. })
+            matches!(&condition.reason, ConditionKind::VaultStartIncomplete { cause, .. }
+                if cause.contains(&format!("did not write its default page {SHIPPED}"))
+                    && cause.contains(unread))
         };
         let told = current.iter().any(told);
         println!("[refusal] {SHIPPED:?} after {after}: there {there}, a notice {told}");
-        if !there && !told {
-            let fault = format!("NO {SHIPPED:?} AND NO NOTICE after {after}");
+        if (there && loro) || (!there && !told) {
+            let fault = format!("{SHIPPED:?} there {there}, a notice {told}, after {after}");
             self.broken.push(fault);
         }
     }
@@ -2153,6 +2265,9 @@ impl Vault {
                     .await?
             }
             Act::ProgramSaves(series) => self.program_saves(series, before).await?,
+            Act::WritesInSteps(act) => self.writes_in_steps(act, before).await?,
+            Act::OwnPageFile(story) => self.own_page_file(story).await?,
+            Act::PageToLine(story) => self.page_to_line(story).await?,
             Act::BothSides(both) => return self.both_sides(both, step.side).await,
             Act::Nothing => self.nothing(before).await?,
             Act::KeepCopy => self.keep_copy(before).await?,
@@ -2239,6 +2354,8 @@ enum Start {
     Tagged,
     /// New files; a git repository around the vault ignores its folder.
     Ignored,
+    /// New files; the first step adds its own and starts Holon.
+    ByTheFirstStep,
 }
 
 struct Case {
@@ -2255,7 +2372,7 @@ async fn run(rt: &Arc<tokio::runtime::Runtime>, loro: bool, case: &Case) -> Vec<
             let packed = if loro { OLD_LORO } else { OLD_STORE };
             Vault::unpack(rt, loro, packed).and_then(Vault::behind_a_link)
         }
-        Start::Locked => Vault::open(rt, loro, 12).await,
+        Start::Locked | Start::ByTheFirstStep => Vault::open(rt, loro, 12).await,
         Start::FewPages => Vault::with_files(rt, loro, &few_pages(12)),
         Start::Tagged => Vault::open_tagged(rt, loro).await,
         Start::Ignored => Vault::open_ignored(rt, loro).await,
@@ -2268,9 +2385,27 @@ async fn run(rt: &Arc<tokio::runtime::Runtime>, loro: bool, case: &Case) -> Vec<
     if case.steps.iter().any(held) {
         vault.app.watch_gate = Some(Arc::default());
     }
+    let jumps = |step: &Step| {
+        matches!(
+            step.act,
+            Act::OwnPageFile(_) | Act::PageToLine(_) | Act::WritesInSteps(_)
+        )
+    };
+    if case.steps.iter().any(jumps) {
+        let clock = Arc::new(JumpClock::default());
+        vault.app.boot_clock = clock.clone();
+        vault.clock = Some(clock);
+    }
     let steps = async {
         if let Start::Locked = case.vault {
-            return vault.first_start_with_a_locked_file().await;
+            return vault.first_start_with_a_locked_file(loro).await;
+        }
+        if let Start::ByTheFirstStep = case.vault {
+            let mut files = Files::new();
+            for step in &case.steps {
+                files = vault.step(*step, files).await?;
+            }
+            return vault.stop().await;
         }
         let written = vault.files()?;
         vault.app.start_app(true).await?;
@@ -2896,6 +3031,68 @@ rows! {
     row_3_heading_to_page_in_holon: heading_to_page(Side::Holon);
     row_3_heading_to_page_outside: heading_to_page(Side::Outside);
     row_3_heading_to_page_closed: heading_to_page(Side::Closed);
+    row_3_own_page_file_page_first: own_page_file::page_first(5);
+    row_3_own_page_file_page_first_and_a_copy_after_the_wait: own_page_file::page_first(60);
+    row_3_own_page_file_in_two_steps_5_s: own_page_file::two_steps(5, false);
+    row_3_own_page_file_in_two_steps_5_s_and_a_restart: own_page_file::two_steps(5, true);
+    row_3_own_page_file_in_two_steps_60_s: own_page_file::two_steps(60, false);
+    row_3_own_page_file_in_two_steps_60_s_and_a_restart: own_page_file::two_steps(60, true);
+    row_3_own_page_file_in_two_steps_section_leaves_between: own_page_file::section_leaves_between(false);
+    row_3_own_page_file_in_two_steps_section_leaves_between_and_a_restart: own_page_file::section_leaves_between(true);
+    row_3_own_page_file_in_two_steps_answer_accept_removal: own_page_file::answered(holon_conditions::FileSyncChoice::AcceptRemoval);
+    row_3_own_page_file_in_two_steps_answer_rewrite_from_store: own_page_file::answered(holon_conditions::FileSyncChoice::RewriteFromStore);
+    row_3_own_page_file_in_two_steps_drawn_1: own_page_file::drawn_two_steps(1);
+    row_3_own_page_file_in_two_steps_drawn_2: own_page_file::drawn_two_steps(2);
+    row_3_own_page_file_in_two_steps_drawn_3: own_page_file::drawn_two_steps(3);
+    row_3_own_page_file_in_two_steps_drawn_4: own_page_file::drawn_two_steps(4);
+    row_3_own_page_file_section_leaves_first: own_page_file::section_leaves_first(5);
+    row_3_own_page_file_section_leaves_first_60_s: own_page_file::section_leaves_first(60);
+    row_3_own_page_file_closed: own_page_file::closed();
+    row_1_own_page_file_first_start_old_file_first: own_page_file::first_start(true, 5);
+    row_1_own_page_file_first_start_page_file_first: own_page_file::first_start(false, 5);
+    row_1_own_page_file_first_start_and_a_copy_after_the_wait: own_page_file::first_start(true, 60);
+    row_1_own_page_file_first_start_drawn_1: own_page_file::drawn_first_start(1);
+    row_1_own_page_file_first_start_drawn_2: own_page_file::drawn_first_start(2);
+    row_1_own_page_file_first_start_drawn_3: own_page_file::drawn_first_start(3);
+    row_1_own_page_file_first_start_drawn_4: own_page_file::drawn_first_start(4);
+    row_1_own_page_file_first_start_drawn_5: own_page_file::drawn_first_start(5);
+    row_1_own_page_file_first_start_drawn_6: own_page_file::drawn_first_start(6);
+    row_1_own_page_file_first_start_drawn_7: own_page_file::drawn_first_start(7);
+    row_1_own_page_file_first_start_drawn_8: own_page_file::drawn_first_start(8);
+    row_3_own_page_file_only_a_bare_heading: own_page_file::only_a_bare_heading();
+    row_3_own_page_file_other_words: own_page_file::other_words();
+    row_3_own_page_file_older_text_with_the_section: own_page_file::older_text(true);
+    row_3_own_page_file_older_text_without_the_section: own_page_file::older_text(false);
+    row_3_own_page_file_drawn_1: own_page_file::drawn(1);
+    row_3_own_page_file_drawn_2: own_page_file::drawn(2);
+    row_3_own_page_file_drawn_3: own_page_file::drawn(3);
+    row_3_own_page_file_drawn_4: own_page_file::drawn(4);
+    row_3_own_page_file_drawn_5: own_page_file::drawn(5);
+    row_3_own_page_file_drawn_6: own_page_file::drawn(6);
+    row_3_own_page_file_drawn_7: own_page_file::drawn(7);
+    row_3_own_page_file_drawn_8: own_page_file::drawn(8);
+    row_3_own_page_file_drawn_9: own_page_file::drawn(9);
+    row_3_own_page_file_drawn_10: own_page_file::drawn(10);
+    row_3_own_page_file_drawn_11: own_page_file::drawn(11);
+    row_3_own_page_file_drawn_12: own_page_file::drawn(12);
+    row_3_own_page_file_drawn_13: own_page_file::drawn(13);
+    row_3_own_page_file_drawn_14: own_page_file::drawn(14);
+    row_3_own_page_file_drawn_15: own_page_file::drawn(15);
+    row_3_own_page_file_drawn_16: own_page_file::drawn(16);
+    row_5_a_line_that_another_file_shows_from_holon: own_page_file::late_line(true);
+    row_5_a_line_that_another_file_shows_from_a_program: own_page_file::late_line(false);
+    row_5_a_line_that_another_file_shows_drawn_1: own_page_file::drawn_late_line(1);
+    row_5_a_line_that_another_file_shows_drawn_2: own_page_file::drawn_late_line(2);
+    row_5_a_line_that_another_file_shows_drawn_3: own_page_file::drawn_late_line(3);
+    row_5_a_line_that_another_file_shows_drawn_4: own_page_file::drawn_late_line(4);
+    row_5_a_line_that_another_file_shows_drawn_5: own_page_file::drawn_late_line(5);
+    row_5_a_line_that_another_file_shows_drawn_6: own_page_file::drawn_late_line(6);
+    row_5_a_save_from_memory_of_the_page_file: own_page_file::from_memory(own_page_file::FileOf::TheNewPage);
+    row_5_a_save_from_memory_of_the_old_file: own_page_file::from_memory(own_page_file::FileOf::TheOldPage);
+    row_3_page_to_line_tag_then_move: own_page_file::to_line(own_page_file::Way::TagThenMove, false);
+    row_3_page_to_line_tag_then_move_and_an_older_save: own_page_file::to_line(own_page_file::Way::TagThenMove, true);
+    row_3_page_to_line_move_then_tag: own_page_file::to_line(own_page_file::Way::MoveThenTag, false);
+    row_3_page_to_line_move_then_tag_and_an_older_save: own_page_file::to_line(own_page_file::Way::MoveThenTag, true);
     row_3_rename_in_holon: alone(Side::Holon, Act::RenamePage(2));
     row_3_rename_outside: alone(Side::Outside, Act::RenamePage(2));
     row_3_rename_closed: alone(Side::Closed, Act::RenamePage(2));
@@ -2975,6 +3172,38 @@ rows! {
     drawn_2: drawn(2, step());
     drawn_3: drawn(3, step());
     drawn_4: drawn(4, step());
+    drawn_with_own_page_files_1: drawn(1, own_page_file::step());
+    drawn_with_own_page_files_2: drawn(2, own_page_file::step());
+    drawn_with_own_page_files_3: drawn(3, own_page_file::step());
+    drawn_with_own_page_files_4: drawn(4, own_page_file::step());
+    row_5_in_steps_new_page_at_once: program_saves::in_steps(program_saves::FileOf::NewPage, program_saves::Between::Nothing);
+    row_5_in_steps_new_page_5_s: program_saves::in_steps(program_saves::FileOf::NewPage, program_saves::Between::Awake(5));
+    row_5_in_steps_new_page_60_s: program_saves::in_steps(program_saves::FileOf::NewPage, program_saves::Between::Awake(60));
+    row_5_in_steps_new_page_and_a_restart: program_saves::in_steps(program_saves::FileOf::NewPage, program_saves::Between::AStopAndAStart);
+    row_5_in_steps_new_page_in_the_folder_at_once: program_saves::in_steps(program_saves::FileOf::NewPageInTheFolder, program_saves::Between::Nothing);
+    row_5_in_steps_new_page_in_the_folder_5_s: program_saves::in_steps(program_saves::FileOf::NewPageInTheFolder, program_saves::Between::Awake(5));
+    row_5_in_steps_new_page_in_the_folder_60_s: program_saves::in_steps(program_saves::FileOf::NewPageInTheFolder, program_saves::Between::Awake(60));
+    row_5_in_steps_new_page_in_the_folder_and_a_restart: program_saves::in_steps(program_saves::FileOf::NewPageInTheFolder, program_saves::Between::AStopAndAStart);
+    row_5_in_steps_page_that_exists_at_once: program_saves::in_steps(program_saves::FileOf::Page(1), program_saves::Between::Nothing);
+    row_5_in_steps_page_that_exists_5_s: program_saves::in_steps(program_saves::FileOf::Page(1), program_saves::Between::Awake(5));
+    row_5_in_steps_page_that_exists_60_s: program_saves::in_steps(program_saves::FileOf::Page(1), program_saves::Between::Awake(60));
+    row_5_in_steps_page_that_exists_and_a_restart: program_saves::in_steps(program_saves::FileOf::Page(1), program_saves::Between::AStopAndAStart);
+    row_5_in_steps_old_file_of_a_section_at_once: own_page_file::old_file_in_steps(program_saves::Between::Nothing);
+    row_5_in_steps_old_file_of_a_section_5_s: own_page_file::old_file_in_steps(program_saves::Between::Awake(5));
+    row_5_in_steps_old_file_of_a_section_60_s: own_page_file::old_file_in_steps(program_saves::Between::Awake(60));
+    row_5_in_steps_old_file_of_a_section_and_a_restart: own_page_file::old_file_in_steps(program_saves::Between::AStopAndAStart);
+    row_5_in_steps_drawn_1: program_saves::drawn_in_steps(1);
+    row_5_in_steps_drawn_2: program_saves::drawn_in_steps(2);
+    row_5_in_steps_drawn_3: program_saves::drawn_in_steps(3);
+    row_5_in_steps_drawn_4: program_saves::drawn_in_steps(4);
+    row_5_in_steps_drawn_5: program_saves::drawn_in_steps(5);
+    row_5_in_steps_drawn_6: program_saves::drawn_in_steps(6);
+    row_5_in_steps_drawn_7: program_saves::drawn_in_steps(7);
+    row_5_in_steps_drawn_8: program_saves::drawn_in_steps(8);
+    drawn_with_writes_in_steps_1: drawn(1, program_saves::step_in_steps());
+    drawn_with_writes_in_steps_2: drawn(2, program_saves::step_in_steps());
+    drawn_with_writes_in_steps_3: drawn(3, program_saves::step_in_steps());
+    drawn_with_writes_in_steps_4: drawn(4, program_saves::step_in_steps());
 }
 
 /// Known red in some runs: one line stands in the file of its old page and in

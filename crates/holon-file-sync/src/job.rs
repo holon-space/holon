@@ -409,6 +409,8 @@ pub(crate) struct JobEnd {
     /// It waits for the last lines of the page, see [`TailBefore`].
     /// The text can be the one at the new name of the file.
     pub tail_waits: Option<(Stamp, TextHash)>,
+    /// As [`crate::decide::Marks::waits_beside`].
+    pub waits_beside: Option<FileKey>,
     /// `None`: no view, or one that told nothing of the page.
     pub page_seen: Option<PageSeen>,
     /// The last view of `page_seen` had a line that is not loaded or below no

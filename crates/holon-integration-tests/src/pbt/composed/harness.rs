@@ -1711,6 +1711,14 @@ impl<S: ComposedSlice> ComposedSut<S> {
         self.rt.block_on(sut_ids(&self.caps)).len()
     }
 
+    /// The text of `doc`'s file as it is on disk now.
+    pub fn file_on_disk(&self, doc: &EntityUri) -> String {
+        use holon_pbt_core::capabilities::SutEditorSaves;
+        self.rt
+            .block_on(self.caps.on_disk(doc))
+            .unwrap_or_else(|| panic!("{doc} has no file"))
+    }
+
     /// The live cap set this SUT's `CapMap` actually provides. The windowed
     /// harness feeds this into the oracle (`wide_e2e_windowed_ref`) so
     /// `aggregate_transitions` narrows the generated alphabet to exactly

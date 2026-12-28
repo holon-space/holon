@@ -1192,7 +1192,8 @@ impl FileSync {
     /// The path of each text that a read found and that waits for its take-in:
     /// none at rest.
     pub fn texts_waiting(&self) -> impl Iterator<Item = &FileKey> {
-        (self.texts_read.iter()).flat_map(move |(file, texts)| {
+        let owed = |(file, _): &(&FileKey, _)| !self.waits_beside_a_section(file.as_str());
+        (self.texts_read.iter().filter(owed)).flat_map(move |(file, texts)| {
             let seen = self.text_of(ON_DISK, file.as_str(), "seen");
             let waits = move |read: &&TextRead| {
                 let text = read.seen();

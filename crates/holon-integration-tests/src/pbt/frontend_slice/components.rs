@@ -5488,9 +5488,19 @@ impl SutSeamMutate for HeadlessFrontendComponent {
         let pasted = holon_orgmode::subtree::prepend_subtree(&target, &section);
         self.write_org_file_and_await_ingest(&target_path, &pasted, SEAM)
             .await;
-        self.await_ids_of_paste(&target_path, &section, &pasted, SEAM)
+        let new_ids = self
+            .await_ids_of_paste(&target_path, &section, &pasted, SEAM)
             .await;
         self.settle_projections("paste_block_copy").await;
+
+        let mut on_disk = self.read_vault_file(&target_path, SEAM).await;
+        for (new, old) in new_ids.iter().zip(ids_in(&section)) {
+            on_disk = on_disk.replacen(&format!(":ID: {new}"), &format!(":ID: {old}"), 1);
+        }
+        assert_eq!(
+            on_disk, pasted,
+            "[{SEAM}] {target_path:?} differs in more than the new ids from what the editor wrote"
+        );
     }
 
     async fn edit_block_copy(
@@ -5586,8 +5596,15 @@ struct CutPaste {
 
 impl HeadlessFrontendComponent {
     /// Waits until each line of `section`, pasted into the file at `path` with
-    /// the text `pasted`, has an id of its own there.
-    async fn await_ids_of_paste(&self, path: &Path, section: &str, pasted: &str, seam: &str) {
+    /// the text `pasted`, has an id of its own there, and returns these ids in
+    /// file order.
+    async fn await_ids_of_paste(
+        &self,
+        path: &Path,
+        section: &str,
+        pasted: &str,
+        seam: &str,
+    ) -> Vec<String> {
         self.clock().jump(Duration::from_secs(30));
         let pasted_ids = ids_in(section);
         let known = ids_in(pasted);
@@ -5615,6 +5632,7 @@ impl HeadlessFrontendComponent {
             .lock()
             .expect("ids_of_pasted_lines lock")
             .extend(new_ids.iter().map(|id| EntityUri::block(id)));
+        new_ids
     }
 
     async fn doc_file(&self, doc: &EntityUri, seam: &str) -> PathBuf {
@@ -7351,6 +7369,7 @@ impl HeadlessFrontendComponent {
             // `set_focus` + `open_active_editor` already model.
             Some(resolver) => Arc::new(OpDispatchWriter::with_frontend(
                 self.reactive(),
+                driver.clone(),
                 resolver.clone(),
             )),
             None => Arc::new(OpDispatchWriter::new(self.engine())),

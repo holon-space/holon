@@ -1069,6 +1069,7 @@ impl<'p> JobRun<'p> {
                         return Ok(None);
                     }
                     self.end.tail_waits = plan.marks.tail_waits;
+                    self.end.waits_beside = plan.marks.waits_beside.clone();
                     return Ok(Some(Read {
                         disk,
                         path,

@@ -25,6 +25,8 @@ use crate::pbt::file_adapter_state::EmptiedFile;
 use crate::pbt::file_adapter_state::edited_since;
 use crate::pbt::reference_state::ReferenceState;
 use crate::pbt::transitions::move_block_between_files::can_be_cut;
+use crate::pbt::types::apply_org_headline_tag_split;
+use crate::pbt::types::drop_marks_across_title_and_body;
 
 /// No step raises one of these: a line in two files is two lines. The model
 /// governs them in every state, so one that comes is red.
@@ -114,12 +116,25 @@ impl ReferenceState {
             .into_iter()
             .map(|pair| ModelCopy {
                 block_bare: pair.original.id().to_string(),
-                source: pair.source_doc.map(|doc| (file_name_of(self, &doc), doc)),
+                source: pair.source_doc.map(|doc| {
+                    let line = self.line_in_org(&pair.original);
+                    (file_name_of(self, &doc), doc, line)
+                }),
                 copy_bare: pair.copy.id().to_string(),
+                copy_line: self.line_in_org(&pair.copy),
                 copy_file: file_name_of(self, &pair.copy_doc),
                 copy_doc: pair.copy_doc,
             })
             .collect()
+    }
+
+    /// `id` as an org file can hold it, also when the line was there at the
+    /// boot, which `org_blocks` leaves out.
+    fn line_in_org(&self, id: &EntityUri) -> Block {
+        let mut line = self.domain.block_state.blocks[id].clone();
+        drop_marks_across_title_and_body(&mut line);
+        apply_org_headline_tag_split(&mut line);
+        line
     }
 
     /// `id` and every block below it, as a file lists them.

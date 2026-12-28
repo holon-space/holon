@@ -95,7 +95,10 @@ enum DispatchSink {
     /// and MCP `send_key_chord` dispatch through. (MCP's raw-op tools
     /// `execute_operation`/`execute_command` go through `HolonService` below
     /// this seam and deliberately do not move UI focus.)
-    Frontend(Arc<ReactiveEngine>),
+    Frontend {
+        reactive: Arc<ReactiveEngine>,
+        driver: Arc<dyn UserDriver>,
+    },
 }
 
 impl OpDispatchWriter {
@@ -119,9 +122,14 @@ impl OpDispatchWriter {
     /// `ReactiveEngine` so the structural focus handoff happens. Used wherever
     /// a frontend exists but the keystroke writer cannot be — SqlOnly, where
     /// `KeystrokeBlockTreeWriter` has no `MutableText` to press against.
-    pub fn with_frontend(reactive: Arc<ReactiveEngine>, resolver: IdResolver) -> Self {
+    /// `driver` clicks the line before a chord-bound op.
+    pub fn with_frontend(
+        reactive: Arc<ReactiveEngine>,
+        driver: Arc<dyn UserDriver>,
+        resolver: IdResolver,
+    ) -> Self {
         Self {
-            sink: DispatchSink::Frontend(reactive),
+            sink: DispatchSink::Frontend { reactive, driver },
             resolver,
         }
     }
@@ -129,6 +137,19 @@ impl OpDispatchWriter {
     /// Resolve an oracle-space id to its SUT-space id.
     fn resolve(&self, id: &EntityUri) -> EntityUri {
         holon_pbt_core::types::resolve_sut_id(&self.resolver, id)
+    }
+
+    /// Click the line, as a person does before Tab or Alt+Up. The oracle models
+    /// this click in `model_chord_click_focus`. The storage rung has no focus
+    /// to move.
+    async fn click_line(&self, id: &EntityUri) {
+        if let DispatchSink::Frontend { driver, .. } = &self.sink {
+            let resolved = self.resolve(id);
+            driver
+                .click_entity(&resolved, "main")
+                .await
+                .unwrap_or_else(|e| panic!("click on {resolved} failed: {e:#}"));
+        }
     }
 
     async fn execute(&self, op: &str, params: StorageEntity) {
@@ -150,7 +171,7 @@ impl OpDispatchWriter {
                 .execute_operation(&entity, op, params, holon_api::OpOrigin::User)
                 .await
                 .map(|_| ()),
-            DispatchSink::Frontend(reactive) => {
+            DispatchSink::Frontend { reactive, .. } => {
                 // Awaiting door normally; the fire-and-forget one production
                 // GPUI handlers use while the composed keystone has this engine
                 // armed for an interleaved transition kind.
@@ -196,10 +217,12 @@ impl SutBlockTreeWrite for OpDispatchWriter {
     }
 
     async fn apply_indent(&self, id: &EntityUri) {
+        self.click_line(id).await;
         self.execute("indent", self.id_only(id)).await;
     }
 
     async fn apply_outdent(&self, id: &EntityUri) {
+        self.click_line(id).await;
         // The dispatch floor sees the ADR 0028 D1 page-boundary refusal RAW
         // (its keystroke twin below sees the same refusal through the driver).
         // It is a modelled no-op, not a failure — see
@@ -216,10 +239,12 @@ impl SutBlockTreeWrite for OpDispatchWriter {
     }
 
     async fn apply_move_up(&self, id: &EntityUri) {
+        self.click_line(id).await;
         self.execute("move_up", self.id_only(id)).await;
     }
 
     async fn apply_move_down(&self, id: &EntityUri) {
+        self.click_line(id).await;
         self.execute("move_down", self.id_only(id)).await;
     }
 }
@@ -594,7 +619,7 @@ mod split_focus_handoff_tests {
         );
 
         let mid = ids_and_contents(&comp).await;
-        OpDispatchWriter::with_frontend(comp.reactive(), resolver)
+        OpDispatchWriter::with_frontend(comp.reactive(), comp.driver(), resolver)
             .apply_split_block(&beta, 0)
             .await;
         comp.settle().await;

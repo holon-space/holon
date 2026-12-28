@@ -288,6 +288,22 @@ fn page_view(
         });
     };
     let r = &readers[i];
+    if planted_faults::fault!(
+        "holon-file-sync-ports::loro-shows-a-line-as-a-page",
+        !r.is_page(node)?
+            && planted_faults::fault!(
+                "holon-file-sync-ports::loro-takes-each-block-above-for-a-page",
+                match r.page_of(node)? {
+                    Ok(page) => page.is_some() || r.container().is_some(),
+                    Err(()) => false,
+                },
+                r.parent(r.shown(node)?).is_some()
+            ),
+        false
+    ) {
+        used.insert(i);
+        return Ok(PageView::Absent);
+    }
     let Some((blocks, below)) = r.subtree(node)? else {
         return Ok(PageView::OrderNotKnown);
     };

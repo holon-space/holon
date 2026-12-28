@@ -20,6 +20,7 @@ use super::TookOff;
 use super::absent_page;
 use super::as_shipped;
 use super::base_now;
+use super::file_of_page;
 use super::holds_base_lines;
 use super::ids_now;
 use super::moved;
@@ -116,6 +117,9 @@ pub(super) fn answer_case(answer: &Answer, facts: &Facts<'_>) -> Option<()> {
 pub(super) enum TakeCase<'a> {
     /// Nothing to decide now; the record stays as it is.
     Wait,
+    /// The file has the title of its page only. The named one still shows the
+    /// page as a line with its lines.
+    WaitBeside(Option<FileKey>),
     /// Nothing to decide, and the refusal of the record has no reason any more.
     Unrefused,
     /// The page and its file are both gone.
@@ -504,8 +508,24 @@ fn take_case<'a>(job: &Job, facts: &Facts<'a>) -> TakeCase<'a> {
         base.is_none() && store_lines.is_some() && !never_had_them(facts, &file),
         false
     );
+    let section = store_lines.zip(facts.line_of);
+    let old = section.and_then(|(_, on)| file_of_page(on, facts));
+    // Then this file is the place of the cut lines, though it shows none.
+    let was_cut = planted_faults::fault!(
+        "holon-file-sync::the-new-file-of-a-line-waits-after-its-old-file-cut-it",
+        (section.zip(old))
+            .is_some_and(|((blocks, _), old)| cut_in(&old.lines, &blocks[0].block.id)),
+        false
+    );
+    let lines_come_later = section.is_some() && !was_cut && !facts.record.is_some_and(was_home);
     let base = if parsed.blocks.len() > 1 {
         base
+    } else if planted_faults::fault!(
+        "holon-file-sync::the-new-file-of-a-line-is-asked-about-before-its-lines-come",
+        lines_come_later,
+        false
+    ) {
+        return TakeCase::WaitBeside(old.map(|old| old.file.clone()));
     } else if accept_removal {
         match (base, store_lines) {
             // The user saw this page and said that its lines go.
@@ -517,7 +537,7 @@ fn take_case<'a>(job: &Job, facts: &Facts<'a>) -> TakeCase<'a> {
             },
             (base, _) => base,
         }
-    } else if emptied && !joined || (base_has_lines && holds_base_lines(&file, facts)) {
+    } else if emptied && !joined && !was_cut || (base_has_lines && holds_base_lines(&file, facts)) {
         return TakeCase::Refuse(Cause::Emptied);
     } else {
         base
@@ -1036,6 +1056,11 @@ pub(super) fn take_plan(job: &Job, facts: &Facts<'_>) -> Plan {
     }
     match case {
         TakeCase::Wait => nothing(facts),
+        TakeCase::WaitBeside(old) => {
+            let mut plan = nothing(facts);
+            plan.marks.waits_beside = old.clone();
+            plan
+        }
         TakeCase::Unrefused => {
             let mut plan = nothing(facts);
             plan.marks.refusal = None;
@@ -2773,7 +2798,7 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
             "holon-file-sync::the-file-that-lacks-a-line-does-not-hear-that-it-is-a-page-again",
             {
                 let below = store_blocks.iter().flat_map(|blocks| &blocks[1..]);
-                let waits = below.map(|b| &b.block.id).filter(|id| cut_in(on, id));
+                let waits = below.map(|b| &b.block.id).filter(|id| cut_in(on.marks, id));
                 let marks = told.entry(on.file).or_default();
                 marks.extend(waits.chain([&page]).map(|id| (id.clone(), LineMark::Copy)));
             },
@@ -2932,16 +2957,24 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
 
 /// The take-in of this file saw that the line was cut from it, and the line
 /// waits.
-fn cut_in(holder: &moves::Holder<'_>, line: &LineId) -> bool {
-    matches!(
-        holder.marks.get(line),
-        Some(LineMark::Waits { was: Some(_), .. })
+pub(crate) fn cut_in(marks: &moves::Marks, line: &LineId) -> bool {
+    matches!(marks.get(line), Some(LineMark::Waits { was: Some(_), .. }))
+}
+
+/// The file showed its page once. A refusal, or a first take-in without an end,
+/// leaves a record too.
+fn was_home(record: &FileRecord) -> bool {
+    planted_faults::fault!(
+        "holon-file-sync::every-record-counts-as-a-home",
+        !record.only_refused(),
+        true
     )
 }
 
-/// The old file of a line stands, and no file shows the line: it is a page
-/// again. The file of the page that has the line. With a record of the old file
-/// and no cut, Holon did not write the line yet.
+/// The old file of a line stands: the line is a page again, also while another
+/// file shows it. The file of the page that has the line. With a file that
+/// was its home, and no cut, somebody made the page a line in Holon: it stays
+/// one.
 fn page_again<'h, 'a>(
     job: &Job,
     page: &PageId,
@@ -2951,13 +2984,13 @@ fn page_again<'h, 'a>(
 ) -> Option<&'h moves::Holder<'a>> {
     let on = facts.line_of?;
     let holder = holders.iter().find(|h| h.page == on)?;
+    let of_page = (facts.records.values().map(|r| &**r)).filter(|r| r.page == *page);
     let came_back = matches!(job, Job::TakeIn(_))
         && !facts.text_went
         && !facts.view.older_than_known
         && planted_faults::fault!(
             "holon-file-sync::a-line-that-is-cut-beside-its-old-file-is-a-page-again",
-            cut_in(holder, page)
-                || facts.record.is_none() && facts.records.values().all(|r| r.page != *page),
+            cut_in(holder.marks, page) || !(facts.record.into_iter()).chain(of_page).any(was_home),
             true
         );
     // shortcut: a page of a shared document, and an old file with other tags
@@ -2967,29 +3000,17 @@ fn page_again<'h, 'a>(
             matches!(write, BlockWrite::SetField { block, field: BlockWriteField::Tags, .. }
                 if block == page)
         });
-    // shortcut: a file that has a new name which no look found counts as gone.
-    // Upgrade when the job reads the new path.
-    let went = |h: &moves::Holder<'_>| {
-        planted_faults::fault!(
-            "holon-file-sync::a-file-that-went-still-shows-the-line-of-an-old-file",
-            matches!(facts.others.get(h.file), Some(other) if matches!(other.now, DiskSeen::Gone(_))),
-            false
-        )
-    };
-    let lacks = |h: &moves::Holder<'_>| {
-        !h.shows(page) && (went(h) || !h.names_unread(page)) && !h.open.has(page)
-    };
-    let no_file_shows_it = planted_faults::fault!(
-        "holon-file-sync::a-line-that-its-file-shows-is-a-page-again-beside-its-old-file",
-        holders.iter().all(lacks),
-        true
-    );
     (came_back
         && !stays
         && planted_faults::fault!(
             "holon-file-sync::a-line-whose-old-file-came-back-first-stays-a-line",
-            no_file_shows_it,
+            true,
             false
+        )
+        && planted_faults::fault!(
+            "holon-file-sync::a-line-is-no-page-again-while-another-file-shows-it",
+            true,
+            (holders.iter()).all(|h| !h.shows(page) && !h.names_unread(page) && !h.open.has(page))
         ))
     .then_some(holder)
 }

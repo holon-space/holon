@@ -30,7 +30,7 @@ use crate::waiting_notices_pbt::HeldFiles;
 
 const OTHER_FILES: usize = 20;
 const LINES: usize = 20;
-const JOURNALS: &str = "block:journals";
+pub(crate) const JOURNALS: &str = "block:journals";
 pub(crate) const LATE: &str = "block:late-page";
 pub(crate) const LATE_TEXT: &str = "* Late\n:PROPERTIES:\n:ID: late-page\n:END:\n";
 const TOLD_LATE: Duration = Duration::from_secs(60);
@@ -44,6 +44,14 @@ async fn count(engine: &holon::api::BackendEngine, sql: &str) -> i64 {
         .unwrap_or_else(|| panic!("{sql} gives no number"))
 }
 
+pub(crate) async fn main_shows(engine: &holon::api::BackendEngine) -> Option<Value> {
+    let sql = "SELECT h.block_id AS block_id FROM navigation_cursor c \
+               JOIN navigation_history h ON h.id = c.history_id WHERE c.region = 'main'";
+    let rows = engine.db_handle().query(sql, HashMap::new()).await;
+    let rows = rows.expect("read what Main shows");
+    rows.first().and_then(|row| row.get("block_id")).cloned()
+}
+
 pub(crate) struct App {
     pub(crate) engine: Arc<holon::api::BackendEngine>,
     pub(crate) injector: fluxdi::Injector,
@@ -52,14 +60,6 @@ pub(crate) struct App {
 }
 
 impl App {
-    async fn main_shows(&self) -> Option<Value> {
-        let sql = "SELECT h.block_id AS block_id FROM navigation_cursor c \
-                   JOIN navigation_history h ON h.id = c.history_id WHERE c.region = 'main'";
-        let rows = self.engine.db_handle().query(sql, HashMap::new()).await;
-        let rows = rows.expect("read what Main shows");
-        rows.first().and_then(|row| row.get("block_id")).cloned()
-    }
-
     /// From now on each pass from the documents to the database that brings the
     /// new block [`LATE`] fails as a whole.
     pub(crate) async fn refuse_late(&self) {
@@ -172,7 +172,7 @@ async fn start_with(
 
 async fn home_shows(vault: &Path, state: &Path, crdt: bool, home: &str) {
     let app = start(vault, state, crdt, true).await;
-    let main = app.main_shows().await;
+    let main = main_shows(&app.engine).await;
     let told: Vec<String> = app
         .conditions
         .current()
@@ -251,7 +251,11 @@ async fn a_quit_while_home_waits(crdt: bool) {
 
     let (release, released) = tokio::sync::watch::channel(false);
     let app = start_with(&vault, ground.path(), crdt, false, Some(released)).await;
-    assert_eq!(app.main_shows().await, None, "Home does not wait any more");
+    assert_eq!(
+        main_shows(&app.engine).await,
+        None,
+        "Home does not wait any more"
+    );
     let began = Instant::now();
     // The read ends after the file sync was told to stop. With Loro that comes
     // after half of the write-back's time: the projection does not run yet.
@@ -291,7 +295,7 @@ async fn a_start_ends_when_the_database_refuses_home() {
     release.send_replace(true);
     app.until_told(ConditionKind::SQL_PROJECTION_FAILED).await;
     app.until_told(ConditionKind::HOME_NOT_SET).await;
-    assert_eq!(app.main_shows().await, None);
+    assert_eq!(main_shows(&app.engine).await, None);
     app.stop_after_refusal().await;
 }
 
@@ -341,7 +345,7 @@ async fn home_comes_with_the_take_in(crdt: bool, other: Other) {
         .await;
     let mut ended: Option<Instant> = None;
     let home = loop {
-        if let Some(home) = app.main_shows().await {
+        if let Some(home) = main_shows(&app.engine).await {
             break home;
         }
         if ended.is_none() && sync.handle.state().borrow().stage == Stage::Ready {

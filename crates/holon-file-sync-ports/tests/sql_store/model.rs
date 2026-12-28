@@ -682,6 +682,20 @@ impl Model {
                 {
                     return damaged(&cause[0]);
                 }
+                let page_above = || {
+                    let mut above = seen.above(p).into_iter().rev();
+                    above.find(|a| tag(a) || seen.is_page(a))
+                };
+                if !tag(p)
+                    && !seen.is_page(p)
+                    && let Some(above) = page_above()
+                {
+                    return if tag(&above) {
+                        damaged(&above)
+                    } else {
+                        PageView::Absent
+                    };
+                }
                 let (blocks, below) = seen.parts(p);
                 if let Some(x) = blocks
                     .iter()

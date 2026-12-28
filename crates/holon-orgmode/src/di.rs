@@ -44,12 +44,18 @@ impl OrgModeConfig {
     }
 }
 
+/// An app started from the macOS Dock may hold 256 open files.
+const READS_AT_ONCE: usize = 8;
+
 /// Write each of `config.seed_assets` whose `#+ID` no org file in the vault
 /// declares, through the `FileSystem` port. Keyed on the id, not the file name,
 /// so a page the user moved into another file is not written a second time.
 /// Never writes over an existing file at the asset's path.
 /// Reads each file only up to its first headline, where the id carriers end.
 /// Must finish before the file sync lists the vault.
+///
+/// Errs, and writes nothing more, when an asset has no page and a file cannot
+/// be read: the page may stand in that file.
 pub async fn seed_default_org_assets(
     fs: &dyn holon_filesystem::FileSystem,
     config: &OrgModeConfig,
@@ -69,31 +75,36 @@ pub async fn seed_default_org_assets(
     )
     .await
     .with_context(|| format!("scanning {}", root.display()))?;
-    let org = &org;
-    let ids = futures::future::join_all(scanned.files.iter().map(|path| async move {
-        let header = fs
-            .read_lines_until(path, holon_org_format::is_headline)
-            .await;
-        let id = header
-            .map_err(anyhow::Error::from)
-            .and_then(|header| org.doc_id_from_content(&header));
-        (path, id)
-    }))
-    .await;
     let mut declared = std::collections::HashSet::new();
-    for (path, id) in ids {
-        match id {
-            Ok(Some(id)) => {
-                declared.insert(id);
+    let mut unread = None;
+    for files in scanned.files.chunks(READS_AT_ONCE) {
+        let headers = files.iter().map(|path| async move {
+            let header = fs
+                .read_lines_until(path, holon_org_format::is_headline)
+                .await;
+            (path, header)
+        });
+        for (path, header) in futures::future::join_all(headers).await {
+            let header = match header {
+                Ok(header) => header,
+                Err(e) => {
+                    unread.get_or_insert((path, e));
+                    continue;
+                }
+            };
+            match org.doc_id_from_content(&header) {
+                Ok(Some(id)) => {
+                    declared.insert(id);
+                }
+                Ok(None) => {}
+                // The scan that follows raises this file's error where the
+                // user sees it.
+                Err(e) => tracing::warn!(
+                    file = %path.display(),
+                    "the seed cannot read this file's `#+ID`, so it does not count as holding a \
+                     seeded page: {e:#}"
+                ),
             }
-            Ok(None) => {}
-            // The scan that follows raises this file's error where the user
-            // sees it.
-            Err(e) => tracing::warn!(
-                file = %path.display(),
-                "the seed cannot read this file's `#+ID`, so it does not count as holding a \
-                 seeded page: {e:#}"
-            ),
         }
     }
     fs.create_dir_all(root)
@@ -115,6 +126,13 @@ pub async fn seed_default_org_assets(
                  that file and does not write the asset"
             );
             continue;
+        }
+        if let Some((file, e)) = &unread {
+            anyhow::bail!(
+                "Holon did not write its default page {filename}, because it could not read {} \
+                 ({e})",
+                file.display()
+            );
         }
         fs.write(&path, content.as_bytes())
             .await

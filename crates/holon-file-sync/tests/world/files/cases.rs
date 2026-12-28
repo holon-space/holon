@@ -16462,35 +16462,29 @@ fn files_the_old_file_of_a_line_goes_beside_a_file_that_nobody_can_read() {
     in_orders(steps, 2);
 }
 
-/// The opposites: a person cuts the line while its old file can still stand
-/// from before, cuts it when no old file is there, or makes a file of the page
-/// while the other file still shows the line.
+/// The opposite: a person cuts the line while its old file can still stand from
+/// before, or when no old file is there.
 #[test]
-fn files_a_line_with_or_without_its_old_file_is_no_page_again() {
+fn files_a_line_cut_with_or_without_its_old_file_is_no_page_again() {
     let to_line = ToLine("p1", "p2", 0);
     let cuts = (0..12).map(|go| vec![to_line, Go(go), Edit(B, Op::Delete, 2), Rest]);
-    let without = [
-        vec![to_line, Rest, Edit(B, Op::Delete, 2), Rest],
-        vec![to_line, Rest, NewFile(A, Some("p1")), Rest],
-        vec![
-            to_line,
-            Rest,
-            NewFile(A, Some("p1")),
-            Edit(B, Op::Append, 0),
-            Rest,
-        ],
-        // An editor has the old file open and saves it with all its lines.
-        vec![Open(A), to_line, Rest, SaveOpen(Op::Append, 1), Rest],
-    ];
+    let without = [vec![to_line, Rest, Edit(B, Op::Delete, 2), Rest]];
     in_orders(cuts.chain(without), 3);
-    // The nine rules permit a page too, but its file shows the line.
+}
+
+/// A program or an open editor saves the old file of a line while the other
+/// file still shows the line. With a record of the old file it stays a line.
+/// After Holon took the file away it is a page again, and one copy with an id
+/// of its own stays in the other file.
+#[test]
+fn files_a_line_stays_one_beside_the_record_of_its_old_file_else_is_a_page_with_one_copy() {
+    let to_line = ToLine("p1", "p2", 0);
+    let with_record = [Open(A), to_line, SaveOpen(Op::Append, 1), Rest];
+    in_orders([with_record.to_vec()], 3);
     for org in [false, true] {
         for order in ORDERS {
-            let steps = [Open(A), to_line, Rest, SaveOpen(Op::Append, 1), Rest];
-            let seen = Files::new(org, order).run(&steps).expect("no rule breaks");
-            let is_line = seen.store["p2"]
-                .iter()
-                .any(|l| l.id.as_deref() == Some("p1"));
+            let seen = (Files::new(org, order).run(&with_record)).expect("no rule breaks");
+            let is_line = (seen.store["p2"].iter()).any(|line| line.id.as_deref() == Some("p1"));
             let is_page = seen.store.contains_key("p1");
             assert_eq!(
                 (is_line, is_page),
@@ -16500,6 +16494,181 @@ fn files_a_line_with_or_without_its_old_file_is_no_page_again() {
             );
         }
     }
+    let saved = vec![Open(A), to_line, Rest, SaveOpen(Op::Append, 1), Rest];
+    // Holon refuses the first text of the old file, so its record is no sync.
+    let refused_first = vec![
+        Open(A),
+        to_line,
+        Rest,
+        SaveOpen(Op::Append, 1),
+        Unparsable(A, true),
+        Rest,
+        Unparsable(A, false),
+        Rest,
+    ];
+    let and_cut = [refused_first.clone(), vec![Edit(B, Op::Delete, 2), Rest]].concat();
+    let pages_again = [saved, refused_first];
+    let comes = [
+        vec![to_line, Rest, NewFile(A, Some("p1")), Rest],
+        vec![
+            to_line,
+            Rest,
+            NewFile(A, Some("p1")),
+            Edit(B, Op::Append, 0),
+            Rest,
+        ],
+        and_cut,
+    ];
+    in_orders(comes, 3);
+    are_pages_with_copies(&pages_again, 1..=1);
+}
+
+/// The page p1 is back from its old file, and so many copies with an id of
+/// their own stay in the other file.
+fn are_pages_with_copies(cases: &[Vec<Step>], copies: std::ops::RangeInclusive<usize>) {
+    in_orders(cases.iter().cloned(), 3);
+    let mut wrong = Vec::new();
+    for org in [false, true] {
+        for order in ORDERS {
+            for steps in cases {
+                let seen = (Files::new(org, order).run(steps)).expect("no rule breaks");
+                let lines = seen.store["p2"].iter().filter(|line| line.text == "a");
+                let ids: Vec<_> = lines.map(|line| line.id.as_deref()).collect();
+                if !seen.store.contains_key("p1")
+                    || !copies.contains(&ids.len())
+                    || ids.contains(&Some("p1"))
+                {
+                    wrong.push(format!("{org} {order:?} {steps:?}: {:?}", seen.store));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The first take-in of the old file fails or has no known end: its record does
+/// not say that the file showed the page.
+#[test]
+fn files_a_line_whose_old_file_has_a_first_take_in_without_an_end_is_a_page_again() {
+    let calls = [Kind::Apply, Kind::SaveRecords];
+    let cases = calls.into_iter().flat_map(|call| {
+        [Fault::Before, Fault::After].map(|end| {
+            vec![
+                Open(A),
+                ToLine("p1", "p2", 0),
+                Rest,
+                SaveOpen(Op::Append, 1),
+                Fails(call, end),
+                Rest,
+            ]
+        })
+    });
+    let cases = Vec::from_iter(cases);
+    each_step_did(&stats_of(cases.iter().cloned(), 3));
+    // After an unknown end no copy stays: the page has all lines.
+    are_pages_with_copies(&cases, 0..=1);
+}
+
+/// A refused copy goes with the old file. A program that saves it again
+/// afterwards makes the line a page again.
+#[test]
+fn files_a_program_saves_a_refused_copy_again_after_it_went_with_the_page() {
+    for org in [false, true] {
+        for order in ORDERS {
+            let mut files = Files::new(org, order);
+            files.start();
+            files.rest().expect("the two sides meet");
+            for step in [CopyFile(A, C), Rest, Open(C), ToLine("p1", "p2", 0), Rest] {
+                match step {
+                    Rest => _ = files.rest().expect("no rule breaks"),
+                    step => files.step(step),
+                }
+            }
+            assert_eq!(files.disk.text(C), None, "the copy went");
+            // In org the title is the name of the file. The judge knows no
+            // reason for the notice that tells the old one.
+            files.step(SaveOpen(Op::Append, 1));
+            files.pass(Duration::from_secs(600));
+            let store = files.store_view();
+            let notices = notices_of(files.core.as_ref().unwrap());
+            let case = format!("{org} {order:?}: {store:?}, {notices:?}");
+            let page = (store.get("p1")).unwrap_or_else(|| panic!("no page, {case}"));
+            let ids: Vec<_> = page.iter().map(|l| l.id.as_deref().unwrap()).collect();
+            assert_eq!(ids, ["l1", "l2", "l3"], "{case}");
+            assert!(page[1].text.starts_with("w2 "), "the word, {case}");
+            let left = store["p2"].iter().map(|l| &*l.text);
+            let left: Vec<_> = left
+                .filter(|text| !["w4", "w5", "w6"].contains(text))
+                .collect();
+            assert!(left.is_empty() || left == ["a"], "{case}");
+            let old_title = |n: &Notice| matches!(n.what, What::OldTitle(_));
+            assert!(notices.iter().all(old_title), "{case}");
+        }
+    }
+}
+
+/// The file of an empty page was its home too: it does not make the line a page
+/// again before Holon took it away.
+#[test]
+fn files_an_empty_page_that_a_person_makes_a_line_stays_one_beside_its_file() {
+    const LEFT: &str = "not as the person left it: p2";
+    const OLD_NAME: &str = "p3 has the title f and the file e.outline";
+    let mut old_names = 0;
+    let (mut lines, mut pages, mut early) = (0, 0, BTreeSet::new());
+    for org in [false, true] {
+        for order in ORDERS {
+            for (below, saved, crash, go) in (0..2).flat_map(|n| {
+                (0..12)
+                    .flat_map(move |go| [0, 1, 2, 3].map(|m| (n == 1, m & 1 == 1, m & 2 == 2, go)))
+            }) {
+                let mut steps = vec![EmptyPage("e"), Rest, ToLine("p3", "p2", 0)];
+                steps.extend(below.then_some(Holon("p2", Op::AddBelow, 2)));
+                steps.extend(saved.then_some(FileTitle("e.outline", "f")));
+                steps.push(Go(go));
+                steps.extend(crash.then_some(Crash(0)));
+                steps.push(Rest);
+                let case = format!("{org} {order:?} {steps:?}");
+                let mut files = Files::new(org, order);
+                // The judge does not know that the line takes the new title of
+                // its file.
+                match files.run(&steps) {
+                    Err(e) if saved && e.iter().all(|(_, why)| why.starts_with(LEFT)) => {}
+                    // The stop took the move away. The file of an empty page
+                    // keeps its name beside a new title, without a move too.
+                    Err(e) if saved && crash && matches!(&*e, [(11, why)] if why == OLD_NAME) => {
+                        old_names += 1;
+                    }
+                    end => _ = end.unwrap_or_else(|e| panic!("{case}: {e:?}")),
+                }
+                let store = files.store_view();
+                // The stop came before the move was saved.
+                if crash && store.contains_key("p3") {
+                    let is_line = |l: &Line| l.id.as_deref() == Some("p3");
+                    assert!(!store["p2"].iter().any(is_line), "{case}: {store:?}");
+                    assert!(files.disk.text("e.outline").is_some(), "{case}");
+                    pages += 1;
+                    early.insert(go);
+                    continue;
+                }
+                lines += 1;
+                let mut texts: Vec<_> = store["p2"].iter().map(|l| &*l.text).collect();
+                let at = store["p2"]
+                    .iter()
+                    .position(|l| l.id.as_deref() == Some("p3"));
+                let title = texts.remove(at.unwrap_or_else(|| panic!("{case}: {store:?}")));
+                assert!(title == "e" || saved && title == "f", "{case}: {title}");
+                if below {
+                    texts.remove(at.unwrap());
+                }
+                assert_eq!(texts, ["w4", "w5", "w6"], "{case}");
+                assert!(!store.contains_key("p3"), "{case}: {store:?}");
+                assert_eq!(files.disk.text("e.outline"), None, "{case}");
+            }
+        }
+    }
+    println!("{old_names} times the title f in e.outline");
+    println!("a line {lines} times, a page after a stop {pages} times, after {early:?} answers");
+    assert!(lines > pages, "{lines} {pages}");
 }
 
 /// The opposite: the line is a page again when the old file comes back, or

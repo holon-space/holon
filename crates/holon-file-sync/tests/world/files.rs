@@ -5921,6 +5921,8 @@ impl Files {
         {
             return None;
         }
+        // No other file has the page now.
+        self.ledger.copies.remove(name);
         let before = self.files_view();
         self.disk.create(name, text);
         self.ledger.is_there_again(text);

@@ -104,6 +104,15 @@ fn present(k: &Known, id: &EntityUri) -> anyhow::Result<bool> {
     }
 }
 
+fn has_page_above(k: &Known, line: &EntityUri) -> anyhow::Result<bool> {
+    for above in k.chain(line)? {
+        if k.is_page(above)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn page_view(k: &Known, page: &EntityUri) -> anyhow::Result<PageView> {
     if !present(k, page)? {
         return Ok(PageView::Absent);
@@ -115,6 +124,18 @@ fn page_view(k: &Known, page: &EntityUri) -> anyhow::Result<PageView> {
         .rev()
         .map(|id| k.block_above(id).cloned())
         .collect::<anyhow::Result<Vec<_>>>()?;
+    if planted_faults::fault!(
+        "holon-file-sync-ports::sql-shows-a-line-as-a-page",
+        !k.is_page(page)?
+            && planted_faults::fault!(
+                "holon-file-sync-ports::sql-takes-each-block-above-for-a-page",
+                has_page_above(k, page)?,
+                !above.is_empty()
+            ),
+        false
+    ) {
+        return Ok(PageView::Absent);
+    }
     let mut blocks = vec![k.stored(page)?];
     let mut below = Vec::new();
     let mut stack: Vec<&EntityUri> = k.children(page)?.into_iter().rev().collect();

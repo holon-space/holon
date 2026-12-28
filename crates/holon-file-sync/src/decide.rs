@@ -44,6 +44,7 @@ pub(crate) use second::record_now;
 pub(crate) use second::renamed;
 use take::answer_case;
 use take::conclude_take;
+pub(crate) use take::cut_in;
 pub(crate) use take::in_doubt;
 pub(crate) use take::known_text;
 use take::last_text;
@@ -360,6 +361,8 @@ pub enum Act {
 pub struct Marks {
     /// See [`crate::job::TailBefore`].
     pub tail_waits: Option<(Stamp, TextHash)>,
+    /// See [`TakeCase::WaitBeside`].
+    pub waits_beside: Option<FileKey>,
     pub lines: BTreeMap<LineId, LineMark>,
     pub new_ids: Vec<NewId>,
     /// [`SlotRow::back`] of each slot of the page for which it changes.

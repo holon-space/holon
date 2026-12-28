@@ -2,6 +2,9 @@
 //! in its own line, while the person types on other lines of the page in Holon.
 //! Each save comes in, and at rest the last one stands in Holon and in the file
 //! together with the person's words.
+//!
+//! Or it writes a whole file in several steps, each time with more of the
+//! lines.
 
 use super::*;
 
@@ -58,6 +61,103 @@ pub(super) struct Series {
     saves: [Save; 6],
     /// One more save, that changes only a blank inside the program's text.
     then_a_blank: bool,
+}
+
+/// What comes after a step that is not the last.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Between {
+    /// The next step comes at once.
+    Nothing,
+    /// So many seconds.
+    Awake(u64),
+    AStopAndAStart,
+}
+
+/// First one or two texts that are too short, then the whole text.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Steps {
+    /// For each of [`SHORT`], if the program writes it.
+    short: [Option<Between>; 3],
+    by_rename: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Short {
+    IdAndTitle,
+    FirstLine,
+    Half,
+}
+
+const SHORT: [Short; 3] = [Short::IdAndTitle, Short::FirstLine, Short::Half];
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum FileOf {
+    NewPage,
+    NewPageInTheFolder,
+    /// The program puts one line below the lines of this page.
+    Page(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct InSteps {
+    file: FileOf,
+    steps: Steps,
+}
+
+impl Steps {
+    pub(super) fn title_then_half(between: Between) -> Self {
+        Self {
+            short: [Some(between), None, Some(between)],
+            by_rename: false,
+        }
+    }
+}
+
+pub(super) fn steps() -> impl Strategy<Value = Steps> {
+    let which = prop::sample::select(vec![
+        [true, false, false],
+        [false, true, false],
+        [false, false, true],
+        [true, true, false],
+        [true, false, true],
+        [false, true, true],
+    ]);
+    let between = prop::sample::select(vec![
+        Between::Nothing,
+        Between::Awake(5),
+        Between::Awake(60),
+        Between::AStopAndAStart,
+    ]);
+    (which, prop::array::uniform3(between), any::<bool>()).prop_map(
+        |(which, between, by_rename)| Steps {
+            short: std::array::from_fn(|nth| which[nth].then_some(between[nth])),
+            by_rename,
+        },
+    )
+}
+
+fn act_in_steps() -> impl Strategy<Value = Act> {
+    let file = prop_oneof![
+        1 => Just(FileOf::NewPage),
+        1 => Just(FileOf::NewPageInTheFolder),
+        2 => any::<usize>().prop_map(FileOf::Page),
+    ];
+    prop_oneof![
+        4 => (file, steps()).prop_map(|(file, steps)| Act::WritesInSteps(InSteps { file, steps })),
+        1 => own_page_file::drawn_old_file_in_steps(),
+    ]
+}
+
+/// Among all other acts.
+pub(super) fn step_in_steps() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        1 => super::step(),
+        1 => (act_in_steps(), any::<bool>()).prop_map(|(act, then_restart)| Step {
+            act,
+            side: Side::Outside,
+            then_restart,
+        }),
+    ]
 }
 
 fn pause() -> impl Strategy<Value = Pause> {
@@ -191,7 +291,239 @@ fn after_first_line(text: &str) -> &str {
     at_first_headline(below).1
 }
 
+/// The text before the first headline and so many headlines with their text.
+fn up_to(text: &str, headlines: usize) -> String {
+    let mut seen = 0;
+    let until = |line: &&str| {
+        seen += usize::from(depth(line).is_some());
+        seen <= headlines
+    };
+    text.split_inclusive('\n').take_while(until).collect()
+}
+
+fn short_text(short: Short, whole: &str) -> String {
+    let headlines = whole.lines().filter(|line| depth(line).is_some()).count();
+    up_to(
+        whole,
+        match short {
+            Short::IdAndTitle => 0,
+            Short::FirstLine => 1,
+            Short::Half => headlines.div_ceil(2),
+        },
+    )
+}
+
+/// The ids of the lines, without the one of the page.
+fn line_ids(text: &str) -> Vec<&str> {
+    let ids = text.lines().filter_map(|line| line.strip_prefix(":ID: "));
+    ids.map(str::trim).collect()
+}
+
+/// `holon`: the page's lines in Holon, each with its id and its text.
+fn not_the_last_text(whole: &str, file: &str, holon: &[(String, String)]) -> Vec<String> {
+    let mut faults = Vec::new();
+    if file != whole {
+        faults.push(format!("NOT THE LAST TEXT: {file:?}, not {whole:?}"));
+    }
+    for id in line_ids(whole) {
+        let in_file = line_ids(file).iter().filter(|other| **other == id).count();
+        let stored = holon.iter().filter(|(other, _)| other == id).count();
+        if (in_file, stored) != (1, 1) {
+            faults.push(format!(
+                "THE LINE {id:?} STANDS {in_file} times in the file, {stored} times in Holon"
+            ));
+        }
+    }
+    let in_holon: Vec<_> = holon.iter().flat_map(|(_, text)| typed(text)).collect();
+    if in_holon != typed(whole) {
+        faults.push(format!(
+            "HOLON HAS {in_holon:?}, not the words of the last text"
+        ));
+    }
+    faults
+}
+
+#[test]
+fn a_line_lost_between_the_steps_is_a_fault() {
+    let line = |n: usize| own_page_file::headline(1, &format!("word{n}"), "");
+    let head = "#+ID: own-page\n#+TITLE: Made 1\n";
+    let whole = format!("{head}{}{}{}{}", line(1), line(2), line(3), line(4));
+    let stored = |numbers: &[usize]| -> Vec<(String, String)> {
+        let line = |n: &usize| (format!("own-new-word{n}"), format!("word{n} new"));
+        numbers.iter().map(line).collect()
+    };
+    let all = stored(&[1, 2, 3, 4]);
+    let faults = |file: &str, holon: &[(String, String)]| not_the_last_text(&whole, file, holon);
+    assert_eq!(faults(&whole, &all), Vec::<String>::new());
+    assert_eq!(faults(&whole, &stored(&[1, 2, 4])).len(), 2, "not in Holon");
+    assert_eq!(faults(&whole, &stored(&[1, 2, 3, 3, 4])).len(), 2, "twice");
+    assert_eq!(faults(&whole, &stored(&[2, 1, 3, 4])).len(), 1, "the order");
+    let mut new_id = all.clone();
+    new_id[2].0 = "another-id".to_string();
+    assert_eq!(faults(&whole, &new_id).len(), 1, "a new id");
+    let without = format!("{head}{}{}{}", line(1), line(2), line(4));
+    assert_eq!(faults(&without, &all).len(), 2, "not in the file");
+    let everywhere = faults(&without, &stored(&[1, 2, 4]));
+    assert_eq!(everywhere.len(), 3, "lost on both sides");
+
+    let shorts = SHORT.map(|short| short_text(short, &whole));
+    let expected = [
+        head.to_string(),
+        format!("{head}{}", line(1)),
+        format!("{head}{}{}", line(1), line(2)),
+    ];
+    assert_eq!(shorts, expected);
+}
+
 impl Vault {
+    pub(super) async fn writes_in_steps(&mut self, act: InSteps, before: Files) -> Result<Files> {
+        let count = self.pages.len();
+        let at = match act.file {
+            FileOf::NewPage | FileOf::NewPageInTheFolder => count,
+            FileOf::Page(_) if count == 1 => {
+                self.idle_steps += 1;
+                return Ok(before);
+            }
+            FileOf::Page(nth) => 1 + nth % (count - 1),
+        };
+        if at < count {
+            let word = self.word();
+            let mut whole = before[&self.pages[at].file].text.clone();
+            whole.push_str(&own_page_file::headline(1, &word, ""));
+            return self.write_in_steps(at, &whole, act.steps).await;
+        }
+        self.made += 1;
+        let title = format!("Made {}", self.made);
+        let mut whole = format!("#+ID: own-steps-{}\n#+TITLE: {title}\n", self.made);
+        for depth in [1, 2, 1, 1] {
+            let word = self.word();
+            whole.push_str(&own_page_file::headline(depth, &word, ""));
+        }
+        let mut file = format!("{title}.org");
+        if let FileOf::NewPageInTheFolder = act.file {
+            std::fs::create_dir_all(self.app.org_root().join(&self.folder))?;
+            file = format!("{}/{file}", self.folder);
+        }
+        self.pages.push(Page {
+            anchor: typed(&whole).remove(0),
+            file,
+            words: Vec::new(),
+        });
+        self.write_in_steps(at, &whole, act.steps).await
+    }
+
+    /// A short text in the page's home deletes the lines that it leaves out,
+    /// for Holon cannot tell that more comes (#2082). Without any line Holon
+    /// asks first. The whole text brings all lines back.
+    pub(super) async fn write_in_steps(
+        &mut self,
+        at: usize,
+        whole: &str,
+        steps: Steps,
+    ) -> Result<Files> {
+        const ONLY_IN_HOLON: &str = "_only_in_holon";
+        let before = self.files()?;
+        let Page {
+            anchor,
+            file,
+            words: known,
+        } = self.pages[at].clone();
+        let title = self.pages[at].name().trim_end_matches(".org").to_string();
+        let path = self.app.org_root().join(&file);
+        let id = whole.lines().find_map(|line| line.strip_prefix("#+ID: "));
+        let id = EntityUri::from_raw(&format!("block:{}", id.context("a page without an id")?));
+        let old_ids = before.get(&file).map(|file| line_ids(&file.text));
+        let last_ids = line_ids(whole);
+        let old_ids: Vec<_> = (old_ids.iter().flatten())
+            .filter(|id| last_ids.contains(id))
+            .map(|id| id.to_string())
+            .collect();
+        for line in &old_ids {
+            let text = |s: &str| Value::String(s.to_string());
+            let params = [
+                ("id", text(&format!("block:{line}"))),
+                ("field", text(ONLY_IN_HOLON)),
+                ("value", text("here")),
+            ];
+            self.op("set_field", &params).await?;
+        }
+        self.app.settle().await;
+        let steps_left = SHORT.into_iter().zip(steps.short);
+        for (short, between) in steps_left.filter_map(|(short, b)| Some((short, b?))) {
+            let text = short_text(short, whole);
+            write(&path, &text, steps.by_rename)?;
+            let words = typed(&text);
+            let asks = words.is_empty() && !known.is_empty();
+            self.asks =
+                asks.then(|| own_page_file::Asks::of_a_page(&file, id.clone(), known.clone()));
+            let page = &mut self.pages[at];
+            page.anchor = words.first().unwrap_or(&title).clone();
+            page.words = words;
+            let after = format!("{short:?} of {file:?}, {steps:?}");
+            let files = match between {
+                Between::Nothing => continue,
+                Between::Awake(seconds) => {
+                    self.right(&after).await?;
+                    self.time_goes_by(Duration::from_secs(seconds));
+                    self.right(&format!("{after}, the wait")).await?
+                }
+                Between::AStopAndAStart => {
+                    let files = self.right(&after).await?;
+                    self.restart(&files, &after).await?
+                }
+            };
+            if files.get(&file).map(|file| &file.text) != Some(&text) {
+                self.broken.push(format!(
+                    "HOLON WROTE THE FILE BETWEEN THE STEPS after {after}"
+                ));
+            }
+        }
+        write(&path, whole, steps.by_rename)?;
+        self.asks = None;
+        let page = &mut self.pages[at];
+        page.anchor = anchor;
+        page.words = typed(whole);
+        let after = format!("the whole of {file:?}, {steps:?}");
+        let files = self.right(&after).await?;
+        self.time_goes_by(Duration::from_secs(60));
+        let now = self.right(&format!("{after}, the wait")).await?;
+        self.same_files(&files, &now, &format!("{after}, the wait"));
+
+        let store = self.store().await?;
+        let lines = Self::lines_below(&store, &id);
+        let holon: Vec<_> = (lines.iter())
+            .map(|line| {
+                (
+                    line.id.as_str().replacen("block:", "", 1),
+                    line.content.clone(),
+                )
+            })
+            .collect();
+        let in_file = now.get(&file).map_or("", |file| file.text.as_str());
+        let faults = not_the_last_text(whole, in_file, &holon);
+        self.broken.extend(
+            faults
+                .into_iter()
+                .map(|fault| format!("{fault} after {after}")),
+        );
+        let has = |line: &&String| {
+            let block = store.block_by_id(&EntityUri::from_raw(&format!("block:{line}")));
+            block.is_some_and(|block| block.get_property(ONLY_IN_HOLON).is_some())
+        };
+        println!(
+            "[only in Holon] {} of {} properties went after {after}",
+            old_ids.len() - old_ids.iter().filter(has).count(),
+            old_ids.len()
+        );
+        let [then, others] = [&before, &now].map(|files| {
+            let mut files = files.clone();
+            files.remove(&file);
+            files
+        });
+        self.same_files(&then, &others, &after);
+        Ok(now)
+    }
+
     pub(super) async fn program_saves(&mut self, series: Series, before: Files) -> Result<Files> {
         let count = self.pages.len();
         if count == 1 {
@@ -362,7 +694,7 @@ impl Vault {
     }
 
     /// Those of the words that neither side has once both sides agree on each.
-    async fn gone_on_both_sides(&self, words: &BTreeSet<String>) -> Result<Vec<String>> {
+    pub(super) async fn gone_on_both_sides(&self, words: &BTreeSet<String>) -> Result<Vec<String>> {
         let start = tokio::time::Instant::now();
         loop {
             self.app.settle().await;
@@ -387,6 +719,18 @@ fn case(series: Series) -> Case {
             then_restart: true,
         }],
     }
+}
+
+pub(super) fn in_steps(file: FileOf, between: Between) -> Vec<Case> {
+    let steps = Steps::title_then_half(between);
+    alone(Side::Outside, Act::WritesInSteps(InSteps { file, steps }))
+}
+
+pub(super) fn drawn_in_steps(seed: u8) -> Vec<Case> {
+    let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &[seed; 32]);
+    let mut runner = TestRunner::new_with_rng(Config::default(), rng);
+    let act = act_in_steps().new_tree(&mut runner);
+    alone(Side::Outside, act.expect("draw an act").current())
 }
 
 /// Six saves of the long page, the person types after each second one.

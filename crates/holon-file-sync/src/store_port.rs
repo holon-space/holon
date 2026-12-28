@@ -88,8 +88,10 @@ pub struct PageBelow {
     pub place: Place,
 }
 
-/// One page in a [`StoreView`]. Only `Absent` says that the page is not in the
-/// store.
+/// One page in a [`StoreView`]. Only `Absent` says that the store has no such
+/// page. A block without the page mark that has a page above it is a line:
+/// `Absent`; [`Wants::lines`] tells where it is. A block with no page above it
+/// has no other file, so it is `Loaded` with or without the mark.
 // Nearly every page is `Loaded`, so a box would save nothing.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
@@ -212,7 +214,8 @@ pub struct StoreChange {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Applied {
     /// Every write is in the store, in one commit. The change has this number
-    /// or a lower one. [`StorePort::save`] says when it is on the disk.
+    /// or a lower one. A change that changes nothing can keep the number.
+    /// [`StorePort::save`] says when it is on the disk.
     Done(ChangeNo),
     /// These blocks do not have their expected value, or a write needs them as
     /// its target, parent or neighbour and they are not there. Nothing was

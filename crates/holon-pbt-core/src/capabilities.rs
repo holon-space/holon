@@ -2593,13 +2593,16 @@ pub trait SutEditorSaves {
 }
 
 /// A block the model says is on disk in a second file (D229.b).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelCopy {
     pub block_bare: String,
-    /// The final path component of the file that has the original, and its
-    /// page. `None` when the original is gone.
-    pub source: Option<(String, EntityUri)>,
+    /// The final path component of the file that has the original, its page,
+    /// and the original as an org file can hold it. `None` when the original
+    /// is gone.
+    pub source: Option<(String, EntityUri, holon_api::Block)>,
     pub copy_bare: String,
+    /// The copy as an org file can hold it.
+    pub copy_line: holon_api::Block,
     /// The page whose file holds the copy, and that file's final path
     /// component.
     pub copy_doc: EntityUri,

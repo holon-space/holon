@@ -1828,6 +1828,40 @@ impl TestEnvironment {
         }
     }
 
+    /// Like [`settle`](Self::settle), but the text of `file` may wait on
+    /// purpose. `true`: this take-in is all that is owed. `false`: nothing is.
+    pub async fn settle_but_for(&self, file: &str) -> bool {
+        let sync = holon_core::resolve_if_bound_async::<holon_app::file_sync::FileSyncStarted>(
+            self.injector.get().expect("settle_but_for: Holon runs"),
+            "[settle] file sync",
+        )
+        .await
+        .expect("settle_but_for: the session has a file sync");
+        let owed = [format!("{file} is not taken in yet")];
+        let start = std::time::Instant::now();
+        loop {
+            let state = sync.handle.state().borrow().clone();
+            let look = std::time::Duration::from_secs(1);
+            let Err(gave_up) = self.settle_within(look).await else {
+                return false;
+            };
+            let only_the_file_sync =
+                matches!(&gave_up.owed[..], [owed] if owed.stage() == "file-sync");
+            let waits = state.stage == holon_app::file_sync::Stage::Ready
+                && state.not_at_rest == owed
+                && state.not_written.is_empty()
+                && state.unwatched.is_none()
+                && state.texts_waiting.iter().map(|f| f.as_str()).eq([file]);
+            if only_the_file_sync && waits && *sync.handle.state().borrow() == state {
+                println!("[waits] {state:?}");
+                return true;
+            }
+            if start.elapsed() > SETTLE_HANG_DEADLINE {
+                panic!("settle_but_for {file:?}: something else is owed {gave_up}");
+            }
+        }
+    }
+
     /// The evidence for "an earlier store write did NOT reach the disk":
     /// writes `sentinel` into org block `block_id` through the store, settles,
     /// and `file_name` must hold it.

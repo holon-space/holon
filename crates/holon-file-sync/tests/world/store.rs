@@ -349,7 +349,7 @@ impl StoreState {
             .iter()
             .map(|page| match self.blocks.get(page) {
                 _ if self.not_loaded.contains(page) => PageView::NotLoaded,
-                Some(block) if block.is_page() => {
+                Some(block) if block.is_page() || self.page_of(page).is_none() => {
                     let (blocks, below) = self.parts(page);
                     PageView::Loaded {
                         doc: self.doc_of(page),

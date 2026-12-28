@@ -557,13 +557,13 @@ async fn on_disk(db: &DbHandle) -> (Tables, BTreeMap<String, String>) {
     (t, keys)
 }
 
-struct Db {
+pub struct Db {
     backend: TursoBackend,
-    handle: DbHandle,
+    pub handle: DbHandle,
     file: Weak<turso_core::Database>,
 }
 
-async fn open_file(path: &Path) -> Db {
+pub async fn open_file(path: &Path) -> Db {
     let db = TursoBackend::open_database(path).expect("open the database file");
     let file = Arc::downgrade(&db);
     let (backend, handle) = TursoBackend::new(db, broadcast::channel(64).0).expect("backend");
@@ -3448,7 +3448,7 @@ fn count_damage(view: &StoreView, damage: Damage, at: &str) {
     }
 }
 
-async fn write_column(db: &DbHandle, column: &str, value: turso::Value, id: &str) {
+pub async fn write_column(db: &DbHandle, column: &str, value: turso::Value, id: &str) {
     for sql in ["PRAGMA foreign_keys = OFF", "PRAGMA foreign_keys = ON"] {
         db.execute(sql, Vec::new()).await.expect("foreign keys");
         if sql.ends_with("OFF") {
@@ -3636,7 +3636,7 @@ async fn rebuild(db: Db, path: &Path, m: &Model, lives: &mut Lives) -> Db {
     db
 }
 
-async fn setup(db: &DbHandle) {
+pub async fn setup(db: &DbHandle) {
     CoreSchemaModule
         .ensure_schema(db)
         .await
