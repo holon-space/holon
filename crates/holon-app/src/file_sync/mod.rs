@@ -259,6 +259,12 @@ impl FileSyncHandle {
         }
     }
 
+    /// No file that waits is taken in any more: the next start does it.
+    pub fn seal(&self) {
+        // A loop that ended takes nothing in.
+        let _ = self.inbox.send(run::Input::Seal);
+    }
+
     /// Writes what is owed to the files and ends the loop. A second call gives
     /// the same answer. A write that fails is tried again for most of `budget`.
     pub async fn stop(&self, budget: Duration) -> Result<(), StopError> {

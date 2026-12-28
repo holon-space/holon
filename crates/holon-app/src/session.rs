@@ -459,6 +459,8 @@ async fn settle_files(
     };
     let clock = injector.resolve::<holon_api::InjectedClock>();
     let began = clock.0.now().since_origin();
+    // Each file taken in gives the database more work to wait for.
+    sync.seal();
     // Half, so that the stop has time for its writes.
     let heard = hear_every_edit(injector, &sync, budget / 2).await;
     let took = clock.0.now().since_origin() - began;

@@ -2,6 +2,7 @@
 
 mod a_join_keeps_persons_and_types;
 mod a_long_start_ends_ready;
+mod a_quit_takes_in_no_waiting_file;
 mod arc_affects_consistency;
 mod authority_place_reservation;
 mod backlinks_section_seed;

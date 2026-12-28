@@ -1448,7 +1448,8 @@ impl World {
         is_closed(watch).await;
     }
 
-    /// As the session stops: first the changes of the store are heard.
+    /// As the session stops: no file is taken in any more, and the changes of
+    /// the store are heard.
     async fn stop(&mut self) -> Result<(), TestCaseError> {
         match self.try_stop(BUDGET).await? {
             Ok(()) => Ok(()),
@@ -1496,6 +1497,7 @@ impl World {
     }
 
     async fn try_stop(&mut self, budget: Duration) -> Result<Result<(), StopError>, TestCaseError> {
+        self.app.handle.seal();
         let settled = self.stored.settled().await;
         settled.map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
         self.hear().await?;

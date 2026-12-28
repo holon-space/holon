@@ -358,6 +358,10 @@ impl FileSyncStarted {
         }
     }
 
+    pub fn seal(&self) {
+        self.handle.seal();
+    }
+
     pub async fn stop(&self, budget: Duration) -> Result<(), StopError> {
         self.handle.stop(budget).await
     }

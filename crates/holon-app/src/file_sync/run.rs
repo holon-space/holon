@@ -69,6 +69,7 @@ pub(super) enum Input {
     /// Ends an `Unwatched`.
     Watched,
     Unwatched(String),
+    Seal,
     Stop {
         tries_until: Mono,
     },
@@ -243,7 +244,7 @@ async fn load(
         tokio::select! {
             () = shell.clock.sleep(LOAD_AGAIN) => {}
             input = inputs.recv() => match input.expect("the loop holds a sender") {
-                Input::Stop { .. } => return Err(why),
+                Input::Seal | Input::Stop { .. } => return Err(why),
                 Input::Core(_)
                 | Input::Rows(_)
                 | Input::FeedEnded
@@ -338,6 +339,13 @@ impl Loop<'_> {
                 tracing::error!("the vault is not watched: {why}");
                 self.unwatched = Some(why);
                 self.step(Event::Watching(false));
+            }
+            Input::Seal => {
+                if planted_faults::fault!("holon-app::the-loop-ends-at-the-seal", false, true) {
+                    self.stopping = Some(self.clock.now());
+                }
+                let event = planted_faults::fault!("holon-app::no-seal", Event::Stop, Event::Due);
+                self.step(event);
             }
             Input::Stop { tries_until } => {
                 self.stopping = Some(tries_until);

@@ -30,16 +30,16 @@ use holon_frontend::config::VaultConfig;
 use holon_loro::LoroBackend;
 use holon_loro::LoroDocument;
 
-const VAULT_ORG: &str = "\
+pub(crate) const VAULT_ORG: &str = "\
 * Hand-over page
 :PROPERTIES:
 :ID: hand-over-page
 :END:
 ";
 
-struct Booted {
-    engine: Arc<holon::api::BackendEngine>,
-    injector: fluxdi::Injector,
+pub(crate) struct Booted {
+    pub(crate) engine: Arc<holon::api::BackendEngine>,
+    pub(crate) injector: fluxdi::Injector,
     _session: Arc<holon_frontend::FrontendSession>,
 }
 
@@ -49,6 +49,15 @@ async fn boot(vault: &Path, state: &Path) -> Booted {
 }
 
 async fn boot_with(vault: &Path, state: &Path, config: HolonConfig) -> Booted {
+    boot_over(vault, state, config, |_| {}).await
+}
+
+pub(crate) async fn boot_over(
+    vault: &Path,
+    state: &Path,
+    config: HolonConfig,
+    overrides: impl FnOnce(&fluxdi::Injector) + Send + 'static,
+) -> Booted {
     let holon_config = HolonConfig {
         db_path: Some(state.join("holon.db")),
         vault: VaultConfig {
@@ -67,6 +76,7 @@ async fn boot_with(vault: &Path, state: &Path, config: HolonConfig) -> Booted {
         std::sync::Arc::new(holon_conditions::ConditionBus::new()),
         |injector| {
             holon::testing::database_stuck_guard::report_database_stuck_in(injector);
+            overrides(injector);
             Ok(())
         },
         |injector| injector.clone(),
@@ -80,11 +90,15 @@ async fn boot_with(vault: &Path, state: &Path, config: HolonConfig) -> Booted {
     }
 }
 
-async fn create_block(engine: &holon::api::BackendEngine, bare_id: &str) {
+pub(crate) async fn create_block(engine: &holon::api::BackendEngine, bare_id: &str) {
     create_block_under(engine, "hand-over-page", bare_id).await;
 }
 
-async fn create_block_under(engine: &holon::api::BackendEngine, parent: &str, bare_id: &str) {
+pub(crate) async fn create_block_under(
+    engine: &holon::api::BackendEngine,
+    parent: &str,
+    bare_id: &str,
+) {
     let mut params: StorageEntity = HashMap::new();
     params.insert("id".into(), Value::String(format!("block:{bare_id}")));
     params.insert("parent_id".into(), Value::String(format!("block:{parent}")));
@@ -105,7 +119,7 @@ async fn snapshot_holds(vault: &Path, bare_id: &str) -> bool {
         .is_some()
 }
 
-fn page_file(vault: &Path) -> String {
+pub(crate) fn page_file(vault: &Path) -> String {
     std::fs::read_to_string(vault.join("page.org")).expect("read the page file")
 }
 
@@ -221,7 +235,7 @@ async fn wait_for_line(engine: &holon::api::BackendEngine, id: &str) {
 }
 
 /// Each org file of the vault, the ones that Holon set aside included.
-fn org_files(folder: &Path) -> Vec<(std::path::PathBuf, String)> {
+pub(crate) fn org_files(folder: &Path) -> Vec<(std::path::PathBuf, String)> {
     let entries = std::fs::read_dir(folder).expect("read the folder");
     entries
         .map(|entry| entry.expect("an entry").path())
