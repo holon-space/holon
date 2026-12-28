@@ -828,10 +828,10 @@ enum LayerFocus {
 // The focused element of the page gets it when a layer comes over the page.
 actions!(holon_gpui, [CloseLinePopup]);
 
-/// Per window: the focus that the first layer over the page took away, and
-/// gives back when the last one is gone.
+/// Per window with a layer over the page: who gets the focus when the last
+/// layer is gone.
 #[derive(Default)]
-struct HeldCursors(std::collections::HashMap<WindowId, Option<FocusHandle>>);
+struct HeldCursors(std::collections::HashMap<WindowId, Option<WeakFocusHandle>>);
 
 impl Global for HeldCursors {}
 
@@ -843,11 +843,22 @@ pub(crate) fn hold_cursor(window: &mut Window, cx: &mut App) {
     if cx.default_global::<HeldCursors>().0.contains_key(&id) {
         return;
     }
-    let held = window.focused(cx);
+    let held = window.focused(cx).map(|focused| focused.downgrade());
     if held.is_some() {
         window.dispatch_action(Box::new(CloseLinePopup), cx);
     }
     cx.global_mut::<HeldCursors>().0.insert(id, held);
+}
+
+/// Focuses the editor of the line with the cursor. While a layer is over the
+/// page the editor waits: the page can make the line, and its editor, anew.
+pub(crate) fn focus_line_editor(editor: &FocusHandle, window: &mut Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    if let Some(held) = cx.default_global::<HeldCursors>().0.get_mut(&id) {
+        *held = Some(editor.downgrade());
+    } else if !editor.is_focused(window) {
+        window.focus(editor, cx);
+    }
 }
 
 /// Takes the cursor out of its line while a layer is over the page, and gives
@@ -865,7 +876,12 @@ fn keep_cursor_behind(layer: Option<LayerFocus>, window: &mut Window, cx: &mut A
         }
         None if covered => {
             if let Some(Some(held)) = cx.global_mut::<HeldCursors>().0.remove(&id) {
-                window.focus(&held, cx);
+                match held.upgrade() {
+                    Some(held) => window.focus(&held, cx),
+                    None => tracing::info!(
+                        "the line with the cursor is not painted any more: no line gets the focus"
+                    ),
+                }
             }
         }
         _ => {}

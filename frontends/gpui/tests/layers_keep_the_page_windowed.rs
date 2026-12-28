@@ -235,6 +235,15 @@ struct Act {
     gesture: Gesture,
     spot: Spot,
     second: Option<Second>,
+    anew: Option<Anew>,
+}
+
+/// When, while the layer is open, the page makes its rows and their editors
+/// anew: the sidebar moves behind the layer, there and back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Anew {
+    BeforeTheGesture,
+    BeforeTheClose,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -260,6 +269,8 @@ struct Case {
 /// and in which two layers were open at once.
 static POPUPS_UNDER_A_LAYER: AtomicUsize = AtomicUsize::new(0);
 static TWO_LAYERS: AtomicUsize = AtomicUsize::new(0);
+/// Letters that must reach a line whose editor was made anew under the layer.
+static LETTERS_AFTER_ANEW: AtomicUsize = AtomicUsize::new(0);
 
 fn case_strategy() -> impl Strategy<Value = Case> {
     let kind = prop_oneof![
@@ -285,13 +296,18 @@ fn case_strategy() -> impl Strategy<Value = Case> {
                 prop::sample::select(&GESTURES[..]),
                 (0..=100u8, 0..=100u8),
                 prop::option::weighted(0.6, second),
+                prop::option::of(prop_oneof![
+                    Just(Anew::BeforeTheGesture),
+                    Just(Anew::BeforeTheClose)
+                ]),
             )
-                .prop_map(|(layer, gesture, spot, second)| Act {
+                .prop_map(|(layer, gesture, spot, second, anew)| Act {
                     layer,
                     gesture,
                     spot,
                     // The sidebar is closed by its own gestures.
                     second: second.filter(|s| s.layer != layer && layer != Layer::Sidebar),
+                    anew: anew.filter(|_| layer != Layer::Sidebar),
                 });
             prop::collection::vec(act, 1..6).prop_map(move |acts| Case {
                 shape,
@@ -313,6 +329,7 @@ fn static_example(shape: Shape, layer: Layer) -> Case {
             gesture,
             spot: (50, 40),
             second: None,
+            anew: None,
         };
         acts.push(act);
         if layer == Layer::Sidebar && gesture.moves_the_view() {
@@ -341,6 +358,7 @@ fn popup_under(shape: Shape, trigger: Trigger, layer: Layer) -> Case {
             gesture: Gesture::Tap,
             spot: (50, 40),
             second: None,
+            anew: None,
         }],
     }
 }
@@ -360,8 +378,33 @@ fn search_closed_under_a_share_error(shape: Shape) -> Case {
                 layer: Layer::ShareError,
                 first_closes_first: true,
             }),
+            anew: None,
         }],
     }
+}
+
+/// The row with the cursor is made anew while the Settings are open.
+fn row_made_anew_under_the_settings(shape: Shape, anew: Anew) {
+    LETTERS_AFTER_ANEW.store(0, Ordering::Relaxed);
+    case(&Case {
+        shape,
+        kinds: vec![RowKind::Line],
+        cursor: Some(2),
+        popup: None,
+        acts: vec![Act {
+            layer: Layer::Settings,
+            gesture: Gesture::Tap,
+            spot: (50, 40),
+            second: None,
+            anew: Some(anew),
+        }],
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        LETTERS_AFTER_ANEW.load(Ordering::Relaxed),
+        1,
+        "the row with the cursor was out of sight, so no letter was judged"
+    );
 }
 
 /// A page with lines that a person can choose instead of the one shown.
@@ -827,6 +870,17 @@ impl Booted {
         self.settle();
     }
 
+    /// Moves the sidebar there and back behind the open layer. The page makes
+    /// its rows anew both times, and can stand at another place after it.
+    fn make_the_page_anew(&mut self, bare: &mut PageState) -> Result<(), String> {
+        let open = self.shape == Shape::Desktop;
+        self.set_sidebar(!open);
+        self.rows_beside_the_sidebar()?;
+        self.set_sidebar(open);
+        bare.painted = self.rows_beside_the_sidebar()?;
+        same(bare, self, "after the page was made anew under the layer")
+    }
+
     /// The rows of a page that the sidebar moved. The page makes its list anew
     /// then, and the first pictures can come before the list has its rows.
     fn rows_beside_the_sidebar(&mut self) -> Result<PaintedRows, String> {
@@ -1179,6 +1233,9 @@ fn act(booted: &mut Booted, act: Act, cursor: Option<&str>) -> Result<(), String
         same(&bare, booted, "after the layer opened again")?;
     }
 
+    if act.anew == Some(Anew::BeforeTheGesture) {
+        booted.make_the_page_anew(&mut bare)?;
+    }
     let at = booted.point_of(act);
     if act.layer == Layer::Sidebar {
         gesture_on_the_sidebar(booted, act.gesture, at, &bare)?;
@@ -1190,10 +1247,16 @@ fn act(booted: &mut Booted, act: Act, cursor: Option<&str>) -> Result<(), String
         if booted.is_open(act.layer) {
             booted.type_letter("q");
             same(&bare, booted, "after a letter typed over the layer")?;
+            if act.anew == Some(Anew::BeforeTheClose) {
+                booted.make_the_page_anew(&mut bare)?;
+            }
         }
         booted.close(act.layer)?;
     }
     same(&bare, booted, "after the layer closed")?;
+    if act.anew.is_some() && cursor.is_some_and(|uri| bare.painted.contains_key(uri)) {
+        LETTERS_AFTER_ANEW.fetch_add(1, Ordering::Relaxed);
+    }
     letter_reaches_the_cursor(booted, &bare, cursor)
 }
 
@@ -1360,6 +1423,22 @@ fixed_case! {
         search_closed_under_a_share_error(Shape::Phone),
     search_closed_under_a_share_error_of_a_desktop:
         search_closed_under_a_share_error(Shape::Desktop),
+}
+
+macro_rules! row_made_anew {
+    ($($name:ident: $shape:ident $when:ident,)*) => {$(
+        #[test]
+        fn $name() {
+            row_made_anew_under_the_settings(Shape::$shape, Anew::$when);
+        }
+    )*};
+}
+
+row_made_anew! {
+    a_row_made_anew_under_a_layer_of_a_phone_gets_the_cursor_back: Phone BeforeTheClose,
+    a_row_made_anew_under_a_layer_of_a_desktop_gets_the_cursor_back: Desktop BeforeTheClose,
+    a_row_made_anew_under_a_layer_of_a_phone_takes_no_letter: Phone BeforeTheGesture,
+    a_row_made_anew_under_a_layer_of_a_desktop_takes_no_letter: Desktop BeforeTheGesture,
 }
 
 /// What a person picks on a layer that can open a page.
@@ -1554,12 +1633,17 @@ fn what_a_person_does_on_a_layer_leaves_the_page_as_it_is() {
     });
     POPUPS_UNDER_A_LAYER.store(0, Ordering::Relaxed);
     TWO_LAYERS.store(0, Ordering::Relaxed);
+    LETTERS_AFTER_ANEW.store(0, Ordering::Relaxed);
     if let Err(e) = runner.run(&case_strategy(), |c| case(&c).map_err(TestCaseError::fail)) {
         panic!("{e}");
     }
     let popups = POPUPS_UNDER_A_LAYER.load(Ordering::Relaxed);
     let two = TWO_LAYERS.load(Ordering::Relaxed);
-    eprintln!("drawn: {popups} layers over a popup, {two} times two layers at once");
+    let anew = LETTERS_AFTER_ANEW.load(Ordering::Relaxed);
+    eprintln!(
+        "drawn: {popups} layers over a popup, {two} times two layers at once, \
+         {anew} letters into a row made anew"
+    );
     assert!(
         popups > 0 && two > 0,
         "the drawn cases reached {popups} layers over a popup and {two} times two layers"

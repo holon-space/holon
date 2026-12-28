@@ -1229,7 +1229,7 @@ fn spawn_focus_binding(
                             // sets the caret of an armed seed: this editor may
                             // show the text it had when it was last painted.
                             view.read(cx).prev_focused.set(false);
-                            window.focus(&input.read(cx).focus_handle(cx), cx);
+                            crate::focus_line_editor(&input.read(cx).focus_handle(cx), window, cx);
                         } else if focused {
                             // Fires on every focus arrival, including after the
                             // user/driver already positioned the caret —
@@ -1345,15 +1345,12 @@ fn grab_focus_and_seed_caret(
     row: &holon_api::EntityUri,
     default_caret_to_end: bool,
 ) {
-    if !input.read(cx).focus_handle(cx).is_focused(window) {
-        window.focus(&input.read(cx).focus_handle(cx), cx);
-    }
+    crate::focus_line_editor(&input.read(cx).focus_handle(cx), window, cx);
     let seeded = apply_caret_seed(input, window, cx, services, controller, row);
     if !seeded && default_caret_to_end {
         input.update(cx, |state, cx| {
             let end = state.text().len();
-            let pos = state.text().offset_to_position(end);
-            state.set_cursor_position(pos, window, cx);
+            state.set_cursor_offset(end, cx);
         });
     }
 }
@@ -1396,8 +1393,7 @@ fn apply_caret_seed(
             );
         }
         if let Some(offset) = seed {
-            let pos = state.text().offset_to_position(offset);
-            state.set_cursor_position(pos, window, cx);
+            state.set_cursor_offset(offset, cx);
         }
     });
     // Single-use: once applied, drop the seed so a LATER user click on this
