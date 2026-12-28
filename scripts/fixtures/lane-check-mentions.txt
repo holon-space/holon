@@ -40,13 +40,13 @@ docs/Testing/ModelChecking/test_run_exit_codes.py	its made-up trees, and the fil
 	scripts/measure_latency.py	featuremap model-checking-cache model-checking-keystroke-rows model-checking-trigger
 	scripts/select-tests.py	featuremap model-checking-cache model-checking-keystroke-rows
 scripts/android/github_cases.py	only comments say them
-	.github/workflows/android-window-cases.yml	every-test-has-a-recipe lane-check-map
+	.github/workflows/android-window-cases.yml	android every-test-has-a-recipe lane-check-map
 scripts/bugfunnel-migrate.py	the files of its run on the real tree, which these checks do not start
 	docs/Testing/BugFunnel.md	every-test-has-a-recipe lane-check-map
 	docs/Testing/bugfunnel	every-test-has-a-recipe lane-check-map
 scripts/bugfunnel.py	the files of its run on the real tree, which these checks do not start
-	docs/Testing/bugfunnel	every-test-has-a-recipe lane-check-map
-	docs/Testing/bugfunnel/entries	every-test-has-a-recipe lane-check-map
+	docs/Testing/bugfunnel	bugfunnel-pbt every-test-has-a-recipe lane-check-map
+	docs/Testing/bugfunnel/entries	bugfunnel-pbt every-test-has-a-recipe lane-check-map
 scripts/bundle-macos.sh	only comments say them
 	assets/queries	every-test-has-a-recipe lane-check-map
 	frontends/gpui/justfile	every-test-has-a-recipe lane-check-map
@@ -54,7 +54,7 @@ scripts/bundle-macos.sh	only comments say them
 scripts/capability-flip-sweep.sh	the files of its run on the real tree, which these checks do not start
 	crates/holon-org-format/profile.yaml	every-test-has-a-recipe lane-check-map
 scripts/cargo-shape-env.sh	only comments say them
-	crates/holon-integration-tests/src/pbt/composed/case_budget.rs	every-test-has-a-recipe lane-check-map lane-nextest select-tests-nextest-line
+	crates/holon-integration-tests/src/pbt/composed/case_budget.rs	every-test-has-a-recipe gate-integrate-attestations gate-integrate-tmpdir lane-check-map lane-nextest run-step-header select-tests-nextest-line
 	scripts/check-compile-shape.py	lane-nextest select-tests-nextest-line
 	scripts/check-just-calls-once.py	lane-nextest select-tests-nextest-line
 scripts/check-admission-sites.sh	the files of its run on the real tree, which these checks do not start
@@ -67,7 +67,7 @@ scripts/check-adr-net-names.py	the files of its run on the real tree, which thes
 	crates/petri-workflow	adr-net-names adr-net-names-self-check every-test-has-a-recipe
 	docs/adr/0032-petri-net-execution-semantics.md	adr-net-names-self-check every-test-has-a-recipe lane-check-map
 scripts/check-compile-shape.py	a comment, and the text of a reason in its list of exceptions
-	scripts/capability-cert-native.sh	compile-shape count-hash-folders target-gc
+	scripts/capability-cert-native.sh	compile-shape count-hash-folders gate-integrate-attestations gate-integrate-tmpdir run-step-header target-gc
 	scripts/shims/cargo	count-hash-folders
 scripts/check-defensive-code.sh	only comments say them
 	frontends/holon-worker	every-test-has-a-recipe
@@ -119,19 +119,19 @@ scripts/featuremap.py	the files of its run on the real tree, which these checks 
 	docs/Architecture/featuremap.yaml	every-test-has-a-recipe lane-check-map
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
 scripts/flow-checks/arch-gaps.py	the files of its run on the real tree, which these checks do not start
-	docs/Architecture/gaps.yaml	every-test-has-a-recipe lane-check-map
+	docs/Architecture/gaps.yaml	arch-gaps-errors arch-gaps-items every-test-has-a-recipe lane-check-map
 scripts/flow-checks/arch_gaps_harness.py	names in its made-up trees and logs
-	docs/Architecture	every-test-has-a-recipe lane-check-map
-	docs/Architecture/gaps.yaml	every-test-has-a-recipe lane-check-map
+	docs/Architecture	arch-gaps-errors arch-gaps-items every-test-has-a-recipe lane-check-map
+	docs/Architecture/gaps.yaml	arch-gaps-errors arch-gaps-items every-test-has-a-recipe lane-check-map
 scripts/flow-checks/arch_gaps_model.py	names in its made-up trees and logs
-	docs/Architecture/Model.md	every-test-has-a-recipe lane-check-map
+	docs/Architecture/Model.md	arch-gaps-errors arch-gaps-items every-test-has-a-recipe lane-check-map
 scripts/flow-checks/known_reds_table.py	only comments say them
-	docs/Testing	every-test-has-a-recipe gate-keystone-tour known-red-evidence-row-key known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line
+	docs/Testing	every-test-has-a-recipe gate-keystone-tour known-red-evidence-row-key known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line windowed-gate-logs
 scripts/flow-checks/owned-known-reds.py	the files of its run on the real tree, which these checks do not start
 	docs/Testing	every-test-has-a-recipe lane-check-map
 scripts/flow-checks/run-step.sh	only comments say them
-	scripts/flow-checks/tests-cover-diff.py	lane-nextest
-	scripts/select-tests.py	lane-nextest
+	scripts/flow-checks/tests-cover-diff.py	lane-nextest run-step-header
+	scripts/select-tests.py	lane-nextest run-step-header
 scripts/flow-checks/test-known-red-sites.py	its made-up trees, and the files of its own check, which is another one
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
 scripts/flow-checks/test-owned-known-reds.py	its made-up trees, and the files of its own check, which is another one
@@ -152,7 +152,7 @@ scripts/flow-checks/test-tests-cover-diff.py	names in its made-up trees and logs
 scripts/flow-checks/test-undeclared-test-files.py	names in its made-up trees and logs
 	crates/holon-transition-contract	every-test-has-a-recipe
 scripts/flow-checks/test-windowed-gate-logs.py	names in its made-up trees and logs
-	frontends/gpui	every-test-has-a-recipe
+	frontends/gpui	every-test-has-a-recipe windowed-gate-logs
 scripts/flow-checks/tests-cover-diff.py	words of its messages and of the log lines that it looks for
 	scripts/flow-checks/run-step.sh	tests-cover-diff
 	scripts/keystone-known-reds.sh	tests-cover-diff
@@ -160,10 +160,11 @@ scripts/flow-checks/tests-cover-diff.py	words of its messages and of the log lin
 	scripts/windowed-gate.py	select-tests-nextest-line tests-cover-diff
 scripts/gate-integrate-steps.sh	only comments say them
 	scripts/gate-integrate.sh	gate-keystone-tour
+	scripts/keystone-known-reds.sh	gate-integrate-attestations gate-integrate-tmpdir
 scripts/gate-integrate.sh	the files of its run on the real tree, which these checks do not start
-	docs/Architecture/FeatureMap.md	every-test-has-a-recipe integrate-track-walls lane-check-map tests-cover-diff
-	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe integrate-track-walls lane-check-map tests-cover-diff
-	docs/Testing/known-red-evidence	every-test-has-a-recipe integrate-track-walls tests-cover-diff
+	docs/Architecture/FeatureMap.md	every-test-has-a-recipe gate-integrate-attestations gate-integrate-tmpdir integrate-track-walls lane-check-map tests-cover-diff
+	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe gate-integrate-attestations gate-integrate-tmpdir integrate-track-walls lane-check-map tests-cover-diff
+	docs/Testing/known-red-evidence	every-test-has-a-recipe gate-integrate-attestations gate-integrate-tmpdir integrate-track-walls tests-cover-diff
 	scripts/cargo-shape-env.sh	integrate-track-walls tests-cover-diff
 	scripts/gate-timing.sh	integrate-track-walls
 scripts/gate-timing.sh	only comments say them
@@ -197,7 +198,7 @@ scripts/keystone-known-reds-fixture.sh	names in its made-up trees and logs
 	frontends/tui/tests/stop_signals_quit_through_the_session_shutdown.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
 scripts/keystone-known-reds.sh	a panic site that it compares as text, and its messages
 	crates/holon-integration-tests/src/pbt/composed/boot_fault.rs	every-test-has-a-recipe lane-check-map lane-nextest select-tests-nextest-line
-	crates/holon-integration-tests/src/pbt/known_reds.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line
+	crates/holon-integration-tests/src/pbt/known_reds.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line windowed-gate-logs
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
 scripts/known-red-gate-load.py	the files of its run on the real tree, which these checks do not start
 	docs/Testing/known-red-evidence	every-test-has-a-recipe known-red-gate-load
@@ -206,20 +207,20 @@ scripts/known-red-gate-load.py	the files of its run on the real tree, which thes
 scripts/known-reds-property-checks.py	only comments say them
 	scripts/known-reds-replay.bash	copy-tree known-reds-gating-seed
 scripts/known-reds-site-anchors.py	the files of its run on the real tree, which these checks do not start
-	crates/holon-integration-tests/tests/editing_suite/undo_prod_session_wiring.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line
+	crates/holon-integration-tests/tests/editing_suite/undo_prod_session_wiring.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line windowed-gate-logs
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
 	docs/Testing/known-red-evidence	every-test-has-a-recipe lane-nextest select-tests-nextest-line
 scripts/known_reds_logs.py	names in its made-up trees and logs
-	crates/holon-filesystem/src/crash_injection.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line
+	crates/holon-filesystem/src/crash_injection.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line windowed-gate-logs
 	crates/holon-integration-tests/src/pbt/composed/boot_fault.rs	every-test-has-a-recipe lane-check-map lane-nextest select-tests-nextest-line
-	crates/holon-integration-tests/src/pbt/composed/harness.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line
-	crates/holon-integration-tests/src/pbt/composed/slo_probe.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line
-	crates/holon-integration-tests/src/pbt/hand_authored.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line
-	crates/holon-loro/tests/compacted_peer_receives_concurrent_edits.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line
-	crates/holon-loro/tests/stable_id_index_pbt.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line
-	docs/Testing	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line
-	docs/Testing/BugFunnel.md	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line
-	docs/Testing/HandAuthoredRegressions.md	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line
+	crates/holon-integration-tests/src/pbt/composed/harness.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line windowed-gate-logs
+	crates/holon-integration-tests/src/pbt/composed/slo_probe.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line windowed-gate-logs
+	crates/holon-integration-tests/src/pbt/hand_authored.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line windowed-gate-logs
+	crates/holon-loro/tests/compacted_peer_receives_concurrent_edits.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line windowed-gate-logs
+	crates/holon-loro/tests/stable_id_index_pbt.rs	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line windowed-gate-logs
+	docs/Testing	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line windowed-gate-logs
+	docs/Testing/BugFunnel.md	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line windowed-gate-logs
+	docs/Testing/HandAuthoredRegressions.md	every-test-has-a-recipe gate-keystone-tour known-reds-fixture known-reds-property-checks lane-check-map lane-nextest select-tests-nextest-line windowed-gate-logs
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
 	docs/Testing/known-red-evidence	every-test-has-a-recipe lane-nextest select-tests-nextest-line
 scripts/lane-check-map.py	the globs of its table, and comments
@@ -238,6 +239,8 @@ scripts/lane-check-map.py	the globs of its table, and comments
 	docs/Testing/red-logs	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
 	docs/adr	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
 	frontends/blit/linuxfb	every-test-has-a-recipe gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
+	frontends/gpui/Cargo.toml	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
+	orchestrator/scripts	every-test-has-a-recipe gate-arch-verdicts just-record-nested lane-check-map side-by-side two-recipe-runs
 	scripts/cargo-shape-env.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
 	scripts/check-admission-sites.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
 	scripts/check-target-leftovers.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
@@ -251,6 +254,7 @@ scripts/lane-check-map.py	the globs of its table, and comments
 	scripts/timing-gate-steps.sh	gate-arch-verdicts just-record-nested side-by-side two-recipe-runs
 scripts/lane-nextest.py	only comments say them
 	scripts/cargo-shape-env.sh	known-reds-property-checks
+	scripts/keystone-known-reds.sh	run-step-header
 scripts/measure_latency.py	only comments say them
 	docs/Testing/latency-ceilings.txt	every-test-has-a-recipe lane-check-map
 scripts/nextest_fixture.py	its made-up trees, and the files of its own check, which is another one
@@ -348,6 +352,8 @@ scripts/test-gate-integrate-reuse.py	its made-up trees, and the files of its own
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
 	docs/Testing/known-red-evidence	every-test-has-a-recipe
 	orchestrator/scripts	every-test-has-a-recipe lane-check-map
+scripts/test-gate-integrate-tmpdir.py	it writes an empty stand-in of it into its made-up tree
+	scripts/check-target-leftovers.sh	gate-integrate-tmpdir
 scripts/test-gate-keystone-tour.py	its made-up trees, and the files of its own check, which is another one
 	docs/Testing	every-test-has-a-recipe gate-keystone-tour lane-check-map
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
@@ -463,7 +469,7 @@ scripts/test-timing-split.py	its made-up trees, and the files of its own check, 
 scripts/test-twin-own-red.py	its made-up trees, and the files of its own check, which is another one
 	crates/holon-net/tests/exec_support/twin_names.rs	every-test-has-a-recipe lane-check-map twin-own-red-names
 scripts/timing-breaches.py	only comments say them
-	crates/holon-api/src/timing_mode.rs	every-test-has-a-recipe lane-check-map
+	crates/holon-api/src/timing_mode.rs	every-test-has-a-recipe gate-integrate-attestations gate-integrate-tmpdir lane-check-map
 scripts/timing-split.py	the files of its run on the real tree, which these checks do not start
 	.config/nextest.toml	every-test-has-a-recipe lane-check-map
 	crates/holon-integration-tests/hand-authored-regressions/keystone-tour.ndjson	every-test-has-a-recipe lane-check-map tests-cover-diff timing-assertions timing-split
@@ -488,9 +494,9 @@ scripts/twin-own-red.sh	the files of its run on the real tree, which these check
 scripts/windowed-gate.py	only comments say them
 	.config/nextest.toml	every-test-has-a-recipe known-reds-property-checks lane-check-map windowed-gate-proof windowed-gate-unit-logs
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map timing-split windowed-gate-proof windowed-gate-unit-logs
-	docs/Testing/WindowedKnownReds.md	every-test-has-a-recipe known-reds-property-checks lane-check-map timing-split windowed-gate-proof windowed-gate-unit-logs
-	frontends/gpui/tests	every-test-has-a-recipe known-reds-property-checks timing-split windowed-gate-proof windowed-gate-unit-logs
-	frontends/gpui/tests/support/watchdog.rs	every-test-has-a-recipe known-reds-property-checks lane-check-map windowed-gate-proof windowed-gate-unit-logs
-	scripts/flow-checks/run-step.sh	known-reds-property-checks timing-split windowed-gate-proof windowed-gate-unit-logs
-	scripts/flow-checks/tests-cover-diff.py	known-reds-property-checks timing-split windowed-gate-proof windowed-gate-unit-logs
+	docs/Testing/WindowedKnownReds.md	every-test-has-a-recipe known-reds-property-checks lane-check-map timing-split windowed-gate-logs windowed-gate-proof windowed-gate-unit-logs
+	frontends/gpui/tests	every-test-has-a-recipe known-reds-property-checks timing-split windowed-gate-logs windowed-gate-proof windowed-gate-unit-logs
+	frontends/gpui/tests/support/watchdog.rs	every-test-has-a-recipe known-reds-property-checks lane-check-map windowed-gate-logs windowed-gate-proof windowed-gate-unit-logs
+	scripts/flow-checks/run-step.sh	known-reds-property-checks timing-split windowed-gate-logs windowed-gate-proof windowed-gate-unit-logs
+	scripts/flow-checks/tests-cover-diff.py	known-reds-property-checks timing-split windowed-gate-logs windowed-gate-proof windowed-gate-unit-logs
 	scripts/keystone-known-reds.sh	timing-split windowed-gate-proof windowed-gate-unit-logs

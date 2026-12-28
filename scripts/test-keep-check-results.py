@@ -482,7 +482,7 @@ def runner_cases(runner, seed, count, stats, needed=()):
 KNOWN_REDS = "docs/Testing/KeystoneKnownReds.md"
 # The checks with a list that run again after a new row there; each of them opens the file. The others with a list are kept.
 READ_KNOWN_REDS = {"known-reds-fixture", "known-reds-property-checks", "featuremap", "gate-keystone-tour", "lane-nextest",
-                   "select-tests-nextest-line"}
+                   "select-tests-nextest-line", "windowed-gate-logs"}
 
 
 def the_tree():
