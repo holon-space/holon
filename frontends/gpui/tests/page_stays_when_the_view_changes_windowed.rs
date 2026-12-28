@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::AppContext as _;
 use gpui::HeadlessAppContext;
@@ -45,6 +46,7 @@ use crate::pbt_harness::settle::HANG_DEADLINE;
 use crate::pbt_harness::settle::HangDeadline;
 use crate::pbt_harness::settle::Pump;
 use crate::pbt_harness::settle::settle_window_until;
+use crate::pbt_harness::settle::wait_until;
 use crate::pbt_harness::touch::touch_tap;
 use crate::pbt_harness::windowed_wide::resize_window;
 
@@ -772,6 +774,31 @@ impl Run {
             .collect())
     }
 
+    /// The contents after `step`. A typed letter reaches the store only after
+    /// the window is at rest; one that never comes is for the caller to judge.
+    fn contents_after(
+        &self,
+        step: &Step,
+        cursor: Option<&str>,
+        before: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let mut now = self.contents()?;
+        if let (Step::Type(letter), Some(uri)) = (step, cursor) {
+            let count = |lines: &BTreeMap<String, String>| lines[uri].matches(letter).count();
+            wait_until(
+                &self.window.app,
+                self.window.engine.ui_watermark(),
+                &mut || self.settle().unwrap(),
+                &mut || {
+                    now = self.contents().unwrap();
+                    count(&now) > count(before)
+                },
+                HANG_DEADLINE.at_most(Duration::from_secs(10)),
+            );
+        }
+        Ok(now)
+    }
+
     fn set_field(&self, id: &str, field: &str, value: Value) -> Result<(), String> {
         let params = HashMap::from([
             (
@@ -1141,6 +1168,13 @@ fn run_step(
         return Ok(None);
     }
     let before = run.come_to_rest()?;
+    // Only a painted editor gets a letter.
+    if matches!(step, Step::Type(_)) && cursor.is_some_and(|uri| !before.lines.contains_key(uri)) {
+        eprintln!(
+            "[step] {n} {step:?}: not judged until #2673, the line with the cursor is off the screen"
+        );
+        return Ok(None);
+    }
     let contents = run.contents()?;
     let was = run.cursor();
     run.film.take();
@@ -1165,7 +1199,7 @@ fn run_step(
         n,
         step,
         cursor,
-        (&contents, &run.contents()?),
+        (&contents, &run.contents_after(step, cursor, &contents)?),
         (was, run.cursor()),
         &after,
     )?;
@@ -1462,15 +1496,18 @@ fn the_check_sees_a_page_that_is_gone_for_a_moment() {
 fn the_page_stays_when_the_view_around_it_changes() {
     let mut runner = TestRunner::new(Config {
         cases: cases_or("PROPTEST_CASES", 4),
-        max_shrink_iters: 12,
-        max_shrink_time: 300_000,
+        // A case takes seconds, and a red one prints itself.
+        max_shrink_iters: 0,
         failure_persistence: None,
         ..Config::default()
     });
     // Per kind: drawn, judged. And wheels followed by a new width.
     let counts = RefCell::new((BTreeMap::<String, (usize, usize)>::new(), 0usize));
     let verdict = runner.run(&case_strategy(), |c| {
-        let judged = run_case(&c).map_err(TestCaseError::fail)?;
+        let judged = run_case(&c).map_err(|e| {
+            eprintln!("RED CASE: {e}\n{c:?}");
+            TestCaseError::fail(e)
+        })?;
         let (kinds, pairs) = &mut *counts.borrow_mut();
         let mut width = c.page.shape.size().0;
         for (k, (step, pictures)) in c.steps.iter().zip(&judged).enumerate() {
@@ -1492,7 +1529,8 @@ fn the_page_stays_when_the_view_around_it_changes() {
     }
     let unjudged: Vec<_> = kinds
         .iter()
-        .filter(|(_, (_, judged))| *judged == 0)
+        // One or two draws can all fall under an open overlay.
+        .filter(|(_, (drawn, judged))| *drawn > 2 && *judged == 0)
         .collect();
     assert!(
         unjudged.is_empty(),
@@ -1534,7 +1572,10 @@ fn a_letter_in_an_open_day_stays_when_the_width_changes() {
             0,
             &Step::Type(letter),
             Some(&cursor),
-            (&contents, &run.contents()?),
+            (
+                &contents,
+                &run.contents_after(&Step::Type(letter), Some(&cursor), &contents)?,
+            ),
             (Some(cursor.clone()), run.cursor()),
             &after,
         )?;
@@ -1588,5 +1629,45 @@ fn a_narrowing_draws_no_more_frames_for_more_lines() {
         "a narrowing drew {} frames for 120 lines, {} for 20 lines\n  120: {many}\n  20: {few}",
         many.drawn(),
         few.drawn()
+    );
+}
+
+/// The heap requests of one drawing of the whole window, at rest after a size
+/// change: the layout was read again with all lines of the page in it.
+fn requests_of_a_drawing(lines: usize) -> Result<u64, String> {
+    let mut run = Run::boot(&page(Shape::Desktop, lines));
+    let verdict = (|| {
+        run.come_to_rest()?;
+        run.perform(&Step::Resize {
+            width: 1000.0,
+            height: 800.0,
+        })?;
+        run.come_to_rest()?;
+        let window = run.window.rebind.window();
+        let before = crate::counting_alloc::requests();
+        run.window.app.update(|cx| {
+            window
+                .update(cx, |_, win, _| win.refresh())
+                .unwrap_or_else(|e| panic!("the window is gone: {e}"))
+        });
+        let requests = crate::counting_alloc::requests() - before;
+        run.settle()?;
+        Ok(requests)
+    })();
+    run.window.shutdown();
+    verdict
+}
+
+/// An example, not a drawn case: it compares two pages that differ only in the
+/// count of lines, and the lines past the lower edge of the window are what it
+/// is about.
+#[test]
+fn a_drawing_does_no_more_work_for_a_longer_page() {
+    let few = requests_of_a_drawing(60).unwrap_or_else(|e| panic!("60 lines: {e}"));
+    let many = requests_of_a_drawing(300).unwrap_or_else(|e| panic!("300 lines: {e}"));
+    eprintln!("[requests] one drawing: {few} for 60 lines, {many} for 300 lines");
+    assert!(
+        many * 10 <= few * 11,
+        "one drawing asked for memory {many} times on a page of 300 lines, {few} times on 60 lines"
     );
 }

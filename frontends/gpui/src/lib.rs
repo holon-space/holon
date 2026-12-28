@@ -177,6 +177,7 @@ use holon_frontend::reactive::ReactiveEngine;
 // Re-export the shared interpret function for DI wiring
 pub use holon_frontend::reactive::make_interpret_fn;
 use holon_frontend::theme::ThemeRegistry;
+use holon_frontend::view_model::DrawerMode;
 use holon_frontend::view_model::ViewModel;
 use navigation_state::NavigationState;
 use render::builders::GpuiRenderContext;
@@ -527,8 +528,9 @@ struct AppModel {
     /// The reactive root tree. LiveBlock nodes are placeholders.
     /// Wrapped in Arc so it can be shared with the InputRouter.
     root_vm: Arc<ReactiveViewModel>,
-    /// Static snapshot for rendering (produced from root_vm on each update).
-    view_model: ViewModel,
+    /// The drawers of the resolved layout, read again when the layout changes:
+    /// a drawing must not walk the rows of the page.
+    drawers: Vec<(String, DrawerMode)>,
     shadow_ctx: RenderContext,
     show_settings: bool,
     /// The Settings section a remedy opened the modal at; drawn first.
@@ -586,10 +588,6 @@ impl AppModel {
     fn rebuild(&mut self, cx: &mut gpui::Context<Self>) {
         let root_uri = holon_api::root_layout_block_uri();
         self.root_vm = Arc::new(self.engine.snapshot_reactive(&root_uri));
-        self.view_model = self
-            .root_vm
-            .snapshot_resolved(&|bid| self.engine.snapshot(bid));
-
         self.shadow_ctx = RenderContext::default();
 
         self.root_view = root_reactive_view(&self.root_vm);
@@ -603,8 +601,8 @@ impl AppModel {
 
         self.reconcile_root_live_blocks(cx);
 
-        self.view_model =
-            resolved_view_model(&self.root_vm, &self.engine, &self.root_live_blocks, cx);
+        self.drawers = resolved_view_model(&self.root_vm, &self.engine, &self.root_live_blocks, cx)
+            .collect_drawers();
         self.nav.set_root(self.root_vm.clone());
     }
 
@@ -616,11 +614,9 @@ impl AppModel {
     /// iff at least one drawer was closed.
     fn close_overlay_drawers(&mut self) -> bool {
         let mut closed = false;
-        for (bid, mode) in self.view_model.collect_drawers() {
-            if matches!(mode, holon_frontend::view_model::DrawerMode::Overlay)
-                && self.session.drawer_open(&bid, mode)
-            {
-                self.session.set_widget_open(&bid, false);
+        for (bid, mode) in &self.drawers {
+            if matches!(mode, DrawerMode::Overlay) && self.session.drawer_open(bid, *mode) {
+                self.session.set_widget_open(bid, false);
                 closed = true;
             }
         }
@@ -1489,18 +1485,11 @@ impl Render for HolonApp {
                 );
             }
         }
-        let (
-            view_model,
-            shadow_ctx,
-            services,
-            show_settings,
-            settings_section,
-            show_widget_gallery,
-        ) = {
+        let (drawers, shadow_ctx, services, show_settings, settings_section, show_widget_gallery) = {
             let model = self.app_model.read(cx);
             let services: Arc<dyn BuilderServices> = model.engine.clone();
             (
-                model.view_model.clone(),
+                model.drawers.clone(),
                 model.shadow_ctx.clone(),
                 services,
                 model.show_settings,
@@ -1594,10 +1583,8 @@ impl Render for HolonApp {
         };
         let text = theme.foreground;
 
-        // Drawer (id, mode) pairs from static snapshot (simpler than walking
-        // reactive tree). Mode is needed so the toggle reads the same
-        // mode-aware default open state the drawer renders with.
-        let drawers = view_model.collect_drawers();
+        // The toggle needs the mode of a drawer: it reads the same mode-aware
+        // default open state the drawer renders with.
         let left_drawer = drawers.first().cloned();
         let right_drawer = if drawers.len() > 1 {
             drawers.last().cloned()
@@ -2794,8 +2781,8 @@ impl RebindHandle {
 
     /// The drawers in the resolved root view, with the mode each one resolved
     /// to at the current breakpoint.
-    pub fn drawers(&self, cx: &App) -> Vec<(String, holon_frontend::view_model::DrawerMode)> {
-        self.app_model.read(cx).view_model.collect_drawers()
+    pub fn drawers(&self, cx: &App) -> Vec<(String, DrawerMode)> {
+        self.app_model.read(cx).drawers.clone()
     }
 
     /// The tab the chrome is highlighting as active. `None` if the window never
@@ -3121,8 +3108,8 @@ fn spawn_root_layout_signal(
                     }
                     m.root_vm = Arc::new(rvm);
                     m.reconcile_root_live_blocks(cx);
-                    m.view_model =
-                        resolved_view_model(&m.root_vm, &m.engine, &m.root_live_blocks, cx);
+                    m.drawers = resolved_view_model(&m.root_vm, &m.engine, &m.root_live_blocks, cx)
+                        .collect_drawers();
                     m.nav.set_root(m.root_vm.clone());
                     cx.notify();
                 });
@@ -3502,7 +3489,9 @@ fn launch_holon_window_impl(
 
         let root_uri = holon_api::root_layout_block_uri();
         let root_vm = engine.snapshot_reactive(&root_uri);
-        let view_model = root_vm.snapshot_resolved(&|bid| engine.snapshot(bid));
+        let drawers = root_vm
+            .snapshot_resolved(&|bid| engine.snapshot(bid))
+            .collect_drawers();
 
         // Install the block resolver so `nav.bubble_input` can cross
         // `live_block` boundaries. Without this, chord ops (Tab/Shift+Tab/
@@ -3558,7 +3547,7 @@ fn launch_holon_window_impl(
                 nav: nav.clone(),
                 bounds_registry: bounds_registry.clone(),
                 root_vm: Arc::new(root_vm),
-                view_model,
+                drawers,
                 shadow_ctx,
                 show_settings: false,
                 settings_section: None,

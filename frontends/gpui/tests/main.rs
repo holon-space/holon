@@ -2,6 +2,8 @@
 
 mod pbt_harness;
 mod support;
+#[path = "support/counting_alloc.rs"]
+mod counting_alloc;
 mod test_init;
 #[path = "support/watchdog.rs"]
 mod watchdog;
