@@ -1086,6 +1086,15 @@
                 "name": "editor_present_row_windowed.rs"
               },
               {
+                "name": "editor_present_row_windowed_enter.rs"
+              },
+              {
+                "name": "editor_present_row_windowed_letters.rs"
+              },
+              {
+                "name": "editor_present_row_windowed_steps.rs"
+              },
+              {
                 "name": "editor_task_keyword_promotion.rs"
               },
               {

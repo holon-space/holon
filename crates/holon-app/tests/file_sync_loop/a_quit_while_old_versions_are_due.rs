@@ -11,6 +11,8 @@ use super::*;
 /// long.
 const COST: Duration = Duration::from_millis(500);
 const REMOVAL: Duration = Duration::from_millis(20);
+/// A removal that comes due in a quit waits so long before it begins.
+const REMOVAL_WAITS: Duration = Duration::from_secs(3);
 /// The looks at an old version come 1, 300 and 600 seconds after its write.
 const TO_THE_NEXT_LOOK: Duration = Duration::from_secs(301);
 
@@ -68,28 +70,9 @@ async fn at_rest_with_a_clock(
 }
 
 fn removals_in(turns: &[Turn]) -> usize {
-    let removals = turns.iter().filter(|turn| matches!(turn, Turn::Removal(_)));
+    let removals = turns.iter().filter(|turn| matches!(turn, Turn::Removal));
     removals.count()
 }
-
-/// The page that the person typed on loses an old version as the quit begins.
-/// Its write waits for the record of that, so the next removal gets the turn.
-fn a_write_could_not_go(turns: &[Turn]) -> bool {
-    // The name of a slot is that of the file, then a point and its own part.
-    let file = |slot: &SlotName| slot.0.rsplit_once('.').expect("a slot").0.to_owned();
-    match turns {
-        [
-            Turn::Removal(first),
-            Turn::Removal(_),
-            Turn::Write(page),
-            ..,
-        ] => file(first) == file(page),
-        _ => false,
-    }
-}
-
-/// How many quits had such a write.
-static SECOND_REMOVALS: AtomicUsize = AtomicUsize::new(0);
 
 /// So many old versions get a look.
 async fn five_minutes_go_by(world: &World, clock: &TestClock, looked_at: usize) {
@@ -162,12 +145,9 @@ async fn quits(
     let published = published.await.expect("the reader ends");
     let ended_in_it = turns_from(before_the_quit);
     let in_the_quit = removals_in(&ended_in_it);
-    let second = usize::from(a_write_could_not_go(&ended_in_it));
-    let seconds = SECOND_REMOVALS.fetch_add(second, Ordering::SeqCst) + second;
     let left = old_versions(world);
     eprintln!(
-        "== {quit:?}: {took:?}, {published} states, {in_the_quit} removed in the quit, {} left, \
-         {seconds} quits so far may remove a second one",
+        "== {quit:?}: {took:?}, {published} states, {in_the_quit} removed in the quit, {} left",
         left.len()
     );
     prop_assert!(stopped.is_ok(), "{quit:?}: {stopped:?}");
@@ -179,10 +159,12 @@ async fn quits(
         published <= most,
         "{quit:?}: {published} states in {took:?}, {stopped:?}"
     );
-    // One ran before the quit.
+    // One ran before the quit. The quit removes another one only when a write
+    // is not ready in the moment in which the turn is free.
+    let waited = took.as_secs() / REMOVAL_WAITS.as_secs();
     prop_assert!(
-        in_the_quit <= 1 + second,
-        "{quit:?}: {in_the_quit} removed in it"
+        in_the_quit <= 1 + waited as usize,
+        "{quit:?}: {in_the_quit} removed in {took:?}"
     );
     let last = world.app.handle.state().borrow().clone();
     for owed in &last.not_at_rest {

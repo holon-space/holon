@@ -474,10 +474,10 @@ struct Saves {
     program_failed: std::sync::Mutex<Option<String>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum Turn {
-    Removal(SlotName),
-    Write(SlotName),
+    Removal,
+    Write,
 }
 
 /// Each removal of a slot takes a turn.
@@ -569,7 +569,7 @@ impl FilePort for HeldFiles {
         let _no_save = self.saves.busy.lock().await;
         let end = self.inner.change(change, slot).await;
         let mut ended = self.saves.removals.ended.lock().unwrap();
-        ended.push(Turn::Write(slot.clone()));
+        ended.push(Turn::Write);
         end
     }
 
@@ -594,7 +594,7 @@ impl FilePort for HeldFiles {
         turn.expect("nobody closes it").forget();
         let end = self.inner.remove_slot(slot, decided).await;
         let mut ended = self.saves.removals.ended.lock().unwrap();
-        ended.push(Turn::Removal(slot.clone()));
+        ended.push(Turn::Removal);
         end
     }
 

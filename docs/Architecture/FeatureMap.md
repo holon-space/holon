@@ -414,6 +414,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `metamorphic-undo-snapshot-missing`
 - `mirror-two-projections-side-by-side`
 - `multiline-property-create-block-missing-load`
+- `needless-kept-copy-beside-own-write`
 - `no-proptest-regressions-seed-file-under-load`
 - `open-tab-panel-keeps-empty-cursor-subtree`
 - `org-deep-text-ratio-under-load`
@@ -441,6 +442,7 @@ Declared in the sources, claimed by no row above. A new transition or invariant 
 - `refused-profile-fix-clears-refusal-load-timeout`
 - `restart-render-reads-budget`
 - `returned-line-without-notice`
+- `save-every-5-ms-one-needless-copy`
 - `shadow-clock-ahead-of-fed-height`
 - `shell-effect-stubborn-member-pid-race`
 - `shell-log-paths-plant-under-a-planted-file`

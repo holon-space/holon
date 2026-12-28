@@ -19,7 +19,7 @@
 //! old mark.
 //!
 //! Run: `cargo test -p holon-gpui --features pbt --test main
-//! editor_present_row_windowed:: -- --test-threads=1`
+//! editor_present_row_windowed -- --test-threads=1`
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -2175,7 +2175,7 @@ const CUT_AT_THE_OLD_PLACE: &str = "gap of holon-work #2512: enter cuts at the o
 
 /// The steps that use a caret place: those that change `lines`, or those that
 /// change letters. One test for both comes close to the time limit of a test.
-fn run_places(title: &'static str, loro: bool, lines: bool) {
+pub(crate) fn run_places(title: &'static str, loro: bool, lines: bool) {
     let mut situations = if lines {
         LINE_SITUATIONS.to_vec()
     } else {
@@ -2195,26 +2195,6 @@ fn run_places(title: &'static str, loro: bool, lines: bool) {
         arb_place_case(lines),
         &situations,
     );
-}
-
-#[test]
-fn a_step_acts_at_the_letter_the_caret_stands_at_with_loro() {
-    run_places("Holon-Editor-Lines-Loro", true, true);
-}
-
-#[test]
-fn a_step_acts_at_the_letter_the_caret_stands_at_without_loro() {
-    run_places("Holon-Editor-Lines-Sql", false, true);
-}
-
-#[test]
-fn a_letter_changes_where_the_caret_stands_with_loro() {
-    run_places("Holon-Editor-Letters-Loro", true, false);
-}
-
-#[test]
-fn a_letter_changes_where_the_caret_stands_without_loro() {
-    run_places("Holon-Editor-Letters-Sql", false, false);
 }
 
 /// A line, what the person does in it after a click behind its text, and the
@@ -2391,7 +2371,7 @@ fn arb_cut() -> impl Strategy<Value = Cut> {
     ]
 }
 
-fn run_cuts(title: &'static str, loro: bool) {
+pub(crate) fn run_cuts(title: &'static str, loro: bool) {
     const SITUATIONS: &[&str] = &[
         "a click, then enter",
         "the caret in a finished link, then enter",
@@ -2407,16 +2387,6 @@ fn run_cuts(title: &'static str, loro: bool) {
             probe.check_cut(cut)
         })
     });
-}
-
-#[test]
-fn enter_cuts_the_line_when_nobody_types_for_a_menu_with_loro() {
-    run_cuts("Holon-Editor-Cuts-Loro", true);
-}
-
-#[test]
-fn enter_cuts_the_line_when_nobody_types_for_a_menu_without_loro() {
-    run_cuts("Holon-Editor-Cuts-Sql", false);
 }
 
 #[test]
@@ -2451,12 +2421,11 @@ fn arb_keyword_into_a_typed_line() -> impl Strategy<Value = Case> {
         .prop_map(|(mark, at)| keyword_into_a_typed_line(mark, at))
 }
 
-#[test]
-fn a_keyword_from_outside_stays_when_a_typed_line_gets_a_letter_with_loro() {
+pub(crate) fn run_keyword_into_a_typed_line(title: &'static str, loro: bool) {
     run_cases_with(
         false,
-        "Holon-Editor-Keyword-Typed-Line-Loro",
-        true,
+        title,
+        loro,
         PLACES
             .iter()
             .map(|at| keyword_into_a_typed_line(Mark::None, *at))
@@ -2495,7 +2464,7 @@ fn arb_enter_after_a_keyword_from_outside() -> impl Strategy<Value = Case> {
         .prop_map(|(k, b, at)| enter_case(k, b, at))
 }
 
-fn run_enter(title: &'static str, loro: bool) {
+pub(crate) fn run_enter(title: &'static str, loro: bool) {
     run_cases_with(
         true,
         title,
@@ -2515,16 +2484,6 @@ fn run_enter(title: &'static str, loro: bool) {
             "action: key in the second word",
         ],
     );
-}
-
-#[test]
-fn a_keyword_from_outside_enter_cuts_at_the_caret_with_loro() {
-    run_enter("Holon-Editor-Enter-Loro", true);
-}
-
-#[test]
-fn a_keyword_from_outside_enter_cuts_at_the_caret_without_loro() {
-    run_enter("Holon-Editor-Enter-Sql", false);
 }
 
 #[gpui::test]
