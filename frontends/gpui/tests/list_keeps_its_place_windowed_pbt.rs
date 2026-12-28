@@ -43,8 +43,11 @@ use crate::support;
 const VIEW_W: f32 = 600.0;
 const VIEW_H: f32 = 400.0;
 const EPS: f32 = 0.5;
-/// The height of the tallest line class: GPUI reveals with estimated heights.
+/// The height of the tallest line class.
 const TALLEST_LINE: f32 = 78.0;
+/// The drawing of a change measures the lines down to this far below the view
+/// (`LIST_OVERDRAW_PX` of the list).
+const MEASURED_BELOW_VIEW: f32 = 1000.0;
 
 /// A line of the list. Lines with the same id are one block drawn twice, so
 /// the id alone decides the content and the height.
@@ -1262,14 +1265,57 @@ fn painted_at(pic: &Picture, lines: &[Line], ix: usize) -> Option<Painted> {
     pic.rows.get(ix.checked_sub(s)?).copied()
 }
 
+/// The lower edge of the top line's box in a view that keeps the model's place.
+fn top_line_ends_at_its_place(pic: &Picture, model: &Model, heights: &Heights) -> f32 {
+    match model.place {
+        Place::Line { bottom, .. } => bottom,
+        Place::Start | Place::LineAtTop { .. } => {
+            pic.view_top + heights[&height_class(model.lines[model.top_index()])].painted
+        }
+    }
+}
+
+/// How far past the typed line at `now` the view may move to show it. The list
+/// moves by the heights it knows. The drawing at the place measured the lines
+/// down to `MEASURED_BELOW_VIEW`; a line further down counts with a mean of
+/// measured heights, so with at most `TALLEST_LINE`, and the view goes too far
+/// by the difference. Up to a typed line above the place, only the end of the
+/// list can hold the view back.
+fn past_the_typed_line(pic: &Picture, model: &Model, now: usize, heights: &Heights) -> f32 {
+    let height = |i: usize| {
+        let h = heights[&height_class(model.lines[i])];
+        h.painted + h.below
+    };
+    let top = model.top_index();
+    if now <= top {
+        let ends_with_the_list = pic.rows.last().is_some_and(|r| {
+            Some(&r.line) == model.lines.last()
+                && (r.bottom + heights[&height_class(r.line)].below - pic.view_bottom).abs() <= 1.0
+        });
+        return if ends_with_the_list { f32::MAX } else { 0.0 };
+    }
+    let new_top = *pic
+        .starts_in(&model.lines)
+        .first()
+        .expect("the typed line is painted");
+    let measured_to = pic.view_bottom + MEASURED_BELOW_VIEW;
+    let mut starts = top_line_ends_at_its_place(pic, model, heights)
+        + heights[&height_class(model.lines[top])].below;
+    let mut permitted = 0.0;
+    for i in top + 1..=now {
+        if i >= new_top && starts >= measured_to - EPS {
+            permitted += TALLEST_LINE - height(i);
+        }
+        starts += height(i);
+    }
+    permitted
+}
+
 /// Whether the line at `ix` is wholly in a view that keeps the model's place.
 fn in_view_at_its_place(pic: &Picture, model: &Model, ix: usize, heights: &Heights) -> bool {
     let top = model.top_index();
     let height = |i: usize| heights[&height_class(model.lines[i])];
-    let top_line_ends = match model.place {
-        Place::Line { bottom, .. } => bottom,
-        Place::Start | Place::LineAtTop { .. } => pic.view_top + height(top).painted,
-    };
+    let top_line_ends = top_line_ends_at_its_place(pic, model, heights);
     let top_line_whole = top_line_ends - height(top).painted >= pic.view_top - EPS;
     let ends = top_line_ends
         + height(top).below
@@ -1281,13 +1327,13 @@ fn in_view_at_its_place(pic: &Picture, model: &Model, ix: usize, heights: &Heigh
 
 /// The typed line, if it was wholly in view before a change, is wholly in view
 /// after it. The view keeps its place unless that pushes the typed line out;
-/// then it moves to show it, at most two tallest lines beyond the typed line at
-/// the edge it crossed: the lower edge, or the upper one for a typed line now
-/// above the place. A typed line out of view before stays out.
+/// then it moves until the typed line is at the edge it crossed: the lower
+/// edge, or the upper one for a typed line now above the place. Beyond that it
+/// moves only as `past_the_typed_line` permits. A typed line out of view before
+/// stays out.
 /// `before` is `None` when a command came between the change and its
-/// drawing: then the typed line either leaves the place alone or is near
-/// that edge. Whether the typed line
-/// was in view before.
+/// drawing: then the typed line either leaves the place alone or is at
+/// that edge. Whether the typed line was in view before.
 fn keep_typed_line(
     before: Option<(&Picture, &[Line])>,
     after: &Picture,
@@ -1342,9 +1388,11 @@ fn keep_typed_line(
     } else {
         after.view_bottom - (row.bottom + heights[&height_class(typed)].below)
     };
-    if beyond > 2.0 * TALLEST_LINE + EPS {
+    let permitted = past_the_typed_line(after, model, now, heights);
+    if beyond > permitted + EPS {
         let e = format!(
-            "the view left its place {:?}, but moved {beyond:.1} beyond the typed line {typed}: {}",
+            "the view left its place {:?}, but moved {beyond:.1} beyond the typed line {typed}, \
+             permitted {permitted:.1}: {}",
             model.place,
             after.describe()
         );
@@ -2128,12 +2176,85 @@ fn fixed_case(n: u32) -> (&'static str, Layout, Vec<Line>, Vec<Step>) {
                 })
                 .collect(),
         ),
+        50 => (
+            "50 typing, a new order puts the typed line behind many lines that were not measured",
+            sixty.clone(),
+            vec![
+                TypeInLastWholeLine,
+                HeldThenScrollToTop(vec![Replace(vec![
+                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+                    22, 23, 24, 25, 26, 27, 102, 101, 100, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+                    38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
+                    58, 59,
+                ])]),
+                Held(vec![
+                    RemoveAt(0),
+                    Replace(vec![
+                        17, 32, 58, 33, 8, 30, 4, 14, 34, 54, 53, 55, 38, 40, 2, 5, 52, 56, 23,
+                        100, 22, 16, 50, 29, 47, 15, 31, 36, 10, 44, 42, 11, 7, 46, 13, 21, 43, 3,
+                        12, 57, 18, 27, 37, 41, 24, 20, 6, 1, 59, 19, 102, 48, 101, 26, 28, 39, 35,
+                        51, 25, 49, 9, 45,
+                    ]),
+                    UpdateAt(9, 103),
+                ]),
+            ],
+        ),
+        51 => (
+            "51 typing, two batches, the second puts the typed line behind lines that were not measured",
+            sixty.clone(),
+            vec![
+                TypeInLastWholeLine,
+                Held(vec![InsertAt(0, 100)]),
+                Held(vec![
+                    Replace(vec![
+                        1, 18, 50, 6, 2, 45, 32, 27, 54, 5, 22, 21, 40, 59, 39, 11, 17, 51, 34, 28,
+                        48, 53, 56, 52, 38, 44, 58, 23, 4, 100, 8, 20, 47, 26, 25, 10, 31, 49, 24,
+                        3, 57, 43, 37, 16, 41, 15, 7, 13, 9, 46, 12, 14, 42, 30, 33, 55, 19, 36,
+                        35, 29, 0,
+                    ]),
+                    RemoveAt(11),
+                    Replace(vec![
+                        1, 18, 50, 6, 101, 45, 32, 27, 54, 5, 22, 40, 59, 39, 11, 17, 51, 34, 28,
+                        48, 53, 56, 52, 38, 44, 58, 23, 4, 100, 8, 20, 47, 26, 25, 10, 31, 49, 24,
+                        3, 57, 43, 37, 16, 41, 15, 7, 13, 9, 46, 12, 14, 42, 30, 33, 55, 19, 36,
+                        35, 29, 0,
+                    ]),
+                    InsertAt(0, 102),
+                    RemoveAt(0),
+                ]),
+            ],
+        ),
+        52 => (
+            "52 typing in the first line, a new order puts it behind lines that were not measured",
+            sixty.clone(),
+            vec![
+                Held(vec![
+                    Replace(vec![
+                        48, 17, 52, 54, 0, 25, 2, 1, 30, 6, 34, 40, 43, 23, 36, 10, 56, 57, 24, 27,
+                        46, 41, 16, 9, 21, 49, 50, 5, 18, 13, 58, 38, 12, 20, 45, 37, 47, 39, 31,
+                        15, 59, 42, 11, 22, 55, 7, 32, 26, 4, 51, 33, 14, 8, 28, 35, 53, 44, 19,
+                        29, 3,
+                    ]),
+                    Push(100),
+                    InsertAt(0, 101),
+                    InsertAt(38, 102),
+                ]),
+                TypeInFirstLine,
+                Write(InsertAt(0, 103)),
+                Write(Replace(vec![
+                    26, 21, 50, 20, 4, 31, 103, 15, 7, 5, 56, 53, 24, 52, 29, 11, 8, 18, 17, 35,
+                    37, 19, 45, 38, 40, 46, 28, 9, 55, 41, 1, 30, 49, 16, 3, 2, 0, 22, 6, 27, 10,
+                    42, 51, 34, 14, 48, 12, 36, 33, 43, 47, 59, 13, 58, 54, 57, 39, 101, 44, 102,
+                    32, 100, 23, 25,
+                ])),
+            ],
+        ),
         _ => panic!("no fixed case {n}"),
     };
     (name, Layout::List, first, steps)
 }
 
-const FIXED_CASES: u32 = 49;
+const FIXED_CASES: u32 = 52;
 
 // ── Drawn cases ────────────────────────────────────────────────────────
 
