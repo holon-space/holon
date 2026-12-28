@@ -32,6 +32,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use gpui::AssetSource;
 use gpui::HeadlessAppContext;
@@ -64,6 +66,7 @@ use proptest::test_runner::TestRunner;
 use crate::pbt_harness::settle::HANG_DEADLINE;
 use crate::pbt_harness::settle::settle_window;
 use crate::pbt_harness::settle::settle_window_until;
+use crate::pbt_harness::settle::wait_until;
 use crate::pbt_harness::touch::touch_drag;
 use crate::pbt_harness::touch::touch_long_press;
 use crate::pbt_harness::touch::touch_tap;
@@ -569,6 +572,23 @@ impl Booted {
         self.settle();
     }
 
+    /// The block query shows a letter only after the window is at rest: waits
+    /// until `arrived`. The caller judges a letter that never comes.
+    fn wait_for_letter(&self, arrived: &mut dyn FnMut() -> bool) {
+        let start = Instant::now();
+        wait_until(
+            &self.app,
+            self.engine.ui_watermark(),
+            &mut || self.settle(),
+            arrived,
+            HANG_DEADLINE.at_most(Duration::from_secs(10)),
+        );
+        let waited = start.elapsed();
+        if waited > Duration::from_secs(1) {
+            eprintln!("SLOW LETTER: the block query took {waited:?}");
+        }
+    }
+
     fn gesture(&mut self, gesture: Gesture, at: Point<Pixels>) {
         let window = self.rebind.window();
         let height = self.shape.size().1;
@@ -1036,7 +1056,11 @@ fn letter_reaches_the_cursor(
         return Ok(());
     };
     booted.type_letter("z");
-    let now = booted.page()?;
+    let mut now = booted.page()?;
+    booted.wait_for_letter(&mut || {
+        now = booted.page().unwrap();
+        now.blocks[uri] != bare.blocks[uri]
+    });
     let letters = |page: &PageState| page.blocks[uri].matches('z').count();
     if letters(&now) != letters(bare) + 1 {
         return Err(format!(
@@ -1462,7 +1486,13 @@ fn choose(shape: Shape, choice: Choice) -> Result<(), String> {
         }
         let before = booted.all_blocks()?;
         booted.type_letter("z");
-        let after = booted.all_blocks()?;
+        let mut after = booted.all_blocks()?;
+        if !matches!(choice, Choice::OtherTab | Choice::SamePage) {
+            booted.wait_for_letter(&mut || {
+                after = booted.all_blocks().unwrap();
+                after != before
+            });
+        }
         let changed: Vec<&String> = after
             .iter()
             .filter(|(id, text)| before.get(*id) != Some(*text))
