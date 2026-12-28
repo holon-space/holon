@@ -4,7 +4,7 @@
 #   row <names>        these checks never run at the same time; the other checks still run beside them
 #   check <kind> <name> <log> <last line> <command...>
 #   run_checks <words before the red names> [seconds]
-# The kinds: tree reads the tree, or tests the list of changed paths, and always runs; scoped reads files of the tree
+# The kinds: tree reads the tree, or tests the list of changed paths, and no caller may skip it; scoped reads files of the tree
 # that scripts/lane-check-map.py lists; script tests a script with made input, and its files stand in that map too.
 # The last line is the one that the command prints when it is green, and only then: `*` stands for any text, `|` divides
 # two forms. A command that exits 0 without it is red.

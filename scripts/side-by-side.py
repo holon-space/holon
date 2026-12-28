@@ -13,7 +13,7 @@ where `*` stands for any text and `|` divides two forms, or when it has written 
 (scripts/shims/fmt-only/cargo does that).
 HOLON_CHECKS_AT_ONCE: how many checks run at once; 1 runs them in list order.
 HOLON_CHECK_STORE: a folder of results, which only a gate gives, with HOLON_CHECK_GIT (the git folder), HOLON_CHECK_TIP and
-HOLON_CHECK_JOB. The result of each check that ran goes there. With HOLON_CHECK_KEEP=1 a check whose green result still
+HOLON_CHECK_JOB. The start and the result of each check that runs go there. With HOLON_CHECK_KEEP=1 a check whose green result still
 holds (scripts/lane-check-map.py) does not run: its old log is printed, then `KEPT <name> (...)`. HOLON_CHECK_KEPT names a
 file that then gets {name: {"job", "tip"}} of the kept checks.
 With and without a store, a check that can be kept gets only the variables that its row names, so a name that the row
@@ -170,10 +170,12 @@ def replace_link(log, link):
     os.replace(new, link)
 
 
-def start(check, folder, seconds):
+def start(check, folder, seconds, store):
     link, check.log = check.log, os.path.join(folder, f"{check.name}.log")
     with open(check.log, "xb") as log:
         replace_link(check.log, link)
+        if store:  # so that also a check which a KILL or a power loss ends has a newest run that is not green
+            store.write(check, "started")
         check.process = subprocess.Popen(["bash", "-uo", "pipefail", "-c", '"$@"', "bash", *check.words],
                                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                                          env={**check.env, "HOLON_CARGO_REFUSED": os.path.abspath(f"{check.log}.refused")})
@@ -248,7 +250,7 @@ def run(recipe, checks, rows, at_once, seconds, folder, store):
             for check in list(waiting):
                 busy = {other.name for other in running}
                 if len(running) < at_once and not any(check.name in row and busy & row for row in rows):
-                    start(check, folder, seconds)
+                    start(check, folder, seconds, store)
                     waiting.remove(check)
                     running.append(check)
             while shown < len(checks) and checks[shown].verdict:
@@ -258,8 +260,6 @@ def run(recipe, checks, rows, at_once, seconds, folder, store):
     finally:
         if running:
             end(running)
-            for check in running if store else ():
-                store.write(check, "stopped")
 
 
 def main():

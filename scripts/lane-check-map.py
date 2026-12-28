@@ -7,7 +7,8 @@ The changed paths are those of the lane's own diff from the fork point of `<base
 
 Prints `run` when a changed path is in the check's scope, else
 `<check> skipped: diff touches none of <globs>`. A scope holds every path whose
-change can turn the check red. Only the lane maps checks; the gate runs them all.
+change can turn the check red. Only `just lane-checks` skips by these scopes; a landing gate keeps a green result while no
+input of the check changed (`decide`, which scripts/side-by-side.py asks).
 
     scripts/lane-check-map.py accept-mentions
 
@@ -43,6 +44,10 @@ SCRIPTS = ("scripts/**", "justfile")
 RECIPES = ("cargo-free-checks", "gate-arch")
 RUNNER = ("scripts/side-by-side.sh", "scripts/side-by-side.py", "scripts/shims/fmt-only/cargo")
 MAX_AGE_S = 24 * 3600
+# The programs that a check starts and that do not come with the system: a new version of one makes each check run. So no
+# row names a program. cargo and `rust-toolchain*` stand for the whole toolchain.
+PROGRAMS = ("python3", "/usr/bin/python3", "./scripts/python311", "bash", "git", "jj", "just", "zstd", "ast-grep", "jq", "uv", "cargo", "cargo-nextest")
+FOR_ALL = ("entry", "system", *(f"program:{name}" for name in PROGRAMS))
 MENTIONS = Path(__file__).resolve().parent / "fixtures/lane-check-mentions.txt"
 MENTIONS_HEAD = """\
 # Paths that a script of a check writes out while the check does not read them, so its row in scripts/lane-check-map.py does
@@ -55,9 +60,9 @@ CHECK_LINE = re.compile(r"\s*check (?:tree|scoped|script) (\S+) ")
 class Entry(NamedTuple):
     """What a check can see. files: globs over the tree, with each path that it only asks for. names: globs of files of
     which only the names count, for a folder that it lists. recipes: the recipes and variables of the justfile that it
-    runs or reads; what they reach counts too. outside: `skill:<path below ~/.claude/skills>`, `program:<name>`,
-    `commit:<ref>`, `env:<variable>`; the runner gives the check no other variable (`environment`). always: why the gate runs the check each time all the same. lane: the globs of `just lane-checks`,
-    empty for a check that it always runs."""
+    runs or reads; what they reach counts too. outside: `skill:<path below ~/.claude/skills>`,
+    `commit:<ref>`, `env:<variable>`; the runner gives the check no other variable (`environment`). always: why the gate
+    runs the check each time all the same. lane: the globs of `just lane-checks`, empty for a check that it always runs."""
     files: tuple = ()
     names: tuple = ()
     recipes: tuple = ()
@@ -66,14 +71,13 @@ class Entry(NamedTuple):
     lane: tuple = ()
 
 
-def python(*own, files=(), names=(), outside=(), program="python3", **more):
+def python(*own, files=(), names=(), **more):
     """The entry of a Python check. Each import looks for a module in the folder of the script and in the root."""
-    return Entry((*(f"scripts/{name}" for name in own), *files), ("*.py", "scripts/*.py", "scripts/flow-checks/*.py", *names),
-                 outside=(f"program:{program}", *outside), **more)
+    return Entry((*(f"scripts/{name}" for name in own), *files), ("*.py", "scripts/*.py", "scripts/flow-checks/*.py", *names), **more)
 
 
 def python311(*own, files=(), **more):
-    return python("python311", *own, files=files, program="./scripts/python311", **more)
+    return python("python311", *own, files=files, **more)
 
 
 def skippable(entry, *listed):
@@ -105,8 +109,6 @@ RUST = ("crates/**/*.rs", "frontends/**/*.rs", "tools/**/*.rs", "workspace-hack/
 MANIFESTS = ("**/Cargo.toml", "**/Cargo.lock", ".cargo/**", "rust-toolchain*")
 TARGETS = ("**/README*", "**/src/lib.rs", "**/src/main.rs", "**/build.rs",
            *(f"**/{folder}/{name}" for folder in ("src/bin", "tests", "examples", "benches") for name in ("*.rs", "*/main.rs")))
-CARGO = ("program:cargo",)
-JUST, JJ, GIT, ZSTD = ("program:just",), ("program:jj",), ("program:git",), ("program:zstd",)
 TIMING = ("timing-split.py", "select-tests.py")
 # uv and pytest look for their settings in the root and beside the tests.
 UV_FILES = ("uv.toml", "pyproject.toml")
@@ -131,11 +133,10 @@ ENTRIES = {
     "model-checking-trigger": skippable(python(
         "side-by-side.sh", "select-tests.py", files=(
             f"{SPECS}/**", "crates/holon-net/nets/**", "crates/petri-workflow/**", "crates/petri-net/**", "Cargo.toml", "Cargo.lock",
-            "rust-toolchain*", ".cargo/**", *spec_sources()), recipes=("CANON",), outside=(*JUST, *JJ))),
+            "rust-toolchain*", ".cargo/**", *spec_sources()), recipes=("CANON",))),
     "model-checking-cache": skippable(python(files=(f"{SPECS}/**",))),
     "model-checking-keystroke-rows": skippable(python(files=(f"{SPECS}/**",))),
-    "admission-sites-count": skippable(Entry(("scripts/check-admission-sites.sh", "scripts/test-admission-sites-count.sh"), ("sgconfig.y*ml",),
-                                             outside=("program:ast-grep", "program:jq"))),
+    "admission-sites-count": skippable(Entry(("scripts/check-admission-sites.sh", "scripts/test-admission-sites-count.sh"), ("sgconfig.y*ml",))),
     "check-target-leftovers": skippable(Entry(("scripts/check-target-leftovers.sh", "scripts/test-check-target-leftovers.sh"))),
     "admission-sites": Entry(always=WHOLE),
     "regression-descriptions": python("check-regression-descriptions.sh", files=(
@@ -150,10 +151,10 @@ ENTRIES = {
     "windowed-gate-proof": skippable(python311("test-windowed-gate-proof.py", "windowed-gate.py")),
     "known-red-evidence": Entry(always=WHOLE),
     "known-red-evidence-self-check": Entry(always=WHOLE),
-    "known-reds-fixture": skippable(python("keystone-known-reds-fixture.sh", "fixtures/*", *KNOWN_RED_SCRIPTS, files=KNOWN_REDS, outside=ZSTD)),
+    "known-reds-fixture": skippable(python("keystone-known-reds-fixture.sh", "fixtures/*", *KNOWN_RED_SCRIPTS, files=KNOWN_REDS)),
     "known-reds-property-checks": skippable(python(
         "known-reds-property-checks.py", "test-known-reds-*.py", "check-target-leftovers.sh", "fixtures/*", "lane-nextest.py",
-        "windowed-gate.py", "shims/*", *KNOWN_RED_SCRIPTS, files=KNOWN_REDS, outside=ZSTD)),
+        "windowed-gate.py", "shims/*", *KNOWN_RED_SCRIPTS, files=KNOWN_REDS)),
     "known-reds-gating-seed": skippable(python("known-reds-property-checks.py", "test-known-reds-property-checks.py")),
     "adr-net-names": python("check-adr-net-names.py", files=("docs/adr/*.md", "crates/**/*.rs")),
     "adr-net-names-self-check": python("check-adr-net-names.py"),
@@ -162,13 +163,13 @@ ENTRIES = {
     "red-logs-self-check": python("check-red-logs.py"),
     # It lists the names of the test files and opens none.
     "compile-shape": skippable(python("check-compile-shape.py", "test-check-compile-shape.py", "shims/cargo", files=("Cargo.toml", ".cargo/**"),
-                                      recipes=("CANON", "CLIPPY_LINTS"), outside=JUST), "crates/*/tests/*.rs"),
+                                      recipes=("CANON", "CLIPPY_LINTS")), "crates/*/tests/*.rs"),
     "nextest-no-tests": Entry(always=WHOLE),
     "nextest-no-tests-reach": Entry(always=WHOLE),
-    "nextest-no-tests-cases": skippable(python("check-nextest-no-tests.py", "test-check-nextest-no-tests.py", outside=(*JUST, *JJ, *GIT))),
+    "nextest-no-tests-cases": skippable(python("check-nextest-no-tests.py", "test-check-nextest-no-tests.py")),
     "org-sync-series": python("org-sync-series.py"),
     "count-hash-folders": skippable(python("check-compile-shape.py", "compile-shape-baseline.txt", "count-hash-folders.py", "target-gc.py",
-                                           "test-count-hash-folders.py", recipes=("CANON", "CLIPPY_LINTS"), outside=JUST)),
+                                           "test-count-hash-folders.py", recipes=("CANON", "CLIPPY_LINTS"))),
     "integrate-track-walls": skippable(python("gate-integrate.sh", "integrate-track-walls.py", "test-integrate-track-walls.py")),
     "known-red-evidence-row-key": skippable(python("check-known-red-evidence.py", "test-known-red-evidence-row-key.py",
                                                    "flow-checks/known_reds_table.py")),
@@ -179,80 +180,77 @@ ENTRIES = {
         "test-archlint-baseline.py", files=("archlint/**",), names=("HANDOFF.md", "crates/a/**", "crates/b/**", "crates/c/**"))),
     "archlint-test-modules": skippable(python311("test-archlint-test-modules.py", files=("archlint/**",))),
     "twin-own-red-names": skippable(python311("test-twin-own-red.py", "twin-own-red.sh")),
-    "planted-fault-verdict": skippable(python311("planted-fault.sh", "test-planted-fault.py", outside=JUST)),
-    "featuremap": python("featuremap.py", files=("docs/**", "assets/**", "crates/**/*.rs", "frontends/**/*.rs"),
-                         program="/usr/bin/python3"),
-    "bugfunnel-pbt": python("bugfunnel.py", "test_bugfunnel.py", files=UV_FILES, program="uv", lane=SCRIPTS),
-    "wait-profile-pbt": python("wait-profile.py", "test_wait_profile.py", files=UV_FILES, program="uv", lane=SCRIPTS),
+    "planted-fault-verdict": skippable(python311("planted-fault.sh", "test-planted-fault.py")),
+    "featuremap": python("featuremap.py", files=("docs/**", "assets/**", "crates/**/*.rs", "frontends/**/*.rs")),
+    "bugfunnel-pbt": python("bugfunnel.py", "test_bugfunnel.py", files=UV_FILES, lane=SCRIPTS),
+    "wait-profile-pbt": python("wait-profile.py", "test_wait_profile.py", files=UV_FILES, lane=SCRIPTS),
     "just-calls-once": skippable(python("check-just-calls-once.py", "test-just-calls-once.py", "shims/*")),
     "keep-check-results": Entry(always=WHOLE),
     "lane-check-map": python311("**", files=("justfile", f"{SPECS}/**", "archlint/**"), names=(
-        "*.md", "crates/**", "frontends/**", "Cargo.toml", "docs/Testing/known-red-evidence/**"), outside=(*JUST, *JJ))._replace(lane=(f"{SPECS}/**", "archlint/**", *SCRIPTS)),
-    "select-tests-fork-point": python("select-tests.py", "test-select-tests-fork-point.py", outside=(*JJ, *GIT)),
+        "*.md", "crates/**", "frontends/**", "Cargo.toml", "docs/Testing/known-red-evidence/**"))._replace(lane=(f"{SPECS}/**", "archlint/**", *SCRIPTS)),
+    "select-tests-fork-point": python("select-tests.py", "test-select-tests-fork-point.py"),
     "hickory-dnssec-off": python("check-hickory-dnssec-off.py", files=("**/Cargo.lock",)),
     "hickory-dnssec-off-self-check": python("check-hickory-dnssec-off.py"),
     "every-test-has-a-recipe": python("**", files=("justfile",)),
     "gate-run": skippable(python("gate-run.py", "test-gate-run.py")),
     "gate-run-trouble": skippable(python("gate-run.py", "test-gate-run.py", "test-gate-run-trouble.py")),
-    "side-by-side": skippable(python("lane-check-map.py", "side-by-side.py", "side-by-side.sh", "test-side-by-side.py", recipes=RECIPES, outside=JUST)),
+    "side-by-side": skippable(python("lane-check-map.py", "side-by-side.py", "side-by-side.sh", "test-side-by-side.py", recipes=RECIPES)),
     "two-recipe-runs": skippable(python("lane-check-map.py", "side-by-side.py", "side-by-side.sh", "test-two-recipe-runs.py")),
-    "android": python("android/**", "test-android.sh", files=(*UV_FILES, *PYTEST_FILES), program="uv", lane=SCRIPTS),
+    "android": python("android/**", "test-android.sh", files=(*UV_FILES, *PYTEST_FILES), lane=SCRIPTS),
     "arch-gaps-items": python("flow-checks/arch-gaps.py", "flow-checks/arch_gaps_harness.py", "flow-checks/arch_gaps_model.py",
-                               "flow-checks/test-arch-gaps-items.py", files=UV_FILES, program="uv", outside=(*JJ, *GIT), lane=SCRIPTS),
+                               "flow-checks/test-arch-gaps-items.py", files=UV_FILES, lane=SCRIPTS),
     "arch-gaps-errors": python("flow-checks/arch-gaps.py", "flow-checks/arch_gaps_harness.py", "flow-checks/arch_gaps_model.py",
-                               "flow-checks/test-arch-gaps-errors.py", files=UV_FILES, program="uv", outside=(*JJ, *GIT), lane=SCRIPTS),
+                               "flow-checks/test-arch-gaps-errors.py", files=UV_FILES, lane=SCRIPTS),
     "check-gate-attestations": skippable(python("check-gate-attestations.py", "test-check-gate-attestations.py")),
     "copy-tree": skippable(python("jj_read.py", "known-reds-property-checks.py", "python_stubs.py", "test-cargo-free-checks.py",
-                                  "test-copy-tree-tracks-tree-under-test.py", outside=(*JJ, *GIT))),
+                                  "test-copy-tree-tracks-tree-under-test.py")),
     "merged-test-list": skippable(python("check-merged-test-list.py")),
     "gate-keystone-tour": skippable(python("check-target-leftovers.sh", "gate-failed-ids.py", "test-gate-keystone-tour.py",
                                            "gate-integrate-steps.sh", *KNOWN_RED_SCRIPTS, files=KNOWN_REDS)),
     "just-record-nested": skippable(python311(
         "check-just-calls-once.py", "lane-check-map.py", "side-by-side.py", "side-by-side.sh", "test-gate-arch-verdicts.py", "test-just-record-nested.py",
-        "test-known-reds-mutants.py", "shims/*", recipes=(*RECIPES, "arch-validate"), outside=JUST)),
+        "test-known-reds-mutants.py", "shims/*", recipes=(*RECIPES, "arch-validate"))),
     # It runs the armv7 test script on a copy of the crate.
     "target-gc": skippable(python("check-compile-shape.py", "compile-shape-baseline.txt", "count-hash-folders.py", "target-gc.py",
-                                  "test-target-gc.py", "shims/*", files=("frontends/blit/linuxfb/**",), recipes=("CANON", "CLIPPY_LINTS"),
-                                  outside=JUST)),
-    "fmt-check": Entry((*RUST, "guests/**/*.rs", *MANIFESTS, "**/rustfmt.toml", "**/.rustfmt.toml"), TARGETS, outside=CARGO),
+                                  "test-target-gc.py", "shims/*", files=("frontends/blit/linuxfb/**",), recipes=("CANON", "CLIPPY_LINTS"))),
+    "fmt-check": Entry((*RUST, "guests/**/*.rs", *MANIFESTS, "**/rustfmt.toml", "**/.rustfmt.toml"), TARGETS),
     # gate-arch
     "gate-arch-verdicts": python311("lane-check-map.py", "side-by-side.py", "side-by-side.sh", "test-gate-arch-verdicts.py", "test-known-reds-mutants.py",
-                                    recipes=("gate-arch",), outside=JUST),
+                                    recipes=("gate-arch",)),
     "run-step-header": python("cargo-shape-env.sh", "check-compile-shape.py", "check-just-calls-once.py", "lane-nextest.py", "shims/*",
                               "flow-checks/fixtures/run-step-header.txt", "flow-checks/run-step.sh", "flow-checks/test-run-step-header.py",
-                              files=("justfile", "rust-toolchain*"), outside=(*CARGO, *JUST, *JJ, *LANE_CHECK)),
+                              files=("justfile", "rust-toolchain*"), outside=LANE_CHECK),
     "select-tests-registry-data": Entry(always=WHOLE),
-    "select-tests-dev-edges": python("select-tests.py", "test-select-tests-dev-edges.py", files=MANIFESTS, names=TARGETS, outside=CARGO),
+    "select-tests-dev-edges": python("select-tests.py", "test-select-tests-dev-edges.py", files=MANIFESTS, names=TARGETS),
     "light-paths-gate": Entry(always="it reads a file of gh-kanban that may not leave this machine, so it has no record"),
     "release-shape-shipped-shapes": Entry(always="it copies the whole tree, so no record can confirm a list"),
     "planted-faults-off": Entry(always=BUILD),
     "gate-integrate-tmpdir": python(*GATE_SCRIPTS, "test-gate-integrate-tmpdir.py", files=("justfile", "rust-toolchain*"),
-                                  outside=(*JUST, *JJ, *SLOT)),
+                                  outside=SLOT),
     "gate-integrate-reuse": Entry(always="it reads every Rust file, and each landing changes one"),
     "windowed-gate-logs": python("flow-checks/test-windowed-gate-logs.py", "windowed-gate.py", *KNOWN_RED_SCRIPTS,
-                                 files=(*KNOWN_REDS, ".config/nextest.toml"), names=("frontends/gpui/Cargo.toml",), outside=(*JJ, *LANE_CHECK)),
+                                 files=(*KNOWN_REDS, ".config/nextest.toml"), names=("frontends/gpui/Cargo.toml",), outside=LANE_CHECK),
     "windowed-gate-unit-logs": python("test-windowed-gate-unit-logs.py", "windowed-gate.py"),
     "lane-nextest": python("cargo-shape-env.sh", "lane-nextest.py", "nextest_fixture.py", "test-lane-nextest.py", "flow-checks/run-step.sh",
                            "shims/*", *KNOWN_RED_SCRIPTS, files=(
                                "justfile", "docs/Testing/KeystoneKnownReds.md", "rust-toolchain*",
-                               "crates/holon-integration-tests/hand-authored-regressions/*.jsonl"), outside=(*CARGO, *JUST, *JJ, *CORES)),
+                               "crates/holon-integration-tests/hand-authored-regressions/*.jsonl"), outside=CORES),
     "select-tests-self-check": Entry(always=WHOLE),
-    "own-locks": python("test_own_locks_resolve.py", files=("justfile", *MANIFESTS), names=TARGETS, outside=CARGO),
+    "own-locks": python("test_own_locks_resolve.py", files=("justfile", *MANIFESTS), names=TARGETS),
     "owned-known-reds": Entry(always="it reads old commits of the history"),
     "tests-cover-diff": python("flow-checks/fixtures/*", "flow-checks/test-tests-cover-diff.py", "flow-checks/tests-cover-diff.py",
                                "gate-integrate.sh", "gate-timing.sh", *TIMING, files=(*RUST, *MANIFESTS, "justfile", ".config/nextest.toml"),
-                               names=TARGETS, outside=(*CARGO, *JJ, *GIT)),
+                               names=TARGETS),
     "undeclared-test-files": python("flow-checks/fixtures/undeclared-test-files/*", "flow-checks/test-undeclared-test-files.py",
-                                    "flow-checks/undeclared-test-files.py", files=("crates/holon-transition-contract/**", "rust-toolchain*"),
-                                    outside=CARGO),
+                                    "flow-checks/undeclared-test-files.py", files=("crates/holon-transition-contract/**", "rust-toolchain*")),
     "select-tests-nextest-line": python(
         "cargo-shape-env.sh", "lane-nextest.py", "select-tests.py", "test-select-tests-nextest-line.py", "flow-checks/run-step.sh",
         "flow-checks/tests-cover-diff.py", "shims/*", *KNOWN_RED_SCRIPTS, files=(
             "justfile", "docs/Testing/KeystoneKnownReds.md", "rust-toolchain*",
-            "crates/holon-integration-tests/hand-authored-regressions/*.jsonl"), outside=(*CARGO, *JUST, *JJ, *CORES)),
+            "crates/holon-integration-tests/hand-authored-regressions/*.jsonl"), outside=CORES),
     "gate-extra-nextest": Entry(always=MAIN),
     "gate-integrate-attestations": python(*GATE_SCRIPTS, "test-gate-integrate-attestations.py", files=("justfile", "rust-toolchain*"),
-                                  outside=(*JUST, *JJ, *SLOT)),
+                                  outside=SLOT),
     "merged-binaries-one-process": Entry(always=BUILD),
     "cargo-free-checks-recipe": Entry(always="it runs the whole recipe on a copy of the tree"),
     "known-reds-mutants": Entry(always=MAIN),
@@ -292,8 +290,8 @@ def verdict(check, paths):
 
 
 class Run(NamedTuple):
-    """One run of a check: `verdict` is green, red, stopped or gone. `inputs` is None when its tip is gone, `ancestor`
-    says whether its tip is the present tip or an ancestor of it, `log` whether its log is there."""
+    """One run of a check: `verdict` is green, red, started (it has no end, or none yet) or gone. `inputs` is
+    None when its tip is gone, `ancestor` says whether its tip is the present tip or an ancestor of it, `log` whether its log is there."""
     verdict: str
     ended: float
     job: str
@@ -355,7 +353,7 @@ def inputs(check, entry, tree, dump, outside):
     seen = matcher((*entry.files, *RUNNER))
     listed = {f"names {g}": sorted(filter(matcher([g]), tree)) for g in entry.names}
     return {**{path: value for path, value in tree.items() if seen(path)}, **listed,
-            **recipe_inputs(check, entry.recipes, dump), **{key: outside.get(key) for key in ("entry", *entry.outside)}}
+            **recipe_inputs(check, entry.recipes, dump), **{key: outside.get(key) for key in (*FOR_ALL, *entry.outside)}}
 
 
 def matcher(globs):
@@ -458,18 +456,24 @@ def inputs_at(git_dir, tip, check, entry, outside):
     return inputs(check, entry, tree, dump_of(git_dir, tree["justfile"].split()[2]), outside)
 
 
+@lru_cache(maxsize=None)
+def versions(programs):
+    """{`program:<name>`: what it says of its version, None when it is not there}, asked past the stand-ins of scripts/shims."""
+    env = {**os.environ, "PATH": os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep) if "/scripts/shims" not in d)}
+    ask = lambda name: subprocess.run([name, "--version"], check=True, stdout=subprocess.PIPE, env=env).stdout.decode()
+    return {f"program:{name}": ask(name) if shutil.which(name, path=env["PATH"]) else None for name in programs}
+
+
 def outside_values(entry, git_dir, skills=Path.home() / ".claude/skills"):
     """The present value of each input that no tip holds: those outside the tree, and the entry itself."""
     if not isinstance(entry, Entry):
         return {"entry": repr(entry)}
-    values = {"entry": repr(tuple(entry))}
+    values = {"entry": repr(tuple(entry)), "system": " ".join(os.uname()[2:]), **versions(PROGRAMS)}
     for key in entry.outside:
         kind, name = key.split(":", 1)
         if kind == "skill":
             files = sorted(p for p in skills.glob(name) if p.is_file() and "__pycache__" not in p.parts)
             values[key] = sha256(repr([(str(p.relative_to(skills)), p.stat().st_mode, p.read_bytes()) for p in files]).encode()).hexdigest()
-        elif kind == "program":
-            values[key] = subprocess.run([name, "--version"], check=True, stdout=subprocess.PIPE).stdout.decode()
         elif kind == "commit":
             values[key] = git(git_dir, "rev-parse", "--verify", f"{name}^{{commit}}").stdout.decode().strip()
         elif kind == "env":
@@ -488,7 +492,7 @@ def environment(entry, env):
 
 
 def write_result(store, check, tip, job, verdict, ended, outside, log):
-    """Stores the result of an ended run in one step, and deletes the results of this check that are too old to keep."""
+    """Stores the start or the result of a run in one step, and deletes the results of this check that are too old to keep."""
     folder = Path(store, check)
     folder.mkdir(parents=True, exist_ok=True)
     for old in folder.iterdir():
