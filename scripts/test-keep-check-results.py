@@ -494,6 +494,7 @@ def the_tree():
     dump = json.loads(subprocess.run(["just", "--justfile", str(REPO / "justfile"), "--dump", "--dump-format", "json"], check=True,
                                      stdout=subprocess.PIPE).stdout)
     files = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z"], check=True, stdout=subprocess.PIPE).stdout.decode().split("\0")[:-1]
+    assert files, f"git lists no file here: {REPO}"
     return dump, dict.fromkeys(files, "old")
 
 
