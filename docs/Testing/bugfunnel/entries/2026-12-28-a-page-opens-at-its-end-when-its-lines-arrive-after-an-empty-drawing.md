@@ -27,7 +27,7 @@ summary: >-
   - Example: a list with a sort key (each change is a `Replace`), scrolled by the wheel; a notice goes and comes back, and the marked line moves 520 px up.
 
 ## Missing piece
-- Environment: the test window draws after each single change (gpui `app.rs`, test mode only); the app draws once per screen frame, so many lines arrive between two drawings. The window tests also gave each list all its lines at its birth.
+- Environment: the test window draws after each single change (gpui, test mode only); the app draws once per screen frame, so many lines arrive between two drawings. The window tests also gave each list all its lines at its birth.
 - Oracle: no check said which part of a page is in view. `inv-frontend-bounds-rendered` asks only for an unbroken part, and a page open at its end passes.
 - Model: no `Models:` line names `reactive_shell.rs`. A spec does not pay off: the order is one change batch against one drawing of one shell, and the window property test forces that order with a list hold.
 
