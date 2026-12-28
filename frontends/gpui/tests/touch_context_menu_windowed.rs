@@ -34,6 +34,7 @@ use holon_frontend::FrontendSession;
 use holon_frontend::geometry::ElementInfo;
 use holon_frontend::geometry::GeometryProvider;
 use holon_frontend::reactive::ReactiveEngine;
+use holon_frontend::row_origin::RowOrigin;
 use holon_gpui::RebindHandle;
 use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::launch_holon_window_rebindable_with_share;
@@ -43,6 +44,7 @@ use holon_integration_tests::pbt::composed::builder::compose_sut_windowed_base_s
 use holon_integration_tests::pbt::composed::case_budget::cases_or;
 use holon_integration_tests::pbt::op_write_cap::IdResolver;
 use holon_pbt_core::ComponentSet;
+use holon_pbt_core::EditorLeg;
 use holon_pbt_core::capabilities::CapRegion;
 use holon_pbt_core::capabilities::SutFocusWrite;
 use proptest::prelude::*;
@@ -127,11 +129,21 @@ enum Press {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum Aside {
+    /// The empty input line that ends the page.
+    EmptyLine,
+    /// Below the empty input line.
+    BelowTheLines,
+}
+
+#[derive(Debug, Clone, Copy)]
 enum Step {
     /// A tap on the row where it is painted: the caret moves there.
     Tap(usize),
-    /// A tap below the last row, on no row.
-    TapElsewhere,
+    /// A tap on no stored row, with the menu of the row `menu` open if it
+    /// names one. On the empty line it starts a line, which goes when the
+    /// caret leaves it empty.
+    TapAside { place: Aside, menu: Option<usize> },
     /// A press on the row where it is painted (its editor with the caret, its
     /// read-only text without), then a tap on `item` in the menu.
     Press {
@@ -161,7 +173,11 @@ fn press_strategy() -> impl Strategy<Value = Press> {
 fn case_strategy() -> impl Strategy<Value = Case> {
     let step = prop_oneof![
         (0..ROWS.len()).prop_map(Step::Tap),
-        Just(Step::TapElsewhere),
+        (
+            prop_oneof![Just(Aside::EmptyLine), Just(Aside::BelowTheLines)],
+            prop::option::of(0..ROWS.len()),
+        )
+            .prop_map(|(place, menu)| Step::TapAside { place, menu }),
         (0..ROWS.len(), 1..ROWS.len()).prop_map(|(row, offset)| {
             Step::RightClickThenClick {
                 row,
@@ -234,6 +250,24 @@ fn static_examples() -> Vec<Case> {
                 },
             ],
         },
+        // The menu of a row open, then a tap on the empty line and one below.
+        Case {
+            shape: Shape::Phone,
+            steps: vec![
+                Step::TapAside {
+                    place: Aside::EmptyLine,
+                    menu: Some(3),
+                },
+                Step::TapAside {
+                    place: Aside::BelowTheLines,
+                    menu: Some(3),
+                },
+                Step::TapAside {
+                    place: Aside::EmptyLine,
+                    menu: None,
+                },
+            ],
+        },
         // The desktop: a right click on a row while no row has the caret,
         // then on another after a click on no row, then a share.
         Case {
@@ -244,7 +278,10 @@ fn static_examples() -> Vec<Case> {
                     press: Press::Mouse,
                     item: Item::CopyBlockId,
                 },
-                Step::TapElsewhere,
+                Step::TapAside {
+                    place: Aside::BelowTheLines,
+                    menu: None,
+                },
                 Step::RightClickThenClick { row: 2, then: 0 },
                 Step::Press {
                     row: 3,
@@ -269,6 +306,8 @@ struct Booted {
     bounds: BoundsRegistry,
     rebind: RebindHandle,
     runtime: Arc<tokio::runtime::Runtime>,
+    /// The blocks in the store before the first step.
+    seeded: usize,
 }
 
 impl Booted {
@@ -326,6 +365,14 @@ impl Booted {
         })
     }
 
+    fn stored_blocks(&self) -> Result<usize, String> {
+        let snapshot = self
+            .runtime
+            .block_on(self.session.block_query().snapshot())
+            .map_err(|e| format!("block snapshot: {e:#}"))?;
+        Ok(snapshot.iter_blocks().count())
+    }
+
     fn parent_of(&self, uri: &str) -> Result<String, String> {
         let snapshot = self
             .runtime
@@ -352,15 +399,36 @@ impl Booted {
             })
     }
 
-    /// A point below the last painted row, on no row.
-    fn below_the_rows(&self) -> Result<Point<Pixels>, String> {
-        let rows: Vec<ElementInfo> = ROWS
-            .iter()
-            .map(|r| self.painted_row(&EntityUri::block(r).to_string()))
-            .collect::<Result<_, _>>()?;
-        let bottom = rows.iter().map(|r| r.y + r.height).fold(f32::MIN, f32::max);
-        let last = &rows[rows.len() - 1];
-        let p = gpui::point(gpui::px(last.x + last.width / 2.0), gpui::px(bottom + 24.0));
+    /// The empty input line: an editor while the caret is in it, else a button.
+    fn empty_line(&self) -> Result<ElementInfo, String> {
+        let uri = RowOrigin::creation_placeholder_id(&EntityUri::block(PAGE));
+        self.row_widget(&uri, "editable_text")
+            .or_else(|| self.row_widget(&uri, "selectable"))
+            .ok_or_else(|| {
+                format!(
+                    "the page paints no empty line {uri}; painted: {:?}",
+                    self.painted_ids()
+                )
+            })
+    }
+
+    fn aside(&self, place: Aside) -> Result<Point<Pixels>, String> {
+        let line = self.empty_line()?;
+        match place {
+            Aside::EmptyLine => Ok(gpui::point(
+                gpui::px(line.x + 10.0),
+                gpui::px(line.y + line.height / 2.0),
+            )),
+            Aside::BelowTheLines => self.below(&line),
+        }
+    }
+
+    /// A point below `line`, on no row.
+    fn below(&self, line: &ElementInfo) -> Result<Point<Pixels>, String> {
+        let p = gpui::point(
+            gpui::px(line.x + 10.0),
+            gpui::px(line.y + line.height + 24.0),
+        );
         if let Some((id, _)) = self.bounds.all_elements().into_iter().find(|(_, info)| {
             matches!(info.widget_type.as_ref(), "editable_text" | "rendered_text")
                 && info.has_visible_area()
@@ -452,7 +520,10 @@ fn boot(shape: Shape) -> Booted {
     });
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let resolver: IdResolver = Arc::new(Mutex::new(BTreeMap::new()));
-    let set = ComponentSet::full_headless();
+    let mut set = ComponentSet::full_headless();
+    // The apps save typed text through operations; the cell that
+    // `full_headless` implies is not in them.
+    set.wiring.editor_leg = EditorLeg::Dispatch;
     let seed = [("touch-menu-page.org", PAGE_ORG)];
     let bundle = runtime
         .block_on(async { compose_sut_windowed_base_seeded(&set, &resolver, &seed, &[]).await });
@@ -486,7 +557,7 @@ fn boot(shape: Shape) -> Booted {
             )
         })
         .expect("window opened over the booted session");
-    let booted = Booted {
+    let mut booted = Booted {
         app,
         bundle,
         session,
@@ -494,8 +565,10 @@ fn boot(shape: Shape) -> Booted {
         bounds,
         rebind,
         runtime,
+        seeded: 0,
     };
     booted.settle();
+    booted.seeded = booted.stored_blocks().expect("the seeded blocks");
     booted
 }
 
@@ -584,10 +657,43 @@ fn step(booted: &mut Booted, step: Step) -> Result<(), String> {
             touch_tap(&mut booted.app, window, at);
             booted.settle();
         }
-        Step::TapElsewhere => {
-            let at = booted.below_the_rows()?;
+        Step::TapAside { place, menu } => {
+            if let Some(row) = menu {
+                let uri = EntityUri::block(ROWS[row]).to_string();
+                let at = point(&booted.painted_row(&uri)?);
+                booted.right_click(at);
+                booted.settle();
+                if booted.editor_menu_items().is_empty() {
+                    return Err(format!("a right click on row {uri} opened no menu"));
+                }
+            }
+            let at = booted.aside(place)?;
             touch_tap(&mut booted.app, window, at);
             booted.settle();
+            let open = booted.editor_menu_items();
+            if !open.is_empty() {
+                return Err(format!("a tap {place:?} left the menu open: {open:?}"));
+            }
+            if matches!(place, Aside::EmptyLine) {
+                let started = booted.stored_blocks()?;
+                if started != booted.seeded + 1 {
+                    return Err(format!(
+                        "a tap on the empty line left {started} blocks, of {} seeded",
+                        booted.seeded
+                    ));
+                }
+                let first = EntityUri::block(ROWS[0]).to_string();
+                let at = point(&booted.painted_row(&first)?);
+                touch_tap(&mut booted.app, window, at);
+                booted.settle();
+            }
+            let left = booted.stored_blocks()?;
+            if left != booted.seeded {
+                return Err(format!(
+                    "a tap {place:?} left {left} blocks, of {} seeded",
+                    booted.seeded
+                ));
+            }
         }
         Step::Press {
             row,
