@@ -5,10 +5,10 @@ Run: `scripts/python311 scripts/test-cargo-free-checks.py` (CASES=<n> draws n ro
 It works in a copy of the files that the recipe and the real checks below read (`listed`: the paths that their text
 names and the rows of scripts/lane-check-map.py of the real checks), a git repository without jj, whose `cargo` is a
 stub that records each call. In the copy every check of the recipe is a stand-in that prints its own last line, as the
-gate runs the real ones itself; each run keeps one real check, and the functions of the recipe, `check`,
+gate runs the real ones itself; a run keeps at most one real check, and the functions of the recipe, `check`,
 scripts/side-by-side.sh and the python picker stay real. A named path that is no file of the tree under test fails
-this test with its name, also in a check line that a stand-in replaces. The other runs skip the checks that
-their one changed thing does not reach, as `just lane-checks` does:
+this test with its name, also in a check line that a stand-in replaces. A run skips the checks that its one changed
+thing does not reach, as `just lane-checks` does; the runs with a wrong last line and with `cargo build` skip nothing:
 - the unchanged tree passes the recipe with one PASS line per check but the skipped trigger tests, and calls no cargo
   subcommand but `fmt`; the real feature-map check passes on a made-up feature map world, rendered once in the copy;
 - a model-checking trigger that skips every changed path fails the recipe with a FAIL line for the real trigger tests

@@ -323,6 +323,7 @@ def test_a_stale_generator_inputs_file_fails_every_run_that_does_not_skip():
     """main() with the derivation replaced by a fixed list, so the run needs no cargo before the check."""
     os.chdir(ROOT)
     run = load_run()
+    run.modelled_files = functools.cache(run.modelled_files)
     inputs = run.GENERATOR_INPUTS.read_text().split()
     run.tla_jar = lambda: Path("no-jar")
     argv = sys.argv
