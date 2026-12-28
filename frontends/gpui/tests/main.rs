@@ -67,6 +67,8 @@ mod list_scroll_spike;
 mod live_block_id_windowed;
 mod live_promotion_windowed;
 mod live_query_context_id_windowed;
+#[cfg(feature = "pbt")]
+mod long_page_opens_at_its_start_windowed;
 mod main_outline_virtualized_pbt;
 mod main_panel_scroll;
 mod mcp_debug_services_wiring;
@@ -147,6 +149,8 @@ mod touch_context_menu_windowed;
 mod touch_scroll_windowed;
 mod tracked_layout_neutrality;
 mod tree_row_first_line_alignment;
+#[cfg(feature = "pbt")]
+mod typed_line_keeps_its_letters_windowed;
 mod undo_redo_keybinding;
 mod undo_survives_blur_windowed;
 mod vault_loading_placeholder_windowed;

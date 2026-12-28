@@ -4230,7 +4230,7 @@ fn scroll_entity_into_view(
             list_shell.update(cx, |shell, cx| {
                 let state = shell.list_state_handle();
                 let before = state.logical_scroll_top();
-                state.scroll_to_reveal_item(ix);
+                shell.scroll_to_reveal_line(ix);
                 eprintln!(
                     "[scroll-reveal] {entity_id} ix={ix} scroll_top_before={:?} (snap-back \
                      diagnosis: compare consecutive reveals for the same entity — a repeating \
@@ -4377,7 +4377,7 @@ pub fn scroll_list_by(
                 continue;
             }
             list_shell.update(cx, |shell, cx| {
-                shell.list_state_handle().scroll_by(gpui::px(dy));
+                shell.scroll_by(gpui::px(dy));
                 cx.notify();
             });
             return Ok(true);

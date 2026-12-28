@@ -4,6 +4,7 @@
 //! Subscribes to a ReactiveView's `items: MutableVec` for VecDiff events,
 //! applies diffs to a local items vec + GPUI entity cache, and renders.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -97,10 +98,21 @@ pub struct ReactiveShell {
     list_state: ListState,
     /// Cached visible-item indices for tree/outline collapse filtering. The
     /// `gpui::list` per-item closure indexes through this slice so the visible
-    /// count matches `list_state.item_count()`. Stored on the shell so we can
-    /// detect length changes between renders and call `list_state.reset(...)`
-    /// only when needed (preserving scroll position otherwise).
+    /// count matches `list_state.item_count()`.
     visible_indices: Rc<Vec<usize>>,
+    /// The lines the list state knows, in its row order. `render` alone
+    /// brings the list state up to date from them, so the place follows a
+    /// line's identity and not its index.
+    list_keys: Vec<LineKey>,
+    /// `items` changed since `render` last brought the list state up to date.
+    lines_changed: bool,
+    /// The line in which the person types, while a change of the lines may
+    /// still push it out of the view: lines put in above it are measured only
+    /// by the drawing after the change.
+    keep_typed_in_view: Option<LineKey>,
+    /// The place the person left, once a change of the lines came. It stays
+    /// while the view has no room to show it, until the person scrolls.
+    kept_place: Option<KeptPlace>,
     /// Per-item `[props, data]` watcher task pairs, index-aligned with
     /// `items` so removal diffs drop the matching pair (Task is RAII —
     /// dropping cancels). Each task listens to one item's Mutable signal
@@ -134,11 +146,8 @@ pub struct ReactiveShell {
 }
 
 impl ReactiveShell {
-    /// Expose a clone of the shell's `ListState` so the outer container
-    /// (`render/builders/mod.rs::get_or_create_reactive_shell`) can forward
-    /// scroll-wheel events directly. `ListState` is `Rc<RefCell<_>>` under
-    /// the hood, so clones share mutable state — the clone stays in sync
-    /// with the entity's own copy.
+    /// The shell's `ListState`, to read what the list shows. Scroll through
+    /// the shell, so that it forgets the remembered place.
     pub fn list_state_handle(&self) -> ListState {
         self.list_state.clone()
     }
@@ -147,11 +156,30 @@ impl ReactiveShell {
     /// cross-page navigation so a new page opens with its title above the fold
     /// (LogSeq parity) instead of inheriting the previous page's scroll offset.
     /// A no-op in block mode (the block render path never builds the list).
-    pub fn scroll_to_top(&self) {
+    pub fn scroll_to_top(&mut self) {
+        self.forget_place();
         self.list_state.scroll_to(ListOffset {
             item_ix: 0,
             offset_in_item: px(0.),
         });
+    }
+
+    pub fn scroll_by(&mut self, distance: Pixels) {
+        self.forget_place();
+        self.list_state.scroll_by(distance);
+    }
+
+    /// `ix` as [`Self::visible_index_of`] gives it.
+    pub fn scroll_to_reveal_line(&mut self, ix: usize) {
+        self.forget_place();
+        self.list_state.scroll_to_reveal_item(ix);
+    }
+
+    /// Every scroll by a person or an agent calls this: from then on the
+    /// place is what the list shows.
+    fn forget_place(&mut self) {
+        self.kept_place = None;
+        self.keep_typed_in_view = None;
     }
 
     /// Clone the shell's local `EntityCache` so external callers can walk
@@ -262,6 +290,10 @@ impl ReactiveShell {
             // viewport of measured content.
             list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)).measure_all(),
             visible_indices: Rc::new(Vec::new()),
+            list_keys: Vec::new(),
+            lines_changed: false,
+            keep_typed_in_view: None,
+            kept_place: None,
             props_watchers: Vec::new(),
             collection_subs: Vec::new(),
             render_probe_last: std::cell::Cell::new(usize::MAX),
@@ -294,6 +326,7 @@ impl ReactiveShell {
         // vec keep things in sync.
         let items: Vec<Arc<ReactiveViewModel>> = reactive_view.children_snapshot();
         let item_count = items.len();
+        let list_keys = line_keys(&items, &(0..item_count).collect::<Vec<_>>());
 
         // Subscribe to the chained signal vec (real items + trailing slot).
         let mut stream = {
@@ -326,12 +359,23 @@ impl ReactiveShell {
                     }
                     #[cfg(feature = "pbt")]
                     if let Some(held) = held {
-                        held.after_last_change();
+                        held.after_last_change(view);
                     }
                 });
             }
         })
         .detach();
+
+        let list_state =
+            ListState::new(item_count, ListAlignment::Top, px(LIST_OVERDRAW_PX)).measure_all();
+        // The list calls this for each wheel and touch scroll.
+        let shell = cx.weak_entity();
+        list_state.set_scroll_handler(move |_, _, cx| {
+            // The last painted frame can outlive the shell.
+            if let Some(shell) = shell.upgrade() {
+                shell.update(cx, |shell, _| shell.forget_place());
+            }
+        });
 
         Self {
             block_id: None,
@@ -346,9 +390,12 @@ impl ReactiveShell {
             nav,
             bounds_registry,
             entity_cache: Default::default(),
-            list_state: ListState::new(item_count, ListAlignment::Top, px(LIST_OVERDRAW_PX))
-                .measure_all(),
+            list_state,
             visible_indices: Rc::new((0..item_count).collect()),
+            list_keys,
+            lines_changed: false,
+            keep_typed_in_view: None,
+            kept_place: None,
             props_watchers: Vec::new(),
             collection_subs: Vec::new(),
             render_probe_last: std::cell::Cell::new(usize::MAX),
@@ -383,24 +430,14 @@ impl ReactiveShell {
         views.iter().map(|v| v.children_snapshot().len()).sum()
     }
 
-    /// Row index of the item bound to `uri` in this collection-mode shell,
-    /// in the GPUI `list`'s row coordinate space (`visible_indices`
-    /// position) — what `ListState::scroll_to_reveal_item` expects, NOT the
-    /// raw `items` index (the two diverge under tree-collapse filtering).
-    /// Falls back to the raw index when `visible_indices` hasn't been
-    /// recomputed since the item arrived (next render reconciles).
-    /// `None` for block-mode shells (empty `items`) or absent entities.
+    /// Row index of the first line bound to `uri` in the list state's row
+    /// space — what `ListState::scroll_to_reveal_item` expects. `None` for
+    /// block-mode shells and for lines the list state does not know yet (it
+    /// learns them at the next drawing).
     pub fn visible_index_of(&self, uri: &holon_api::EntityUri) -> Option<usize> {
-        let raw = self
-            .items
+        self.list_keys
             .iter()
-            .position(|i| i.entity_id().as_ref() == Some(uri))?;
-        Some(
-            self.visible_indices
-                .iter()
-                .position(|&i| i == raw)
-                .unwrap_or(raw),
-        )
+            .position(|(id, nth)| *nth == 0 && id.as_ref() == Some(uri))
     }
 
     /// Resolve this shell's reactive tree into a static ViewModel.
@@ -450,6 +487,7 @@ impl ReactiveShell {
         use futures_signals::signal_vec::VecDiff;
         match diff {
             VecDiff::UpdateAt { index, value } => {
+                self.lines_changed |= self.items[index].entity_id() != value.entity_id();
                 self.items[index] = value.clone();
                 // If the row already has a cached `RenderEntityView`, push
                 // the new RVM into it via `set_content` so the row's
@@ -476,50 +514,26 @@ impl ReactiveShell {
                 cx.notify();
             }
             VecDiff::Replace { values } => {
-                // The backend's sorted-flat driver rebuilds the whole item
-                // vec on every data-signal fire (see `reactive_view.rs:399`),
-                // so `Replace` arrives on every MCP sync even when nothing
-                // visible changed.
-                //
-                // DO NOT call `list_state.remeasure()` unconditionally —
-                // remeasure marks every row `Unmeasured` (summary.height
-                // drops to 0), which makes `list_state.scroll_by()` a no-op
-                // because its cursor can't advance through 0-height items.
-                // For the common case (Replace with structurally identical
-                // data), we just swap items and skip re-measurement. The
-                // cached row heights remain valid since the rendered output
-                // is the same.
-                //
-                // Only call `splice` when the count actually changed, which
-                // marks the new items as unmeasured without clearing scroll.
-                let old_len = self.items.len();
                 self.items = values;
-                tracing::trace!(
-                    "[apply_diff::Replace] old={old_len} new={} scroll_top={:?}",
-                    self.items.len(),
-                    self.list_state.logical_scroll_top()
-                );
-                if old_len != self.items.len() {
-                    self.list_state.splice(0..old_len, self.items.len());
-                }
+                self.lines_changed = true;
                 self.subscribe_props_signals(cx);
                 self.prune_render_entity_cache();
                 cx.notify();
             }
             VecDiff::InsertAt { index, value } => {
+                self.lines_changed = true;
                 self.items.insert(index, value.clone());
-                self.list_state.splice(index..index, 1);
                 let pair = self.watch_item_signals(&value, cx);
                 self.props_watchers.insert(index, pair);
                 cx.notify();
             }
             VecDiff::RemoveAt { index } => {
+                self.lines_changed = true;
                 self.items.remove(index);
                 // Drop the row's watcher pair with it — a dead watcher
                 // task pins the removed row's signal (and its data Arc)
                 // until the next Replace otherwise.
                 drop(self.props_watchers.remove(index));
-                self.list_state.splice(index..index + 1, 0);
                 self.prune_render_entity_cache();
                 cx.notify();
             }
@@ -527,41 +541,33 @@ impl ReactiveShell {
                 old_index,
                 new_index,
             } => {
+                self.lines_changed = true;
                 let item = self.items.remove(old_index);
                 self.items.insert(new_index, item);
                 let pair = self.props_watchers.remove(old_index);
                 self.props_watchers.insert(new_index, pair);
-                // No splice helper for "move"; remeasure both endpoints by
-                // re-inserting them. Cheaper than a full reset for large lists.
-                self.list_state.splice(old_index..old_index + 1, 0);
-                self.list_state.splice(new_index..new_index, 1);
                 cx.notify();
             }
             VecDiff::Push { value } => {
-                let index = self.items.len();
+                self.lines_changed = true;
                 self.items.push(value.clone());
-                self.list_state.splice(index..index, 1);
                 let pair = self.watch_item_signals(&value, cx);
                 self.props_watchers.push(pair);
                 cx.notify();
             }
             VecDiff::Pop {} => {
+                self.lines_changed = true;
                 if !self.items.is_empty() {
-                    let last = self.items.len() - 1;
                     self.items.pop();
                     self.props_watchers.pop();
-                    self.list_state.splice(last..last + 1, 0);
                 }
                 self.prune_render_entity_cache();
                 cx.notify();
             }
             VecDiff::Clear {} => {
-                let old_len = self.items.len();
+                self.lines_changed = true;
                 self.items.clear();
                 self.props_watchers.clear();
-                // Use splice instead of reset — see the comment on
-                // `VecDiff::Replace` above.
-                self.list_state.splice(0..old_len, 0);
                 self.prune_render_entity_cache();
                 cx.notify();
             }
@@ -724,20 +730,134 @@ impl ReactiveShell {
 
     // ── Rendering ───────────────────────────────────────────────────────
 
+    fn layout_is_tree(&self) -> bool {
+        self.reactive_view
+            .as_ref()
+            .expect("layout_is_tree is collection-mode only")
+            .layout()
+            .is_some_and(|v| v.is_hierarchical())
+    }
+
+    /// Splice only the changed middle part of the lines, so the measured
+    /// heights of the lines before and after it stay, then set the top: the
+    /// start stays the start, else the top line keeps its place.
+    /// The top is read here and not at the change, so a scroll between the
+    /// change and this drawing decides the place.
+    fn bring_list_state_up_to_date(&mut self, visible: &[usize]) {
+        let wish = self
+            .keep_typed_in_view
+            .take()
+            .or_else(|| self.typed_line_wholly_in_view());
+        let new_keys = line_keys(&self.items, visible);
+        let place = self
+            .kept_place
+            .take()
+            .map(|kept| ListOffset {
+                item_ix: self
+                    .list_keys
+                    .iter()
+                    .position(|k| *k == kept.line)
+                    .expect("the kept line is one of the lines the list knows"),
+                offset_in_item: kept.offset,
+            })
+            .unwrap_or_else(|| self.first_line_in_view());
+        let plan = plan_lines(&self.list_keys, &new_keys, place);
+        #[cfg(feature = "pbt")]
+        crate::bridge_hold::note_line_comparisons(
+            self.reactive_view
+                .as_ref()
+                .expect("collection mode")
+                .stable_cache_key(),
+            plan.comparisons,
+        );
+        let old_end = self.list_keys.len() - plan.same_back;
+        self.list_state.splice(
+            plan.same_front..old_end,
+            new_keys.len() - plan.same_front - plan.same_back,
+        );
+        self.list_state.scroll_to(plan.top);
+        self.kept_place = new_keys.get(plan.top.item_ix).map(|line| KeptPlace {
+            line: line.clone(),
+            offset: plan.top.offset_in_item,
+        });
+        self.list_keys = new_keys;
+        self.keep_typed_in_view = wish;
+    }
+
+    /// The first line of the focused block, when it is wholly in view at the
+    /// place the list has now. A typed line scrolled out of view stays out.
+    fn typed_line_wholly_in_view(&self) -> Option<LineKey> {
+        let key = (Some(self.services.focused_block()?), 0);
+        let ix = self.list_keys.iter().position(|k| *k == key)?;
+        self.wholly_in_view(ix).then_some(key)
+    }
+
+    /// The first line that reaches into the view and how much of it is above.
+    /// The list itself can count from a line that ends above the view.
+    fn first_line_in_view(&self) -> ListOffset {
+        let view_top = self.list_state.viewport_bounds().top();
+        let mut top = self.list_state.logical_scroll_top();
+        while let Some(line) = self
+            .list_state
+            .bounds_for_item(top.item_ix)
+            .filter(|line| line.bottom() <= view_top)
+        {
+            top = ListOffset {
+                item_ix: top.item_ix + 1,
+                offset_in_item: view_top - line.bottom(),
+            };
+        }
+        top
+    }
+
+    fn wholly_in_view(&self, ix: usize) -> bool {
+        let view = self.list_state.viewport_bounds();
+        self.list_state
+            .bounds_for_item(ix)
+            .is_some_and(|line| line.top() >= view.top() && line.bottom() <= view.bottom())
+    }
+
+    /// A list whose layout ends at its start stands at its start and stays
+    /// there.
+    fn forget_place_at_the_start(&mut self) {
+        if top_of(&self.list_state) == (0, px(0.)) {
+            self.kept_place = None;
+        }
+    }
+
+    /// Moves the view only as far as the typed line needs to be wholly in it,
+    /// at each drawing after the change, which knows the heights of the lines
+    /// the change put in.
+    ///
+    /// It ends: with fixed lines, a move forward needs a line that the last
+    /// drawing measured for the first time. A move back, by a typed line
+    /// taller than the view or by the layout filling the view up to the end
+    /// of the list, leaves nothing for the next reveal to do.
+    fn keep_typed_line_in_view(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(wish) = self.keep_typed_in_view.take() else {
+            return;
+        };
+        let Some(ix) = self.list_keys.iter().position(|k| *k == wish) else {
+            return;
+        };
+        // `scroll_to_reveal_item` can move back a view that shows the line.
+        if self.wholly_in_view(ix) {
+            return;
+        }
+        let before = top_of(&self.list_state);
+        self.kept_place = None;
+        self.list_state.scroll_to_reveal_item(ix);
+        if top_of(&self.list_state) > before {
+            cx.defer_in(window, |_, _, cx| cx.notify());
+            self.keep_typed_in_view = Some(wish);
+        }
+    }
+
     /// Compute the indices of items that should be visible after applying
     /// tree/outline collapse filtering. For non-tree variants this is the
     /// identity mapping `0..items.len()`.
     fn compute_visible_indices(&self, gpui_ctx: &GpuiRenderContext) -> Vec<usize> {
-        let variant = self
-            .reactive_view
-            .as_ref()
-            .expect("compute_visible_indices is collection-mode only")
-            .layout();
-        let is_tree = variant
-            .as_ref()
-            .map(|v| v.is_hierarchical())
-            .unwrap_or(false);
-        if !is_tree {
+        if !self.layout_is_tree() {
             return (0..self.items.len()).collect();
         }
 
@@ -905,15 +1025,11 @@ impl Render for ReactiveShell {
             .into_any_element();
         }
 
-        // Recompute visible indices (tree/outline collapse filtering). When
-        // the visible count changes (collapse hides rows / expand reveals
-        // them), splice `list_state` to match — without this, GPUI's `list`
-        // widget calls the row callback with `ix == old_count - 1` while
-        // `visible_indices` is shorter, panicking at the `[ix]` index below.
-        // Use `splice(0..old_len, new_len)` instead of `reset()` — same
-        // idiom as `VecDiff::Replace` above; preserves scroll where possible
-        // and avoids dropping pending scroll events.
-        {
+        // The list state learns the visible lines only here, because only here
+        // are the folded lines known. Unchanged lines in a flat list cost
+        // nothing.
+        let mut changed_now = false;
+        if self.lines_changed || self.layout_is_tree() {
             let local = LocalEntityScope::new().with_cache(self.entity_cache.clone());
             let probe_ctx = GpuiRenderContext::new(
                 self.ctx.clone(),
@@ -925,19 +1041,37 @@ impl Render for ReactiveShell {
                 cx,
             )
             .with_live_block_ancestors(frame_ancestors.clone());
-            // Reconcile against `list_state.item_count()`, not the previous
-            // `visible_indices.len()`. `apply_diff` splices `list_state` from
-            // `self.items.len()` (raw item count), while paint iterates via
-            // `visible_indices` (collapse-filtered). If a diff lands between
-            // renders, list_state and visible_indices can diverge with
-            // matching old/new visible counts, skipping the splice and
-            // tripping the debug_assert below.
-            let prior_list_count = self.list_state.item_count();
-            self.visible_indices = Rc::new(self.compute_visible_indices(&probe_ctx));
-            let new_len = self.visible_indices.len();
-            if prior_list_count != new_len {
-                self.list_state.splice(0..prior_list_count, new_len);
+            let visible = self.compute_visible_indices(&probe_ctx);
+            if self.lines_changed || visible != *self.visible_indices {
+                self.bring_list_state_up_to_date(&visible);
+                self.visible_indices = Rc::new(visible);
+                changed_now = true;
             }
+            self.lines_changed = false;
+        }
+        if changed_now {
+            cx.defer_in(window, |this, _, cx| {
+                this.forget_place_at_the_start();
+                if this.keep_typed_in_view.is_some() {
+                    cx.notify();
+                }
+            });
+            #[cfg(feature = "pbt")]
+            if let Some(after) = crate::bridge_hold::take_after_change_drawing(
+                self.reactive_view
+                    .as_ref()
+                    .expect("collection mode")
+                    .stable_cache_key(),
+            ) {
+                cx.defer_in(window, move |this, _, cx| {
+                    after(this);
+                    cx.notify();
+                });
+            }
+        } else {
+            self.keep_typed_line_in_view(window, cx);
+        }
+        {
             // Invariant: the GPUI `list` widget below will call its row
             // callback with `ix` in `0..list_state.item_count()`. The
             // callback indexes `visible_indices[ix]`, so the two must
@@ -1052,6 +1186,113 @@ impl Render for ReactiveShell {
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────
+
+/// A line of a list: its row id and its number among the lines with the same
+/// id, since one block can be drawn more than once in one list.
+type LineKey = (Option<holon_api::EntityUri>, usize);
+
+/// The line the person left at the top.
+#[derive(Debug)]
+struct KeptPlace {
+    line: LineKey,
+    offset: Pixels,
+}
+
+fn top_of(list: &ListState) -> (usize, Pixels) {
+    let top = list.logical_scroll_top();
+    (top.item_ix, top.offset_in_item)
+}
+
+fn line_keys(items: &[Arc<ReactiveViewModel>], visible: &[usize]) -> Vec<LineKey> {
+    let mut seen: HashMap<Option<holon_api::EntityUri>, usize> = HashMap::new();
+    visible
+        .iter()
+        .map(|&i| {
+            let id = items[i].entity_id();
+            let nth = seen.entry(id.clone()).or_default();
+            *nth += 1;
+            (id, *nth - 1)
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+struct LinesPlan {
+    /// Lines equal at the front of both orders.
+    same_front: usize,
+    /// Lines equal at the back of both orders, not overlapping `same_front`.
+    same_back: usize,
+    top: ListOffset,
+    /// Line keys compared or looked up to make this plan.
+    #[cfg_attr(not(feature = "pbt"), allow(dead_code))]
+    comparisons: usize,
+}
+
+fn plan_lines(old: &[LineKey], new: &[LineKey], top: ListOffset) -> LinesPlan {
+    let mut comparisons = 0;
+    let same_front = old
+        .iter()
+        .zip(new)
+        .take_while(|(a, b)| {
+            comparisons += 1;
+            a == b
+        })
+        .count();
+    let same_back = old[same_front..]
+        .iter()
+        .rev()
+        .zip(new[same_front..].iter().rev())
+        .take_while(|(a, b)| {
+            comparisons += 1;
+            a == b
+        })
+        .count();
+    let start = ListOffset {
+        item_ix: 0,
+        offset_in_item: px(0.),
+    };
+    let at = |item_ix| ListOffset {
+        item_ix,
+        offset_in_item: px(0.),
+    };
+    let top = if top.item_ix == 0 && top.offset_in_item == px(0.) {
+        start
+    } else if top.item_ix < same_front {
+        top
+    } else if top.item_ix >= old.len() - same_back && top.item_ix < old.len() {
+        ListOffset {
+            item_ix: top.item_ix + new.len() - old.len(),
+            ..top
+        }
+    } else {
+        let index: HashMap<&LineKey, usize> = new.iter().enumerate().map(|(i, k)| (k, i)).collect();
+        let mut find = |k: &LineKey| {
+            comparisons += 1;
+            index.get(k).copied()
+        };
+        let kept = old.get(top.item_ix).and_then(&mut find);
+        match kept {
+            Some(ix) => ListOffset { item_ix: ix, ..top },
+            None => old
+                .iter()
+                .skip(top.item_ix + 1)
+                .find_map(&mut find)
+                .or_else(|| {
+                    old[..top.item_ix.min(old.len())]
+                        .iter()
+                        .rev()
+                        .find_map(&mut find)
+                })
+                .map_or(start, at),
+        }
+    };
+    LinesPlan {
+        same_front,
+        same_back,
+        top,
+        comparisons,
+    }
+}
 
 /// `HOLON_EAGER_PANEL_RENDER=1` restores the pre-virtualization eager
 /// collection branch in block-mode `render` (every row built every frame).

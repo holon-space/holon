@@ -34,13 +34,15 @@ use holon_integration_tests::pbt::composed::wide_e2e::WideE2EMachine;
 use holon_integration_tests::pbt::composed::wide_e2e::WideHandle;
 use holon_integration_tests::pbt::composed::wide_e2e::boot_and_seed_wide_windowed_base;
 use holon_integration_tests::pbt::composed::wide_e2e::settle_within;
-use holon_integration_tests::pbt::composed::wide_e2e::wide_e2e_ref;
+use holon_integration_tests::pbt::composed::wide_e2e::wide_e2e_ref_for;
 use holon_integration_tests::pbt::composed::wide_e2e::windowed_composed_sut;
 use holon_integration_tests::pbt::fixtures::NamedFixture;
 use holon_integration_tests::pbt::fixtures::replay_steps;
 use holon_integration_tests::pbt::op_write_cap::IdResolver;
 use holon_integration_tests::pbt::window_slice::builders::WindowMountConvention;
 use holon_integration_tests::pbt::window_slice::builders::overlay_windowed_caps;
+use holon_pbt_core::ComponentSet;
+use holon_pbt_core::Wiring;
 
 use super::capture::FrameSink;
 use super::settle::HangDeadline;
@@ -170,6 +172,12 @@ impl LivePanels<'_> {
         app.update(|cx| self.rebind.live_panel_lists(region, cx))
     }
 
+    /// The boxes of the last painted frame.
+    pub fn bounds(&self) -> &BoundsRegistry {
+        self.bounds.flush();
+        &self.bounds
+    }
+
     /// Whether the last painted frame drew a widget bound to `row`.
     pub fn painted(&self, row: &EntityUri) -> bool {
         self.bounds.flush();
@@ -208,6 +216,19 @@ pub fn with_windowed_wide_sut_live(
         &LivePanels,
     ) -> Option<ComposedSut<WideE2E>>,
 ) {
+    with_windowed_wide_sut_live_wired(&ComponentSet::full_headless().wiring, run)
+}
+
+/// [`with_windowed_wide_sut_live`] booted for `wiring`.
+pub fn with_windowed_wide_sut_live_wired(
+    wiring: &Wiring,
+    run: impl FnOnce(
+        ComposedSut<WideE2E>,
+        &ReferenceState,
+        &FrameSink,
+        &LivePanels,
+    ) -> Option<ComposedSut<WideE2E>>,
+) {
     let text_system = real_text_system();
     let assets: Arc<dyn AssetSource> = Arc::new(());
     let mut app = HeadlessAppContext::with_platform(text_system, assets, || {
@@ -216,7 +237,7 @@ pub fn with_windowed_wide_sut_live(
 
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let resolver: IdResolver = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
-    let oracle = wide_e2e_ref();
+    let oracle = wide_e2e_ref_for(wiring);
 
     // Boot the WIDE-seeded, driver-DEFERRED base (session/reactive surfaced for
     // the window).

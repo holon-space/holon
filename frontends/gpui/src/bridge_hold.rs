@@ -87,25 +87,47 @@ pub(crate) async fn wait_while_held(row: &EntityUri) {
 
 /// Waits while a row that `diff` writes has a shut hold.
 pub(crate) async fn wait_while_diff_held(diff: &VecDiff<Arc<ReactiveViewModel>>) {
-    let rows: Vec<EntityUri> = match diff {
+    for row in &diff_rows(diff) {
+        wait_while_held(row).await;
+    }
+}
+
+fn diff_rows(diff: &VecDiff<Arc<ReactiveViewModel>>) -> Vec<EntityUri> {
+    match diff {
         VecDiff::UpdateAt { value, .. }
         | VecDiff::InsertAt { value, .. }
         | VecDiff::Push { value } => value.row_id().into_iter().collect(),
         VecDiff::Replace { values } => values.iter().filter_map(|v| v.row_id()).collect(),
         _ => Vec::new(),
-    };
-    for row in &rows {
-        wait_while_held(row).await;
     }
 }
+
+pub(crate) type AfterBatch = Box<dyn FnOnce(&mut crate::views::ReactiveShell) + Send>;
 
 #[derive(Clone)]
 struct ListGate {
     opened: Mutable<bool>,
     engaged: Arc<AtomicBool>,
+    after: Arc<Mutex<Option<AfterBatch>>>,
+    lists: Arc<Mutex<Vec<u64>>>,
+}
+
+impl ListGate {
+    fn new(lists: Vec<u64>) -> Self {
+        Self {
+            opened: Mutable::new(false),
+            engaged: Arc::default(),
+            after: Arc::default(),
+            lists: Arc::new(Mutex::new(lists)),
+        }
+    }
 }
 
 static LIST_HOLDS: LazyLock<Mutex<HashMap<u64, ListGate>>> = LazyLock::new(Default::default);
+/// The rows that a row-keyed list hold waits for, and its gate.
+type RowListHold = (Vec<EntityUri>, ListGate);
+
+static ROW_LIST_HOLDS: LazyLock<Mutex<Vec<RowListHold>>> = LazyLock::new(Default::default);
 static LIST_DRAWINGS: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Default::default);
 static LIST_BATCHES: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Default::default);
 
@@ -113,34 +135,97 @@ static LIST_BATCHES: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Defaul
 /// collect, and on opening all of them are applied in one window update.
 #[must_use = "dropping the hold opens it"]
 pub struct ListHold {
-    list: u64,
     gate: ListGate,
 }
 
 /// Hold the list of the `ReactiveView` with this `stable_cache_key`.
 pub fn hold_list(list: u64) -> ListHold {
-    let gate = ListGate {
-        opened: Mutable::new(false),
-        engaged: Arc::default(),
-    };
+    let gate = ListGate::new(vec![list]);
     let previous = LIST_HOLDS.lock().unwrap().insert(list, gate.clone());
     assert!(previous.is_none(), "list {list} already has a hold");
     LIST_BATCHES.lock().unwrap().remove(&list);
-    ListHold { list, gate }
+    ListHold { gate }
+}
+
+/// Hold every list whose change carries one of `rows`, for lists that do not
+/// exist yet, so their keys are unknown.
+pub fn hold_list_with_rows(rows: Vec<EntityUri>) -> ListHold {
+    let gate = ListGate::new(Vec::new());
+    ROW_LIST_HOLDS.lock().unwrap().push((rows, gate.clone()));
+    ListHold { gate }
+}
+
+/// The row hold that `first` meets, now also bound to `list`.
+fn claim_row_list_hold(list: u64, first: &VecDiff<Arc<ReactiveViewModel>>) -> Option<ListGate> {
+    let rows = diff_rows(first);
+    let gate = ROW_LIST_HOLDS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(held, _)| held.iter().any(|r| rows.contains(r)))
+        .map(|(_, gate)| gate.clone())?;
+    gate.lists.lock().unwrap().push(list);
+    let previous = LIST_HOLDS.lock().unwrap().insert(list, gate.clone());
+    assert!(previous.is_none(), "list {list} already has a hold");
+    LIST_BATCHES.lock().unwrap().remove(&list);
+    Some(gate)
 }
 
 impl ListHold {
+    /// The keys of the held lists; empty while a row hold met no change yet.
+    pub fn lists(&self) -> Vec<u64> {
+        self.gate.lists.lock().unwrap().clone()
+    }
+
     /// Whether a change of the list waits on the hold.
     pub fn engaged(&self) -> bool {
         self.gate.engaged.load(Ordering::SeqCst)
     }
 
+    /// Runs `f` on the list's shell in the update that applies the batch,
+    /// after its last change and before any drawing.
+    pub fn then_in_same_update(
+        &self,
+        f: impl FnOnce(&mut crate::views::ReactiveShell) + Send + 'static,
+    ) {
+        *self.gate.after.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// Runs `f` on the list's shell after the drawing that shows the batch,
+    /// before the next drawing.
+    pub fn then_after_its_drawing(
+        &self,
+        f: impl FnOnce(&mut crate::views::ReactiveShell) + Send + 'static,
+    ) {
+        let [list] = self.lists()[..] else {
+            panic!("the hold is bound to one list, not {:?}", self.lists());
+        };
+        AFTER_CHANGE_DRAWING
+            .lock()
+            .unwrap()
+            .insert(list, Box::new(f));
+    }
+
     pub fn open(self) {}
+}
+
+static AFTER_CHANGE_DRAWING: LazyLock<Mutex<HashMap<u64, AfterBatch>>> =
+    LazyLock::new(Default::default);
+
+pub(crate) fn take_after_change_drawing(list: u64) -> Option<AfterBatch> {
+    AFTER_CHANGE_DRAWING.lock().unwrap().remove(&list)
 }
 
 impl Drop for ListHold {
     fn drop(&mut self) {
-        LIST_HOLDS.lock().unwrap().remove(&self.list);
+        ROW_LIST_HOLDS
+            .lock()
+            .unwrap()
+            .retain(|(_, gate)| !Arc::ptr_eq(&gate.engaged, &self.gate.engaged));
+        let mut holds = LIST_HOLDS.lock().unwrap();
+        for list in self.lists() {
+            holds.remove(&list);
+        }
         self.gate.opened.set(true);
     }
 }
@@ -156,7 +241,12 @@ pub(crate) fn note_list_drawing(list: u64) {
 }
 
 fn list_drawings(list: u64) -> usize {
-    LIST_DRAWINGS.lock().unwrap().get(&list).copied().unwrap_or(0)
+    LIST_DRAWINGS
+        .lock()
+        .unwrap()
+        .get(&list)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// `first` and every later change of `list` while it has a shut hold, with
@@ -172,7 +262,7 @@ where
     use futures::StreamExt;
     use futures::future::Either;
     let gate = LIST_HOLDS.lock().unwrap().get(&list).cloned();
-    let Some(gate) = gate else {
+    let Some(gate) = gate.or_else(|| claim_row_list_hold(list, &first)) else {
         return (vec![first], None);
     };
     gate.engaged.store(true, Ordering::SeqCst);
@@ -188,7 +278,15 @@ where
             Either::Right((None, _)) => break,
         }
     }
-    (diffs, Some(HeldBatch { list, first_drawing: None }))
+    let after = gate.after.lock().unwrap().take();
+    (
+        diffs,
+        Some(HeldBatch {
+            list,
+            first_drawing: None,
+            after,
+        }),
+    )
 }
 
 /// A batch let through by a list hold; it records the drawings between its
@@ -196,6 +294,7 @@ where
 pub(crate) struct HeldBatch {
     list: u64,
     first_drawing: Option<usize>,
+    after: Option<AfterBatch>,
 }
 
 impl HeldBatch {
@@ -203,11 +302,32 @@ impl HeldBatch {
         self.first_drawing.get_or_insert(list_drawings(self.list));
     }
 
-    pub(crate) fn after_last_change(self) {
-        let first = self.first_drawing.expect("a held batch holds at least one change");
+    pub(crate) fn after_last_change(self, shell: &mut crate::views::ReactiveShell) {
+        let first = self
+            .first_drawing
+            .expect("a held batch holds at least one change");
         LIST_BATCHES
             .lock()
             .unwrap()
             .insert(self.list, list_drawings(self.list) - first);
+        if let Some(after) = self.after {
+            after(shell);
+        }
     }
+}
+
+static LINE_COMPARISONS: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Default::default);
+
+pub(crate) fn note_line_comparisons(list: u64, comparisons: usize) {
+    *LINE_COMPARISONS.lock().unwrap().entry(list).or_default() += comparisons;
+}
+
+/// Line keys the list's shell compared since the list was first drawn.
+pub fn line_comparisons(list: u64) -> usize {
+    LINE_COMPARISONS
+        .lock()
+        .unwrap()
+        .get(&list)
+        .copied()
+        .unwrap_or(0)
 }

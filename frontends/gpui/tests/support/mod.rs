@@ -446,6 +446,10 @@ impl TestServices {
 }
 
 impl BuilderServices for TestServices {
+    fn focused_block(&self) -> Option<EntityUri> {
+        TestServices::focused_block(self)
+    }
+
     /// No vault backs these services, so no document is read-only.
     fn write_tier_admits(&self, _: &holon_api::EntityUri) -> bool {
         true
