@@ -91,13 +91,18 @@ const MAX_PAINTS: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
     Phone,
+    /// A window of a computer in which the right sidebar lies over the page.
+    Narrow,
     Desktop,
 }
+
+const SHAPES: [Shape; 3] = [Shape::Phone, Shape::Narrow, Shape::Desktop];
 
 impl Shape {
     fn size(self) -> (f32, f32) {
         match self {
             Shape::Phone => (393.0, 852.0),
+            Shape::Narrow => (800.0, 900.0),
             Shape::Desktop => (1512.0, 900.0),
         }
     }
@@ -105,7 +110,7 @@ impl Shape {
     fn rows(self) -> usize {
         match self {
             Shape::Phone => 40,
-            Shape::Desktop => 55,
+            Shape::Narrow | Shape::Desktop => 55,
         }
     }
 
@@ -122,7 +127,7 @@ impl Shape {
                 Layer::TitleMenu,
                 Layer::Sidebar,
             ],
-            Shape::Desktop => &[
+            Shape::Narrow | Shape::Desktop => &[
                 Layer::Settings,
                 Layer::Search,
                 Layer::AcceptTicket,
@@ -177,11 +182,12 @@ enum Trigger {
 }
 
 impl Trigger {
-    /// A link popup lists the blocks that match the letters after `[[`.
+    /// A link popup lists the blocks that match the letters after `[[`. The
+    /// store drops a blank at the start of a line, so a letter comes first.
     fn letters(self) -> &'static [&'static str] {
         match self {
-            Trigger::Slash => &[" ", "/"],
-            Trigger::Link => &[" ", "[", "[", "L", "i"],
+            Trigger::Slash => &["a", " ", "/"],
+            Trigger::Link => &["a", " ", "[", "[", "L", "i"],
         }
     }
 }
@@ -279,7 +285,7 @@ fn case_strategy() -> impl Strategy<Value = Case> {
         Just(RowKind::Link)
     ];
     (
-        prop_oneof![Just(Shape::Phone), Just(Shape::Desktop)],
+        prop::sample::select(&SHAPES[..]),
         prop::collection::vec(kind, 1..6),
         prop::option::weighted(0.9, 0..ROWS_IN_SIGHT),
         prop::option::weighted(0.9, prop_oneof![Just(Trigger::Slash), Just(Trigger::Link)]),
@@ -873,7 +879,7 @@ impl Booted {
     /// Moves the sidebar there and back behind the open layer. The page makes
     /// its rows anew both times, and can stand at another place after it.
     fn make_the_page_anew(&mut self, bare: &mut PageState) -> Result<(), String> {
-        let open = self.shape == Shape::Desktop;
+        let open = self.shape != Shape::Phone;
         self.set_sidebar(!open);
         self.rows_beside_the_sidebar()?;
         self.set_sidebar(open);
@@ -1315,6 +1321,7 @@ fn case(case: &Case) -> Result<(), String> {
                 }
                 booted.repaint();
             }
+            booted.repaint();
             if booted.popup_entries().is_empty() {
                 return Err(format!("no popup after {trigger:?} in {cursor:?}"));
             }
@@ -1625,8 +1632,9 @@ a_letter_after_a_choice! {
 
 #[test]
 fn what_a_person_does_on_a_layer_leaves_the_page_as_it_is() {
+    let cases = cases_or("PROPTEST_CASES", 4);
     let mut runner = TestRunner::new(Config {
-        cases: cases_or("PROPTEST_CASES", 4),
+        cases,
         max_shrink_iters: 12,
         failure_persistence: None,
         ..Config::default()
@@ -1644,8 +1652,861 @@ fn what_a_person_does_on_a_layer_leaves_the_page_as_it_is() {
         "drawn: {popups} layers over a popup, {two} times two layers at once, \
          {anew} letters into a row made anew"
     );
+    // Fewer cases can miss one of them by chance; the fixed ones have both.
     assert!(
-        popups > 0 && two > 0,
+        cases < 8 || popups > 0 && two > 0,
         "the drawn cases reached {popups} layers over a popup and {two} times two layers"
     );
+}
+
+/// Layers open and close in any order, the cursor moves in between, and the
+/// page makes its rows anew. A letter then goes where the person sees the
+/// cursor: into the editor that the layer on top has, or into none.
+mod each_layer_has_its_own_cursor {
+    use holon_api::Value;
+    use holon_frontend::operations::OperationIntent;
+
+    use super::*;
+
+    const RIGHT_SIDEBAR: &str = "block:default-right-sidebar";
+    const INVITE_FIELD: &str = "pairing-invite-field";
+    const COMMAND: gpui::Modifiers = gpui::Modifiers {
+        control: cfg!(not(target_os = "macos")),
+        platform: cfg!(target_os = "macos"),
+        alt: false,
+        shift: false,
+        function: false,
+    };
+    /// Where a right click opens the row menu, from the start of the line. The
+    /// menu opens to the right of the click and down.
+    const ROW_MENU: f32 = 6.0;
+    const BESIDE_ROW_MENU: f32 = 1.0;
+    /// In the field of the search, which stands in the middle of the window.
+    const SEARCH_FIELD_Y: f32 = 110.0;
+    /// More than the Settings have controls before the invite field.
+    const MAX_TABS: usize = 60;
+    /// How long a letter that must arrive nowhere may take to show itself.
+    const LATE_LETTER: Duration = Duration::from_millis(300);
+    /// How long a letter that must arrive may take.
+    const LETTER: Duration = Duration::from_secs(10);
+
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        /// `Layer::Sidebar` is the right one here, with lines of its own.
+        Open(Layer),
+        /// Counted from the layer on top.
+        Close(usize),
+        PageAnew,
+        CursorInPage(usize),
+        CursorInSidebar(usize),
+        CursorInSettings,
+        /// At the end of the line with the cursor.
+        Enter,
+        /// The line ends in the second step of a slash menu, with the command
+        /// text hidden; letters search the menu.
+        SecondStepOfTheMenu,
+        /// A right click on the line with the cursor.
+        RowMenu,
+        /// Closes the row menu that stayed open under the search. `at_once`:
+        /// a letter follows before the next paint.
+        ClickIntoSearch {
+            at_once: bool,
+        },
+        /// Opens the search, with a letter before the next paint.
+        SearchAndType,
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            4 => prop::sample::select(&[
+                Layer::Settings,
+                Layer::Search,
+                Layer::AcceptTicket,
+                Layer::ShareError,
+                Layer::ShareTicket,
+                Layer::Quarantine,
+                Layer::TabList,
+                Layer::TitleMenu,
+                Layer::Sidebar,
+                Layer::Sidebar,
+            ][..]).prop_map(Step::Open),
+            9 => prop::sample::select(&[0, 0, 0, 1, 2][..]).prop_map(Step::Close),
+            2 => Just(Step::PageAnew),
+            2 => (0..ROWS_IN_SIGHT).prop_map(Step::CursorInPage),
+            6 => (0..3usize).prop_map(Step::CursorInSidebar),
+            6 => Just(Step::CursorInSettings),
+            1 => Just(Step::Enter),
+            1 => Just(Step::SecondStepOfTheMenu),
+            1 => Just(Step::RowMenu),
+            2 => any::<bool>().prop_map(|at_once| Step::ClickIntoSearch { at_once }),
+            1 => Just(Step::SearchAndType),
+        ]
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Editor {
+        Line(String),
+        InviteField,
+        SearchField,
+    }
+
+    /// Where a letter may go. `must`: it may not get lost.
+    struct Expected {
+        editors: Vec<Editor>,
+        must: bool,
+    }
+
+    /// What the person sees: the layers from the lowest to the one on top, and
+    /// the cursor of each.
+    struct Seen {
+        layers: Vec<Layer>,
+        page: Option<String>,
+        /// The page was left for a line of the sidebar, so its cursor may be
+        /// gone.
+        page_left: bool,
+        sidebar: Option<String>,
+        /// The last line with the cursor in a sidebar that is closed now.
+        old_sidebar: Option<String>,
+        settings: bool,
+        /// A slash menu is open in the line of the page.
+        menu: bool,
+        /// The row menu of the line of the page can be open.
+        row_menu: bool,
+    }
+
+    fn line(uri: &Option<String>) -> impl Iterator<Item = Editor> + '_ {
+        uri.iter().cloned().map(Editor::Line)
+    }
+
+    impl Seen {
+        fn expected(&self) -> Expected {
+            let Some(top) = self.layers.last() else {
+                return Expected {
+                    editors: line(&self.page).collect(),
+                    must: self.page.is_some() && !self.page_left && !self.row_menu,
+                };
+            };
+            match top {
+                Layer::Search => Expected {
+                    editors: vec![Editor::SearchField],
+                    must: true,
+                },
+                Layer::Settings => Expected {
+                    editors: self
+                        .settings
+                        .then_some(Editor::InviteField)
+                        .into_iter()
+                        .collect(),
+                    must: self.settings,
+                },
+                Layer::Sidebar if self.sidebar.is_some() => Expected {
+                    editors: line(&self.sidebar).collect(),
+                    must: true,
+                },
+                // The page keeps its cursor under a sidebar.
+                Layer::Sidebar => Expected {
+                    editors: line(&self.page).chain(line(&self.old_sidebar)).collect(),
+                    must: false,
+                },
+                Layer::TabList | Layer::TitleMenu => Expected {
+                    editors: Vec::new(),
+                    must: false,
+                },
+                // These arrive by themselves, and typing in another layer may
+                // go on.
+                Layer::AcceptTicket
+                | Layer::ShareError
+                | Layer::ShareTicket
+                | Layer::Quarantine => Expected {
+                    editors: [
+                        (Layer::Search, Some(Editor::SearchField)),
+                        (
+                            Layer::Settings,
+                            self.settings.then_some(Editor::InviteField),
+                        ),
+                    ]
+                    .into_iter()
+                    .filter(|(layer, _)| self.layers.contains(layer))
+                    .filter_map(|(_, editor)| editor)
+                    .collect(),
+                    must: false,
+                },
+            }
+        }
+
+        fn only_sidebars(&self) -> bool {
+            self.layers.iter().all(|l| *l == Layer::Sidebar)
+        }
+
+        fn closed(&mut self, layer: Layer) {
+            self.layers.retain(|l| *l != layer);
+            match layer {
+                Layer::Settings => self.settings = false,
+                Layer::Sidebar if self.sidebar.is_some() => {
+                    self.old_sidebar = self.sidebar.take();
+                    self.page_left = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Everything a letter can change.
+    #[derive(Clone, PartialEq)]
+    struct Texts {
+        blocks: BTreeMap<String, String>,
+        invite: Option<String>,
+        search: String,
+    }
+
+    impl Texts {
+        fn changed_since(&self, before: &Texts) -> Vec<Editor> {
+            let mut changed: Vec<Editor> = self
+                .blocks
+                .iter()
+                .filter(|(id, text)| before.blocks.get(*id) != Some(*text))
+                .map(|(id, _)| Editor::Line(id.clone()))
+                .collect();
+            if self.invite != before.invite {
+                changed.push(Editor::InviteField);
+            }
+            if self.search != before.search {
+                changed.push(Editor::SearchField);
+            }
+            changed
+        }
+    }
+
+    impl Booted {
+        fn texts(&self) -> Result<Texts, String> {
+            use gpui::AppContext;
+            Ok(Texts {
+                blocks: self.all_blocks()?,
+                invite: self
+                    .bounds
+                    .element_info(INVITE_FIELD)
+                    .and_then(|i| i.displayed_text)
+                    .map(|t| t.to_string()),
+                search: self
+                    .app
+                    .read_entity(&self.rebind.search_state(), |s, _| s.query.clone()),
+            })
+        }
+
+        /// What stands there when `arrived` holds, or after `most`.
+        fn wait_for(
+            &self,
+            most: Duration,
+            arrived: impl Fn(&Texts) -> bool,
+        ) -> Result<Texts, String> {
+            let mut now = self.texts()?;
+            wait_until(
+                &self.app,
+                self.engine.ui_watermark(),
+                &mut || self.settle(),
+                &mut || {
+                    now = self.texts().unwrap();
+                    arrived(&now)
+                },
+                HANG_DEADLINE.at_most(most),
+            );
+            Ok(now)
+        }
+
+        /// A letter right after an act that leaves the search on top.
+        fn letter_at_once(&mut self, before: &Texts) -> Result<(), String> {
+            self.type_letter("z");
+            let after = self.wait_for(LATE_LETTER, |now| now != before)?;
+            let changed = after.changed_since(before);
+            if changed.iter().all(|e| *e == Editor::SearchField) {
+                return Ok(());
+            }
+            Err(format!(
+                "a letter before the next paint changed {changed:?}"
+            ))
+        }
+
+        fn focus_given_back(&mut self) -> usize {
+            let window = self.rebind.window();
+            let rebind = &self.rebind;
+            self.app.update(|cx| {
+                window
+                    .update(cx, |_, win, cx| rebind.focus_given_back(win, cx))
+                    .unwrap_or_else(|e| panic!("the window is gone: {e}"))
+            })
+        }
+
+        fn key(&mut self, key: &str, modifiers: gpui::Modifiers) {
+            self.dispatch_key(key, modifiers);
+            self.settle();
+        }
+
+        /// Without a paint after it.
+        fn dispatch_key(&mut self, key: &str, modifiers: gpui::Modifiers) {
+            let window = self.rebind.window();
+            let keystroke = gpui::Keystroke {
+                modifiers,
+                key: key.to_string(),
+                key_char: None,
+            };
+            self.app.update(|cx| {
+                window
+                    .update(cx, |_, win, cx| win.dispatch_keystroke(keystroke, cx))
+                    .unwrap_or_else(|e| panic!("the window is gone: {e}"))
+            });
+        }
+
+        fn set_right_sidebar(&mut self, open: bool) {
+            let services: Arc<dyn BuilderServices> = self.engine.clone();
+            services.set_widget_open(RIGHT_SIDEBAR, open);
+            self.settle();
+        }
+
+        /// The text of a line that the window paints.
+        fn painted_text(&self, uri: &str) -> Option<ElementInfo> {
+            self.bounds
+                .all_elements()
+                .into_iter()
+                .map(|(_, i)| i)
+                .find(|i| {
+                    i.entity_id.as_deref() == Some(uri)
+                        && i.has_visible_area()
+                        && matches!(i.widget_type.as_ref(), "rendered_text" | "editable_text")
+                })
+        }
+
+        fn rest(&mut self) -> Result<(), String> {
+            self.rows_beside_the_sidebar().map(|_| ())
+        }
+    }
+
+    /// Letters that had to arrive, by the editor that got them.
+    static LINE: AtomicUsize = AtomicUsize::new(0);
+    static SIDEBAR_LINE: AtomicUsize = AtomicUsize::new(0);
+    static INVITE: AtomicUsize = AtomicUsize::new(0);
+    static SEARCH: AtomicUsize = AtomicUsize::new(0);
+    /// Letters typed while a layer other than a sidebar covered the lines.
+    static COVERED: AtomicUsize = AtomicUsize::new(0);
+
+    fn type_and_judge(b: &mut Booted, seen: &Seen) -> Result<(), String> {
+        let Expected { editors, must } = seen.expected();
+        let must = must
+            && editors.iter().all(|e| match e {
+                Editor::Line(uri) => b.painted_text(uri).is_some(),
+                _ => true,
+            });
+        let before = b.texts()?;
+        b.type_letter("z");
+        let most = if must { LETTER } else { LATE_LETTER };
+        let after = b.wait_for(most, |now| *now != before)?;
+        let changed = after.changed_since(&before);
+        if !seen.only_sidebars() {
+            COVERED.fetch_add(1, Ordering::Relaxed);
+        }
+        if changed.is_empty() && !must {
+            return Ok(());
+        }
+        if changed.len() != 1 || !editors.contains(&changed[0]) {
+            return Err(format!(
+                "with the layers {:?} a letter changed {changed:?}, expected {editors:?}{}",
+                seen.layers,
+                if must { "" } else { " or nothing" },
+            ));
+        }
+        if must {
+            match &changed[0] {
+                Editor::Line(uri) if Some(uri) == seen.sidebar.as_ref() => &SIDEBAR_LINE,
+                Editor::Line(_) => &LINE,
+                Editor::InviteField => &INVITE,
+                Editor::SearchField => &SEARCH,
+            }
+            .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Does the step when a person can do it now. `false`: they cannot.
+    fn take(b: &mut Booted, seen: &mut Seen, step: Step) -> Result<bool, String> {
+        match step {
+            Step::Open(layer) => {
+                let on_top = layer == Layer::Search || ARRIVING.contains(&layer);
+                let exists = match layer {
+                    Layer::Sidebar => b.shape != Shape::Desktop,
+                    Layer::TitleMenu => b.shape == Shape::Phone,
+                    _ => true,
+                };
+                // One window shows either the share ticket or the share error.
+                let hidden = matches!(layer, Layer::ShareError | Layer::ShareTicket)
+                    && (seen.layers.contains(&Layer::ShareError)
+                        || seen.layers.contains(&Layer::ShareTicket));
+                if !exists
+                    || hidden
+                    || (seen.row_menu && !on_top)
+                    || seen.layers.contains(&layer)
+                    || !(on_top || seen.only_sidebars())
+                {
+                    return Ok(false);
+                }
+                match layer {
+                    Layer::Sidebar => {
+                        b.set_right_sidebar(true);
+                        b.rest()?;
+                    }
+                    Layer::Search => b.key("k", COMMAND),
+                    Layer::AcceptTicket => b.share(|s| s.open_accept()),
+                    _ => b.open(layer)?,
+                }
+                if !b.is_open(layer) {
+                    return Err(format!("{layer:?} did not open over {:?}", seen.layers));
+                }
+                seen.layers.push(layer);
+                if std::mem::take(&mut seen.menu) {
+                    // The hidden command comes back into the line.
+                    b.wait_for(LATE_LETTER, |_| false)?;
+                }
+            }
+            Step::Close(from_top) => {
+                let Some(at) = seen.layers.len().checked_sub(from_top + 1) else {
+                    return Ok(false);
+                };
+                let layer = seen.layers[at];
+                if layer == Layer::Sidebar {
+                    b.set_right_sidebar(false);
+                    b.rest()?;
+                } else if from_top == 0 && layer != Layer::Search {
+                    b.close(layer)?;
+                } else if layer == Layer::Search
+                    && seen.layers[at + 1..].iter().all(|l| ARRIVING.contains(l))
+                {
+                    b.press_escape();
+                } else if ARRIVING.contains(&layer) {
+                    b.close(layer)?;
+                } else {
+                    return Ok(false);
+                }
+                seen.closed(layer);
+            }
+            Step::PageAnew => {
+                let open = b.shape != Shape::Phone;
+                b.set_sidebar(!open);
+                b.rest()?;
+                b.set_sidebar(open);
+                b.rest()?;
+            }
+            Step::CursorInPage(place) => {
+                if !seen.layers.is_empty() {
+                    return Ok(false);
+                }
+                // What lies over the lines goes first, else it takes the tap.
+                if seen.row_menu {
+                    let Some(line) = seen.page.as_ref().and_then(|uri| b.painted_text(uri)) else {
+                        return Ok(false);
+                    };
+                    b.mouse_click(
+                        gpui::MouseButton::Left,
+                        point((line.x + BESIDE_ROW_MENU, line.y + line.height / 2.0)),
+                    );
+                    b.settle();
+                    let open = b.page()?.row_menus;
+                    if !open.is_empty() {
+                        return Err(format!(
+                            "a click beside the row menu left it open: {open:?}"
+                        ));
+                    }
+                    seen.row_menu = false;
+                }
+                if !b.popup_entries().is_empty() {
+                    b.press_escape();
+                    b.wait_for(LATE_LETTER, |_| false)?;
+                }
+                seen.page = Some(put_cursor(b, place)?);
+                seen.page_left = false;
+                seen.old_sidebar = None;
+                if std::mem::take(&mut seen.menu) {
+                    b.wait_for(LATE_LETTER, |_| false)?;
+                }
+            }
+            Step::CursorInSidebar(line) => {
+                if seen.layers.last() != Some(&Layer::Sidebar) {
+                    return Ok(false);
+                }
+                let uri = format!("block:{OTHER_PAGE}-{line}");
+                let text = b
+                    .painted_text(&uri)
+                    .ok_or_else(|| format!("the sidebar does not show {uri}"))?;
+                b.mouse_click(
+                    gpui::MouseButton::Left,
+                    point((text.x + 6.0, text.y + text.height / 2.0)),
+                );
+                b.settle();
+                b.repaint();
+                if b.engine.focused_block().map(|c| c.as_str().to_string()) != Some(uri.clone()) {
+                    return Err(format!(
+                        "a click on {uri} put the cursor into {:?}",
+                        b.engine.focused_block()
+                    ));
+                }
+                seen.sidebar = Some(uri);
+            }
+            Step::CursorInSettings => {
+                if seen.layers.last() != Some(&Layer::Settings) || seen.settings {
+                    return Ok(false);
+                }
+                let before = b.texts()?.invite;
+                for _ in 0..MAX_TABS {
+                    b.key("tab", Default::default());
+                    b.type_letter("a");
+                    if b.texts()?.invite != before {
+                        seen.settings = true;
+                        break;
+                    }
+                }
+                if !seen.settings {
+                    return Err(format!("{MAX_TABS} tabs did not reach the invite field"));
+                }
+            }
+            Step::Enter => {
+                if seen.menu {
+                    return Ok(false);
+                }
+                let Expected {
+                    editors,
+                    must: true,
+                } = seen.expected()
+                else {
+                    return Ok(false);
+                };
+                let [Editor::Line(uri)] = &editors[..] else {
+                    return Ok(false);
+                };
+                if b.painted_text(uri).is_none() {
+                    return Ok(false);
+                }
+                let before = b.texts()?.blocks;
+                b.key("end", Default::default());
+                b.key("enter", Default::default());
+                let after = b.wait_for(LETTER, |now| now.blocks.len() > before.len())?;
+                b.rest()?;
+                let new: Vec<_> = after
+                    .blocks
+                    .keys()
+                    .filter(|id| !before.contains_key(*id))
+                    .collect();
+                let [new] = new[..] else {
+                    return Err(format!("Enter in {uri} made the lines {new:?}"));
+                };
+                if seen.sidebar.is_some() {
+                    seen.sidebar = Some(new.clone());
+                } else {
+                    seen.page = Some(new.clone());
+                }
+            }
+            Step::SecondStepOfTheMenu => {
+                if !seen.layers.is_empty() || seen.menu || !seen.expected().must {
+                    return Ok(false);
+                }
+                // Behind the text of another command, Enter splits the line.
+                let line = seen.page.as_ref().and_then(|uri| b.painted_text(uri));
+                let text = line.and_then(|line| line.displayed_text);
+                if text.is_none_or(|text| text.contains('/')) {
+                    return Ok(false);
+                }
+                b.key("end", Default::default());
+                for letter in [" ", "/", "e", "m", "b"] {
+                    b.type_letter(letter);
+                }
+                if b.popup_entries().is_empty() {
+                    return Ok(false);
+                }
+                b.key("enter", Default::default());
+                seen.menu = true;
+            }
+            Step::SearchAndType => {
+                if seen.menu || seen.layers.contains(&Layer::Search) {
+                    return Ok(false);
+                }
+                let before = b.texts()?;
+                b.dispatch_key("k", COMMAND);
+                b.letter_at_once(&before)?;
+                if !b.is_open(Layer::Search) {
+                    return Err(format!("the search did not open over {:?}", seen.layers));
+                }
+                seen.layers.push(Layer::Search);
+            }
+            Step::RowMenu => {
+                if !seen.layers.is_empty() || seen.menu || !seen.expected().must {
+                    return Ok(false);
+                }
+                let line = seen.page.as_ref().and_then(|uri| b.painted_text(uri));
+                let Some(line) = line else {
+                    return Ok(false);
+                };
+                b.mouse_click(
+                    gpui::MouseButton::Right,
+                    point((line.x + ROW_MENU, line.y + line.height / 2.0)),
+                );
+                b.settle();
+                if b.page()?.row_menus.is_empty() {
+                    return Err("a right click opened no row menu".to_string());
+                }
+                seen.row_menu = true;
+            }
+            Step::ClickIntoSearch { at_once } => {
+                if seen.layers.last() != Some(&Layer::Search) {
+                    return Ok(false);
+                }
+                let before = b.texts()?;
+                let (width, _) = b.shape.size();
+                b.mouse_click(
+                    gpui::MouseButton::Left,
+                    point((width / 2.0, SEARCH_FIELD_Y)),
+                );
+                if at_once {
+                    b.letter_at_once(&before)?;
+                }
+                b.settle();
+                if !b.is_open(Layer::Search) {
+                    return Err("the click did not hit the search".to_string());
+                }
+                seen.row_menu = false;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Of each group, takes the first step that a person can do then.
+    fn walk(shape: Shape, groups: &[&[Step]]) -> Result<(), String> {
+        let mut b = boot(&Case {
+            shape,
+            kinds: vec![RowKind::Line],
+            cursor: None,
+            popup: None,
+            acts: Vec::new(),
+        });
+        let mut done: Vec<Step> = Vec::new();
+        let verdict = (|| {
+            if shape != Shape::Desktop {
+                let services: Arc<dyn BuilderServices> = b.engine.clone();
+                // What a click with shift on the bullet of a line does.
+                services.dispatch_intent(OperationIntent::new(
+                    "navigation".into(),
+                    "focus_pin".into(),
+                    [
+                        ("region".to_string(), Value::String("right_sidebar".into())),
+                        (
+                            "block_id".to_string(),
+                            Value::String(format!("block:{OTHER_PAGE}")),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ));
+                b.settle();
+            }
+            let mut seen = Seen {
+                layers: Vec::new(),
+                // The page opens with the cursor in its first line, which can
+                // be out of sight.
+                page: b.engine.focused_block().map(|c| c.as_str().to_string()),
+                page_left: true,
+                sidebar: None,
+                old_sidebar: None,
+                settings: false,
+                menu: false,
+                row_menu: false,
+            };
+            for (n, group) in groups.iter().enumerate() {
+                let before = b.focus_given_back();
+                let mut taken = None;
+                for step in *group {
+                    let at = |e| format!("step {n} {step:?}: {e}");
+                    done.push(*step);
+                    if !take(&mut b, &mut seen, *step).map_err(at)? {
+                        done.pop();
+                    } else {
+                        type_and_judge(&mut b, &seen).map_err(at)?;
+                        taken = Some(step);
+                        break;
+                    }
+                }
+                let Some(step) = taken else {
+                    if let [step] = group {
+                        return Err(format!("step {n} {step:?} cannot be done here"));
+                    }
+                    continue;
+                };
+                let at = |e| format!("step {n} {step:?}: {e}");
+                let given_back = b.focus_given_back() - before;
+                if given_back > 0 {
+                    eprintln!("given back: {given_back} time(s) at {step:?}");
+                }
+                if given_back > usize::from(!seen.only_sidebars()) {
+                    return Err(at(format!(
+                        "with the layers {:?} a line gave the focus back {given_back} times",
+                        seen.layers
+                    )));
+                }
+            }
+            Ok(())
+        })();
+        b.shutdown();
+        verdict.inspect_err(|e| eprintln!("RED WALK on {shape:?}: {e}; its steps: {done:?}"))
+    }
+
+    macro_rules! first_examples {
+        ($($name:ident: $shape:ident $reached:ident $steps:expr,)*) => {$(
+            #[test]
+            fn $name() {
+                $reached.store(0, Ordering::Relaxed);
+                let steps = $steps;
+                let groups: Vec<&[Step]> = steps.iter().map(std::slice::from_ref).collect();
+                walk(Shape::$shape, &groups).unwrap_or_else(|e| panic!("{e}"));
+                assert!($reached.load(Ordering::Relaxed) > 0, "no letter had to arrive there");
+            }
+        )*};
+    }
+
+    const SIDEBAR_THEN_ENTER: [Step; 4] = [
+        Step::CursorInPage(2),
+        Step::Open(Layer::Sidebar),
+        Step::CursorInSidebar(1),
+        Step::Enter,
+    ];
+    const SIDEBAR_CLOSES: [Step; 6] = [
+        Step::CursorInPage(2),
+        Step::Open(Layer::Sidebar),
+        Step::CursorInSidebar(1),
+        Step::PageAnew,
+        Step::Close(0),
+        Step::CursorInPage(3),
+    ];
+    const SEARCH_OVER_SIDEBAR: [Step; 5] = [
+        Step::Open(Layer::Sidebar),
+        Step::CursorInSidebar(1),
+        Step::Open(Layer::Search),
+        Step::PageAnew,
+        Step::Close(0),
+    ];
+    const SEARCH_OVER_SETTINGS: [Step; 6] = [
+        Step::CursorInPage(2),
+        Step::Open(Layer::Settings),
+        Step::CursorInSettings,
+        Step::Open(Layer::Search),
+        Step::Close(0),
+        Step::Close(0),
+    ];
+    /// The lower layer closes first, and the page makes its rows anew.
+    const LOWER_CLOSES_FIRST: [Step; 7] = [
+        Step::CursorInPage(2),
+        Step::Open(Layer::Search),
+        Step::Open(Layer::ShareError),
+        Step::PageAnew,
+        Step::Close(1),
+        Step::PageAnew,
+        Step::Close(0),
+    ];
+    const SEARCH_AFTER_SECOND_STEP: [Step; 4] = [
+        Step::CursorInPage(2),
+        Step::SecondStepOfTheMenu,
+        Step::Open(Layer::Search),
+        Step::Close(0),
+    ];
+    const SETTINGS_AFTER_SECOND_STEP: [Step; 4] = [
+        Step::CursorInPage(2),
+        Step::SecondStepOfTheMenu,
+        Step::Open(Layer::Settings),
+        Step::Close(0),
+    ];
+    const SEARCH_OVER_ROW_MENU: [Step; 5] = [
+        Step::CursorInPage(2),
+        Step::RowMenu,
+        Step::Open(Layer::Search),
+        Step::ClickIntoSearch { at_once: false },
+        Step::Close(0),
+    ];
+    const LINE_UNDER_ROW_MENU: [Step; 3] =
+        [Step::CursorInPage(3), Step::RowMenu, Step::CursorInPage(6)];
+    const LINE_UNDER_SLASH_MENU: [Step; 5] = [
+        Step::CursorInPage(1),
+        Step::SecondStepOfTheMenu,
+        Step::Open(Layer::AcceptTicket),
+        Step::Close(0),
+        Step::CursorInPage(3),
+    ];
+    const LETTER_AT_ONCE_OVER_ROW_MENU: [Step; 5] = [
+        Step::CursorInPage(2),
+        Step::RowMenu,
+        Step::SearchAndType,
+        Step::ClickIntoSearch { at_once: true },
+        Step::Close(0),
+    ];
+
+    first_examples! {
+        a_line_in_the_sidebar_of_a_phone: Phone SIDEBAR_LINE SIDEBAR_THEN_ENTER,
+        a_line_in_the_sidebar_of_a_narrow_window: Narrow SIDEBAR_LINE SIDEBAR_THEN_ENTER,
+        the_sidebar_of_a_phone_closes_over_its_cursor: Phone LINE SIDEBAR_CLOSES,
+        the_sidebar_of_a_narrow_window_closes_over_its_cursor: Narrow LINE SIDEBAR_CLOSES,
+        search_over_a_sidebar_line_of_a_phone: Phone SIDEBAR_LINE SEARCH_OVER_SIDEBAR,
+        search_over_a_sidebar_line_of_a_narrow_window: Narrow SIDEBAR_LINE SEARCH_OVER_SIDEBAR,
+        search_over_a_settings_field_of_a_phone: Phone INVITE SEARCH_OVER_SETTINGS,
+        search_over_a_settings_field_of_a_narrow_window: Narrow INVITE SEARCH_OVER_SETTINGS,
+        search_over_a_settings_field_of_a_desktop: Desktop INVITE SEARCH_OVER_SETTINGS,
+        the_lower_layer_of_a_phone_closes_first: Phone LINE LOWER_CLOSES_FIRST,
+        the_lower_layer_of_a_narrow_window_closes_first: Narrow LINE LOWER_CLOSES_FIRST,
+        the_lower_layer_of_a_desktop_closes_first: Desktop LINE LOWER_CLOSES_FIRST,
+        search_after_the_second_step_of_a_menu_of_a_phone: Phone SEARCH SEARCH_AFTER_SECOND_STEP,
+        search_after_the_second_step_of_a_menu_of_a_desktop: Desktop SEARCH SEARCH_AFTER_SECOND_STEP,
+        settings_after_the_second_step_of_a_menu_of_a_phone: Phone LINE SETTINGS_AFTER_SECOND_STEP,
+        settings_after_the_second_step_of_a_menu_of_a_desktop: Desktop LINE SETTINGS_AFTER_SECOND_STEP,
+        search_over_a_row_menu_of_a_phone: Phone LINE SEARCH_OVER_ROW_MENU,
+        search_over_a_row_menu_of_a_desktop: Desktop LINE SEARCH_OVER_ROW_MENU,
+        a_line_under_a_row_menu_of_a_phone: Phone LINE LINE_UNDER_ROW_MENU,
+        a_line_under_a_row_menu_of_a_desktop: Desktop LINE LINE_UNDER_ROW_MENU,
+        a_line_under_a_slash_menu_of_a_phone: Phone LINE LINE_UNDER_SLASH_MENU,
+        a_letter_at_once_over_a_row_menu_of_a_phone: Phone LINE LETTER_AT_ONCE_OVER_ROW_MENU,
+        a_letter_at_once_over_a_row_menu_of_a_desktop: Desktop LINE LETTER_AT_ONCE_OVER_ROW_MENU,
+    }
+
+    #[test]
+    fn a_letter_goes_where_the_layer_on_top_has_its_cursor() {
+        let cases = cases_or("PROPTEST_CASES", 3);
+        let mut runner = TestRunner::new(Config {
+            cases,
+            // A walk takes seconds, and a red one prints the steps it took.
+            max_shrink_iters: 0,
+            failure_persistence: None,
+            ..Config::default()
+        });
+        let walks = (
+            prop::sample::select(&SHAPES[..]),
+            0..ROWS_IN_SIGHT,
+            prop::collection::vec(prop::array::uniform6(step()), 8..20),
+        );
+        let drawn = runner.run(&walks, |(shape, place, steps)| {
+            let first = [Step::CursorInPage(place)];
+            let groups: Vec<&[Step]> = std::iter::once(&first[..])
+                .chain(steps.iter().map(|group| &group[..]))
+                .collect();
+            walk(shape, &groups).map_err(TestCaseError::fail)
+        });
+        let count = |c: &AtomicUsize| c.load(Ordering::Relaxed);
+        eprintln!(
+            "drawn: letters that had to arrive: {} in the page, {} in the sidebar, {} in the \
+             invite field, {} in search; {} typed over covered lines",
+            count(&LINE),
+            count(&SIDEBAR_LINE),
+            count(&INVITE),
+            count(&SEARCH),
+            count(&COVERED)
+        );
+        if let Err(e) = drawn {
+            panic!("{e}");
+        }
+        let arrived = count(&LINE) + count(&SIDEBAR_LINE) + count(&INVITE) + count(&SEARCH);
+        assert!(
+            arrived >= cases as usize && count(&COVERED) >= cases as usize,
+            "too few letters judged in {cases} walks: {arrived} had to arrive, {} over covered lines",
+            count(&COVERED)
+        );
+    }
 }

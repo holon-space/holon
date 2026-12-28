@@ -1448,6 +1448,10 @@ impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editor_entity_id = self.input.entity_id();
         let window_handle = window.window_handle();
+        let focus = self.input.read(cx).focus_handle(cx);
+        if focus.is_focused(window) {
+            crate::line_has_focus(&focus, window, cx);
+        }
         // Everything a popup row's mouse handler needs to run its command
         // through the same path the Enter key uses.
         let click_target = PopupClickTarget {

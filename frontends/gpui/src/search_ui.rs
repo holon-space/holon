@@ -169,7 +169,7 @@ impl SearchUiState {
         self.selected = 0;
         self.hovered = None;
         self.generation = self.generation.wrapping_add(1);
-        crate::hold_cursor(window, cx);
+        crate::cover(crate::Layer::Search, window, cx);
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
@@ -182,8 +182,8 @@ impl SearchUiState {
         self.focus_gen = crate::soft_keyboard::editor_focus_gained();
     }
 
-    /// Close the modal. The page gets its focus back when no layer is left
-    /// over it (`crate::keep_cursor_behind`).
+    /// Close the modal. What had the focus before gets it back with the next
+    /// frame (`crate::follow_layers`).
     pub fn close(&mut self, cx: &mut gpui::Context<Self>) {
         self.open = false;
         // Dismiss the soft keyboard (generation-guarded, so it is a no-op if

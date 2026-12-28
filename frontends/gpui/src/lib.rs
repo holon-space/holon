@@ -819,72 +819,166 @@ fn over_page(layer: AnyElement) -> Div {
         .child(layer)
 }
 
-/// Where the focus goes when a layer comes over the page.
-enum LayerFocus {
-    Nowhere,
-    To(FocusHandle),
+/// What can lie over the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Layer {
+    /// A sidebar that floats over the page, by the id of its block.
+    Sidebar(String),
+    TitleMenu,
+    TabList,
+    Settings,
+    Gallery,
+    Search,
+    Share,
+    AcceptTicket,
+    Quarantine,
 }
 
-// The focused element of the page gets it when a layer comes over the page.
+// The focused element gets it when a layer comes over it.
 actions!(holon_gpui, [CloseLinePopup]);
 
-/// Per window with a layer over the page: who gets the focus when the last
-/// layer is gone.
-#[derive(Default)]
-struct HeldCursors(std::collections::HashMap<WindowId, Option<WeakFocusHandle>>);
-
-impl Global for HeldCursors {}
-
-/// Takes the cursor out of its line before the first layer comes over the
-/// page: the popup of the line closes, and the focus is kept to give back.
-/// A layer that moves the focus before its first frame calls this first.
-pub(crate) fn hold_cursor(window: &mut Window, cx: &mut App) {
-    let id = window.window_handle().window_id();
-    if cx.default_global::<HeldCursors>().0.contains_key(&id) {
-        return;
-    }
-    let held = window.focused(cx).map(|focused| focused.downgrade());
-    if held.is_some() {
-        window.dispatch_action(Box::new(CloseLinePopup), cx);
-    }
-    cx.global_mut::<HeldCursors>().0.insert(id, held);
+/// An open layer, and who gets the focus when it is gone. `below` is `None`
+/// when nothing had the focus, or when the layer left the focus where it was.
+struct Cover {
+    layer: Layer,
+    below: Option<WeakFocusHandle>,
+    /// What in the layer takes the focus.
+    inside: Option<WeakFocusHandle>,
 }
 
-/// Focuses the editor of the line with the cursor. While a layer is over the
-/// page the editor waits: the page can make the line, and its editor, anew.
-pub(crate) fn focus_line_editor(editor: &FocusHandle, window: &mut Window, cx: &mut App) {
+/// The open layers of a window, in the order in which they came.
+#[derive(Default)]
+struct Covers {
+    layers: Vec<Cover>,
+    /// How often a covered line had to give the focus back.
+    given_back: usize,
+}
+
+#[derive(Default)]
+struct CoversOfWindows(std::collections::HashMap<WindowId, Covers>);
+
+impl Global for CoversOfWindows {}
+
+fn covers<'a>(window: &Window, cx: &'a mut App) -> &'a mut Covers {
     let id = window.window_handle().window_id();
-    if let Some(held) = cx.default_global::<HeldCursors>().0.get_mut(&id) {
-        *held = Some(editor.downgrade());
-    } else if !editor.is_focused(window) {
+    cx.default_global::<CoversOfWindows>()
+        .0
+        .entry(id)
+        .or_default()
+}
+
+/// Remembers the focus before `layer` takes it, and closes the popup of the
+/// line. A layer that moves the focus before its first frame calls this first.
+pub(crate) fn cover(layer: Layer, window: &mut Window, cx: &mut App) {
+    if covers(window, cx).layers.iter().any(|c| c.layer == layer) {
+        return;
+    }
+    let below = window.focused(cx).map(|focused| focused.downgrade());
+    if below.is_some() {
+        window.dispatch_action(Box::new(CloseLinePopup), cx);
+    }
+    covers(window, cx).layers.push(Cover {
+        layer,
+        below,
+        inside: None,
+    });
+}
+
+/// Focuses the editor of the line with the cursor, and gives it the focus again
+/// when what lies over it is gone: the page can make the line anew at any time.
+/// Under a sidebar it has the focus at once, because the line can stand in the
+/// sidebar itself; under any other layer it waits.
+pub(crate) fn focus_line_editor(editor: &FocusHandle, window: &mut Window, cx: &mut App) {
+    for cover in &mut covers(window, cx).layers {
+        cover.below = Some(editor.downgrade());
+        if !matches!(cover.layer, Layer::Sidebar(_)) {
+            return;
+        }
+    }
+    if !editor.is_focused(window) {
         window.focus(editor, cx);
     }
 }
 
-/// Takes the cursor out of its line while a layer is over the page, and gives
-/// it back when the last layer is gone.
-fn keep_cursor_behind(layer: Option<LayerFocus>, window: &mut Window, cx: &mut App) {
-    let id = window.window_handle().window_id();
-    let covered = cx.default_global::<HeldCursors>().0.contains_key(&id);
-    match layer {
-        Some(layer) if !covered => {
-            hold_cursor(window, cx);
-            match layer {
-                LayerFocus::Nowhere => window.blur(cx),
-                LayerFocus::To(inside) => window.focus(&inside, cx),
-            }
+/// A line is painted with the focus, whoever gave it. Under a layer other than
+/// a sidebar it waits, and the layer on top takes the focus: a key is only
+/// dispatched after the paint, so no letter reaches a covered line.
+pub(crate) fn line_has_focus(editor: &FocusHandle, window: &mut Window, cx: &mut App) {
+    let covers = covers(window, cx);
+    let Some(lowest) = covers
+        .layers
+        .iter_mut()
+        .find(|c| !matches!(c.layer, Layer::Sidebar(_)))
+    else {
+        return;
+    };
+    lowest.below = Some(editor.downgrade());
+    covers.given_back += 1;
+    let inside = covers
+        .layers
+        .iter()
+        .rev()
+        .find_map(|c| c.inside.as_ref()?.upgrade());
+    match inside {
+        Some(inside) => window.focus(&inside, cx),
+        None => window.blur(cx),
+    }
+    window.defer(cx, |window, _| window.refresh());
+}
+
+/// Moves the focus with the layers that opened and closed since the last frame.
+/// `open` names each open layer and what in it takes the focus.
+fn follow_layers(open: Vec<(Layer, Option<FocusHandle>)>, window: &mut Window, cx: &mut App) {
+    loop {
+        let covers = &mut covers(window, cx).layers;
+        let gone = |c: &Cover| !open.iter().any(|(layer, _)| *layer == c.layer);
+        let Some(at) = covers.iter().position(gone) else {
+            break;
+        };
+        let below = covers.remove(at).below;
+        match covers.get_mut(at) {
+            Some(above) => above.below = below,
+            None => give_focus_back(below, window, cx),
         }
-        None if covered => {
-            if let Some(Some(held)) = cx.global_mut::<HeldCursors>().0.remove(&id) {
-                match held.upgrade() {
-                    Some(held) => window.focus(&held, cx),
-                    None => tracing::info!(
-                        "the line with the cursor is not painted any more: no line gets the focus"
-                    ),
+    }
+    for (layer, inside) in open {
+        let covers_now = &covers(window, cx).layers;
+        if !covers_now.iter().any(|c| c.layer == layer) {
+            let over_a_layer = covers_now
+                .iter()
+                .any(|c| !matches!(c.layer, Layer::Sidebar(_)));
+            match &inside {
+                Some(inside) => {
+                    cover(layer.clone(), window, cx);
+                    window.focus(inside, cx);
+                }
+                None if over_a_layer => covers(window, cx).layers.push(Cover {
+                    layer: layer.clone(),
+                    below: None,
+                    inside: None,
+                }),
+                None => {
+                    cover(layer.clone(), window, cx);
+                    window.blur(cx);
                 }
             }
         }
-        _ => {}
+        let covers = &mut covers(window, cx).layers;
+        let cover = covers.iter_mut().find(|c| c.layer == layer);
+        cover.expect("an open layer is in the list").inside = inside.map(|i| i.downgrade());
+    }
+}
+
+fn give_focus_back(below: Option<WeakFocusHandle>, window: &mut Window, cx: &mut App) {
+    let Some(below) = below else {
+        return;
+    };
+    match below.upgrade() {
+        Some(below) => window.focus(&below, cx),
+        None => {
+            tracing::info!("what had the focus under the closed layer is gone: nothing gets it");
+            window.blur(cx);
+        }
     }
 }
 
@@ -2326,6 +2420,7 @@ impl Render for HolonApp {
 
         // The layers over the page, the lowest first.
         let mut layers: Vec<AnyElement> = Vec::new();
+        let (title_menu_open, tab_list_open) = (title_menu.is_some(), tab_list.is_some());
         layers.extend(title_menu.map(IntoElement::into_any_element));
         layers.extend(tab_list);
         layers.extend(settings_overlay.map(IntoElement::into_any_element));
@@ -2370,21 +2465,42 @@ impl Render for HolonApp {
                 f32::from(window.viewport_size().height),
             );
             layers.extend(panels);
-            let sidebar_over_page = drawers.iter().any(|(block, mode)| {
-                matches!(mode, holon_frontend::view_model::DrawerMode::Overlay)
-                    && services.drawer_open(block, *mode)
-            });
-            let layer_focus = (!layers.is_empty() || sidebar_over_page).then(|| {
-                let search = self.search_ui.read(cx);
-                if search.open {
-                    LayerFocus::To(search.input.read(cx).focus_handle(cx))
-                } else if show_settings {
-                    LayerFocus::To(self.pairing_ui.read(cx).section_focus())
-                } else {
-                    LayerFocus::Nowhere
-                }
-            });
-            keep_cursor_behind(layer_focus, window, cx);
+            let share = self.share_ui.read(cx);
+            let share_layers = [
+                (
+                    Layer::Share,
+                    share.share_modal.is_some() || share.share_error.is_some(),
+                ),
+                (Layer::AcceptTicket, share.show_accept_modal),
+                (Layer::Quarantine, !share.quarantines.is_empty()),
+            ];
+            let search = self.search_ui.read(cx);
+            let search_input = search.open.then(|| search.input.read(cx).focus_handle(cx));
+            let mut open: Vec<(Layer, Option<FocusHandle>)> = drawers
+                .iter()
+                .filter(|(block, mode)| {
+                    matches!(mode, holon_frontend::view_model::DrawerMode::Overlay)
+                        && services.drawer_open(block, *mode)
+                })
+                .map(|(block, _)| (Layer::Sidebar(block.clone()), None))
+                .collect();
+            open.extend(title_menu_open.then_some((Layer::TitleMenu, None)));
+            open.extend(tab_list_open.then_some((Layer::TabList, None)));
+            open.extend(show_settings.then(|| {
+                (
+                    Layer::Settings,
+                    Some(self.pairing_ui.read(cx).section_focus()),
+                )
+            }));
+            open.extend(show_widget_gallery.then_some((Layer::Gallery, None)));
+            open.extend(search_input.map(|input| (Layer::Search, Some(input))));
+            open.extend(
+                share_layers
+                    .into_iter()
+                    .filter(|(_, open)| *open)
+                    .map(|(layer, _)| (layer, None)),
+            );
+            follow_layers(open, window, cx);
             page = page
                 .children(layers.into_iter().map(over_page))
                 .children(notices);
@@ -2785,6 +2901,11 @@ impl RebindHandle {
             app.keyboard_height = px;
             cx.notify();
         });
+    }
+
+    /// How often a line under a layer had to give the focus back.
+    pub fn focus_given_back(&self, window: &Window, cx: &mut App) -> usize {
+        covers(window, cx).given_back
     }
 
     /// Whether the quick-open modal is open — the user-visible effect the
