@@ -69,9 +69,8 @@ fn set_block_type(id: &str, value: Value) -> HashMap<Arc<str>, Value> {
     params
 }
 
-/// The junction tables and per-junction aggregation matviews the `block`
-/// matview joins, then the matviews that selected `completed`, in creation
-/// order.
+/// The junction tables, the matviews below `block`, then the matviews that
+/// selected `completed`, in creation order.
 const LEGACY_CHAIN: &[&str] = &[
     "block_requires",
     "block_tags",
@@ -81,6 +80,11 @@ const LEGACY_CHAIN: &[&str] = &[
     "block_tags_agg",
     "advice_suppressed_agg",
     "block_contributes_to_agg",
+    "block_ids",
+    "block_ids_requires",
+    "block_ids_tags",
+    "block_ids_advice_suppressed",
+    "block_ids_contributes_to",
     "block",
     "journal_day_pages",
     "journal_feed",
