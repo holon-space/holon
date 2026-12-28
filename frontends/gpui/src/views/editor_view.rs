@@ -1680,6 +1680,25 @@ impl Render for EditorView {
                     }
                 }
             })
+            // A layer came over the page: the popup goes as with Escape.
+            .on_action({
+                let ctrl = self.controller.clone();
+                let input = self.input.clone();
+                let services = self.services.clone();
+                move |_: &crate::CloseLinePopup, _window, cx: &mut App| {
+                    let action = ctrl.lock().unwrap().on_key(EditorKey::Escape);
+                    let _ = apply_popup_action(
+                        action,
+                        &ctrl,
+                        &input,
+                        &services,
+                        window_handle,
+                        editor_entity_id,
+                        cx,
+                    );
+                    cx.notify(editor_entity_id);
+                }
+            })
             // Intercept Backspace at cursor position 0 → join_block.
             // Anywhere else (cursor > 0), let `InputState` consume it for
             // its normal char-delete. The chord pipeline can't decide

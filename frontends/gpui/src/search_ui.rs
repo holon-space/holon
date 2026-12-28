@@ -122,13 +122,6 @@ pub struct SearchUiState {
     ///     opening search over a focused block keeps the keyboard up instead of
     ///     letting it drop ~150ms later.
     focus_gen: u64,
-    /// Window focus at the moment `open` stole it, handed back by `close`.
-    ///
-    /// The editor→window focus bridge (`editor_view::spawn_focus_binding`) is
-    /// deduped on the `focused_block` signal, and closing the overlay does not
-    /// move that signal — so nothing re-grabs focus on its own and the window
-    /// is left focusing a widget that is no longer rendered.
-    restore_focus: Option<gpui::FocusHandle>,
 }
 
 /// Emitted whenever the search state changes so `HolonApp` re-renders.
@@ -150,7 +143,6 @@ impl SearchUiState {
             query: String::new(),
             generation: 0,
             focus_gen: 0,
-            restore_focus: None,
         }
     }
 
@@ -177,7 +169,7 @@ impl SearchUiState {
         self.selected = 0;
         self.hovered = None;
         self.generation = self.generation.wrapping_add(1);
-        self.restore_focus = window.focused(cx);
+        crate::hold_cursor(window, cx);
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
@@ -190,22 +182,10 @@ impl SearchUiState {
         self.focus_gen = crate::soft_keyboard::editor_focus_gained();
     }
 
-    /// Close the modal and hand window focus back to whoever held it on
-    /// `open`.
-    ///
-    /// The hand-back is a no-op on the navigating paths (Enter / result
-    /// click): the destination becomes the main region's navigation root and
-    /// renders through the editor-less `page_title` variant, so the recorded
-    /// handle points at a widget that just unmounted. The keyboard survives
-    /// anyway because the navigation SEATS a caret inside the destination
-    /// (D97.a, `ReactiveEngine::spawn_caret_seat`) and the editor mounted
-    /// there grabs window focus. Bugfunnel
-    /// `2026-09-08-quick-open-enter-navigation-leaves-no-editable-focus`.
-    pub fn close(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+    /// Close the modal. The page gets its focus back when no layer is left
+    /// over it (`crate::keep_cursor_behind`).
+    pub fn close(&mut self, cx: &mut gpui::Context<Self>) {
         self.open = false;
-        if let Some(handle) = self.restore_focus.take() {
-            window.focus(&handle, cx);
-        }
         // Dismiss the soft keyboard (generation-guarded, so it is a no-op if
         // focus has since moved to another text input). An explicit dismissal,
         // not a focus-out event — the modal is going away — so it goes
@@ -499,10 +479,10 @@ pub fn render_search_overlay(
                                 .with_painted_colors(Some(subtitle_fg), None)
                                 .with_displayed_text(subtitle),
                             )
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 navigate_to(&services, &target);
                                 state_entity.update(cx, |s, cx| {
-                                    s.close(window, cx);
+                                    s.close(cx);
                                     cx.emit(NotifySearchUi);
                                     cx.notify();
                                 });
@@ -561,12 +541,12 @@ pub fn render_search_overlay(
         .items_center()
         .pt(px(80.0))
         .px(px(16.0))
-        .on_key_down(move |ev, window, cx| {
+        .on_key_down(move |ev, _, cx| {
             let key = ev.keystroke.key.as_str();
             match key {
                 "escape" => {
                     key_state.update(cx, |s, cx| {
-                        s.close(window, cx);
+                        s.close(cx);
                         cx.emit(NotifySearchUi);
                         cx.notify();
                     });
@@ -577,7 +557,7 @@ pub fn render_search_overlay(
                     if let Some(target) = target {
                         navigate_to(&key_services, &target);
                         key_state.update(cx, |s, cx| {
-                            s.close(window, cx);
+                            s.close(cx);
                             cx.emit(NotifySearchUi);
                             cx.notify();
                         });
@@ -611,9 +591,9 @@ pub fn render_search_overlay(
                 // the input / results never close the modal.
                 .on_mouse_down_out({
                     let state_entity = state_entity.clone();
-                    move |_, window, cx| {
+                    move |_, _, cx| {
                         state_entity.update(cx, |s, cx| {
-                            s.close(window, cx);
+                            s.close(cx);
                             cx.emit(NotifySearchUi);
                             cx.notify();
                         });

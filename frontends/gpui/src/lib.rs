@@ -823,39 +823,48 @@ fn over_page(layer: AnyElement) -> Div {
 enum LayerFocus {
     Nowhere,
     To(FocusHandle),
-    /// Search moves the focus before its first frame and gives it back itself.
-    Search,
+}
+
+// The focused element of the page gets it when a layer comes over the page.
+actions!(holon_gpui, [CloseLinePopup]);
+
+/// Per window: the focus that the first layer over the page took away, and
+/// gives back when the last one is gone.
+#[derive(Default)]
+struct HeldCursors(std::collections::HashMap<WindowId, Option<FocusHandle>>);
+
+impl Global for HeldCursors {}
+
+/// Takes the cursor out of its line before the first layer comes over the
+/// page: the popup of the line closes, and the focus is kept to give back.
+/// A layer that moves the focus before its first frame calls this first.
+pub(crate) fn hold_cursor(window: &mut Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    if cx.default_global::<HeldCursors>().0.contains_key(&id) {
+        return;
+    }
+    let held = window.focused(cx);
+    if held.is_some() {
+        window.dispatch_action(Box::new(CloseLinePopup), cx);
+    }
+    cx.global_mut::<HeldCursors>().0.insert(id, held);
 }
 
 /// Takes the cursor out of its line while a layer is over the page, and gives
 /// it back when the last layer is gone.
 fn keep_cursor_behind(layer: Option<LayerFocus>, window: &mut Window, cx: &mut App) {
-    let behind =
-        window.use_keyed_state(
-            "cursor-behind-layers",
-            cx,
-            |_, _| None::<Option<FocusHandle>>,
-        );
-    let covered = behind.read(cx).is_some();
+    let id = window.window_handle().window_id();
+    let covered = cx.default_global::<HeldCursors>().0.contains_key(&id);
     match layer {
         Some(layer) if !covered => {
-            let held = match layer {
-                LayerFocus::Search => None,
-                LayerFocus::Nowhere => {
-                    let held = window.focused(cx);
-                    window.blur(cx);
-                    held
-                }
-                LayerFocus::To(inside) => {
-                    let held = window.focused(cx);
-                    window.focus(&inside, cx);
-                    held
-                }
-            };
-            behind.update(cx, |behind, _| *behind = Some(held));
+            hold_cursor(window, cx);
+            match layer {
+                LayerFocus::Nowhere => window.blur(cx),
+                LayerFocus::To(inside) => window.focus(&inside, cx),
+            }
         }
         None if covered => {
-            if let Some(held) = behind.update(cx, |behind, _| behind.take()).flatten() {
+            if let Some(Some(held)) = cx.global_mut::<HeldCursors>().0.remove(&id) {
                 window.focus(&held, cx);
             }
         }
@@ -2345,9 +2354,14 @@ impl Render for HolonApp {
                 f32::from(window.viewport_size().height),
             );
             layers.extend(panels);
-            let layer_focus = (!layers.is_empty()).then(|| {
-                if self.search_ui.read(cx).open {
-                    LayerFocus::Search
+            let sidebar_over_page = drawers.iter().any(|(block, mode)| {
+                matches!(mode, holon_frontend::view_model::DrawerMode::Overlay)
+                    && services.drawer_open(block, *mode)
+            });
+            let layer_focus = (!layers.is_empty() || sidebar_over_page).then(|| {
+                let search = self.search_ui.read(cx);
+                if search.open {
+                    LayerFocus::To(search.input.read(cx).focus_handle(cx))
                 } else if show_settings {
                     LayerFocus::To(self.pairing_ui.read(cx).section_focus())
                 } else {
