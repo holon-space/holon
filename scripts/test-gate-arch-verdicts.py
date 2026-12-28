@@ -113,7 +113,7 @@ def run(scratch, recipe, red, changed):
     (scratch / "stubs/uv").write_text('#!/bin/sh\nwhile [ "$1" != python ]; do shift; done\nshift\nexec python3 "$@"\n')
     (scratch / "stubs/uv").chmod(0o755)
     shutil.copy2(REPO / "scripts/python311", scratch / "scripts/python311")
-    (scratch / "justfile").write_text(f'CANON := "--stubbed"\n\n{recipe}')
+    (scratch / "justfile").write_text(f'CANON := "--stubbed"\nUV_RUN := "uv run"\n\n{recipe}')
     logs = scratch / "target/gate-logs"
     for log in logs.glob("*.log") if logs.exists() else []:
         log.unlink()
