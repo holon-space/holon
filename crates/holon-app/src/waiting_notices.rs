@@ -85,7 +85,7 @@ async fn follow(
 ) -> Result<std::convert::Infallible> {
     // Before that, a target can be in a file whose blocks are not stored yet.
     if let Some(sync) = sync {
-        if let Err(error) = sync.wait_at_rest().await {
+        if let Err(error) = sync.wait_for(|state| state.no_more_comes()).await {
             tracing::warn!("[waiting-notices] not every file is taken in: {error:#}");
         }
     }

@@ -49,6 +49,9 @@ use holon_orgmode::di::OrgModeConfig;
 use proptest::prelude::*;
 use tokio_stream::StreamExt;
 
+use crate::first_start_shows_home::LATE_TEXT;
+use crate::first_start_shows_home::start;
+
 const DEADLINE: Duration = Duration::from_secs(20);
 /// Long enough for a watch that does not wait for the import to raise a notice.
 const HOLD: Duration = Duration::from_millis(500);
@@ -1033,6 +1036,32 @@ fn a_target_in_a_file_that_is_imported_later_has_no_notice() {
         writes: vec![write(1, vec![put(0, State::Todo, &[])])],
         held_writes: 1,
     });
+}
+
+/// The database has the task and its target, and each later pass from the
+/// documents fails. An example, not a PBT: the input is one state.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_has_its_notice_when_the_database_refuses_another_line() {
+    let ground = tempfile::tempdir().unwrap();
+    let vault = ground.path().join("vault");
+    holon_app::vault_lock::ensure_vault_dir(&vault).unwrap();
+    let mut files = vec![File::new(); FILES];
+    let changes = vec![put(0, State::Todo, &[1]), put(1, State::NoTask, &[])];
+    write_to(&mut files, &write(0, changes));
+    std::fs::write(vault.join(file_name(0)), org(0, &files[0], 0)).unwrap();
+    let kind = ConditionKind::REQUIRED_TARGET_WITHOUT_STATE;
+
+    let app = start(&vault, ground.path(), true, false).await;
+    app.until_told(kind).await;
+    app.refuse_late().await;
+    app.stop().await;
+
+    std::fs::write(vault.join("late.org"), LATE_TEXT).unwrap();
+    let app = start(&vault, ground.path(), true, false).await;
+    app.until_told(ConditionKind::SQL_PROJECTION_FAILED).await;
+    app.until_told(kind).await;
+    assert_eq!(shown(&app.conditions), expected(&files));
+    app.stop_after_refusal().await;
 }
 
 fn task() -> impl Strategy<Value = Task> {

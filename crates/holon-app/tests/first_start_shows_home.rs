@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use holon_api::Value;
 use holon_app::file_sync::Stage;
+use holon_conditions::ConditionKind;
 use holon_file_sync::file_port::FilePort;
 use holon_frontend::config::CrdtPreferences;
 use holon_frontend::config::HolonConfig;
@@ -30,6 +31,9 @@ use crate::waiting_notices_pbt::HeldFiles;
 const OTHER_FILES: usize = 20;
 const LINES: usize = 20;
 const JOURNALS: &str = "block:journals";
+pub(crate) const LATE: &str = "block:late-page";
+pub(crate) const LATE_TEXT: &str = "* Late\n:PROPERTIES:\n:ID: late-page\n:END:\n";
+const TOLD_LATE: Duration = Duration::from_secs(60);
 
 async fn count(engine: &holon::api::BackendEngine, sql: &str) -> i64 {
     let rows = engine.db_handle().query(sql, HashMap::new()).await;
@@ -54,6 +58,48 @@ impl App {
         let rows = self.engine.db_handle().query(sql, HashMap::new()).await;
         let rows = rows.expect("read what Main shows");
         rows.first().and_then(|row| row.get("block_id")).cloned()
+    }
+
+    /// From now on each pass from the documents to the database that brings the
+    /// new block [`LATE`] fails as a whole.
+    pub(crate) async fn refuse_late(&self) {
+        let sql = format!(
+            "CREATE TRIGGER late_is_refused BEFORE INSERT ON block_raw WHEN NEW.id = '{LATE}' \
+             BEGIN SELECT RAISE(ABORT, 'late is refused'); END"
+        );
+        let made = self.engine.db_handle().execute_ddl(&sql).await;
+        made.expect("make the trigger");
+    }
+
+    pub(crate) async fn until_told(&self, kind: &str) {
+        let began = Instant::now();
+        loop {
+            let told = self.conditions.current();
+            if told.iter().any(|c| c.condition_key().kind == kind) {
+                return;
+            }
+            assert!(began.elapsed() < TOLD_LATE, "no {kind}, told {told:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Ends what [`Self::refuse_late`] began, so that the quit does not wait
+    /// for the database.
+    pub(crate) async fn stop_after_refusal(self) {
+        let passes = self
+            .injector
+            .resolve_async::<holon_loro::LoroSyncControllerHandle>()
+            .await;
+        let settled = passes.is_settled().await.expect("read the documents");
+        assert!(!settled, "the refused pass settled");
+        let db = self.engine.db_handle();
+        let gone = db.execute_ddl("DROP TRIGGER late_is_refused").await;
+        gone.expect("drop the trigger");
+        passes.wake();
+        let settled = tokio::time::timeout(TOLD_LATE, passes.wait_settled()).await;
+        settled.expect("in time").expect("the database follows");
+        drop(passes);
+        self.stop().await;
     }
 
     pub(crate) async fn stop(self) {
@@ -140,7 +186,7 @@ async fn home_shows(vault: &Path, state: &Path, crdt: bool, home: &str) {
         "crdt {crdt}: Main is not on Home, told {told:?}"
     );
     assert!(
-        !told.contains(&holon_conditions::ConditionKind::HOME_NOT_SET.to_string()),
+        !told.contains(&ConditionKind::HOME_NOT_SET.to_string()),
         "crdt {crdt}: {told:?}"
     );
 }
@@ -184,20 +230,24 @@ fn many_files(vault: &Path, files: usize) {
     }
 }
 
+/// A vault whose Home is the page [`LATE`] in the file [`HELD`].
+fn home_is_in_the_held_file(vault: &Path) {
+    holon_app::vault_lock::ensure_vault_dir(vault).expect("the vault");
+    std::fs::write(vault.join(HELD), LATE_TEXT).expect("write a page");
+    let index = vault.join("index.org");
+    let layout = std::fs::read_to_string(&index).expect("read the layout");
+    let late = layout.replace(":home: journals", ":home: late-page");
+    assert_ne!(late, layout, "the layout names Home");
+    std::fs::write(&index, late).expect("name another Home");
+}
+
 /// The page that Home names is in a file whose read hangs until the quit runs,
 /// so Home waits when the quit comes. The quit names each task that does not
 /// end within its bound.
 async fn a_quit_while_home_waits(crdt: bool) {
     let ground = tempfile::tempdir().expect("a folder");
     let vault = ground.path().join("vault");
-    holon_app::vault_lock::ensure_vault_dir(&vault).expect("the vault");
-    let page = "* Late\n:PROPERTIES:\n:ID: late-page\n:END:\n";
-    std::fs::write(vault.join(HELD), page).expect("write a page");
-    let index = vault.join("index.org");
-    let layout = std::fs::read_to_string(&index).expect("read the layout");
-    let late = layout.replace(":home: journals", ":home: late-page");
-    assert_ne!(late, layout, "the layout names Home");
-    std::fs::write(&index, late).expect("name another Home");
+    home_is_in_the_held_file(&vault);
 
     let (release, released) = tokio::sync::watch::channel(false);
     let app = start_with(&vault, ground.path(), crdt, false, Some(released)).await;
@@ -215,7 +265,7 @@ async fn a_quit_while_home_waits(crdt: bool) {
     });
     eprintln!("[home] crdt {crdt}: the quit took {:?}", began.elapsed());
 
-    home_shows(&vault, ground.path(), crdt, "block:late-page").await;
+    home_shows(&vault, ground.path(), crdt, LATE).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -226,6 +276,23 @@ async fn a_quit_while_home_waits_ends_loro() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quit_while_home_waits_ends_sql() {
     a_quit_while_home_waits(false).await;
+}
+
+/// The row of Home cannot reach the database, so the start ends with the notice
+/// that Home is not set. An example, not a PBT: the input is one state.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_ends_when_the_database_refuses_home() {
+    let ground = tempfile::tempdir().expect("a folder");
+    let vault = ground.path().join("vault");
+    home_is_in_the_held_file(&vault);
+    let (release, released) = tokio::sync::watch::channel(false);
+    let app = start_with(&vault, ground.path(), true, false, Some(released)).await;
+    app.refuse_late().await;
+    release.send_replace(true);
+    app.until_told(ConditionKind::SQL_PROJECTION_FAILED).await;
+    app.until_told(ConditionKind::HOME_NOT_SET).await;
+    assert_eq!(app.main_shows().await, None);
+    app.stop_after_refusal().await;
 }
 
 #[derive(Clone, Copy, Debug)]

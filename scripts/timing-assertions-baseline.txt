@@ -104,6 +104,7 @@ crates/holon-app/tests/file_sync_loop.rs	liveness	Instant::now() < end,
 crates/holon-app/tests/file_sync_loop.rs	liveness	assert!(Instant::now() < end, "Holon does not want to write");
 crates/holon-app/tests/file_sync_loop.rs	liveness	assert!(Instant::now() < end, "Holon does not want to write");
 crates/holon-app/tests/file_sync_loop.rs	liveness	Instant::now() < end,
+crates/holon-app/tests/first_start_shows_home.rs	liveness	assert!(began.elapsed() < TOLD_LATE, "no {kind}, told {told:?}");
 crates/holon-app/tests/first_start_shows_home.rs	liveness	ended.is_none_or(|ended| ended.elapsed() < HOME_LATE),
 crates/holon-app/tests/first_start_shows_home.rs	liveness	began.elapsed() < Duration::from_secs(100),
 crates/holon-app/tests/home_profile_lookup_latency.rs	timing	holon_api::duration_budget::DurationBudget::small("derived home lookup p95", SLO_P95)
@@ -141,6 +142,7 @@ crates/holon-frontend/tests/drawn_order_matches_store.rs	liveness	start.elapsed(
 crates/holon-frontend/tests/driver_settle_schedule.rs	liveness	Instant::now() < deadline,
 crates/holon-frontend/tests/row_notice.rs	liveness	start.elapsed() < DEADLINE,
 crates/holon-frontend/tests/row_notice.rs	liveness	assert!(start.elapsed() < DEADLINE, "no notice was raised");
+crates/holon-integration-tests/tests/boot_suite/a_copy_only_for_text_that_only_holon_has.rs	liveness	began.elapsed() < NEXT_TRY,
 crates/holon-integration-tests/tests/boot_suite/a_file_moved_outside_loses_no_text.rs	liveness	assert!(tokio::time::Instant::now() < late, "edit in Holon: {e:#}");
 crates/holon-integration-tests/tests/boot_suite/a_file_that_is_not_taken_in_keeps_no_layout_away.rs	liveness	assert!(std::time::Instant::now() < end, "NOT IN AFTER THE REFUSAL");
 crates/holon-integration-tests/tests/boot_suite/boot_seed_outcome.rs	liveness	tokio::time::Instant::now() < deadline,

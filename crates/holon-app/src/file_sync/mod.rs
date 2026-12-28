@@ -38,6 +38,7 @@ use holon_file_sync::types::FileKey;
 use holon_file_sync_ports::loro_store::DocNow;
 use holon_file_sync_ports::loro_store::LoroStore;
 use holon_filesystem::FileChangeSource;
+use holon_loro::loro_sync_controller::LoroProjection;
 use tokio::sync::mpsc;
 use tokio::sync::watch as watch_channel;
 
@@ -59,6 +60,11 @@ pub struct Ports {
 pub trait DocNumbers: Send + Sync {
     /// Never empty, and at least as new as the batch of this number.
     async fn now(&self, batch: u64) -> anyhow::Result<Vec<DocNow>>;
+
+    /// The documents, when the database has each change of them.
+    async fn settled(&self) -> anyhow::Result<Vec<DocNow>> {
+        self.now(0).await
+    }
 }
 
 /// The SQL store is one document, and each batch of its view is one change.
@@ -75,11 +81,19 @@ impl DocNumbers for SqlNumbers {
     }
 }
 
+pub struct LoroNumbers(pub Arc<LoroStore>, pub Arc<LoroProjection>);
+
 /// A batch comes out of the documents, so they are at least as new.
 #[async_trait]
-impl DocNumbers for LoroStore {
+impl DocNumbers for LoroNumbers {
     async fn now(&self, _: u64) -> anyhow::Result<Vec<DocNow>> {
-        self.docs_now().await
+        self.0.docs_now().await
+    }
+
+    /// A shared page has a projection of its own, which this does not wait for.
+    async fn settled(&self) -> anyhow::Result<Vec<DocNow>> {
+        self.1.wait_settled().await?;
+        self.now(0).await
     }
 }
 
@@ -136,11 +150,14 @@ pub struct FileSyncState {
     pub texts_waiting: BTreeSet<FileKey>,
 }
 
+/// The file can have an edit that the database does not have.
+const BEHIND: &str = "the database is behind a page";
+
 impl FileSyncState {
     /// Each file is in the store, or the sync does not run any more.
     pub fn no_more_comes(&self) -> bool {
         match self.stage {
-            Stage::Ready => self.not_at_rest.is_empty(),
+            Stage::Ready => self.not_at_rest.iter().all(|owed| owed == BEHIND),
             Stage::Stopped | Stage::Broken(_) => true,
             Stage::Loading | Stage::CannotLoad(_) | Stage::FirstLooks => false,
         }
@@ -226,9 +243,14 @@ impl FileSyncHandle {
     /// what the loop heard: wait for the feed first after a change in the
     /// store.
     pub async fn wait_at_rest(&self) -> anyhow::Result<()> {
+        let rests = |s: &FileSyncState| s.stage != Stage::Ready || s.not_at_rest.is_empty();
+        self.wait_for(|s| s.no_more_comes() && rests(s)).await
+    }
+
+    pub async fn wait_for(&self, ends: impl Fn(&FileSyncState) -> bool) -> anyhow::Result<()> {
         let mut state = self.state.clone();
         let seen = state
-            .wait_for(FileSyncState::no_more_comes)
+            .wait_for(ends)
             .await
             .context("the file sync was cancelled")?;
         match &seen.stage {

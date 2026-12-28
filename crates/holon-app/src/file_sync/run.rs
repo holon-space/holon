@@ -61,6 +61,9 @@ pub(super) enum Input {
     Core(Event),
     Rows(Batch),
     FeedEnded,
+    /// A write-out looked at its page after these documents.
+    Ended(Event, Option<(PageId, Vec<DocNow>)>),
+    Settled(Option<Event>),
     /// Each change of a file up to this number was passed on before.
     FileChangesHeard(u64),
     /// Ends an `Unwatched`.
@@ -110,6 +113,10 @@ struct Loop<'a> {
     stopping: Option<Mono>,
     /// Until when such a removal does not begin.
     removal_at: Option<Mono>,
+    /// The documents before the last look at each page. The look can have seen
+    /// an edit that is undone before the database has it: no batch tells that.
+    looked: HashMap<PageId, Vec<DocNow>>,
+    settling: bool,
 }
 
 pub(super) async fn run(
@@ -158,6 +165,8 @@ pub(super) async fn run(
         ready: false,
         stopping: None,
         removal_at: None,
+        looked: HashMap::new(),
+        settling: false,
     };
     this.spawn(effects);
     let pages = this.feed.pages();
@@ -172,6 +181,7 @@ pub(super) async fn run(
         this.listing.clone(),
     ));
     loop {
+        this.check_looks();
         this.report();
         if this
             .stopping
@@ -237,6 +247,8 @@ async fn load(
                 Input::Core(_)
                 | Input::Rows(_)
                 | Input::FeedEnded
+                | Input::Ended(..)
+                | Input::Settled(..)
                 | Input::FileChangesHeard(_)
                 | Input::Watched
                 | Input::Unwatched(_) => {
@@ -309,6 +321,14 @@ impl Loop<'_> {
                 self.store_changed(seq, pages).await;
             }
             Input::FeedEnded => self.open_feed_again().await,
+            Input::Ended(ended, looked) => {
+                self.step(ended);
+                self.looked.extend(looked);
+            }
+            Input::Settled(looks) => {
+                self.settling = false;
+                looks.into_iter().for_each(|event| self.step(event));
+            }
             Input::FileChangesHeard(seq) => self.file_changes_heard = seq,
             Input::Watched => {
                 self.unwatched = None;
@@ -324,6 +344,30 @@ impl Loop<'_> {
                 self.step(Event::Stop);
             }
         }
+    }
+
+    fn check_looks(&mut self) {
+        if self.settling || self.looked.is_empty() || self.stopping.is_some() || !self.is_idle() {
+            return;
+        }
+        self.settling = true;
+        let (numbers, mut looked) = (self.numbers.clone(), std::mem::take(&mut self.looked));
+        self.tasks.spawn(async move {
+            let docs = numbers.settled().await.expect("the database follows");
+            looked.retain(|_, before| {
+                planted_faults::fault!(
+                    "holon-app::a-look-ahead-of-the-database-is-the-last-one",
+                    *before != docs,
+                    false
+                )
+            });
+            Input::Settled((!looked.is_empty()).then(|| Event::StoreChanged {
+                doc: docs[0].doc.clone(),
+                no: docs[0].no,
+                pages: looked.into_keys().collect(),
+                from_device: true, // An edit of this device tells itself by its rows.
+            }))
+        });
     }
 
     async fn open_feed_again(&mut self) {
@@ -382,7 +426,7 @@ impl Loop<'_> {
         let state = self.tell.borrow();
         planted_faults::fault!(
             "holon-app::work-starts-while-the-file-sync-says-rest",
-            state.stage == Stage::Ready && state.not_at_rest.is_empty(),
+            state.stage == Stage::Ready && state.no_more_comes(),
             false
         )
     }
@@ -399,7 +443,7 @@ impl Loop<'_> {
     /// No effect runs, so only a new input or the time changes the state.
     fn is_idle(&self) -> bool {
         // The watcher.
-        self.tasks.len() == 1 + usize::from(self.removal_waits())
+        self.tasks.len() == 1 + usize::from(self.removal_waits()) + usize::from(self.settling)
     }
 
     fn report(&mut self) {
@@ -417,16 +461,19 @@ impl Loop<'_> {
                 self.listing.notify_one();
             }
             let ports = self.ports.clone();
-            let span = match &effect.work {
-                Work::Job(Job::WriteOut(page)) => self.write_out_span(page),
-                _ => tracing::Span::none(),
+            let (span, page) = match &effect.work {
+                Work::Job(Job::WriteOut(page)) => (self.write_out_span(page), Some(page.clone())),
+                _ => (tracing::Span::none(), None),
             };
+            let numbers = self.numbers.clone();
             let removal = matches!(effect.work, Work::RemoveSlot(_));
             let at = (removal && self.stopping.is_some()).then(|| self.clock.now() + REMOVAL_WAITS);
             self.removal_at = at.or(self.removal_at);
             let wait = OptionFuture::from(at.map(|at| self.clock.sleep_until(at)));
             let run = async move {
                 wait.await;
+                let before = OptionFuture::from(page.as_ref().map(|_| numbers.now(0))).await;
+                let before = before.transpose().expect("the store says how far it is");
                 let id = effect.id;
                 let ports = holon_file_sync::Ports {
                     files: &*ports.files,
@@ -436,7 +483,10 @@ impl Loop<'_> {
                     format: ports.format,
                     merge: ports.merge,
                 };
-                Input::Core(Event::Ended(id, carry_out(effect, ports).await))
+                let ended = Event::Ended(id, carry_out(effect, ports).await);
+                // Equal: the look was not ahead of the database.
+                let docs = || numbers.settled().now_or_never()?.ok(); // ALLOW(ok): told by the check
+                Input::Ended(ended, page.filter(|_| docs() != before).zip(before))
             };
             self.tasks.spawn(run.instrument(span));
         }
@@ -548,13 +598,16 @@ impl Loop<'_> {
             self.ready = true;
             tracing::info!("[file sync] the first take-in of the vault ended");
         }
+        let behind = self.stopping.is_none() && (self.settling || !self.looked.is_empty());
+        let behind = behind.then(|| super::BEHIND.to_string());
+        let owed = self.core.things_not_at_rest(super::MOST_NAMED).into_iter();
         let state = FileSyncState {
             stage: if self.ready {
                 Stage::Ready
             } else {
                 Stage::FirstLooks
             },
-            not_at_rest: self.core.things_not_at_rest(super::MOST_NAMED),
+            not_at_rest: owed.chain(behind).take(super::MOST_NAMED).collect(),
             unwatched: self.unwatched.clone(),
             not_written: self.not_written(),
             texts_waiting: self

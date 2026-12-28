@@ -1,6 +1,8 @@
 //! A line is made in Holon and deleted so soon that the loop sees it once or
 //! never.
 
+use holon_app::session::WRITEBACK_SETTLE_BUDGET;
+
 use super::page_and_file_both_go::until;
 use super::*;
 
@@ -366,7 +368,8 @@ async fn stays_at_rest(world: &World, wanted: &Wanted) -> Result<usize, String> 
     Ok(at_rest)
 }
 
-async fn comes_and_goes(kind: StoreKind, case: &Case) -> Result<(usize, Gone), String> {
+/// The world with the untouched page, and the text of its file.
+async fn untouched(kind: StoreKind) -> Result<(World, String, Wanted), String> {
     let mut world = World::new(kind).await;
     let line = format!("{UNTOUCHED}-line");
     new_page(&world, UNTOUCHED, None).await;
@@ -381,7 +384,11 @@ async fn comes_and_goes(kind: StoreKind, case: &Case) -> Result<(usize, Gone), S
     let like = std::fs::read_to_string(world.file(UNTOUCHED)).expect("read");
     let mut wanted = Wanted::default();
     wanted.page(&like, UNTOUCHED, &[vec![line]]);
+    Ok((world, like, wanted))
+}
 
+async fn comes_and_goes(kind: StoreKind, case: &Case) -> Result<(usize, Gone), String> {
+    let (mut world, like, mut wanted) = untouched(kind).await?;
     for n in (0..PAGES).filter(|n| !case.is_new(*n)) {
         new_page(&world, &page_name(n), case.parent(n)).await;
         wanted.page(&like, &page_name(n), &[]);
@@ -478,6 +485,361 @@ fn run_drawn(kind: StoreKind) {
         .expect("the files are the store");
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Undone {
+    /// The first line of a new page is deleted.
+    NewPage,
+    /// A new line is deleted.
+    New,
+    /// A line is deleted and made again.
+    Deleted,
+    /// A line gets another text and then its old one.
+    Changed,
+}
+
+async fn set_text(world: &World, line: &str, text: &str) {
+    let params = [
+        ("id", id(line).to_string()),
+        ("field", "content".to_string()),
+        ("value", text.to_string()),
+    ];
+    let params = params.map(|(k, v)| (k.into(), Value::from(v)));
+    world.write("set_field", StorageEntity::from(params)).await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Then {
+    Rests,
+    /// The edit is made and undone again, and no write is between: the look
+    /// after the first undoing sees the edit that the file has.
+    Again,
+    /// The loop stops before the undoing and starts after it. No pass to the
+    /// database ends, so the quit of the app gave up its wait for one.
+    Quits,
+    /// The same, and the quit waits for a slow pass.
+    QuitsInAPass,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Swing {
+    undone: Undone,
+    then: Then,
+}
+
+const SWUNG: &str = "page0";
+const BEHIND: &str = "the database is behind a page";
+
+fn swung_line(n: usize) -> String {
+    format!("{SWUNG}-line{n}")
+}
+
+/// `first`: the first line of the page, when it has one.
+async fn swing(world: &World, undone: Undone, first: Option<&Row>, on: bool) {
+    let again = format!("{} again", swung_line(1));
+    match (undone, on) {
+        (Undone::NewPage | Undone::New, true) => {
+            new_line(world, &swung_line(2), SWUNG, first).await;
+        }
+        (Undone::NewPage | Undone::New, false) => delete_line(world, &swung_line(2), false).await,
+        (Undone::Deleted, true) => delete_line(world, &swung_line(1), false).await,
+        (Undone::Deleted, false) => {
+            new_line(world, &swung_line(1), SWUNG, first).await;
+        }
+        (Undone::Changed, true) => set_text(world, &swung_line(1), &again).await,
+        (Undone::Changed, false) => set_text(world, &swung_line(1), &swung_line(1)).await,
+    }
+}
+
+fn file_has_the_edit(world: &World, undone: Undone) -> bool {
+    let text = std::fs::read_to_string(world.file(SWUNG)).unwrap_or_default();
+    match undone {
+        Undone::NewPage | Undone::New => text.contains(&swung_line(2)),
+        Undone::Deleted => !text.is_empty() && !text.contains(&swung_line(1)),
+        Undone::Changed => text.contains(&format!("{} again", swung_line(1))),
+    }
+}
+
+/// The last look was ahead of the database. With SQL no look is.
+fn looked_ahead(world: &World) -> bool {
+    let state = world.app.handle.state().borrow().clone();
+    let ahead = world.stored.projection.is_some();
+    let owed: &[&str] = if ahead { &[BEHIND] } else { &[] };
+    state.stage == Stage::Ready && state.not_at_rest == owed
+}
+
+async fn is_undone(kind: StoreKind, case: Swing) -> Result<(), String> {
+    let Swing { undone, then } = case;
+    let (mut world, like, mut wanted) = untouched(kind).await?;
+    let (gate, passes) = (world.stored.gate.clone(), world.stored.passes.clone());
+    let mut first = None;
+    if undone != Undone::NewPage {
+        new_page(&world, SWUNG, None).await;
+        first = Some(new_line(&world, &swung_line(0), SWUNG, None).await);
+        new_line(&world, &swung_line(1), SWUNG, first.as_ref()).await;
+        wanted.page(&like, SWUNG, &[vec![swung_line(0)], vec![swung_line(1)]]);
+        comes_to_rest(&world, &wanted).await?;
+    }
+    let first = first.as_ref();
+
+    // The loop looks at the page because of this edit, and after the next one.
+    let loop_waits = gate.write().await;
+    let mut lines = Vec::new();
+    if undone == Undone::NewPage {
+        new_page(&world, SWUNG, None).await;
+    } else {
+        set_text(&world, &swung_line(0), &format!("{} again", swung_line(0))).await;
+        lines = vec![
+            vec![swung_line(0), "again".to_string()],
+            vec![swung_line(1)],
+        ];
+    }
+    let settled = world.stored.settled().await;
+    settled.expect("the first edit is in the database");
+    // With Loro the database gets no row of the edit.
+    let mut no_pass = Some(passes.lock().await);
+    swing(&world, undone, first, true).await;
+    drop(loop_waits);
+    until(&world, "in the file", || file_has_the_edit(&world, undone)).await;
+    until(&world, "looked", || looked_ahead(&world)).await;
+    let mut rested = false;
+    if world.stored.projection.is_some() {
+        for _ in 0..60 {
+            rested |= world.app.handle.wait_at_rest().now_or_never_ok();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    let saves = world.stored.saves.clone();
+    if then == Then::Again {
+        let look_waits = saves.reads.hold.lock().await;
+        let before = saves.reads.came();
+        swing(&world, undone, first, false).await;
+        drop(no_pass.take());
+        let settled = world.stored.settled().await;
+        settled.expect("the undoing is in the database");
+        // The state forgets the first look when the second one is due.
+        let state = world.app.handle.state();
+        let due = || {
+            let owed = state.borrow().not_at_rest.clone();
+            !owed.is_empty() && owed.iter().all(|o| o != BEHIND)
+        };
+        until(&world, "a second look", || {
+            saves.reads.came() > before && due()
+        })
+        .await;
+        no_pass = Some(passes.lock().await);
+        swing(&world, undone, first, true).await;
+        drop(look_waits);
+        until(&world, "looked again", || looked_ahead(&world)).await;
+    }
+    let quits = matches!(then, Then::Quits | Then::QuitsInAPass);
+    if quits {
+        let begins = Instant::now();
+        if then == Then::QuitsInAPass {
+            let slow = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                drop(no_pass.take());
+            };
+            let (stopped, ()) = futures::future::join(world.stop(), slow).await;
+            stopped.map_err(|e| format!("the stop: {e}"))?;
+        } else {
+            let stopped = world.app.handle.stop(BUDGET).await;
+            stopped.map_err(|e| format!("the stop: {e:#}"))?;
+            let ended = world.app.shutdown.shutdown(BUDGET).await;
+            ended.map_err(|e| format!("the end: {e:?}"))?;
+        }
+        let took = begins.elapsed();
+        if took > WRITEBACK_SETTLE_BUDGET {
+            return Err(format!("the stop took {took:?}"));
+        }
+    }
+    swing(&world, undone, first, false).await;
+    drop(no_pass);
+    if quits {
+        world.app = start_app(&world.root(), &world.db, &world.stored).await;
+    }
+    wanted.page(&like, SWUNG, &lines);
+    stays_at_rest(&world, &wanted).await?;
+    if rested {
+        return Err("at rest while the database lacked an edit of the file".to_string());
+    }
+    let before = saves.reads.came();
+    tokio::time::sleep(STAYS).await;
+    match saves.reads.came() - before {
+        0 => Ok(()),
+        looks => Err(format!("{looks} looks after the rest")),
+    }
+}
+
+fn run_swing(kind: StoreKind, case: Swing) -> Result<(), String> {
+    let rt = tokio::runtime::Runtime::new().expect("a runtime");
+    let done = rt.block_on(is_undone(kind, case));
+    eprintln!("UNDONE {kind:?} {case:?}: {done:?}");
+    done
+}
+
+const THEN: [Then; 4] = [Then::Rests, Then::Again, Then::Quits, Then::QuitsInAPass];
+
+fn run_undone(kind: StoreKind, undone: Undone) {
+    let ends: Vec<_> = std::thread::scope(|threads| {
+        let cases = THEN.map(|then| Swing { undone, then });
+        let cases = cases.map(|case| threads.spawn(move || run_swing(kind, case)));
+        cases
+            .map(|case| case.join().expect("no panic"))
+            .into_iter()
+            .collect()
+    });
+    assert!(ends.iter().all(Result::is_ok), "{ends:?}");
+}
+
+fn run_undone_drawn(kind: StoreKind) {
+    let config = Config {
+        cases: 2,
+        max_shrink_iters: 0,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let undone = vec![
+        Undone::NewPage,
+        Undone::New,
+        Undone::Deleted,
+        Undone::Changed,
+    ];
+    let drawn = (
+        prop::sample::select(undone),
+        prop::sample::select(THEN.to_vec()),
+    );
+    let drawn = drawn.prop_map(|(undone, then)| Swing { undone, then });
+    TestRunner::new(config)
+        .run(&drawn, |case| {
+            run_swing(kind, case).map_err(TestCaseError::fail)
+        })
+        .expect("the files are the store");
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Goes {
+    Deleted,
+    Renamed,
+    /// Below another page, so its file gets another folder.
+    Moved,
+}
+
+/// The page leaves its file while the sync waits to look at it again.
+async fn page_goes(kind: StoreKind, goes: Goes) -> Result<(), String> {
+    const NEW_NAME: &str = "renamed";
+    let (world, like, mut wanted) = untouched(kind).await?;
+    let (gate, passes) = (world.stored.gate.clone(), world.stored.passes.clone());
+    new_page(&world, SWUNG, None).await;
+    let first = new_line(&world, &swung_line(0), SWUNG, None).await;
+    wanted.page(&like, SWUNG, &[vec![swung_line(0)]]);
+    comes_to_rest(&world, &wanted).await?;
+    let old_file = world.file(SWUNG);
+
+    let loop_waits = gate.write().await;
+    let again = format!("{} again", swung_line(0));
+    set_text(&world, &swung_line(0), &again).await;
+    let settled = world.stored.settled().await;
+    settled.expect("the first edit is in the database");
+    let no_pass = passes.lock().await;
+    swing(&world, Undone::New, Some(&first), true).await;
+    drop(loop_waits);
+    let has_it = || file_has_the_edit(&world, Undone::New);
+    until(&world, "in the file", has_it).await;
+    if world.stored.projection.is_some() {
+        let state = world.app.handle.state();
+        let waits = || state.borrow().not_at_rest == [BEHIND];
+        until(&world, "waiting for the database", waits).await;
+    }
+    swing(&world, Undone::New, Some(&first), false).await;
+    let row = Row {
+        id: id(SWUNG),
+        parent: EntityUri::no_parent(),
+        text: SWUNG.to_string(),
+        is_page: true,
+        sort_key: key_after(None),
+    };
+    match goes {
+        Goes::Deleted => {
+            let op = match world.stored.projection {
+                Some(_) => "delete_subtree",
+                None => "delete",
+            };
+            let params = StorageEntity::from([("id".into(), row.id.to_string().into())]);
+            world.write(op, params).await;
+        }
+        Goes::Renamed => set_text(&world, SWUNG, NEW_NAME).await,
+        Goes::Moved => world.place(&row, &id(UNTOUCHED), None).await,
+    }
+    drop(no_pass);
+
+    let lines = [vec![swung_line(0), "again".to_string()]];
+    wanted.page(&like, SWUNG, &lines);
+    if goes != Goes::Moved {
+        let name = |page: &str| format!("{page}.org");
+        let lines = wanted.pages.remove(SWUNG).expect("the page");
+        let text = wanted.files.remove(&name(SWUNG)).expect("its file");
+        if goes == Goes::Renamed {
+            wanted.pages.insert(NEW_NAME.to_string(), lines);
+            wanted.files.insert(name(NEW_NAME), text);
+        }
+    }
+    stays_at_rest(&world, &wanted).await?;
+    let files = files_below(&world.root()).into_iter();
+    let files: Vec<_> = files
+        .filter(|file| file.extension().is_some_and(|ext| ext == "org"))
+        .collect();
+    if old_file.exists() || files.len() != wanted.files.len() {
+        return Err(format!("FILES {files:?}"));
+    }
+    Ok(())
+}
+
+/// Not drawn: each case runs.
+fn run_page_goes(kind: StoreKind) {
+    let ends: Vec<_> = std::thread::scope(|threads| {
+        let cases = [Goes::Deleted, Goes::Renamed, Goes::Moved].map(|goes| {
+            threads.spawn(move || {
+                let rt = tokio::runtime::Runtime::new().expect("a runtime");
+                let done = rt.block_on(page_goes(kind, goes));
+                eprintln!("GOES {kind:?} {goes:?}: {done:?}");
+                done
+            })
+        });
+        let ends = cases.map(|case| case.join().expect("no panic"));
+        ends.into_iter().collect()
+    });
+    assert!(ends.iter().all(Result::is_ok), "{ends:?}");
+}
+
+/// Not drawn: the store is the only input.
+fn run_never_follows(kind: StoreKind) {
+    let rt = tokio::runtime::Runtime::new().expect("a runtime");
+    rt.block_on(async {
+        let (mut world, _, _) = untouched(kind).await.expect("a world");
+        world.stop().await.expect("the stop");
+        let passes = world.stored.passes.clone();
+        let _no_pass = passes.lock().await;
+        let line = format!("{UNTOUCHED}-line");
+        set_text(&world, &line, "edited").await;
+        world.app = start_app(&world.root(), &world.db, &world.stored).await;
+        let state = world.app.handle.state();
+        until(&world, "taken in", || state.borrow().no_more_comes()).await;
+        let text = std::fs::read_to_string(world.file(UNTOUCHED)).expect("read");
+        assert!(text.contains("edited"), "{text}");
+        tokio::time::sleep(STAYS).await;
+        assert!(state.borrow().no_more_comes());
+        let owed = state.borrow().not_at_rest.clone();
+        let rests = world.app.handle.wait_at_rest().now_or_never_ok();
+        match kind {
+            StoreKind::Sql => assert!(rests, "{owed:?}"),
+            StoreKind::Loro => {
+                assert_eq!(owed, [BEHIND]);
+                assert!(!rests);
+            }
+        }
+    });
+}
+
 macro_rules! each_store {
     ($($name:ident $run:expr),* $(,)?) => {
         mod sql {
@@ -492,6 +854,13 @@ macro_rules! each_store {
 each_store! {
     flat_pages super::run_flat,
     drawn_pages super::run_drawn,
+    a_first_line_is_undone (|kind| super::run_undone(kind, super::Undone::NewPage)),
+    a_new_line_is_undone (|kind| super::run_undone(kind, super::Undone::New)),
+    a_deletion_is_undone (|kind| super::run_undone(kind, super::Undone::Deleted)),
+    a_new_text_is_undone (|kind| super::run_undone(kind, super::Undone::Changed)),
+    a_drawn_edit_is_undone super::run_undone_drawn,
+    a_database_that_never_follows super::run_never_follows,
+    a_page_goes_before_the_second_look super::run_page_goes,
     sub_pages_in_a_write super::run_in_a_write,
     sub_pages_go_empty_after_0_ms (|kind| super::run_go_empty(kind, 0)),
     sub_pages_go_empty_after_5_ms (|kind| super::run_go_empty(kind, 5)),

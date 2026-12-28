@@ -57,6 +57,7 @@ use holon_app::file_sync::DocNumbers;
 use holon_app::file_sync::FileSyncHandle;
 use holon_app::file_sync::FileSyncShell;
 use holon_app::file_sync::FileSyncState;
+use holon_app::file_sync::LoroNumbers;
 use holon_app::file_sync::NotWritten;
 use holon_app::file_sync::Ports;
 use holon_app::file_sync::SqlNumbers;
@@ -660,6 +661,8 @@ struct Stored {
     clock: Arc<dyn Clock>,
     /// Who writes it holds the loop at its next batch.
     gate: Arc<RwLock<()>>,
+    /// Who has it holds each pass of the projection.
+    passes: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// `MatviewManager` closes a listener that is 1024 batches behind.
@@ -683,6 +686,10 @@ impl DocNumbers for GatedNumbers {
         let _open = self.gate.read().await;
         self.inner.now(batch).await
     }
+
+    async fn settled(&self) -> anyhow::Result<Vec<DocNow>> {
+        self.inner.settled().await
+    }
 }
 
 impl Stored {
@@ -703,6 +710,7 @@ impl Stored {
             saves: Arc::default(),
             clock: Arc::new(SystemClock),
             gate: Arc::default(),
+            passes: Arc::default(),
         }
     }
 
@@ -748,11 +756,15 @@ impl Stored {
             rows,
             Arc::new(SystemClock),
         ));
-        let passes = projection.clone();
+        let passes: Arc<tokio::sync::Mutex<()>> = Arc::default();
+        let (hold, projects) = (passes.clone(), projection.clone());
         tokio::spawn(async move {
-            let wake = passes.wake_handle();
+            let wake = projects.wake_handle();
             loop {
-                let pass = passes.project().await.expect("project the documents");
+                let turn = hold.lock().await;
+                let pass = projects.project().await;
+                drop(turn);
+                let pass = pass.expect("project the documents");
                 if pass == ProjectionPass::Converged {
                     wake.notified().await;
                 } else {
@@ -763,7 +775,7 @@ impl Stored {
         let edits = Arc::new(LoroBlockOperations::new(documents, Arc::new(SystemClock)));
         Self {
             port: store.clone(),
-            numbers: store,
+            numbers: Arc::new(LoroNumbers(store, projection.clone())),
             edits: edits.clone(),
             authority: edits,
             tree: Some(tree),
@@ -773,6 +785,7 @@ impl Stored {
             saves: Arc::default(),
             clock: Arc::new(SystemClock),
             gate: Arc::default(),
+            passes,
         }
     }
 

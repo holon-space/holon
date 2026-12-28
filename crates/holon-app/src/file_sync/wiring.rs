@@ -61,6 +61,7 @@ use holon_orgmode::di::resolve_format_registry;
 use super::DocNumbers;
 use super::FileSyncHandle;
 use super::FileSyncShell;
+use super::LoroNumbers;
 use super::Ports;
 use super::SqlNumbers;
 use super::Stage;
@@ -182,7 +183,8 @@ pub fn register(injector: &Injector) -> Result<(), fluxdi::Error> {
             });
             let store: Arc<dyn StorePort> = seeded.clone();
             let numbers: Arc<dyn DocNumbers> = if loro_owns_the_blocks(&r) {
-                r.resolve_async::<LoroStore>().await
+                let numbers = LoroNumbers(r.resolve_async().await, r.resolve_async().await);
+                Arc::new(numbers)
             } else {
                 Arc::new(SqlNumbers)
             };

@@ -5,6 +5,8 @@
 //! Runs every case of its input space, so there is nothing to draw.
 
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 
 use holon_conditions::FileSyncKind;
 use holon_filesystem::FileSystem as _;
@@ -24,6 +26,8 @@ const PAGE_ORG: &str = "#+ID: own-notes\n\
 const IN_FILE: &str = "Changed in the file";
 const IN_HOLON: &str = "Changed in Holon";
 const WHILE_WAITING: &str = "Changed while the file waits";
+/// The tries come 5, 15 and 35 s after the first failure.
+const NEXT_TRY: Duration = Duration::from_secs(60);
 const AFTERWARDS: &str = "Changed after the file was read in";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -266,6 +270,19 @@ fn says_that_the_file_waits(app: &TestEnvironment) -> bool {
     refused(app).iter().any(|told| told.contains(FOLDER_FILE))
 }
 
+/// A settle also ends beside a file that waits with a notice.
+async fn wait_for_the_next_try(app: &TestEnvironment) {
+    let began = Instant::now();
+    while says_that_the_file_waits(app) {
+        assert!(
+            began.elapsed() < NEXT_TRY,
+            "the disk writes again since {NEXT_TRY:?}, and the file still waits: {:?}",
+            refused(app)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// `edit_meanwhile`: the user edits the page in Holon while its file waits.
 /// `None` when the start makes fewer writes than the fault waits for.
 async fn run_fault(
@@ -318,6 +335,9 @@ async fn run_fault(
         app.update_block_content("own-note-2", WHILE_WAITING)
             .await
             .expect("edit in Holon");
+        if !read_only {
+            wait_for_the_next_try(&app).await;
+        }
         app.settle().await;
         let path = app.org_file_path(FOLDER_FILE);
         let file = app.org_fs.read_to_string(&path).await;
@@ -343,8 +363,8 @@ async fn run_fault(
                 wrong.push(format!("the edit ended the notice: {told:?}"));
             }
         } else {
-            // The disk writes again, so the edit makes Holon read the file
-            // again.
+            // The try that the edit starts takes the file in, or a later one by
+            // the clock.
             for text in ["First note", WHILE_WAITING] {
                 if !stored.iter().any(|line| line == text) && !made.iter().any(|c| c.contains(text))
                 {
