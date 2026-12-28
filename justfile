@@ -247,12 +247,19 @@ loro-suite:
 # The tests of the file sync core, which take about four times longer unoptimized. The options stand here and
 # not in Cargo.toml, so no other build changes. `-p`: with the canonical shape they would build Holon a second time.
 file-sync-core:
-    cargo nextest run -p holon-file-sync --profile load-tolerant --ignore-default-filter --no-fail-fast --no-tests=fail \
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p target/gate-logs
+    L=target/gate-logs/file-sync-core.log
+    if cargo nextest run -p holon-file-sync --profile load-tolerant --ignore-default-filter --no-fail-fast --no-tests=fail \
         --config profile.dev.package.holon-api.opt-level=2 \
         --config profile.dev.package.holon-file-sync.opt-level=2 \
         --config profile.dev.package.holon-net.opt-level=2 \
         --config profile.dev.package.holon-org-format.opt-level=2 \
-        --config profile.dev.package.petri-net.opt-level=2
+        --config profile.dev.package.petri-net.opt-level=2 2>&1 | tee "$L"; then exit 0; fi
+    # The classifier passes a run that was stopped after a known red, and one that ran no test.
+    grep -qE '^ +Summary \[ *[0-9.]+s\] [1-9][0-9]* tests? run: .*[1-9][0-9]* failed' "$L" || { echo "FAIL: the run did not come to its end with a red test (see $L)."; exit 1; }
+    bash scripts/keystone-known-reds.sh "$L"
 
 # LogSeq-DB write gate: the two round-trip legs that judge Holon's bytes with
 # LOGSEQ'S OWN validator and graph diff. They are `#[ignore]`d so a plain

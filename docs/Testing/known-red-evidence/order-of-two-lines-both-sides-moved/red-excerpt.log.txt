@@ -1,0 +1,11 @@
+# EXCERPT: Linux, 26 December 2026, a text before commit 58b574f0, optimized test profile, a new draw. The first panic of the test, whole. In 5,000 runs on 58b574f0 the test printed this sentence 282 times, with other lines, and no other sentence.
+        FAIL [   0.197s] (  20/1027) holon-file-sync lines::tests::lines_that_both_sides_moved_stand_as_the_side_that_moved_them_has_them
+    thread 'lines::tests::lines_that_both_sides_moved_stand_as_the_side_that_moved_them_has_them' (2944240) panicked at crates/holon-file-sync/src/lines.rs:7133:21:
+    block:a before block:b
+    last text: [(0, Some("a"), ""), (0, Some("b"), ""), (1, Some("c"), ""), (1, Some("d"), ""), (0, Some("e"), ""), (0, Some("f"), "")]
+    file: [(0, Some("b"), ""), (0, Some("a"), ""), (1, Some("c"), ""), (2, Some("d"), ""), (1, Some("e"), ""), (0, Some("f"), "")]
+    store: [(0, Some("e"), ""), (0, Some("b"), ""), (1, Some("c"), ""), (1, Some("d"), ""), (0, Some("f"), "")]
+    old: None
+    writes: [Create { block: StoredBlock { block: Block { id: EntityUri("block:a"), parent_id: EntityUri("block:page"), tags: Tags({}), requires: [], advice_suppressed: [], contributes_to: [], content: "", content_type: Text, source_language: None, source_name: None, properties: {}, marks: None, collapsed: false, widget_only: false, block_type: None, created_at: 0, updated_at: 0 }, place: Place { parent: EntityUri("block:page"), after: None } }, moved_from: None }, Move { block: EntityUri("block:c"), place: Place { parent: EntityUri("block:a"), after: None } }, Move { block: EntityUri("block:d"), place: Place { parent: EntityUri("block:c"), after: None } }]
+    notes: [Overruled { line: EntityUri("block:a"), what: Life }, Overruled { line: EntityUri("block:b"), what: Place }, Overruled { line: EntityUri("block:e"), what: Place }]
+    page: {EntityUri("block:a"): [EntityUri("block:c")], EntityUri("block:c"): [EntityUri("block:d")], EntityUri("block:page"): [EntityUri("block:a"), EntityUri("block:e"), EntityUri("block:b"), EntityUri("block:f")]}
