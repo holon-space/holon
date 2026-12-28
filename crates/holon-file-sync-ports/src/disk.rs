@@ -264,7 +264,7 @@ impl DiskFiles {
 impl FilePort for DiskFiles {
     async fn read(&self, file: &FileKey) -> DiskSeen {
         let file = file.clone();
-        self.blocking(move |inner| look(inner, &inner.root.join(file.as_str())))
+        self.blocking(move |inner| look(inner, &inner.root.join(file.as_str()), open_page))
             .await
     }
 
@@ -640,7 +640,7 @@ impl Inner {
         self.step(Step::Synced);
         let came_off = match change {
             FileChange::New { .. } => None,
-            _ => match look(self, &slot) {
+            _ => match look(self, &slot, open_slot) {
                 DiskSeen::Text(shown) => Some(shown),
                 other => {
                     return FileEnd::NotKnown(Reason(format!(
@@ -653,7 +653,7 @@ impl Inner {
         };
         FileEnd::Changed {
             came_off,
-            now: Some(look(self, &page)),
+            now: Some(look(self, &page, open_page)),
         }
     }
 
@@ -925,7 +925,7 @@ impl Inner {
             );
         }
         self.step(Step::Synced);
-        let came_off = match by_slot.then(|| look(self, slot)) {
+        let came_off = match by_slot.then(|| look(self, slot, open_slot)) {
             None => None,
             Some(DiskSeen::Text(shown)) => Some(shown),
             Some(other) => {
@@ -938,7 +938,7 @@ impl Inner {
         };
         FileEnd::Changed {
             came_off,
-            now: Some(look(self, to)),
+            now: Some(look(self, to, open_page)),
         }
     }
 
@@ -1018,7 +1018,7 @@ impl Inner {
                     walk.looked(seen);
                 }
                 listing::Step::Read(file) => {
-                    walk.was_read(look(self, &self.root.join(file.as_str())));
+                    walk.was_read(look(self, &self.root.join(file.as_str()), open_page));
                 }
                 listing::Step::End(listing) => break listing,
             }
@@ -1368,13 +1368,25 @@ impl Inner {
         for entry in there {
             let entry = entry.map_err(|e| why("list", &dir, &e))?;
             let path = entry.path();
-            if holon_core::conflict_copy::is_copy_of(&path, &at_path)
-                && std::fs::read(&path).map_err(|e| why("read the kept copy", &path, &e))?
-                    == copy.text.as_bytes()
-            {
+            if !holon_core::conflict_copy::is_copy_of(&path, &at_path) {
+                continue;
+            }
+            let unread = |e: std::io::Error| why("read the kept copy", &path, &e);
+            let own = planted_faults::fault!(
+                "holon-file-sync-ports::a-kept-copy-is-any-entry",
+                open_kept(&entry),
+                open_page(&path).map(Some)
+            );
+            let Some(mut file) = own.map_err(unread)? else {
+                tracing::warn!(
+                    "{} is no regular file with one name; it is not taken as a kept copy",
+                    path.display()
+                );
+                continue;
+            };
+            if read_all(&mut file).map_err(unread)?.0 == copy.text.as_bytes() {
                 // It can be in the cache of the system only.
-                File::open(&path)
-                    .and_then(|file| sync_done(&file))
+                sync_done(&file)
                     .and_then(|()| self.sync_folder(&dir))
                     .map_err(|e| why("put on the device the kept copy", &path, &e))?;
                 return FileKey::parse(&self.rel(&path)).map_err(|e| Reason(e.to_string()));
@@ -1551,11 +1563,14 @@ fn real_folder(path: &Path) -> std::io::Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+/// [`open_page`] or [`open_slot`].
+type Open = fn(&Path) -> std::io::Result<File>;
+
 /// Text and stamp of `path` (inside the vault) from one open file.
 /// `Gone` only after a listing.
-fn look(inner: &Inner, path: &Path) -> DiskSeen {
+fn look(inner: &Inner, path: &Path, open: Open) -> DiskSeen {
     let clock = *inner.clock.lock().unwrap();
-    let seen = look_after(inner, path, clock.last_ns, clock.step_ns);
+    let seen = look_after(inner, path, open, clock.last_ns, clock.step_ns);
     match &seen {
         DiskSeen::Text(shown) | DiskSeen::CutInLetter(shown) if shown.young => {}
         _ => return seen,
@@ -1565,16 +1580,22 @@ fn look(inner: &Inner, path: &Path) -> DiskSeen {
     else {
         return seen;
     };
-    look_after(inner, path, now, Some(step))
+    look_after(inner, path, open, now, Some(step))
 }
 
 /// `now_ns`: a time of the disk from before this look.
-fn look_after(inner: &Inner, path: &Path, now_ns: i128, step_ns: Option<i128>) -> DiskSeen {
+fn look_after(
+    inner: &Inner,
+    path: &Path,
+    open: Open,
+    now_ns: i128,
+    step_ns: Option<i128>,
+) -> DiskSeen {
     let is_old = |stamp: &Stamp| {
         step_ns.is_some_and(|step| now_ns.saturating_sub(stamp.modified_ns) >= step)
     };
     for _ in 0..READS {
-        match read_stable(path) {
+        match read_stable(path, open) {
             Ok(Got::Text(bytes, stamp)) => {
                 return match other_spelling(inner, path) {
                     Ok(None) => {
@@ -1667,12 +1688,12 @@ fn is_real_name(path: &Path) -> std::io::Result<bool> {
 
 /// A slot is `Gone` only when no text is at its second name either.
 fn read_slot(inner: &Inner, path: &Path) -> DiskSeen {
-    let seen = look(inner, path);
+    let seen = look(inner, path, open_slot);
     if !matches!(seen, DiskSeen::Gone(_)) {
         return seen;
     }
     match inner.put_back(path) {
-        Ok(true) => look(inner, path),
+        Ok(true) => look(inner, path, open_slot),
         Ok(false) => seen,
         Err(reason) => DiskSeen::Unreadable(reason),
     }
@@ -1685,20 +1706,58 @@ enum Got {
     NotThere,
 }
 
-fn read_stable(path: &Path) -> std::io::Result<Got> {
-    let mut file = match OpenOptions::new()
+fn no_file() -> std::io::Error {
+    std::io::Error::other("no file")
+}
+
+/// A page can be a link.
+fn open_page(path: &Path) -> std::io::Result<File> {
+    open_file(path, 0)
+}
+
+/// Holon puts only regular files into its slots; anything else is refused.
+fn open_slot(path: &Path) -> std::io::Result<File> {
+    let flags = planted_faults::fault!(
+        "holon-file-sync-ports::a-slot-is-opened-as-a-page",
+        libc::O_NOFOLLOW,
+        0
+    );
+    open_file(path, flags).map_err(|e| match e.raw_os_error() {
+        Some(libc::ELOOP) => no_file(),
+        _ => e,
+    })
+}
+
+/// `None`: no regular file, or a file with a second name.
+fn open_kept(entry: &std::fs::DirEntry) -> std::io::Result<Option<File>> {
+    if !entry.file_type()?.is_file() {
+        return Ok(None);
+    }
+    let file = open_slot(&entry.path())?;
+    Ok((file.metadata()?.nlink() == 1).then_some(file))
+}
+
+/// The check is on the opened file, as the entry at `path` can change; the open
+/// waits for no pipe.
+fn open_file(path: &Path, flags: libc::c_int) -> std::io::Result<File> {
+    let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-    {
+        .custom_flags(libc::O_NONBLOCK | flags)
+        .open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(no_file())
+    }
+}
+
+fn read_stable(path: &Path, open: Open) -> std::io::Result<Got> {
+    let mut file = match open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Got::NotThere),
         Err(e) => return Err(e),
     };
     let before = file.metadata()?;
-    if !before.is_file() {
-        return Err(std::io::Error::other("no file"));
-    }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     let after = stamp_of(&file.metadata()?);
@@ -1845,9 +1904,7 @@ fn look_at_slot(inner: &Inner, path: &Path) -> SlotSeen {
             }
         }
         Err(e) => SlotSeen::Unreadable(why("look at the slot", path, &e)),
-        Ok(meta) if !meta.is_file() => {
-            SlotSeen::Unreadable(Reason(format!("the slot {} is no file", path.display())))
-        }
+        Ok(meta) if !meta.is_file() => SlotSeen::Unreadable(why("read", path, &no_file())),
         Ok(meta) if meta.nlink() > 1 => SlotSeen::SecondName(stamp_of(&meta)),
         Ok(meta) => SlotSeen::Stamp(stamp_of(&meta)),
     }
@@ -1936,11 +1993,7 @@ fn remove_slot(inner: &Inner, path: &Path, decided: (Stamp, TextHash)) -> Option
 }
 
 fn read_slot_file(path: &Path) -> std::io::Result<(Vec<u8>, Stamp)> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    read_all(&mut file)
+    read_all(&mut open_slot(path)?)
 }
 
 fn read_all(file: &mut File) -> std::io::Result<(Vec<u8>, Stamp)> {

@@ -1395,6 +1395,135 @@ fn a_removal_loses_no_save() {
     }
 }
 
+fn make_pipe(at: &Path) {
+    let name = std::ffi::CString::new(at.to_str().unwrap()).unwrap();
+    // SAFETY: a NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+}
+
+/// What has the name of a slot, or its second name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AtSlot {
+    File,
+    Link,
+    /// To a name where nothing is.
+    LinkToNothing,
+    Folder,
+    Pipe,
+}
+
+/// Assures: the first look at a slot, the read of its text and its removal
+/// refuse all that is no regular file, both looks with the same words; no
+/// answer has the text of the other file, and that file and the entry stay. The
+/// same for the look of a write at what came off.
+#[test]
+fn a_slot_that_is_no_regular_file_is_refused() {
+    use std::os::unix::fs::MetadataExt;
+    const KINDS: [AtSlot; 5] = [
+        AtSlot::File,
+        AtSlot::Link,
+        AtSlot::LinkToNothing,
+        AtSlot::Folder,
+        AtSlot::Pipe,
+    ];
+    for folder in grounds() {
+        let counts = Counts::new();
+        let fixed =
+            KINDS.map(|kind| [false, true].map(|second| (kind, second, "the other".into())));
+        let drawn = (
+            prop::sample::select(KINDS.to_vec()),
+            any::<bool>(),
+            "[a-z]{8,40}",
+        );
+        let result = fixed_then_random(fixed.concat(), 32, drawn, |(kind, second, text)| {
+            let (_dir, root) = vault(&folder);
+            let other = root.join("other.org");
+            std::fs::write(&other, &text).unwrap();
+            let port = folder.open(&root);
+            let rt = rt();
+            let slot = rt.block_on(port.free_slot(&key("page.org"))).unwrap();
+            let path = port.slot_path(&slot);
+            let at = match second {
+                true => PathBuf::from(format!("{}.going", path.display())),
+                false => path.clone(),
+            };
+            match kind {
+                AtSlot::File => std::fs::write(&at, &text).unwrap(),
+                AtSlot::Link => std::os::unix::fs::symlink(&other, &at).unwrap(),
+                AtSlot::LinkToNothing => {
+                    std::os::unix::fs::symlink(root.join("nothing"), &at).unwrap()
+                }
+                AtSlot::Folder => std::fs::create_dir(&at).unwrap(),
+                AtSlot::Pipe => make_pipe(&at),
+            }
+            let entry = std::fs::symlink_metadata(&at).unwrap().ino();
+            let read = rt.block_on(port.read_slot(&slot));
+            let looked = rt.block_on(port.look_at_slot(&slot));
+            let decided = (shown(&other).stamp, TextHash::of(&text));
+            let removed = rt.block_on(port.remove_slot(&slot, &decided));
+            if kind == AtSlot::File {
+                prop_assert!(is_text(&read, &shown(&path)), "{read:?}");
+                prop_assert_eq!(looked, SlotSeen::Stamp(shown(&path).stamp));
+                prop_assert!(matches!(removed, SlotEnd::Changed(_)), "{removed:?}");
+            } else {
+                let answers = format!("{read:?} {looked:?} {removed:?}");
+                prop_assert!(!answers.contains(&text), "{answers}");
+                let (DiskSeen::Unreadable(read), SlotSeen::Unreadable(looked)) = (read, looked)
+                else {
+                    return Err(TestCaseError::fail(answers));
+                };
+                prop_assert_eq!(read, looked);
+                prop_assert!(matches!(removed, SlotEnd::Failed(_)), "{removed:?}");
+            }
+            prop_assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), entry);
+            prop_assert_eq!(text_at(&other), Some(text));
+            counts.add(format!("{kind:?}, second name {second}"));
+            Ok(())
+        });
+        result.unwrap_or_else(|e| panic!("{folder:?}: {e}"));
+        let must = KINDS.map(|kind| [false, true].map(|s| format!("{kind:?}, second name {s}")));
+        let must = must.concat();
+        counts.check(
+            "a_slot_that_is_no_regular_file_is_refused",
+            &must.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+
+        let (_dir, root) = vault(&folder);
+        let (page, other) = (root.join("page.org"), root.join("other.org"));
+        std::fs::write(&page, "before").unwrap();
+        std::fs::write(&other, "the other").unwrap();
+        let (slots, target) = (root.join(".holon/slots"), other.clone());
+        let port = DiskFiles::with_seams(
+            &root,
+            ENDINGS,
+            Seams {
+                at_step: Some(Box::new(move |step| {
+                    if step == Step::Synced {
+                        let slot = std::fs::read_dir(&slots).unwrap().next().unwrap();
+                        let slot = slot.unwrap().path();
+                        std::fs::remove_file(&slot).unwrap();
+                        std::os::unix::fs::symlink(&target, &slot).unwrap();
+                    }
+                })),
+                ..folder.seams()
+            },
+        );
+        let rt = rt();
+        let slot = rt.block_on(port.free_slot(&key("page.org"))).unwrap();
+        let change = FileChange::Exchange {
+            path: key("page.org"),
+            expect: shown(&page),
+            text: "new".into(),
+        };
+        let end = rt.block_on(port.change(&change, &slot));
+        assert!(
+            matches!(&end, FileEnd::NotKnown(why) if !why.0.contains("the other")),
+            "{folder:?}: {end:?}"
+        );
+        assert_eq!(text_at(&other).as_deref(), Some("the other"));
+    }
+}
+
 /// Assures: a read gives one whole text that a writer wrote, with the stamp of
 /// that file, also while another program writes it in place; `Gone` only when
 /// the folder has no such name; a missing folder, or a folder link that leads
@@ -2463,6 +2592,75 @@ fn a_copy_is_kept_once() {
                 "ReadOnly at part 0",
                 "ReadOnly at part 2",
             ],
+        );
+    }
+}
+
+/// What has the name of a kept copy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AtCopy {
+    File,
+    Link,
+    Pipe,
+    /// Of the other file.
+    SecondName,
+}
+
+/// Assures: only a regular file with one name is taken as the copy that is
+/// there already. Beside anything else a new copy is written, once; the entry
+/// and the other file stay, and a later save of the other file changes no copy.
+#[test]
+fn a_kept_copy_is_a_regular_file_with_one_name() {
+    use std::os::unix::fs::MetadataExt;
+    const KINDS: [AtCopy; 4] = [AtCopy::File, AtCopy::Link, AtCopy::Pipe, AtCopy::SecondName];
+    let now = WallTime(1_766_400_000_000);
+    for folder in grounds() {
+        let counts = Counts::new();
+        let fixed = KINDS.map(|kind| (kind, "same".to_string()));
+        let drawn = (prop::sample::select(KINDS.to_vec()), "[a-z]{1,40}");
+        let result = fixed_then_random(fixed, 32, drawn, |(kind, text)| {
+            let (_dir, root) = vault(&folder);
+            let other = root.join("other.org");
+            std::fs::write(&other, &text).unwrap();
+            let copies = root.join(".holon/kept/sub");
+            std::fs::create_dir_all(&copies).unwrap();
+            let at = holon_core::conflict_copy::path_for(&copies.join("page.org"), now.0, 0);
+            match kind {
+                AtCopy::File => std::fs::write(&at, &text).unwrap(),
+                AtCopy::Link => std::os::unix::fs::symlink(&other, &at).unwrap(),
+                AtCopy::Pipe => make_pipe(&at),
+                AtCopy::SecondName => std::fs::hard_link(&other, &at).unwrap(),
+            }
+            let entry = std::fs::symlink_metadata(&at).unwrap().ino();
+            let port = folder.open(&root);
+            let copy = KeptCopy {
+                why: None,
+                beside: Some(key("sub/page.org")),
+                page: holon_api::EntityUri::parse("block:p1").unwrap(),
+                text: text.clone().into(),
+                lost: Vec::new(),
+            };
+            let keep = || {
+                rt().block_on(port.keep(&copy, now))
+                    .map_err(|Reason(why)| TestCaseError::fail(why))
+            };
+            let kept = keep()?;
+            let path = root.join(kept.as_str());
+            prop_assert_eq!(path == at, kind == AtCopy::File, "kept at {:?}", kept);
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            prop_assert!(meta.is_file() && meta.nlink() == 1, "{meta:?}");
+            prop_assert_eq!(std::fs::symlink_metadata(&at).unwrap().ino(), entry);
+            prop_assert_eq!(text_at(&other), Some(text.clone()));
+            std::fs::write(&other, THEIRS).unwrap();
+            prop_assert_eq!(text_at(&path), Some(text));
+            prop_assert_eq!(keep()?, kept, "a second copy of the same text");
+            counts.add(format!("{kind:?}"));
+            Ok(())
+        });
+        result.unwrap_or_else(|e| panic!("{folder:?}: {e}"));
+        counts.check(
+            "a_kept_copy_is_a_regular_file_with_one_name",
+            &["File", "Link", "Pipe", "SecondName"],
         );
     }
 }
