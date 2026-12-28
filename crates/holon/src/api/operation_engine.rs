@@ -2871,6 +2871,75 @@ impl DispatchingOperationEngine {
         }
     }
 
+    /// Refuse a write that would turn a page into a line by a tag list that
+    /// leaves `Page` out, or a `remove_tag` of `Page` on a page below nothing.
+    /// A list from a file or another device already stands there, so it is not
+    /// judged.
+    async fn refuse_lost_page_mark(
+        &self,
+        entity_name: &EntityName,
+        op_name: &str,
+        params: &StorageEntity,
+        origin: &OpOrigin,
+    ) -> Result<()> {
+        if entity_name.as_str() != "block" || matches!(origin, OpOrigin::Ingest | OpOrigin::Sync) {
+            return Ok(());
+        }
+        let text = |key: &str| params.get(key).and_then(|v| v.as_string());
+        let list = match op_name {
+            "set_field" if text("field") == Some("tags") => params.get("value"),
+            "create" | "update" => params.get("tags"),
+            _ => None,
+        };
+        let list_without_page = match list {
+            Some(list) => matches!(
+                DocumentChange::of_field("tags", list)?,
+                Some(DocumentChange::Page(false))
+            ),
+            None => false,
+        };
+        let list_without_page = planted_faults::fault!(
+            "holon::a-list-without-page-passes",
+            list_without_page,
+            false
+        );
+        let removes_mark = op_name == "remove_tag" && text("tag") == Some(holon_api::PAGE_TAG);
+        // A `create` without an id makes a new block.
+        let Some(id) = text("id").filter(|_| list_without_page || removes_mark) else {
+            return Ok(());
+        };
+        // ALLOW(entity_uri_from_raw): `id` is the operation's own block id.
+        let uri = EntityUri::from_raw(id);
+        let stored = self
+            .block_authority(op_name)?
+            .block(&uri)
+            .await
+            .map_err(|e| anyhow::anyhow!("{op_name}: reading {id}: {e}"))?;
+        let Some(page) = stored.filter(|block| block.is_page()) else {
+            return Ok(());
+        };
+        let below_nothing = page.parent_id.is_no_parent();
+        if list_without_page {
+            let way_out = if below_nothing {
+                ""
+            } else {
+                ", or use remove_tag to make it a line"
+            };
+            bail!(
+                "{} is a page; keep 'Page' in its tags{way_out}.",
+                page.content
+            );
+        }
+        if below_nothing {
+            bail!(
+                "{} is a page below nothing, and a line needs a page above it; move it below \
+                 another page first, then use remove_tag to make it a line.",
+                page.content
+            );
+        }
+        Ok(())
+    }
+
     /// Refuse a write that would give a block the `?` keyword over empty
     /// content: org reads `* ?` back as the title `?`, so no file can hold it.
     async fn refuse_empty_question(
@@ -4930,6 +4999,8 @@ impl DispatchingOperationEngine {
         // travels as ordinary block-field data down the existing write path and
         // lands in `block_raw.properties`, with no provider edits.
         let params = self.stamp_provenance(op_name, params, &origin)?;
+        self.refuse_lost_page_mark(entity_name, op_name, &params, &origin)
+            .await?;
         self.refuse_empty_question(entity_name, op_name, &params)
             .await?;
         Self::refuse_undrawable_property_key(entity_name, op_name, &params)?;

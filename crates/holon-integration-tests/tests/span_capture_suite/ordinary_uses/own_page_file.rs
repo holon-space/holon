@@ -137,6 +137,7 @@ impl Story {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Way {
+    /// Holon refuses the first act and says what to do. The agent does it.
     TagThenMove,
     MoveThenTag,
 }
@@ -1697,21 +1698,15 @@ impl Vault {
                 text(&format!("block:own-new-{}", texts.beside[0])),
             ),
         ];
-        let mut last_file = own;
-        match story.way {
-            Way::TagThenMove => {
-                self.op("remove_tag", &untag).await?;
-                self.op("move_block", &below).await?;
-            }
-            Way::MoveThenTag => {
-                self.op("move_block", &below).await?;
-                self.stops_to_change("the page has another parent").await?;
-                last_file = self
-                    .file_with_the_id(number)?
-                    .context("the page has no file")?;
-                self.op("remove_tag", &untag).await?;
-            }
+        if story.way == Way::TagThenMove {
+            self.refuses_to_untag(number, &untag).await?;
         }
+        self.op("move_block", &below).await?;
+        self.stops_to_change("the page has another parent").await?;
+        let last_file = self
+            .file_with_the_id(number)?
+            .context("the page has no file")?;
+        self.op("remove_tag", &untag).await?;
         self.stops_to_change("the page is a line").await?;
         let mut lines: Vec<_> = texts.lines.iter().map(|(_, word)| word.clone()).collect();
         self.once_in_holon(&lines, "the page is a line").await?;
@@ -1759,6 +1754,30 @@ impl Vault {
                 .await;
         }
         Ok(now)
+    }
+
+    /// Holon says why a page below nothing cannot be a line, and changes
+    /// nothing.
+    async fn refuses_to_untag(&mut self, number: usize, untag: &[(&str, Value)]) -> Result<()> {
+        let (files, store) = (self.files()?, self.store().await?);
+        let said = match self.op("remove_tag", untag).await {
+            Ok(()) => "nothing, the tag is gone".to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        let words = format!(
+            "Part {number} is a page below nothing, and a line needs a page above it; move it below another page first, then use remove_tag to make it a line."
+        );
+        if !said.contains(&words) {
+            self.broken.push(format!("NOT REFUSED, Holon says: {said}"));
+        }
+        self.app.settle().await;
+        tokio::time::sleep(QUIET).await;
+        self.same_files(&files, &self.files()?, "the refused remove_tag");
+        if store != self.store().await? {
+            (self.broken).push("LINES CHANGED by the refused remove_tag".to_string());
+        }
+        println!("[refused] remove_tag of Part {number}: {said}");
+        Ok(())
     }
 
     /// An editor still has the text of the page's file, and saves it after the

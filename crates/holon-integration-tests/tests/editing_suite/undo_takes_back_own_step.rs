@@ -30,7 +30,12 @@ async fn backend(app: &TestEnvironment) -> LoroBackend {
 }
 
 async fn stored(app: &TestEnvironment, id: &str) -> Option<Doc> {
-    match backend(app).await.get_block(id).await {
+    let backend = backend(app).await;
+    let page = async |id: &str| {
+        let block = backend.get_block(id).await.expect("the page");
+        (block.content.clone(), block.tags.to_vec())
+    };
+    match backend.get_block(id).await {
         Ok(block) => Some(Doc::new(
             block.parent_id.to_string(),
             block.content.clone(),
@@ -38,6 +43,7 @@ async fn stored(app: &TestEnvironment, id: &str) -> Option<Doc> {
             block.widget_only,
             block.block_type.map(|kind| kind.to_string()),
             &block.properties,
+            [page(PAGES[0][0]).await, page(PAGES[1][0]).await],
         )),
         Err(ApiError::BlockNotFound { .. }) => None,
         Err(e) => panic!("read {id}: {e:#}"),

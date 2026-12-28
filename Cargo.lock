@@ -5330,6 +5330,7 @@ dependencies = [
  "holon-sharing",
  "holon-turso",
  "loro",
+ "planted-faults",
  "proptest 1.11.0",
  "proptest-state-machine",
  "prqlc",

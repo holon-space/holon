@@ -2666,6 +2666,7 @@ dependencies = [
  "holon-rules",
  "holon-turso",
  "loro",
+ "planted-faults",
  "prqlc",
  "rand 0.9.5",
  "serde",

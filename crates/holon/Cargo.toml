@@ -62,6 +62,7 @@ gql-parser.workspace = true
 gql-transform.workspace = true
 rand.workspace = true
 holon-petri.workspace = true
+planted-faults.workspace = true
 holon-rules.workspace = true
 # ADR 0032 — the derived net `BackendEngine::derived_net` returns.
 holon-net.workspace = true
@@ -115,6 +116,7 @@ holon-loro = { workspace = true, features = ["test-helpers"] }
 holon-loro-wiring = { workspace = true, features = ["testing"] }
 holon-sharing.workspace = true
 holon-orgmode = { workspace = true, features = ["di"] }
+planted-faults = { workspace = true, features = ["on"] }
 # TEST-ONLY: the shopping e2e reads the shipped sidecar's own mapping so the
 # fake peer answers through the connection production uses.
 holon-rows.workspace = true

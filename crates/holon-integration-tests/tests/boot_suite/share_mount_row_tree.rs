@@ -476,6 +476,10 @@ const CROSS_DOC: &str = "cross-boundary move";
 /// page, which may not sit under a non-page.
 const PAGE_CHILD: &str = "refusing to remove the Page tag";
 
+/// The cause a person's unpaging of a page without a parent is refused with,
+/// whatever is below it.
+const TOP_PAGE: &str = "is a page below nothing";
+
 /// The cause a move of a page under a non-page is refused with; a block-share
 /// mount's row is a page.
 const PAGE_UNDER_BLOCK: &str = "refusing to reparent page block";
@@ -505,7 +509,10 @@ fn reference(
                 parent,
             });
         }
-        MountOp::UnpageParent => return Ok(Expect::Refuse(PAGE_CHILD)),
+        MountOp::UnpageParent => {
+            let top = rows.parent_of(&parent)? == EntityUri::no_parent().as_str();
+            return Ok(Expect::Refuse(if top { TOP_PAGE } else { PAGE_CHILD }));
+        }
         MountOp::MoveUp | MountOp::MoveDown => {
             let to = match op {
                 MountOp::MoveUp => at.checked_sub(1),
@@ -688,8 +695,8 @@ async fn run_op(
             if cause == CROSS_DOC {
                 direct_move_refuses(env, &before, &mount, &parent).await?;
             }
-            if cause == PAGE_CHILD {
-                direct_op_refuses(env, &before, op, &target, cause).await?;
+            if op == MountOp::UnpageParent {
+                direct_op_refuses(env, &before, op, &target, PAGE_CHILD).await?;
             }
             Vec::new()
         }
