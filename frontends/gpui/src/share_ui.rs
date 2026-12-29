@@ -2666,6 +2666,7 @@ fn render_toast_stack(
         .absolute()
         .bottom(px(STACK_INSET))
         .right(px(STACK_INSET))
+        .occlude()
         .flex()
         .flex_col()
         .gap_2();
