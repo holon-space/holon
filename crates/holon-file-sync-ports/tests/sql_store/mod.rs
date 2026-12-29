@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::Once;
 use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -3558,6 +3559,35 @@ fn room_beside(m: &Model, at: &str, keys: &BTreeMap<String, String>) -> bool {
         .all(|key| holon_core::fractional_index::is_minted_key(key) && own.insert(key))
 }
 
+const NAMES_THE_ROOT: &str = " names the root";
+
+tokio::task_local! {
+    /// Set in a call that must panic because its change names the root.
+    static NAMES_THE_ROOT_ON_PURPOSE: ();
+}
+
+/// The wanted panic of such a call is not printed: the judge of a red run takes
+/// each printed panic for a failure. Every other one goes to the hook before.
+fn quiet_wanted_panics() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let others = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let wanted = NAMES_THE_ROOT_ON_PURPOSE.try_with(|()| ()).is_ok()
+                && info
+                    .location()
+                    .is_some_and(|at| at.file().ends_with("src/sql_store/mod.rs"))
+                && info
+                    .payload()
+                    .downcast_ref::<String>()
+                    .is_some_and(|said| said.ends_with(NAMES_THE_ROOT));
+            if !wanted {
+                others(info);
+            }
+        }));
+    });
+}
+
 /// The root is no block: a change of it is a fault of the caller, who stops
 /// in his own task. The store goes on.
 async fn root_target_step(
@@ -3569,7 +3599,8 @@ async fn root_target_step(
     decided: bool,
     lives: &Lives,
 ) {
-    let ended = tokio::spawn({
+    quiet_wanted_panics();
+    let ended = tokio::spawn(NAMES_THE_ROOT_ON_PURPOSE.scope((), {
         let (store, wants) = (store.clone(), wants.clone());
         async move {
             if decided {
@@ -3580,12 +3611,14 @@ async fn root_target_step(
                 store.apply(change).await.map(Some)
             }
         }
-    })
+    }))
     .await;
-    assert!(
-        ended.as_ref().is_err_and(|e| e.is_panic()),
-        "the root as a target gave {ended:?}"
-    );
+    let said = match ended {
+        Err(e) if e.is_panic() => e.into_panic(),
+        other => panic!("the root as a target gave {other:?}"),
+    };
+    let said = said.downcast_ref::<String>().expect("a panic with a text");
+    assert!(said.ends_with(NAMES_THE_ROOT), "the caller stops: {said}");
     let mut view = store.view(&wants).await.expect("the store answers");
     take_holds(&mut view, db);
     assert_eq!(view, m.view(&wants, lives.now()), "after a wrong call");
