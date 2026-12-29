@@ -4,8 +4,8 @@
 2026-12-03 (HOLD1634 = a, F2-1634 = a) and 2026-12-10 (COMMIT1634 = a,
 SWAPBACK2-1634 = a, ADOPTBASE1634 = a, BOOTBASE1634, CUTMOVE1634).
 Implementation: holon-space/holon-work #1634. Amended 2026-12-26 — the file of
-a shared page follows the rules of every page file (D2-D9); see
-[ADR 0038](0038-file-sync-core.md).
+a shared page follows the rules of every page file (D2-D5, D8, D9); see
+[ADR 0038](0038-file-sync-core.md). D6 is open in part.
 **Deciders:** Martin
 **Relates to:**
 [Model.md](../Architecture/Model.md) invariant 11 — how the share write-back
@@ -53,9 +53,12 @@ page, because a second exchange could meet a second save.
 text of the open write or the text before it; the slot says whether the write
 landed. It never holds the file.
 
-**D6 is removed.** No file is held. A line whose id belongs to another document
-is a move or a copy like between two normal pages, and a file without a base is
-taken in, so no case is left in which the user must choose first.
+**D6 — Open in part.** The file sync does not hold a file because its base is
+missing, because of an edit beside an open write, or because of a file in the
+slot. When the page is loaded, a file without a base is taken in (D2); D4, D5
+and D8 have the rules for the others. The rule for a line from another document
+in the file of a shared page is open. It must be decided and built before the
+first shared page is used.
 
 **D7 — The container title of a block share is not shared content.** The store
 makes that title from the mount and refuses a change of it. The text of the file
@@ -67,8 +70,8 @@ the slot holds the text that came off, the write landed, and another text in the
 page file is an edit of the user. The sync of the other pages goes on in every
 case.
 
-**D9 — The model.** The rules above are the ones of every page file, and their
-specs know no share: `FileCrash.tla` (a stop between a decision and its
+**D9 — The model.** The rules D2-D5 and D8 are the ones of every page file, and
+their specs know no share: `FileCrash.tla` (a stop between a decision and its
 effect), `FileSlot.tla` (the open write and the slots) and `FileMove.tla`
 (lines that go from one page file to another), in
 `docs/Testing/ModelChecking/`. No spec models a peer beside the file.
@@ -76,9 +79,8 @@ effect), `FileSlot.tla` (the open write and the slots) and `FileMove.tla`
 ## Consequences
 
 - The user can edit a shared page in any editor; the edit reaches peers.
-- An edit of the file goes to all peers without a question.
-- A shared page needs no rule of its own in the core of the file sync. Its
-  document is a matter of the store port: no commit covers two documents.
+- The document of a shared page is a matter of the store port: no commit covers
+  two documents.
 - A disk without an exchange of two files cannot hold a writable page file: the
   write stops with a notice, so no save is lost.
 
@@ -86,5 +88,5 @@ effect), `FileSlot.tla` (the open write and the slots) and `FileMove.tla`
 
 - Read-only shares (the refusal of an outside edit, the file mode): card
   #1703.
-- A move of a line between a normal page and a shared page works in the files.
-  Inside Holon it is refused.
+- The rule for a line from another document in the file of a shared page is
+  open. It must be decided and built before the first shared page is used.

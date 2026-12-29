@@ -157,8 +157,9 @@ worst case is not "LWW per field": create the container with its node
     channel); convergence never travels through the file. The org file of a
     writable shared page is a replica like any other page file: file sync
     takes an outside edit into the shared doc, and the edit reaches every
-    peer without a question. File sync has one set of rules for all pages
-    ([Sync.md](Sync.md#file-sync), [ADR 0037](../adr/0037-shared-page-file-takes-outside-edits.md)).
+    peer. The rules of file sync for a page file hold here too
+    ([Sync.md](Sync.md#file-sync), [ADR 0037](../adr/0037-shared-page-file-takes-outside-edits.md));
+    the rule for a line from another document is open.
     A shared page adds two rules:
     - **One document per change.** A store change writes to one document in
       one commit. No commit covers the global document and a shared one.
