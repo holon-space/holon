@@ -23,12 +23,14 @@ use holon_api::OpOrigin;
 use holon_api::Tags;
 use holon_api::UndoOutcome;
 use holon_api::Value;
+use holon_api::content_canonical::canonicalize_stored_content;
 use holon_api::split_content_marks;
 use holon_core::JoinRefused;
 use holon_core::storage::types::StorageEntity;
 use proptest::prelude::*;
 
 use crate::api::backend_engine::BackendEngine;
+use crate::storage::BLOCK_WRITE_TABLE;
 
 /// A line is named by its place in the page, from 0, when the step begins.
 #[derive(Clone, Debug)]
@@ -201,6 +203,8 @@ impl Counts {
                     "a join into the line it is in",
                     "a join into a deeper line",
                     "a split inside a mark",
+                    "join: a text with a blank at its end from a file",
+                    "split: a text with a blank at its end from a file",
                 ]
                 .map(String::from),
             )
@@ -329,6 +333,23 @@ fn count_step(counts: &Counts, step: &PageStep, before: &[Block], after: &[Block
         } else if above.parent_id != gone.parent_id {
             counts.add("a join into a deeper line".into());
         }
+    }
+}
+
+/// Counts a text with a blank at its end that `step` rewrote or removed.
+fn count_blanks(counts: &Counts, step: &PageStep, before: &Page, after: &Page) {
+    let [before, after] = [&before[0], &after[0]];
+    let stays = |line: &&Block| {
+        after
+            .iter()
+            .any(|a| a.id == line.id && a.content == line.content)
+    };
+    let mut gone = before.iter().filter(|line| !stays(line));
+    if gone.any(|line| in_a_row(line) != line.content) {
+        counts.add(format!(
+            "{}: a text with a blank at its end from a file",
+            step.name()
+        ));
     }
 }
 
@@ -491,7 +512,18 @@ pub async fn write_page(
             set(engine, &line.id, "block_type", name, OpOrigin::Sync).await;
         }
     }
-    let page = read(root).await;
+    let mut page = read(root).await;
+    let rows_only = page.len() == 1;
+    if rows_only {
+        for line in drawn.iter().filter(|line| in_a_row(line) != line.content) {
+            // The operations cut such a text, the file sync writes it as it is.
+            let sql = format!("UPDATE {BLOCK_WRITE_TABLE} SET content = ?1 WHERE id = ?2");
+            let values = [line.content.as_str(), line.id.as_str()].map(|v| v.to_string().into());
+            let written = engine.db_handle().execute(&sql, values.to_vec()).await;
+            assert_eq!(written.expect("the text of a file"), 1, "{}", line.id);
+        }
+        page = read(root).await;
+    }
     for (copy, stored) in page.iter().enumerate() {
         assert_eq!(stored.len(), drawn.len() + 1, "copy {copy}: {stored:?}");
         for (line, stored) in drawn.iter().zip(&stored[1..]) {
@@ -502,6 +534,9 @@ pub async fn write_page(
             // The store adds the kind of the task state.
             expected.properties = stored.properties.clone();
             expected.created_at = stored.created_at;
+            if copy > 0 {
+                expected.content = in_a_row(line);
+            }
             assert_eq!(fields(stored), fields(&expected), "copy {copy} as drawn");
         }
     }
@@ -562,6 +597,27 @@ async fn take(
                 ("mark_json", bold.into()),
             ]);
             try_op(engine, "apply_mark", mark, origin).await
+        }
+    }
+}
+
+/// The text of `line` as an operation leaves it in a row: without the blanks at
+/// its end. The Loro document keeps them.
+fn in_a_row(line: &Block) -> String {
+    canonicalize_stored_content(&line.content, line.content_type == ContentType::Source)
+}
+
+/// The undo of step `k` writes a text that the step wrote, or removed with its
+/// line, into the row again. This cuts blanks that only a file can put there,
+/// so no page from before the step comes back with them.
+fn cut_what_the_undo_writes(pages: &mut [Page], k: usize) {
+    let after = pages[k + 1].last().expect("the rows").clone();
+    for page in &mut pages[..=k] {
+        for line in page.last_mut().expect("the rows") {
+            let now = after.iter().find(|now| now.id == line.id);
+            if now.is_none_or(|now| now.content != line.content) {
+                line.content = in_a_row(line);
+            }
         }
     }
 }
@@ -658,10 +714,17 @@ fn half(line: Block, text: &str, marks: Vec<MarkSpan>, written: &Block) -> Block
 
 /// A join leaves both texts, in their order, in the line above. A split shares
 /// the text between the line and a new one beside it; only blanks at the cut
-/// go. Every other line and field stays. Any other step passes.
+/// go, and in a row the blanks at the end of each text written. Every other
+/// line and field stays. Any other step passes.
 pub fn wrote_the_texts(step: &PageStep, before: &Page, after: &Page) -> Result<(), TestCaseError> {
     let mut expected = before.clone();
-    for (page, after) in expected.iter_mut().zip(after) {
+    let rows = before.len() - 1;
+    for (copy, (page, after)) in expected.iter_mut().zip(after).enumerate() {
+        let write = |lines: &mut [Block]| {
+            for line in lines.iter_mut().filter(|_| copy == rows) {
+                line.content = in_a_row(line);
+            }
+        };
         match *step {
             PageStep::Join(line) => {
                 let above = line_above(page, line + 1);
@@ -669,9 +732,14 @@ pub fn wrote_the_texts(step: &PageStep, before: &Page, after: &Page) -> Result<(
                 let Some(written) = after.iter().find(|line| line.id == target.id) else {
                     return Err(TestCaseError::fail(format!("{step:?} removed its target")));
                 };
-                let text = format!("{}{}", target.content, page[line + 1].content);
+                let text = format!(
+                    "{}{}",
+                    before[0][above].content,
+                    before[0][line + 1].content
+                );
                 let marks = target.marks.clone().unwrap_or_default();
                 page[above] = half(target, &text, marks, written);
+                write(&mut page[above..=above]);
                 page.remove(line + 1);
             }
             PageStep::Split { line, at } => {
@@ -684,7 +752,7 @@ pub fn wrote_the_texts(step: &PageStep, before: &Page, after: &Page) -> Result<(
                 let Some(kept) = kept else {
                     return Err(TestCaseError::fail(format!("{step:?} removed its line")));
                 };
-                let text = old.content.clone();
+                let text = before[0][line + 1].content.clone();
                 let mut letters = text.char_indices().map(|(byte, _)| byte);
                 let cut = letters.nth(at).unwrap_or(text.len());
                 let (left, right) = text.split_at(cut);
@@ -709,6 +777,7 @@ pub fn wrote_the_texts(step: &PageStep, before: &Page, after: &Page) -> Result<(
                     ],
                 };
                 page.splice(line + 1..=line + 1, halves);
+                write(&mut page[line + 1..=line + 2]);
             }
             _ => {}
         }
@@ -1031,9 +1100,10 @@ pub async fn undo_gives_the_page_back(
             "step {k} {step:?} writes nothing"
         );
     }
-    let undo_all = async |when: &str| {
+    let undo_all = async |pages: &mut Vec<Page>, when: &str| {
         for (k, step) in steps.iter().enumerate().rev() {
             let outcome = engine.undo().await;
+            cut_what_the_undo_writes(pages, k);
             same(
                 &pages[k],
                 &read(&root).await,
@@ -1043,7 +1113,12 @@ pub async fn undo_gives_the_page_back(
         }
         Ok(())
     };
-    undo_all("after the steps").await?;
+    if let Expect::WalksBack | Expect::ThereAndBack = case.expect {
+        for (k, step) in steps.iter().enumerate() {
+            count_blanks(counts, step, &pages[k], &pages[k + 1]);
+        }
+    }
+    undo_all(&mut pages, "after the steps").await?;
     for (k, step) in steps.iter().enumerate() {
         let outcome = engine.redo().await;
         let actual = read(&root).await;
@@ -1057,7 +1132,7 @@ pub async fn undo_gives_the_page_back(
             count_step(counts, step, &pages[k][0], &pages[k + 1][0]);
         }
     }
-    undo_all("after the redo").await?;
+    undo_all(&mut pages, "after the redo").await?;
     match outdented {
         Some(line) => {
             outdent_of_a_page_stays(engine, &pages[0], &async || read(&root).await, &line).await
@@ -1192,6 +1267,18 @@ fn lines() -> impl Strategy<Value = Vec<Block>> {
     })
 }
 
+/// Three drawn lines, of which some have a text below the title, as from a
+/// file: each of its lines can end in blanks.
+fn lines_of_a_file() -> impl Strategy<Value = Vec<Block>> {
+    let below = proptest::option::weighted(0.4, "(\n[a-zä]{1,3} {0,2}){1,2}");
+    (lines(), proptest::collection::vec(below, 3)).prop_map(|(mut lines, below)| {
+        for (line, below) in lines.iter_mut().zip(below) {
+            line.content += &below.unwrap_or_default();
+        }
+        lines
+    })
+}
+
 fn any_step() -> impl Strategy<Value = PageStep> {
     let line = || 0..8_usize;
     let text = prop_oneof![3 => text(), 1 => Just("[[t-widget:aa]]".into())];
@@ -1229,7 +1316,7 @@ fn any_step() -> impl Strategy<Value = PageStep> {
 fn walks() -> impl Strategy<Value = Case> {
     let other = proptest::option::weighted(0.25, proptest::sample::select(other_kinds().to_vec()));
     let steps = proptest::collection::vec(any_step(), 1..=8);
-    (lines(), other, 0..3_usize, steps).prop_map(|(mut lines, other, at, mut steps)| {
+    (lines_of_a_file(), other, 0..3_usize, steps).prop_map(|(mut lines, other, at, mut steps)| {
         if let Some((_, other)) = other {
             lines[at] = other;
         }
@@ -1278,7 +1365,7 @@ pub fn cases(kind: Kind) -> BoxedStrategy<Case> {
     }
     if let Kind::Split = kind {
         let foreign = proptest::option::of((0..11_usize, 0..3_usize));
-        return (lines(), 0..3_usize, 0..9_usize, foreign)
+        return (lines_of_a_file(), 0..3_usize, 0..12_usize, foreign)
             .prop_map(move |(lines, line, at, foreign)| {
                 let new = match at == 0 || lines[line].content.is_empty() {
                     true => line,
@@ -1322,7 +1409,7 @@ pub fn cases(kind: Kind) -> BoxedStrategy<Case> {
         Kind::Join => PageStep::Join(line),
         Kind::Split | Kind::RefusedJoin | Kind::Steps => unreachable!("drawn above"),
     });
-    (lines(), step)
+    (lines_of_a_file(), step)
         .prop_map(move |(lines, step)| case(lines, step, Expect::ThereAndBack))
         .boxed()
 }
@@ -1693,7 +1780,63 @@ pub fn examples(kind: Kind) -> Vec<Case> {
         .collect(),
     };
     cases.extend(task_word_examples(kind));
+    cases.extend(file_examples(kind));
     cases
+}
+
+/// Lines with blanks at the ends of their text, which only a file brings into a
+/// store without Loro.
+fn file_examples(kind: Kind) -> Vec<Case> {
+    let lines = || {
+        vec![
+            plain("one\nupper "),
+            plain("title\nwords \nlast "),
+            plain("three"),
+        ]
+    };
+    let source = Block {
+        content_type: ContentType::Source,
+        source_language: Some("python".parse().expect("a language")),
+        ..plain("  if a: \n    b ")
+    };
+    let split = PageStep::Split { line: 1, at: 3 };
+    let case = |name: &str, lines, steps, expect| Case {
+        name: format!("from a file: {name}"),
+        lines,
+        steps,
+        expect,
+    };
+    use Expect::*;
+    match kind {
+        Kind::Delete => vec![case(
+            "a line",
+            lines(),
+            vec![PageStep::Delete(1)],
+            ThereAndBack,
+        )],
+        Kind::Join => vec![case(
+            "two texts",
+            lines(),
+            vec![PageStep::Join(1)],
+            ThereAndBack,
+        )],
+        Kind::Split => vec![
+            case("in the title", lines(), vec![split], ThereAndBack),
+            case(
+                "in a source block",
+                vec![source],
+                vec![PageStep::Split { line: 0, at: 8 }],
+                ThereAndBack,
+            ),
+        ],
+        Kind::Steps => vec![case(
+            "Enter, then Backspace in the line below",
+            lines(),
+            vec![split, PageStep::Join(1)],
+            WalksBack,
+        )],
+        Kind::RefusedJoin => Vec::new(),
+    }
 }
 
 /// A text with a task word in front, in lines of any state.
