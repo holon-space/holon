@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use holon_integration_tests::pbt::composed::boot_phases::measure;
+use holon_integration_tests::pbt::composed::boot_phases::print_costs;
 use holon_integration_tests::pbt::composed::boot_phases::wait_for_rest;
 use holon_integration_tests::pbt::composed::harness::ComposedSut;
 use holon_integration_tests::pbt::composed::snapshot_boot::BootKey;
@@ -599,32 +599,29 @@ fn boot_phase_costs() {
     let rest = || wait_for_rest(std::time::Duration::from_millis(500));
     let state = wide_e2e_ref();
     for start in ["new store, first of the process", "new store"] {
-        let (sut, costs) = measure(|| {
+        let sut = print_costs(start, || {
             let sut = ComposedSut::<WideE2E>::init_test(&state);
             rest();
             sut
         });
-        eprint!("{}", costs.lines(start));
         origins(start);
         drop(sut);
     }
 
-    let template = BootTemplate::build(&state);
+    let template = print_costs("template build", || BootTemplate::build(&state));
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (session, costs) = measure(|| {
+    let session = print_costs("unchanged store", || {
         let session = runtime.block_on(restore_session(&state, template.snapshot()));
         rest();
         session
     });
-    eprint!("{}", costs.lines("unchanged store"));
     runtime.block_on(session.shut_down_to_snapshot());
 
-    let (sut, costs) = measure(|| {
+    let sut = print_costs("restored case", || {
         let sut = ComposedSut::<WideE2E>::init_restored(&template, &state);
         rest();
         sut
     });
-    eprint!("{}", costs.lines("restored case"));
     origins("restored case");
     drop(sut);
 }

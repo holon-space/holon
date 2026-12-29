@@ -831,8 +831,10 @@ impl SpanCollector {
 
             #[cfg(feature = "pbt")]
             let registry = registry.with(
-                crate::pbt::composed::boot_phases::BootPhaseLayer
-                    .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+                crate::pbt::composed::boot_phases::BootPhaseLayer(
+                    &crate::pbt::composed::boot_phases::METER,
+                )
+                .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
             );
 
             // tokio-console async-wait profiler. `spawn()` starts the gRPC
