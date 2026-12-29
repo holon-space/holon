@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use holon::core::sql_write_authority::SqlWriteAuthority;
 use holon::storage::BLOCK_WRITE_TABLE;
@@ -204,9 +205,10 @@ fn an_undo_does_not_depend_on_the_row_that_lags() {
     });
 }
 
-/// The page in the document, then in the rows that follow it.
+/// The page in the document, then in the rows that follow it. Its file is not
+/// read, and the file sync pauses between two writes of one file.
 pub(crate) async fn page(app: &TestEnvironment, root: &EntityUri) -> Page {
-    app.settle().await;
+    app.wait_for_loro_quiescence(Duration::from_secs(60)).await;
     let store = app.loro_doc_store().expect("a Loro session").clone();
     let document = LoroBlockOperations::new(store, Arc::new(holon_api::SystemClock));
     let rows = SqlWriteAuthority::new(app.engine().db_handle().clone());
