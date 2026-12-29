@@ -226,6 +226,8 @@ mod faults {
             ])
             .env("HOLON_PLANTED_FAULT", format!("holon-file-sync::{fault}"))
             .env("HOLON_PLANTED_FAULT_HITS", &hits)
+            // A red on purpose leaves no saved case in the tree.
+            .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1")
             .output()
             .unwrap();
         let out = String::from_utf8_lossy(&child.stdout);
