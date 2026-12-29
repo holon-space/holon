@@ -1,5 +1,5 @@
-//! A person types over a whole line or page name whose text carries format
-//! signs. The store then holds the typed text and no letter of the old one.
+//! A person types over, or on behind, a line or page name whose text carries
+//! format signs. The store then holds the text that the editor shows.
 //!
 //! Booted on the editor leg of the GPUI app ([`EditorLeg::Dispatch`]).
 //!
@@ -13,12 +13,15 @@ use std::time::Duration;
 use holon_api::DEFAULT_DOC_BLOCK_ID;
 use holon_api::EntityUri;
 use holon_api::Value;
+use holon_api::query_engine::EditorSource;
 use holon_core::WriteAuthorityReads;
 use holon_frontend::editor_source::vocabulary_for_block;
 use holon_frontend::editor_view_model::EditorViewModel;
 use holon_frontend::editor_view_model::dispatch_text_change;
 use holon_frontend::reactive::BuilderServices;
 use holon_frontend::reactive::ReactiveEngine;
+use holon_frontend::user_driver::UserDriver;
+use holon_org_format::extract_block_marks;
 use holon_pbt_core::BootFault;
 use holon_pbt_core::EditorLeg;
 use holon_pbt_core::capabilities::IntegrationConnectTiming;
@@ -40,19 +43,24 @@ enum Way {
     /// All text selected, so the first letter replaces it. The editor is
     /// seeded as a mount seeds it: with the marks and the task keywords.
     Replaced,
-    /// As [`Way::Replaced`], but the editor knows neither marks nor keywords.
-    ReplacedInBareEditor,
+    /// As [`Way::Replaced`], but the letters go behind the text.
+    Appended,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Place {
     Line,
     PageName,
+    /// Each two texts are two lines, which Backspace joins to one line.
+    Joined,
+    /// Enter cuts the one text behind its first letter; the second half is
+    /// typed into.
+    Split,
 }
 
 fn vault(place: Place, texts: &[String]) -> Vec<(String, String)> {
     match place {
-        Place::Line => {
+        Place::Line | Place::Joined | Place::Split => {
             let lines: String = texts
                 .iter()
                 .enumerate()
@@ -71,12 +79,29 @@ fn vault(place: Place, texts: &[String]) -> Vec<(String, String)> {
     }
 }
 
-async fn editor(
-    reactive: &ReactiveEngine,
-    authority: &dyn WriteAuthorityReads,
-    way: Way,
-    id: &EntityUri,
-) -> EditorViewModel {
+/// The row of `id` once it holds `content`, when one is named.
+async fn row(reactive: &ReactiveEngine, id: &EntityUri, content: Option<&str>) -> EditorSource {
+    let query = reactive.query_engine().expect("a session with SQL");
+    let read = async {
+        loop {
+            let row = query
+                .block_editor_source_by_id(id)
+                .await
+                .expect("read the row");
+            if let Some(row) = row
+                && content.is_none_or(|content| row.content.as_deref() == Some(content))
+            {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, read)
+        .await
+        .unwrap_or_else(|_| panic!("the row of {id} does not hold {content:?} within {LIMIT:?}"))
+}
+
+async fn editor(reactive: &ReactiveEngine, id: &EntityUri) -> EditorViewModel {
     let context = HashMap::from([("id".to_string(), Value::String(id.to_string()))]);
     let mut vm = EditorViewModel::new(
         Vec::new(),
@@ -85,32 +110,17 @@ async fn editor(
         "content".into(),
         String::new(),
     );
-    let seed = match way {
-        Way::ReplacedInBareEditor => {
-            let content = stored(authority, id).await;
-            vm.project_authority(&content, &[], None)
-        }
-        Way::Replaced => {
-            let source = reactive
-                .query_engine()
-                .expect("a session with SQL")
-                .block_editor_source_by_id(id)
-                .await
-                .expect("read the row")
-                .expect("the row is there");
-            let vocabulary = vocabulary_for_block(reactive, id)
-                .await
-                .expect("read the task keywords")
-                .expect("a session with SQL");
-            vm.set_task_vocabulary(vocabulary);
-            vm.project_authority(
-                &source.content.expect("a line has text"),
-                &source.marks,
-                source.task_state.as_deref(),
-            )
-        }
-        Way::Backspaced => unreachable!("the headless editor has its own view model"),
-    };
+    let vocabulary = vocabulary_for_block(reactive, id)
+        .await
+        .expect("read the task keywords")
+        .expect("a session with SQL");
+    vm.set_task_vocabulary(vocabulary);
+    let row = row(reactive, id, None).await;
+    let seed = vm.project_authority(
+        &row.content.expect("a line has text"),
+        &row.marks,
+        row.task_state.as_deref(),
+    );
     vm.set_buffer_from_authority(&seed, 0);
     vm
 }
@@ -124,38 +134,16 @@ async fn stored(authority: &dyn WriteAuthorityReads, id: &EntityUri) -> String {
         .content
 }
 
-/// Type `typed` over the text of `id`; returns the text the editor showed.
-async fn type_over(
-    app: &HeadlessFrontendComponent,
-    authority: &dyn WriteAuthorityReads,
-    way: Way,
-    id: &EntityUri,
-    typed: &str,
-) -> String {
-    let reactive = app.reactive();
-    let shown = match way {
-        Way::Backspaced => {
-            reactive.set_focus(Some(id.clone()));
-            app.driver_concrete()
-                .seed_focused_editor(id)
-                .await
-                .expect("open the editor");
-            let shown = app.editor_live_text(id).expect("the editor is open");
-            app.apply_delete_backward(shown.chars().count()).await;
-            app.apply_type_chars(typed).await;
-            shown
-        }
-        Way::Replaced | Way::ReplacedInBareEditor => {
-            let mut vm = editor(&reactive, authority, way, id).await;
-            let shown = vm.buffer().to_string();
-            for (at, letter) in typed.char_indices() {
-                dispatch_text_change(&mut vm, reactive.as_ref(), &typed[..at + letter.len_utf8()])
-                    .expect("the editor takes the key")
-                    .expect("a key sends a write");
-            }
-            shown
-        }
-    };
+async fn open(app: &HeadlessFrontendComponent, id: &EntityUri) -> String {
+    app.reactive().set_focus(Some(id.clone()));
+    app.driver_concrete()
+        .seed_focused_editor(id)
+        .await
+        .expect("open the editor");
+    app.editor_live_text(id).expect("the editor is open")
+}
+
+async fn answered(reactive: &ReactiveEngine) {
     let journal = reactive.ui_state().dispatch_journal();
     tokio::time::timeout(LIMIT, async {
         while !(journal.pending().is_empty() && journal.open_chains() == 0) {
@@ -163,8 +151,86 @@ async fn type_over(
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("the keys in {id} have no answer within {LIMIT:?}"));
-    shown
+    .unwrap_or_else(|_| panic!("the keys have no answer within {LIMIT:?}"));
+}
+
+/// Type `typed` into `id`; returns the text the editor showed before and the
+/// one it shows after.
+async fn type_into(
+    app: &HeadlessFrontendComponent,
+    way: Way,
+    id: &EntityUri,
+    typed: &str,
+) -> (String, String) {
+    let reactive = app.reactive();
+    let texts = match way {
+        Way::Backspaced => {
+            let shown = open(app, id).await;
+            app.apply_delete_backward(shown.chars().count()).await;
+            app.apply_type_chars(typed).await;
+            (shown, typed.to_string())
+        }
+        Way::Replaced | Way::Appended => {
+            let mut vm = editor(&reactive, id).await;
+            let shown = vm.buffer().to_string();
+            let mut text = match way {
+                Way::Appended => shown.clone(),
+                _ => String::new(),
+            };
+            for letter in typed.chars() {
+                text.push(letter);
+                dispatch_text_change(&mut vm, reactive.as_ref(), &text)
+                    .expect("the editor takes the key")
+                    .expect("a key sends a write");
+            }
+            (shown, text)
+        }
+    };
+    answered(&reactive).await;
+    texts
+}
+
+/// The blocks to type into, once `place` is made of the lines of the vault.
+async fn targets(
+    app: &HeadlessFrontendComponent,
+    authority: &dyn WriteAuthorityReads,
+    place: Place,
+    texts: &[String],
+) -> Vec<EntityUri> {
+    let reactive = app.reactive();
+    let mut ids: Vec<EntityUri> = (0..texts.len())
+        .map(|n| EntityUri::block(&format!("typed-over-{n}")))
+        .collect();
+    match place {
+        Place::Line => {}
+        Place::PageName => {
+            ids.push(EntityUri::parse(DEFAULT_DOC_BLOCK_ID).expect("a block id"));
+        }
+        Place::Joined => {
+            for (pair, texts) in ids.chunks(2).zip(texts.chunks(2)) {
+                open(app, &pair[1]).await;
+                app.apply_move_cursor(0).await;
+                app.apply_delete_backward(1).await;
+                row(&reactive, &pair[0], Some(&texts.concat())).await;
+            }
+            ids = ids.into_iter().step_by(2).collect();
+        }
+        Place::Split => {
+            open(app, &ids[0]).await;
+            app.apply_move_cursor(1).await;
+            app.driver_concrete()
+                .send_raw_keystroke("enter", &[])
+                .await
+                .expect("press Enter");
+            answered(&reactive).await;
+            let page = EntityUri::block("typed-over-page");
+            let lines = authority.children(&page).await.expect("the lines");
+            ids = lines.into_iter().filter(|id| *id != ids[0]).collect();
+            assert_eq!(ids.len(), 1, "Enter makes one new line");
+            row(&reactive, &ids[0], Some(&texts[0][1..])).await;
+        }
+    }
+    ids
 }
 
 fn check(way: Way, place: Place, texts: &[String]) -> Result<(), String> {
@@ -188,25 +254,21 @@ fn check(way: Way, place: Place, texts: &[String]) -> Result<(), String> {
         )
         .await;
         let authority = app.injector().resolve::<dyn WriteAuthorityReads>();
-        let mut ids: Vec<EntityUri> = (0..texts.len())
-            .map(|n| EntityUri::block(&format!("typed-over-{n}")))
-            .collect();
-        if matches!(place, Place::PageName) {
-            ids.push(EntityUri::parse(DEFAULT_DOC_BLOCK_ID).expect("a block id"));
-        }
+        let ids = targets(&app, authority.as_ref(), place, texts).await;
         let mut wrong = Vec::new();
         for (id, first) in ids.iter().zip('a'..='z') {
             // A first letter of its own keeps two pages from one name.
             let typed = format!("{first} typed twice");
             let before = stored(authority.as_ref(), id).await;
-            let shown = type_over(&app, authority.as_ref(), way, id, &typed).await;
+            let (shown, text) = type_into(&app, way, id, &typed).await;
             let after = stored(authority.as_ref(), id).await;
+            let (wanted, _) = extract_block_marks(&text);
             let row = format!(
-                "{way:?} {place:?} {id}: stored {before:?}, shown {shown:?}, typed {typed:?}, \
-                 then stored {after:?}"
+                "{way:?} {place:?} {id}: stored {before:?}, shown {shown:?}, then shown \
+                 {text:?}, stored {after:?}, wanted {wanted:?}"
             );
             eprintln!("[typed-over] {row}");
-            if after != typed {
+            if after != wanted {
                 wrong.push(row);
             }
         }
@@ -223,6 +285,8 @@ fn check_fixed(way: Way, place: Place) {
         Place::Line => &FIXED[..],
         // The seeded default page is there under this name already.
         Place::PageName => &FIXED[1..],
+        Place::Joined => &["__in", "it__", "**bo", "ld**", "plain", "words"][..],
+        Place::Split => &["a__init__"][..],
     };
     let texts: Vec<String> = texts.iter().map(|text| text.to_string()).collect();
     check(way, place, &texts).unwrap_or_else(|e| panic!("{e}"));
@@ -239,8 +303,8 @@ fn fixed_lines_replaced_hold_the_typed_text() {
 }
 
 #[test]
-fn fixed_lines_replaced_in_a_bare_editor_hold_the_typed_text() {
-    check_fixed(Way::ReplacedInBareEditor, Place::Line);
+fn fixed_lines_typed_on_hold_the_shown_text() {
+    check_fixed(Way::Appended, Place::Line);
 }
 
 #[test]
@@ -249,33 +313,78 @@ fn fixed_page_names_replaced_hold_the_typed_text() {
 }
 
 #[test]
-fn fixed_page_names_replaced_in_a_bare_editor_hold_the_typed_text() {
-    check_fixed(Way::ReplacedInBareEditor, Place::PageName);
+fn fixed_page_names_typed_on_hold_the_shown_text() {
+    check_fixed(Way::Appended, Place::PageName);
+}
+
+#[test]
+fn fixed_joined_lines_backspaced_and_typed_hold_the_typed_text() {
+    check_fixed(Way::Backspaced, Place::Joined);
+}
+
+#[test]
+fn fixed_joined_lines_replaced_hold_the_typed_text() {
+    check_fixed(Way::Replaced, Place::Joined);
+}
+
+#[test]
+fn fixed_joined_lines_typed_on_hold_the_shown_text() {
+    check_fixed(Way::Appended, Place::Joined);
+}
+
+#[test]
+fn fixed_split_line_replaced_holds_the_typed_text() {
+    check_fixed(Way::Replaced, Place::Split);
+}
+
+fn a_sign() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(vec!["*", "/", "_", "=", "~", "+", "**", "//", "__"])
 }
 
 fn a_line() -> impl Strategy<Value = String> {
-    let signs = prop::sample::select(vec!["*", "/", "_", "=", "~", "+", "**", "//", "__"]);
     prop_oneof![
-        4 => (signs, "[a-z]{1,6}", "( [a-z]{1,4})?")
+        4 => (a_sign(), "[a-z]{1,6}", "( [a-z]{1,4})?")
             .prop_map(|(sign, word, rest)| format!("{sign}{word}{sign}{rest}")),
         1 => "[a-z]{1,6}(_[a-z]{1,6}){1,3}",
         1 => "[a-z]{2,6}".prop_map(|page| format!("[[{page}]]")),
     ]
 }
 
+fn a_joined_line() -> impl Strategy<Value = [String; 2]> {
+    (a_sign(), "[a-z]{1,4}", "[a-z]{1,4}")
+        .prop_map(|(sign, left, right)| [format!("{sign}{left}"), format!("{right}{sign}")])
+}
+
+fn a_way() -> impl Strategy<Value = Way> {
+    prop::sample::select(vec![Way::Backspaced, Way::Replaced, Way::Appended])
+}
+
 /// Each case boots an app, so few cases with several lines each.
-#[test]
-fn drawn_lines_typed_over_hold_the_typed_text() {
-    let config = ProptestConfig {
+fn few_cases() -> ProptestConfig {
+    ProptestConfig {
         cases: 6,
         max_shrink_iters: 30,
         failure_persistence: None,
         ..ProptestConfig::default()
-    };
-    proptest!(config, |(
-        way in prop::sample::select(vec![Way::Backspaced, Way::Replaced]),
+    }
+}
+
+#[test]
+fn drawn_lines_hold_the_shown_text() {
+    proptest!(few_cases(), |(
+        way in a_way(),
         lines in prop::collection::vec(a_line(), 1..=8),
     )| {
         check(way, Place::Line, &lines).map_err(TestCaseError::fail)?;
+    });
+}
+
+#[test]
+fn drawn_joined_lines_hold_the_shown_text() {
+    proptest!(few_cases(), |(
+        way in a_way(),
+        lines in prop::collection::vec(a_joined_line(), 1..=5),
+    )| {
+        check(way, Place::Joined, &lines.concat()).map_err(TestCaseError::fail)?;
     });
 }

@@ -29,7 +29,6 @@ use opentelemetry::trace::SpanId;
 use opentelemetry_sdk::trace::SpanData;
 
 use super::interaction_trace_connectivity::descendants_of;
-use super::interaction_trace_connectivity::pick_target;
 use super::interaction_trace_connectivity::reachable_with_links;
 
 const KEY: &str = "interaction.key";
@@ -49,6 +48,18 @@ pub(super) fn trace_id(span: &SpanData) -> String {
     format!("{:032x}", span.span_context.trace_id())
 }
 
+async fn start_on_the_document(env: &TestEnvironment) {
+    env.write_org_file(DOC_FILE, &doc_org())
+        .await
+        .expect("seed the key-trace document");
+    env.start_app(true).await.expect("start_app");
+    for (id, _) in BLOCKS {
+        env.wait_for_block(id, DEADLINE)
+            .await
+            .unwrap_or_else(|hung| panic!("{id} must ingest on boot: {hung}"));
+    }
+}
+
 /// Boot without the cell registry, as GPUI does, and run `scenario`.
 fn on_gpui_wiring<F, Fut>(scenario: F)
 where
@@ -63,15 +74,7 @@ where
     let runtime = Arc::new(builder.build().expect("tokio runtime"));
     runtime.clone().block_on(async move {
         let env = TestEnvironment::new(runtime.clone()).unwrap();
-        env.write_org_file(DOC_FILE, &doc_org())
-            .await
-            .expect("seed the key-trace document");
-        env.start_app(true).await.expect("start_app");
-        for (id, _) in BLOCKS {
-            env.wait_for_block(id, DEADLINE)
-                .await
-                .unwrap_or_else(|hung| panic!("{id} must ingest on boot: {hung}"));
-        }
+        start_on_the_document(&env).await;
         let reactive = env
             .reactive_engine
             .get()
@@ -441,8 +444,8 @@ async fn typed_content(env: &TestEnvironment, block: &str, texts: &[&str]) -> St
 fn boot_and_type(runtime: Arc<tokio::runtime::Runtime>, texts: &'static [&'static str]) -> String {
     runtime.clone().block_on(async move {
         let env = TestEnvironment::new(runtime.clone()).unwrap();
-        env.start_app(true).await.expect("start_app");
-        let block = pick_target(&env.session_arc()).await;
+        start_on_the_document(&env).await;
+        let block = format!("block:{}", BLOCKS[0].0);
         typed_content(&env, &block, texts).await
     })
 }
