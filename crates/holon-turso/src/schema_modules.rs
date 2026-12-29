@@ -702,7 +702,7 @@ pub fn fixed_views() -> Vec<FixedView> {
 
 /// The schema files of the tables the [`fixed_views`] read.
 #[cfg(target_family = "unix")]
-pub(crate) fn fixed_view_tables_sql() -> impl Iterator<Item = &'static str> {
+pub fn fixed_view_tables_sql() -> impl Iterator<Item = &'static str> {
     [
         block_raw_schema_sql(),
         include_str!("../sql/schema/block_requires.sql"),

@@ -41,10 +41,13 @@ use holon_file_sync::store_port::Wants;
 use holon_file_sync::types::ChangeNo;
 use holon_file_sync_ports::loro_store::ProjectedRows;
 use holon_file_sync_ports::sql_store::SqlStore;
+use holon_turso::matview_manager::drop_named_view;
+use holon_turso::matview_manager::reconcile_named_view;
 use holon_turso::schema_module::SchemaModule;
 use holon_turso::schema_modules::BlockSchemaModule;
 use holon_turso::schema_modules::CoreSchemaModule;
 use holon_turso::schema_modules::LinkSchemaModule;
+use holon_turso::schema_modules::fixed_views;
 use holon_turso::turso::DbHandle;
 use holon_turso::turso::TursoBackend;
 use holon_turso::turso::TxNext;
@@ -588,7 +591,9 @@ async fn reopen(db: Db, path: &Path) -> Db {
     while file.strong_count() > 0 {
         tokio::task::yield_now().await;
     }
-    open_file(path).await
+    let db = open_file(path).await;
+    setup(&db.handle).await;
+    db
 }
 
 /// A write of another writer, put into the queue of the store now: it runs
@@ -3638,7 +3643,6 @@ async fn rebuild(db: Db, path: &Path, m: &Model, lives: &mut Lives) -> Db {
         .await
         .expect("spoil the engine format record");
     let db = reopen(db, path).await;
-    setup(&db.handle).await;
     let empty = on_disk(&db.handle).await.0;
     assert!(empty.rows.is_empty(), "after the rebuild: {empty:?}");
     lives.next_life();
@@ -3672,7 +3676,14 @@ async fn rebuild(db: Db, path: &Path, m: &Model, lives: &mut Lives) -> Db {
     db
 }
 
+/// Leaves out the fixed views that an open adds to a file with lines: beside
+/// them the engine refuses most of the damage that [`spoil`] writes.
 pub async fn setup(db: &DbHandle) {
+    for view in fixed_views() {
+        drop_named_view(db, &view.name)
+            .await
+            .expect("drop a fixed view");
+    }
     CoreSchemaModule
         .ensure_schema(db)
         .await
@@ -3686,22 +3697,21 @@ pub async fn setup(db: &DbHandle) {
         .await
         .expect("link schema");
     // The counter of `Done` moves only when a view sees the change.
-    db.execute_ddl(
-        "CREATE MATERIALIZED VIEW probe_blocks AS SELECT id, parent_id, sort_key, content, \
-         content_type, source_language, source_name, properties, marks, collapsed, widget_only, \
-         block_type, _change_origin FROM block_raw",
-    )
-    .await
-    .expect("probe of block_raw");
-    db.execute_ddl("CREATE MATERIALIZED VIEW probe_tags AS SELECT block_id, tag FROM block_tags")
-        .await
-        .expect("probe of block_tags");
-    db.execute_ddl(
-        "CREATE MATERIALIZED VIEW probe_advice AS SELECT anchor_id, lesson_id \
-         FROM advice_suppressed",
-    )
-    .await
-    .expect("probe of advice_suppressed");
+    for (name, select) in [
+        (
+            "probe_blocks",
+            "SELECT id, parent_id, sort_key, content, content_type, source_language, \
+             source_name, properties, marks, collapsed, widget_only, block_type, _change_origin \
+             FROM block_raw",
+        ),
+        ("probe_tags", "SELECT block_id, tag FROM block_tags"),
+        (
+            "probe_advice",
+            "SELECT anchor_id, lesson_id FROM advice_suppressed",
+        ),
+    ] {
+        reconcile_named_view(db, name, select).await.expect(name);
+    }
 }
 
 /// After a new open: the disk and a view hold the tree, in the same life.

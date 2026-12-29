@@ -16,6 +16,9 @@ use holon_advice::reconcile_advice_rule;
 use holon_api::EntityName;
 use holon_turso::matview_manager::drop_named_view;
 use holon_turso::matview_manager::reconcile_named_view;
+use holon_turso::schema_modules::fixed_view_tables_sql;
+use holon_turso::schema_modules::fixed_views;
+use holon_turso::sql_utils::sql_statements;
 use holon_turso::turso::DbHandle;
 use holon_turso::turso::TursoBackend;
 use proptest::prelude::*;
@@ -31,7 +34,7 @@ const BLOCKS: usize = 5;
 
 type Row = (String, String, i64);
 
-/// A database file with the two tables a rule reads.
+/// A database file with the tables of the product.
 struct Store {
     folder: tempfile::TempDir,
     starts: usize,
@@ -55,17 +58,26 @@ impl Store {
         let file = TursoBackend::open_database(file).expect("open the database");
         let events = tokio::sync::broadcast::channel(1024).0;
         let (backend, db) = TursoBackend::new(file, events).expect("backend");
-        for ddl in [
-            "CREATE TABLE IF NOT EXISTS block_raw (id TEXT PRIMARY KEY, block_type TEXT, \
-             properties TEXT)",
-            "CREATE TABLE IF NOT EXISTS block_tags (block_id TEXT NOT NULL, tag TEXT NOT NULL, \
-             PRIMARY KEY (block_id, tag))",
-            "CREATE INDEX IF NOT EXISTS idx_block_tags_tag ON block_tags(tag)",
-        ] {
+        for ddl in fixed_view_tables_sql().flat_map(sql_statements) {
             db.execute_ddl(ddl).await.expect(ddl);
         }
+        // The worlds hold tags without their block.
+        let off = "PRAGMA foreign_keys = OFF";
+        db.execute(off, vec![]).await.expect(off);
         db.transition_to_ready().await.expect("ready");
         (backend, db)
+    }
+
+    /// Without these views the next open takes the file for one of an old build
+    /// and copies its rows into a new file, without the view of the rule.
+    async fn add_fixed_views(&self) {
+        for view in fixed_views() {
+            let made = reconcile_named_view(&self.db, &view.name, &view.select).await;
+            made.expect("a fixed view");
+            for index in view.index_statements() {
+                self.db.execute_ddl(&index).await.expect("its index");
+            }
+        }
     }
 
     /// Opens a copy of the files: one process keeps an open database by its
@@ -418,7 +430,10 @@ async fn write(db: &DbHandle, there: &mut BTreeSet<usize>, changes: &[Change]) {
             Change::Block(id, Some((kind, status))) => {
                 let properties = status.map_or("{}".into(), |s| format!("{{\"status\":{s}}}"));
                 sql.push(if there.insert(*id) {
-                    format!("INSERT INTO block_raw VALUES ('b{id}', '{kind}', '{properties}')")
+                    format!(
+                        "INSERT INTO block_raw (id, block_type, properties) \
+                         VALUES ('b{id}', '{kind}', '{properties}')"
+                    )
                 } else {
                     format!(
                         "UPDATE block_raw SET block_type = '{kind}', properties = '{properties}' \
@@ -439,6 +454,7 @@ async fn reconcile(db: &DbHandle, rule: &AdviceRule) -> Result<ReconcileOutcome,
 
 async fn check(case: &Case, reached: &Cell<Reached>) -> Result<(), String> {
     let mut store = Store::new().await;
+    store.add_fixed_views().await;
     let mut there = BTreeSet::new();
     write(&store.db, &mut there, &case.world).await;
     let without_a_rule = store.names("1").await;
