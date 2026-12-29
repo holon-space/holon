@@ -141,6 +141,8 @@ File sync keeps each page file and its page in the store equal. The rules are th
 
 **An edit goes before the work of a start.** The page that a person edits is written before the pages and files that wait since the start. Edits without a pause do not hold that work back for ever: writes and the waiting work take turns (`start_has_the_turn` and `backlog_has_the_turn` in `crates/holon-file-sync/src/net/def.rs`).
 
+**A file that Holon only reads holds back nobody.** All looks and follows of these files share one turn (`OnlyReadTurn`), and the files that Holon writes too have turns of their own. The start waits only for the first look at a file that Holon writes too. A stop waits for at most the one look or follow that runs: the record of a file keeps what it owes, and the next start goes on. A new page waits for its first file only while a listed file that Holon writes too can be its home (`HomeWaits`). The page of such a read-only file is known from the path, so it gets no second file, also before the look (`OnlyReadPage`).
+
 **Only a listing proves that a file is gone.** A read error, a folder that is not there or a vault without its hidden folder .holon proves nothing. When all known files go together, their pages stay and a notice names the files.
 
 **A store change lands whole or not at all.** `StorePort::apply` compares each expected value before the first write. The writes go to one document in one commit. When a value differs, the core reads again and decides again.
@@ -645,7 +647,7 @@ prevents lost updates:
 1. Turso loads from disk (instant, local)
 2. Loro loads CRDT state from disk (includes offline P2P changes)
 3. File sync takes its first look at each vault file, compares it with its base and writes the changes of the file to the store
-4. The default layout is seeded, only after each file had its first look (`boot_seed` in `crates/holon-app/src/wiring.rs`). Then `seed_and_project_default_layout` flushes the projection, so the changes of the files and the layout are in SQL
+4. The default layout is seeded, only after each file that Holon writes too had its first look (`boot_seed` in `crates/holon-app/src/wiring.rs`). Then `seed_and_project_default_layout` flushes the projection, so the changes of the files and the layout are in SQL
 5. The sync gate opens. `LoroSyncController` starts its reconcile loop, or it starts after a time limit with an error in the log (`wait_for_boot_gate`)
 
 **An everyday start does not hold step 5.** When Loro holds each version that the records of File sync name, and all that SQL got from it, the projection starts before step 3 (`ProjectionGate`). So an edit shows at once, and does not wait for the first looks. Any other start keeps the order above: the first pass of the projection deletes each SQL row that Loro lacks.

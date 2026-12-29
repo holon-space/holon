@@ -549,7 +549,8 @@ pub struct FileSync {
     saved_again_later: BTreeSet<FileKey>,
     running: BTreeMap<EffectId, Running>,
     next_id: u64,
-    /// Files of the first listing without their first look.
+    /// Files of the first listing that Holon writes too, without their first
+    /// look.
     first_looks: Option<BTreeSet<FileKey>>,
     /// Pages of the loaded rows whose file and store were not at rest together
     /// since the start.
@@ -1179,8 +1180,8 @@ impl FileSync {
             .collect()
     }
 
-    /// Each file of the first listing since the start had its first look, or
-    /// this look hangs.
+    /// Each file of the first listing since the start that Holon writes too had
+    /// its first look, or this look hangs.
     pub fn first_looks_done(&self) -> bool {
         planted_faults::fault!(
             "holon-file-sync::the-first-looks-are-done-before-the-first-listing",
@@ -1975,7 +1976,11 @@ impl FileSync {
         self.go_on(requests, ended, || format!("the end of {run:?}"));
         self.slots_not_known(requests, &slots, false);
         self.moved_lines(requests, &records, false);
-        if let Some(pool) = pool_of(&run.transition) {
+        let pool = match &*run.transition {
+            LOOK | FOLLOW if self.is_only_read(&run.subject) => Some(ONLY_READ_TURN),
+            other => pool_of(other),
+        };
+        if let Some(pool) = pool {
             self.put(requests, pool, POOL_SUBJECT, Content::new());
         }
     }
@@ -1989,7 +1994,22 @@ impl FileSync {
             .collect()
     }
 
+    fn is_only_read(&self, file: &str) -> bool {
+        self.token(ONLY_READ, file).is_some()
+    }
+
     fn put(&mut self, requests: &mut Vec<EffectRequest>, place: &str, subject: &str, c: Content) {
+        // Its first work stands in the right line.
+        if matches!(place, FILE_HINT | FOLLOW_OWED)
+            && !self.is_only_read(subject)
+            && planted_faults::fault!(
+                "holon-file-sync::files-that-holon-only-reads-take-the-turns-of-the-others",
+                !self.format.writes(&file_key(subject)),
+                false
+            )
+        {
+            self.put(requests, ONLY_READ, subject, Content::new());
+        }
         self.row_written(place, subject, &c);
         let slot = (place == SLOT).then(|| (subject.to_string(), c.clone()));
         let record = (place == RECORD).then(|| (subject.to_string(), has_moved(&c)));
@@ -2100,7 +2120,16 @@ impl FileSync {
 
     /// Call it when the listing, the last look or the record of a file changed.
     fn count_home(&mut self, file: &FileKey, listed: bool, seen: Option<&str>) -> Option<Row> {
-        if !listed || self.records.contains_key(file) || seen.is_some_and(|s| !s.starts_with("t:"))
+        // It can be the home of one page only, see `OnlyReadPage`.
+        let one_page = planted_faults::fault!(
+            "holon-file-sync::a-new-page-waits-for-the-looks-at-files-that-holon-only-reads",
+            !self.format.writes(file),
+            false
+        );
+        if !listed
+            || one_page
+            || self.records.contains_key(file)
+            || seen.is_some_and(|s| !s.starts_with("t:"))
         {
             return self.no_home(file);
         }
@@ -4186,10 +4215,10 @@ mod tests {
 
     impl Format for Words {
         fn version(&self) -> crate::format::FormatVersion {
-            unreachable!("the net asks only for ids")
+            unreachable!("the net asks for no version")
         }
-        fn writes(&self, _: &FileKey) -> bool {
-            unreachable!("the net asks only for ids")
+        fn writes(&self, file: &FileKey) -> bool {
+            !file.as_str().ends_with(".cook")
         }
         fn parse(&self, _: &FileKey, text: &str) -> Result<crate::format::Parsed, Reason> {
             let page = text.strip_prefix("page ").ok_or(Reason("no page".into()))?;

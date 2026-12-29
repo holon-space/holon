@@ -20,7 +20,8 @@ pub const VAULT: &str = "vault";
 pub const CLOCK: &str = "Clock";
 /// `phase`: start | running | stopping.
 pub const PHASE: &str = "Phase";
-/// Files the first listing named that had no look yet: `n`.
+/// Files that Holon writes too, that the first listing named and that had no
+/// look yet: `n`.
 pub const LEFT: &str = "FirstLooksLeft";
 /// Something happened to the file: look now.
 pub const FILE_HINT: &str = "FileHint";
@@ -176,6 +177,14 @@ pub const SAVES: &str = "Saves";
 pub const FOLLOWS: &str = "Follows";
 /// After an update each file owes its rows and images at once.
 pub const FOLLOWS_AT_ONCE: u32 = 4;
+/// Per file that Holon only reads.
+pub const ONLY_READ: &str = "OnlyRead";
+/// `file`: per page whose id comes from the path of a listed file that Holon
+/// only reads. While that file is there, the page gets no other one.
+pub const ONLY_READ_PAGE: &str = "OnlyReadPage";
+/// The looks and follows of all these files together: a vault can have
+/// thousands, and a person waits for none of them.
+pub const ONLY_READ_TURN: &str = "OnlyReadTurn";
 
 pub fn content<const N: usize>(fields: [(&str, String); N]) -> Content {
     fields
@@ -548,6 +557,15 @@ pub fn lines_are_refused(
             && shows_refused(&has(RECORD, "refused_saw"), &seen),
         false
     )
+}
+
+/// See [`ONLY_READ_PAGE`].
+pub fn is_of_only_read(
+    mut row: impl FnMut(&str, &str, &str) -> Option<String>,
+    page: &str,
+) -> bool {
+    row(ONLY_READ_PAGE, page, "file")
+        .is_some_and(|file| row(ON_DISK, &file, "seen").is_none_or(|seen| seen != "gone"))
 }
 
 /// A row that the take-in of `file` waits for changed, or a start came. Without

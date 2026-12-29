@@ -42,6 +42,9 @@ struct World {
     store_saves: bool,
     /// While `false` the follows run on.
     follows_end: bool,
+    /// While `false` the looks and follows of a file that Holon only reads run
+    /// on.
+    only_read_ends: bool,
     /// Each job in the order of the starts.
     jobs: Vec<Start>,
     /// Per subject: as [`Start::since`].
@@ -56,7 +59,32 @@ fn file_of(n: usize) -> FileKey {
     FileKey::parse(&format!("{}.org", name(n))).expect("a path")
 }
 
+/// Holon only reads it.
+fn recipe_of(n: usize) -> FileKey {
+    FileKey::parse(&format!("{}.cook", name(n))).expect("a path")
+}
+
+fn page_at(file: &FileKey) -> PageId {
+    match file.as_str().ends_with(".cook") {
+        true => crate::lines::page_of_file(file),
+        false => page_of(number_of(file)),
+    }
+}
+
+fn of_only_read(effect: &Effect) -> bool {
+    match &effect.work {
+        Work::Look(file) | Work::Follow(file, _) => file.as_str().ends_with(".cook"),
+        _ => false,
+    }
+}
+
+/// Its id is the one of its path, and a recipe with this path stands beside it.
+const BESIDE_ITS_RECIPE: usize = 200;
+
 fn page_of(n: usize) -> PageId {
+    if n == BESIDE_ITS_RECIPE {
+        return crate::lines::page_of_file(&file_of(n));
+    }
     PageId::parse(&format!("block:{}", name(n))).expect("an id")
 }
 
@@ -122,6 +150,7 @@ impl World {
             echo: None,
             store_saves: true,
             follows_end: true,
+            only_read_ends: true,
             jobs: Vec::new(),
             waits: BTreeMap::new(),
         }
@@ -223,6 +252,7 @@ impl World {
             !is_change(&running[&e.id].transition)
                 && (self.store_saves || !matches!(e.work, Work::SaveStore(_)))
                 && (self.follows_end || !matches!(e.work, Work::Follow(..)))
+                && (self.only_read_ends || !of_only_read(e))
         };
         self.hand.open.iter().position(ends)
     }
@@ -246,7 +276,7 @@ impl World {
     fn end(&mut self, i: usize) {
         let effect = self.hand.open.remove(i);
         let taken_in = match &effect.work {
-            Work::Job(Job::TakeIn(file)) => Some(page_of(number_of(file))),
+            Work::Job(Job::TakeIn(file)) => Some(page_at(file)),
             _ => None,
         };
         if let (Some(Echo::BeforeTheEnd), Some(page)) = (self.echo, &taken_in) {
@@ -269,7 +299,9 @@ impl World {
             Work::Look(file) => match self.disk.get(file) {
                 Some(text) => End::Look {
                     disk: DiskSeen::Text(text.clone()),
-                    names: Some(Names::Page(Some(page_of(number_of(file))))),
+                    names: Some(Names::Page(
+                        (!file.as_str().ends_with(".cook")).then(|| page_at(file)),
+                    )),
                 },
                 None => sees_page(DiskSeen::Gone(crate::file_port::GoneProof {
                     folder: String::new(),
@@ -291,6 +323,8 @@ impl World {
             }
             Work::Job(Job::WriteOut(page)) => {
                 let home = self.hand.sync.home_of(page.as_str()).unwrap_or_else(|| {
+                    let recipe = self.disk.keys().find(|file| page_at(file) == *page);
+                    assert_eq!(recipe, None, "{page} gets a file beside its recipe");
                     let name = page.as_str().strip_prefix("block:").expect("a page");
                     format!("{name}.org")
                 });
@@ -372,9 +406,11 @@ impl World {
             .entry(file.clone())
             .or_insert_with(|| shown("A", 1));
         let mut records = self.hand.sync.records.values();
-        let home = records.find(|r| r.page == page_of(n) && r.file != file && !r.only_refused());
+        let home =
+            records.find(|r| r.page == page_at(&file) && r.file != file && !r.only_refused());
         let synced = FileRecord {
             file: file.clone(),
+            page: page_at(&file),
             ..page_record(n, on_disk)
         };
         let record = match home {
@@ -654,6 +690,173 @@ fn the_backlog_of_the_start_and_the_writes_take_turns() {
         |(backlog, compared, writes, rounds, stop)| {
             backlog_and_writes_take_turns(backlog, compared, writes, &rounds, stop);
         },
+    );
+}
+
+/// `known` recipes owe their rows since the last run, `new` ones have no
+/// record. None of their calls ends before the stop, or each does.
+#[derive(Debug, Clone)]
+struct Recipes {
+    pages: usize,
+    known: usize,
+    new: usize,
+    calls_end: bool,
+    edits: Vec<(usize, Edit)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Edit {
+    Outside,
+    InHolon,
+    /// See [`BESIDE_ITS_RECIPE`].
+    BesideItsRecipe,
+    /// A page that Holon made.
+    NewPage,
+    /// The store has the page of a recipe, for example since an older version.
+    PageOfARecipe,
+}
+
+fn recipes_hold_back_no_edit_and_no_stop(case: &Recipes) {
+    let before = shown("A", 1);
+    let recipe = |n: usize| recipe_of(case.pages + n);
+    let known = (0..case.known).map(|n| FileRecord {
+        file: recipe(n),
+        page: page_at(&recipe(n)),
+        owes: BTreeSet::from([Owed::Rows]),
+        ..page_record(case.pages + n, &before)
+    });
+    let pages = || (0..case.pages).chain([BESIDE_ITS_RECIPE]);
+    let files = pages().map(|n| page_record(n, &before));
+    let disk = pages()
+        .map(file_of)
+        .chain([recipe_of(BESIDE_ITS_RECIPE)])
+        .chain((0..case.known + case.new).map(recipe))
+        .map(|file| (file, before.clone()));
+    let mut world = World::loaded(files.chain(known).collect(), disk.collect(), Vec::new());
+    world.only_read_ends = case.calls_end;
+    world.settle();
+    assert!(
+        world.hand.sync.first_looks_done(),
+        "the start waits for a recipe\n{}",
+        world.hand.table()
+    );
+    let recipes_run = |world: &World| world.hand.open.iter().filter(|e| of_only_read(e)).count();
+    for (i, (n, edit)) in case.edits.iter().enumerate() {
+        let (page, stamp) = (n % case.pages, 10 + i as u64);
+        // With recipes that end, the edit comes beside their backlog.
+        if !case.calls_end {
+            world.until_no_job_runs();
+        }
+        match edit {
+            Edit::Outside => world.edit_file(page, shown(&format!("E{i}"), stamp)),
+            Edit::InHolon => world.pages_change(vec![page_of(page)]),
+            Edit::BesideItsRecipe => world.pages_change(vec![page_of(BESIDE_ITS_RECIPE)]),
+            Edit::NewPage => world.pages_change(vec![page_of(100 + i)]),
+            Edit::PageOfARecipe if *n >= case.known + case.new => {}
+            Edit::PageOfARecipe => {
+                let page = page_at(&recipe(*n));
+                world.pages_change(vec![page.clone()]);
+                world.waits.remove(page.as_str());
+            }
+        }
+        world.settle();
+        for _ in 0..2 {
+            for _ in 0..3 {
+                world.end_job();
+                world.settle();
+            }
+            // A file that just changed must hold still first. All rounds
+            // together stay below the time after which a call hangs.
+            world.hand.clock += 1;
+            world.event(Event::Due);
+            world.settle();
+        }
+        let table = || format!("{:?}\n{}", world.jobs, world.hand.table());
+        assert!(
+            world.waits.is_empty(),
+            "{:?} wait for the recipes: {}",
+            world.waits,
+            table()
+        );
+        assert!(recipes_run(&world) <= 1, "{}", table());
+    }
+    world.event(Event::Stop);
+    world.settle();
+    world.until_no_job_runs();
+    if let Some(i) = world.hand.open.iter().position(of_only_read) {
+        world.end(i);
+        world.settle();
+    }
+    assert!(
+        world.hand.sync.at_rest(),
+        "the stop waits for more than the recipe that ran: {:?}\n{}",
+        world.hand.sync.not_at_rest(),
+        world.hand.table()
+    );
+}
+
+// Assures what no other test here draws: files that Holon only reads, whose
+// calls take as long as they want.
+#[test]
+fn a_backlog_of_recipes_holds_back_no_start_no_edit_and_no_stop() {
+    use Edit::*;
+    let recipes = |(pages, known, new, calls_end, edits)| Recipes {
+        pages,
+        known,
+        new,
+        calls_end,
+        edits,
+    };
+    for_each_case(
+        64,
+        vec![
+            recipes((
+                2,
+                0,
+                12,
+                false,
+                vec![(0, Outside), (1, InHolon), (0, NewPage)],
+            )),
+            recipes((2, 0, 12, false, vec![(3, PageOfARecipe), (0, NewPage)])),
+            recipes((2, 0, 12, true, vec![(9, PageOfARecipe), (0, NewPage)])),
+            recipes((
+                1,
+                0,
+                2,
+                false,
+                vec![(0, BesideItsRecipe), (0, BesideItsRecipe)],
+            )),
+            recipes((
+                1,
+                0,
+                0,
+                true,
+                vec![(0, BesideItsRecipe), (0, BesideItsRecipe)],
+            )),
+            recipes((2, 12, 0, false, vec![(0, InHolon), (1, Outside)])),
+            recipes((2, 0, 12, true, vec![(0, InHolon), (1, Outside)])),
+        ],
+        (
+            1..=4_usize,
+            0..=12_usize,
+            0..=12_usize,
+            any::<bool>(),
+            prop::collection::vec(
+                (
+                    0..12_usize,
+                    prop::sample::select(vec![
+                        Outside,
+                        InHolon,
+                        BesideItsRecipe,
+                        NewPage,
+                        PageOfARecipe,
+                    ]),
+                ),
+                0..4,
+            ),
+        )
+            .prop_map(recipes),
+        |case| recipes_hold_back_no_edit_and_no_stop(&case),
     );
 }
 
@@ -1244,8 +1447,9 @@ fn counts_of_guards() {
     }
 }
 
-const LINES: [&str; 15] = [
+const LINES: [&str; 17] = [
     "LookLine",
+    "OnlyReadLookLine",
     "LookSlotLine",
     "TakeLine",
     "BacklogLine",
@@ -1256,6 +1460,7 @@ const LINES: [&str; 15] = [
     "SaveWait",
     "SaveLine",
     "FollowLine",
+    "OnlyReadFollowLine",
     "AnswerLine",
     "RemoveWait",
     "OverLine",

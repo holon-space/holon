@@ -1086,7 +1086,13 @@ impl FileSync {
 
     fn disk_row(&self, file: &str, disk: &DiskSeen) -> Row {
         let look = self.num_of(ON_DISK, file, "look").unwrap_or(0) + 1;
-        let backlog = look == 1 && self.phase() == crate::types::Phase::Start;
+        let backlog = look == 1
+            && (self.phase() == crate::types::Phase::Start
+                || planted_faults::fault!(
+                    "holon-file-sync::a-recipe-read-after-the-start-goes-before-the-edits",
+                    self.is_only_read(file),
+                    false
+                ));
         let page = match self.names.get(&file_key(file)) {
             Some(Names::Page(Some(page))) if shown(disk).is_some() => page.as_str().to_string(),
             _ => String::new(),
@@ -3092,6 +3098,10 @@ impl FileSync {
             }
             if self.token(LISTED, file).is_none() {
                 rows.push((LISTED, file.to_string(), Content::new()));
+                if !self.format.writes(&l.file) {
+                    let page = crate::lines::page_of_file(&l.file).as_str().to_string();
+                    rows.push((ONLY_READ_PAGE, page, content([("file", file.to_string())])));
+                }
                 // Its late end counts it.
                 if self.look_hangs(file) {
                     continue;
@@ -3201,7 +3211,14 @@ impl FileSync {
             let left: BTreeSet<FileKey> = listed
                 .iter()
                 .filter(|f| {
-                    self.token(ON_DISK, f.as_str()).is_none() && !self.look_hangs(f.as_str())
+                    let only_read = planted_faults::fault!(
+                        "holon-file-sync::the-start-waits-for-files-that-holon-only-reads",
+                        !self.format.writes(f),
+                        false
+                    );
+                    !only_read
+                        && self.token(ON_DISK, f.as_str()).is_none()
+                        && !self.look_hangs(f.as_str())
                 })
                 .map(|f| (*f).clone())
                 .collect();

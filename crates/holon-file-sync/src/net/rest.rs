@@ -151,6 +151,16 @@ impl FileSync {
                 .iter()
                 .filter(|s| self.field_of(place, s, "pending") == "1")
             {
+                // The next start goes on with it.
+                if stopping
+                    && planted_faults::fault!(
+                        "holon-file-sync::a-stop-waits-for-each-file-that-holon-only-reads",
+                        self.is_only_read(file),
+                        false
+                    )
+                {
+                    continue;
+                }
                 tell(format!("{place} of {file} is not carried out"))?;
             }
         }
@@ -236,6 +246,7 @@ impl FileSync {
     /// Without a saved row that says why.
     fn lacks_a_file(&self, page: &str) -> bool {
         self.home_of(page).is_none()
+            && !is_of_only_read(|place, s, name| self.text_of(place, s, name), page)
             && !self.no_file.contains_key(&super::page_id(page))
             && self.text_of(PAGE_NOW, page, "no").as_deref() != Some(NO_PAGE)
     }

@@ -652,6 +652,15 @@ fn write_out(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
     {
         return None;
     }
+    if home.is_none()
+        && planted_faults::fault!(
+            "holon-file-sync::the-page-of-a-recipe-that-nobody-read-gets-a-file-of-its-own",
+            is_of_only_read(|place, s, name| text(r, place, s, name), page),
+            false
+        )
+    {
+        return None;
+    }
     let mut alone = false;
     let mut can_come = false;
     let mut synced = String::new();
@@ -1387,6 +1396,11 @@ fn not_stopping(r: &mut Reader<'_>, _: &str) -> bool {
     phase(r) != "stopping"
 }
 
+/// The record of a file keeps what it owes, so the next start goes on.
+fn goes_in_a_stop(r: &mut Reader<'_>, file: &str) -> bool {
+    phase(r) != "stopping" || !r.present(ONLY_READ, file)
+}
+
 fn shown_in_a_file(r: &mut Reader<'_>, page: &str) -> bool {
     text(r, SHOWN, page, "files").is_some_and(|files| !files.is_empty())
 }
@@ -1493,9 +1507,16 @@ static QUEUES: [Queue; 11] = [
         pool: FOLLOWS,
         due: follow,
         store: None,
-        line: |_, _| ("FollowLine", VAULT.into()),
-        lines: &[("FollowLine", 65)],
-        open: |r, _| r.free(ONE_CHANGE) > 0,
+        line: |r, file| {
+            let line = if r.present(ONLY_READ, file) {
+                "OnlyReadFollowLine"
+            } else {
+                "FollowLine"
+            };
+            (line, VAULT.into())
+        },
+        lines: &[("FollowLine", 65), ("OnlyReadFollowLine", 65)],
+        open: |r, file| r.free(ONE_CHANGE) > 0 && goes_in_a_stop(r, file),
     },
     Queue {
         job: GIVE_ANSWER,
@@ -1646,9 +1667,16 @@ static QUEUES: [Queue; 11] = [
         pool: LOOKS,
         due: look,
         store: None,
-        line: |_, _| ("LookLine", VAULT.into()),
-        lines: &[("LookLine", 0)],
-        open: |_, _| true,
+        line: |r, file| {
+            let line = if r.present(ONLY_READ, file) {
+                "OnlyReadLookLine"
+            } else {
+                "LookLine"
+            };
+            (line, VAULT.into())
+        },
+        lines: &[("LookLine", 0), ("OnlyReadLookLine", 0)],
+        open: goes_in_a_stop,
     },
     Queue {
         job: LOOK_SLOT,
@@ -1664,6 +1692,13 @@ static QUEUES: [Queue; 11] = [
 ];
 
 impl Queue {
+    fn pool_of(&self, line: &str) -> &'static str {
+        match line {
+            "OnlyReadLookLine" | "OnlyReadFollowLine" => ONLY_READ_TURN,
+            _ => self.pool,
+        }
+    }
+
     fn waits(&self, r: &mut Reader<'_>, s: &str, line: &str, class: &str) -> bool {
         text(r, self.owed, s, "line").as_deref() == Some(line)
             && text(r, self.owed, s, "class").as_deref() == Some(class)
@@ -1864,7 +1899,7 @@ impl Queue {
         });
         TransitionDef::new(&name, Trigger::Auto, bind, body)
             .consumes(line)
-            .consumes(self.pool)
+            .consumes(self.pool_of(line))
             .priority(priority)
     }
 
@@ -2085,6 +2120,9 @@ pub fn file_sync_net() -> NetDef {
         .register(RETRY_HANGS, Class::Process)
         .register(NEXT_SCAN, Class::Process)
         .register(LISTED, Class::Process)
+        .register(ONLY_READ, Class::Process)
+        .register(ONLY_READ_PAGE, Class::Process)
+        .pool(ONLY_READ_TURN, Class::Process, 1)
         .pool(LOOKS, Class::Process, LOOKS_AT_ONCE)
         .pool(ONE_CHANGE, Class::Process, 1)
         .pool(SAVES, Class::Process, 1)
