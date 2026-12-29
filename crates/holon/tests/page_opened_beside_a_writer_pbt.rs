@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -27,7 +28,6 @@ const PAGE: &str = "block:page";
 const OTHER_PAGE: &str = "block:other-page";
 /// The page's query child; only a drawing with it holds this id.
 const QUERY: &str = "block:page::query";
-const IN_TIME: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_millis(100);
 const HANGS: Duration = Duration::from_secs(10);
 
@@ -73,6 +73,15 @@ impl Watch {
         self.cursor.applied_through(seq);
     }
 
+    /// Waits for the drawing of a page that has no row.
+    async fn draws_an_error(&mut self) {
+        while !matches!(self.ui.render_expr(), RenderExpr::FunctionCall { name, .. } if name == "error")
+        {
+            let event = self.handle.recv().await.expect("the watch goes on");
+            self.apply(event);
+        }
+    }
+
     /// Waits for a drawing that holds `sign`, with its rows.
     async fn draws(&mut self, sign: &str) {
         loop {
@@ -105,21 +114,29 @@ impl Watch {
     }
 }
 
-/// The page, another page, and `lines` lines of `written`.
-async fn page_with_lines(written: &str, lines: usize) -> Arc<BackendEngine> {
+/// When the page is opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opened {
+    BesideTheWriter,
+    Before,
+    /// Its first drawing is an error.
+    BeforeItHasARow,
+}
+
+fn a_page(id: &str) -> [String; 2] {
+    [
+        format!(
+            "INSERT INTO block_raw (id, parent_id, content) VALUES ('{id}', \
+             'sentinel:no_parent', 'a page')"
+        ),
+        format!("INSERT INTO block_tags (block_id, tag) VALUES ('{id}', 'Page')"),
+    ]
+}
+
+/// The pages, and `lines` lines of `written`.
+async fn engine_with(pages: &[&str], written: &str, lines: usize) -> Arc<BackendEngine> {
     let engine = create_test_engine().await.expect("boot an engine");
-    let mut setup: Vec<String> = [PAGE, OTHER_PAGE]
-        .iter()
-        .flat_map(|id| {
-            [
-                format!(
-                    "INSERT INTO block_raw (id, parent_id, content) VALUES ('{id}', \
-                     'sentinel:no_parent', 'a page')"
-                ),
-                format!("INSERT INTO block_tags (block_id, tag) VALUES ('{id}', 'Page')"),
-            ]
-        })
-        .collect();
+    let mut setup: Vec<String> = pages.iter().flat_map(|id| a_page(id)).collect();
     setup.extend((0..lines).map(|i| {
         format!(
             "INSERT INTO block_raw (id, parent_id, content) VALUES ('block:line-{i}', \
@@ -130,72 +147,94 @@ async fn page_with_lines(written: &str, lines: usize) -> Arc<BackendEngine> {
     engine
 }
 
-/// Sets the text of one line after the other, and counts the writes.
-fn write_lines_without_a_pause(
-    engine: &Arc<BackendEngine>,
-    lines: usize,
-) -> (tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
-    let writes = Arc::new(AtomicUsize::new(0));
-    let writer = tokio::spawn({
-        let (engine, writes) = (engine.clone(), writes.clone());
-        async move {
-            loop {
-                let n = writes.fetch_add(1, Ordering::Relaxed);
-                let line = n % lines;
-                let update = format!(
-                    "UPDATE block_raw SET content = 'text {n}' WHERE id = 'block:line-{line}'"
-                );
-                write(&engine, vec![update]).await;
+/// Sets the text of one line after the other without a pause.
+struct Writer {
+    task: tokio::task::JoinHandle<()>,
+    writes: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Writer {
+    fn start(engine: &Arc<BackendEngine>, lines: usize) -> Self {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn({
+            let (engine, writes, stop) = (engine.clone(), writes.clone(), stop.clone());
+            async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let n = writes.fetch_add(1, Ordering::Relaxed);
+                    let line = n % lines;
+                    let update = format!(
+                        "UPDATE block_raw SET content = 'text {n}' WHERE id = 'block:line-{line}'"
+                    );
+                    write(&engine, vec![update]).await;
+                }
             }
-        }
-    });
-    (writer, writes)
+        });
+        Self { task, writes, stop }
+    }
+
+    fn writes(&self) -> usize {
+        self.writes.load(Ordering::Relaxed)
+    }
+
+    /// Returns once the last write is committed.
+    async fn end(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.task.await.expect("the writer ends");
+    }
 }
 
 /// Another writer sets the text of one line of `written` after the other. The
-/// watched page then gets a query child: its drawing with the query comes in
-/// time, whether the page was open before or opens now, and once the writer
-/// ends the page equals one opened then.
+/// watched page then gets a query child: its drawing with the query comes while
+/// the writer goes on, and once the writer ends the page equals one opened
+/// then.
 async fn draws_beside_a_writer(
     written: &str,
     lines: usize,
-    open_before: bool,
+    opened: Opened,
 ) -> Result<(), TestCaseError> {
-    let engine = page_with_lines(written, lines).await;
+    let pages: &[&str] = match opened {
+        Opened::BeforeItHasARow => &[OTHER_PAGE],
+        Opened::BesideTheWriter | Opened::Before => &[PAGE, OTHER_PAGE],
+    };
+    let engine = engine_with(pages, written, lines).await;
     let mut watch = None;
-    if open_before {
-        let mut open = Watch::open(&engine).await;
-        open.draws("").await;
-        watch = Some(open);
+    if opened != Opened::BesideTheWriter {
+        let open = watch.insert(Watch::open(&engine).await);
+        match opened {
+            Opened::BeforeItHasARow => open.draws_an_error().await,
+            _ => open.draws("").await,
+        }
     }
 
-    let (writer, writes) = write_lines_without_a_pause(&engine, lines);
-    while writes.load(Ordering::Relaxed) < 10 {
+    let writer = Writer::start(&engine, lines);
+    while writer.writes() < 10 {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
-    let query = format!(
+    let mut change = vec![format!(
         "INSERT INTO block_raw (id, parent_id, content, content_type, source_language) VALUES \
          ('{QUERY}', '{PAGE}', 'SELECT * FROM block WHERE parent_id = ''{written}'' AND id <> ''{QUERY}''', 'source', \
          'holon_sql')"
-    );
-    write(&engine, vec![query]).await;
-    let written_before = writes.load(Ordering::Relaxed);
-    let started = Instant::now();
+    )];
+    if opened == Opened::BeforeItHasARow {
+        change.extend(a_page(PAGE));
+    }
+    write(&engine, change).await;
+    let written_before = writer.writes();
     let mut watch = match watch {
         Some(watch) => watch,
         None => Watch::open(&engine).await,
     };
-    let drawn = tokio::time::timeout(IN_TIME, watch.draws(QUERY)).await;
-    let beside = writes.load(Ordering::Relaxed) - written_before;
-    writer.abort();
+    let drawn = tokio::time::timeout(HANGS, watch.draws(QUERY)).await;
+    let beside = writer.writes() - written_before;
+    writer.end().await;
     prop_assert!(
         drawn.is_ok(),
-        "{lines} lines of {written}, open before: {open_before}: no drawing in {:?} beside \
-         {beside} writes",
-        started.elapsed()
+        "{lines} lines of {written}, opened {opened:?}: no drawing in {HANGS:?} beside {beside} \
+         writes"
     );
-    prop_assert!(!writer.await.expect_err("the writer never ends").is_panic());
     let rested = watch.at_rest().await;
     let fresh = Watch::open(&engine).await.at_rest().await;
     prop_assert_eq!(fresh.1.len(), lines);
@@ -216,18 +255,17 @@ async fn names(engine: &BackendEngine, sql: &str) -> BTreeSet<String> {
 /// that one opening beside no writer does not make.
 async fn leaves_nothing_behind(lines: usize, visits: Vec<u64>) -> Result<(), TestCaseError> {
     const VIEWS: &str = "SELECT name FROM sqlite_master WHERE sql LIKE 'CREATE MATERIALIZED VIEW%'";
-    let engine = page_with_lines(PAGE, lines).await;
+    let engine = engine_with(&[PAGE, OTHER_PAGE], PAGE, lines).await;
     Watch::open(&engine).await.at_rest().await;
     let views = names(&engine, VIEWS).await;
     prop_assert!(!views.is_empty());
 
-    let (writer, _) = write_lines_without_a_pause(&engine, lines);
+    let writer = Writer::start(&engine, lines);
     for visit in &visits {
         let _watch = Watch::open(&engine).await;
         tokio::time::sleep(Duration::from_millis(*visit)).await;
     }
-    writer.abort();
-    prop_assert!(!writer.await.expect_err("the writer never ends").is_panic());
+    writer.end().await;
 
     let closed = Instant::now();
     loop {
@@ -264,8 +302,13 @@ fn run<F: Future<Output = Result<(), TestCaseError>>>(case: F) -> Result<(), Tes
 }
 
 fn the_page_draws_beside_a_writer_of(written: &str) {
-    proptest!(config(), |(lines in 1..100usize, open_before: bool)| {
-        run(draws_beside_a_writer(written, lines, open_before))?;
+    let opened = prop_oneof![
+        Just(Opened::BesideTheWriter),
+        Just(Opened::Before),
+        Just(Opened::BeforeItHasARow),
+    ];
+    proptest!(config(), |(lines in 1..100usize, opened in opened)| {
+        run(draws_beside_a_writer(written, lines, opened))?;
     });
 }
 

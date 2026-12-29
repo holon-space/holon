@@ -11,8 +11,8 @@ summary: >-
 ---
 
 ## Bug
-Found by a model of the page drawing for holon-work#2621, then shown by a
-test (holon-work#2627). Not seen by a person. An agent or an import writes in
+Found while a model of the page drawing was written for holon-work#2621, then
+shown by a test (holon-work#2627). Not seen by a person. An agent or an import writes in
 this way.
 
 ## Root cause
@@ -28,7 +28,7 @@ drawing.
 COVERAGE: no generator wrote while a page drew; each step waited until the page
 was at rest. ORACLE: no check asked for a drawing while writes go on.
 
-Model: no spec named the trigger of a page drawing, so no model could ask
+Model: no spec on main names the trigger of a page drawing, so none could ask
 whether a drawing ends under steady triggers.
 
 ## Remedy
@@ -41,3 +41,6 @@ start, each generation and each variant with this rule.
 A kept trigger stays owed to the settle until a drawing that has read it is
 shown. The property of the module `handover` (same file) has kept triggers and
 finds a settle that comes before that drawing.
+
+No spec candidate: one loop owns the drawings, and `turns` runs that loop
+itself under drawn orders, so a spec would only copy it.
