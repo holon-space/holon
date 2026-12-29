@@ -5789,7 +5789,7 @@ impl HeadlessFrontendComponent {
                 op.op(),
                 HashMap::from([
                     ("subject".into(), holon_api::Value::String(subject.clone())),
-                    ("saw".into(), holon_api::Value::String(read)),
+                    ("saw".into(), holon_api::Value::String(read.clone())),
                 ]),
                 holon_api::OpOrigin::User,
             )
@@ -5800,6 +5800,23 @@ impl HeadlessFrontendComponent {
             changed,
             "[{seam}] {doc}: Holon takes an answer exactly when its question is the one that was read"
         );
+        if result.is_ok() {
+            // The file sync says "at rest" until its loop takes the answer.
+            crate::polling::wait_until(
+                &format!("[{seam}] {doc}: the answered question about {subject} is gone"),
+                soak_deadline(Duration::from_secs(20)),
+                || async {
+                    let standing = self.emptied_questions();
+                    if standing.get(&subject) == Some(&read) {
+                        crate::polling::Probe::NotYet(format!("the questions are {standing:?}"))
+                    } else {
+                        crate::polling::Probe::Reached(())
+                    }
+                },
+            )
+            .await
+            .unwrap_or_else(|hung| panic!("{hung}"));
+        }
         self.converge(Duration::from_secs(10), seam).await;
         for told in self
             .degraded_bus()
