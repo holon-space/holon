@@ -472,6 +472,7 @@ fn a_widget_call_in_states_is_refused_naming_it() {
 #[test]
 #[should_panic(expected = "concat")]
 fn a_widget_cannot_take_a_core_value_function_name() {
+    let _serial = crate::panic_record_serial::serial();
     let mut interpreter = RenderInterpreter::<ViewModel>::new();
     interpreter.register("concat", |_: BuilderArgs<'_, ViewModel>| ViewModel::empty());
 }
@@ -479,6 +480,7 @@ fn a_widget_cannot_take_a_core_value_function_name() {
 #[test]
 #[should_panic(expected = "concat")]
 fn a_value_function_cannot_take_a_core_value_function_name() {
+    let _serial = crate::panic_record_serial::serial();
     let mut interpreter = RenderInterpreter::<ViewModel>::new();
     interpreter.register_value_fn(
         "concat",

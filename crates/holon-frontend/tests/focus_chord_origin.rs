@@ -900,6 +900,7 @@ fn chord_follows_the_row_through_chrome_arm_counts() {
 /// the entity, the chord, both ops and both widgets.
 #[test]
 fn two_ops_on_one_chord_at_one_depth_panic_with_names() {
+    let _serial = crate::panic_record_serial::serial();
     let id = row_uri(0);
     let mut toggle =
         ReactiveViewModel::from_widget("state_toggle", HashMap::new()).with_entity(row_data(0));
@@ -963,6 +964,7 @@ fn two_ops_on_one_chord_at_one_depth_panic_with_names() {
 /// unmounted (an empty slot) routes on.
 #[test]
 fn a_block_that_embeds_itself_panics_with_its_embed_path() {
+    let _serial = crate::panic_record_serial::serial();
     let later = row_uri(1);
     for cycle in [&[7usize][..], &[7, 8]] {
         let a = row_uri(cycle[0]);

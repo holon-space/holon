@@ -16,8 +16,8 @@ pub fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The record in `config_dir` if this thread's panic left it: a panic that a
-/// test outside [`serial`] raises may still leave its own.
+/// The record in `config_dir` if this thread's panic left it: a test that
+/// fails outside [`serial`] may still leave its own.
 pub fn own_record(config_dir: &Path) -> Option<PanicRecord> {
     let bytes = match std::fs::read(config_dir.join(RECORD_FILE)) {
         Ok(bytes) => bytes,

@@ -917,6 +917,7 @@ fn fixed_cases() -> Vec<(String, Vec<Event>, Vec<Answer>)> {
 
 #[test]
 fn typed_letters_reach_the_store_once_or_the_person_is_told() {
+    let _serial = crate::panic_record_serial::serial();
     let cases = fixed_cases();
     let red: Vec<String> = cases
         .iter()

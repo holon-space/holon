@@ -53,7 +53,10 @@ TARGETS = {
     "holon-app": ("holon-app", "test", None, [], {}, []),
 }
 # target name -> (shuffle seed, threads) pairs that every run repeats.
-FIXED_DRAWS = {"turso-main": [(3289948109, 8), (11, 8)]}
+FIXED_DRAWS = {
+    "turso-main": [(3289948109, 8), (11, 8)],
+    "frontend-main": [(4028914068, 8), (867071794, 8)],
+}
 # Targets of the default run: the binaries the lane keeps green. `holon` and `holon-app` are report-only.
 DEFAULT = ["turso-main", "turso-main-boots", "turso-lib", "frontend-main", "hand-authored-shard0", "hand-authored-refusals"]
 

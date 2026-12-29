@@ -247,6 +247,7 @@ proptest! {
     /// apply; one that took it does not.
     #[test]
     fn applying_without_a_taken_cursor_panics(taken in any::<bool>(), through in 0u64..100) {
+        let _serial = crate::panic_record_serial::serial();
         let watermark = UiWatermark::new(None);
         let subscription = watermark.register("view");
         if taken {
