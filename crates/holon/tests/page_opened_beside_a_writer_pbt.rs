@@ -10,7 +10,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use std::time::Instant;
 
 use holon::api::backend_engine::BackendEngine;
 use holon::api::ui_watcher::watch_ui;
@@ -97,15 +96,17 @@ impl Watch {
     /// The picture once nothing came for `QUIET` and every batch that was sent
     /// to the watch is applied.
     async fn at_rest(&mut self) -> Picture {
-        let started = Instant::now();
-        loop {
-            match tokio::time::timeout(QUIET, self.handle.recv()).await {
-                Ok(event) => self.apply(event.expect("the watch goes on")),
-                Err(_) if !self.cursor.is_lagging() => break,
-                Err(_) => {}
+        let rest = tokio::time::timeout(HANGS, async {
+            loop {
+                match tokio::time::timeout(QUIET, self.handle.recv()).await {
+                    Ok(event) => self.apply(event.expect("the watch goes on")),
+                    Err(_) if !self.cursor.is_lagging() => return,
+                    Err(_) => {}
+                }
             }
-            assert!(started.elapsed() < HANGS, "still owed: {:?}", self.cursor);
-        }
+        });
+        let rest = rest.await;
+        assert!(rest.is_ok(), "never at rest: {:?}", self.cursor);
         let rows = self.ui.data().iter().map(|(id, row)| {
             let row: BTreeMap<_, _> = row.iter().filter(|(k, _)| *k != "_rowid").collect();
             (id.clone(), format!("{row:?}"))
@@ -250,6 +251,13 @@ async fn names(engine: &BackendEngine, sql: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The watches that the engine or the database still knows.
+async fn watches(engine: &BackendEngine) -> BTreeSet<String> {
+    let mut left = names(engine, "SELECT watch_key, nonce FROM watch_context").await;
+    left.extend(engine.watched_places());
+    left
+}
+
 /// The page is opened beside the writer again and again, each time for the
 /// milliseconds of one visit. Once all is quiet no watch is left, and no view
 /// that one opening beside no writer does not make.
@@ -267,18 +275,13 @@ async fn leaves_nothing_behind(lines: usize, visits: Vec<u64>) -> Result<(), Tes
     }
     writer.end().await;
 
-    let closed = Instant::now();
-    loop {
-        let left = (
-            engine.watched_places(),
-            names(&engine, "SELECT watch_key, nonce FROM watch_context").await,
-        );
-        if left.0.is_empty() && left.1.is_empty() {
-            break;
+    let gone = tokio::time::timeout(HANGS, async {
+        while !watches(&engine).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        prop_assert!(closed.elapsed() < HANGS, "left: {left:?}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    });
+    let gone = gone.await;
+    prop_assert!(gone.is_ok(), "left: {:?}", watches(&engine).await);
     let made = names(&engine, VIEWS).await;
     prop_assert!(made.is_subset(&views), "{made:?} beside {views:?}");
     Ok(())
