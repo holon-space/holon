@@ -296,11 +296,13 @@ pub fn split_block_apply_to_ref<
     // text. Mirror that so subsequent transitions and post-step invariants see
     // the right focused block.
     let new_content = state.editor_surface_text(&focus_target);
-    // Offset 0 is the start of the CONTENT, which on a tasked block sits after
-    // the keyword the surface shows (task #93).
-    let caret = new_content
-        .len()
-        .saturating_sub(state.block_content(&focus_target).map_or(0, str::len));
+    // Offset 0 is the start of the CONTENT: on the surface it sits after the
+    // task keyword and after the markup that opens the text.
+    let source = state.editor_source_text(&focus_target);
+    let caret = new_content.len().saturating_sub(source.len())
+        + holon_org_format::source_content_offsets(&source)
+            .source_offset(0)
+            .expect("each text has an offset 0");
     state.set_focus(CapRegion::Main, focus_target.clone(), CapCursor::default());
     // That focus move also makes the new block the ACTIVE editor at
     // caret 0 — not just the navigation focus. A subsequent `PressKey(Enter)`
