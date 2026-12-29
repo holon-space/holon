@@ -607,6 +607,23 @@ fn in_a_row(line: &Block) -> String {
     canonicalize_stored_content(&line.content, line.content_type == ContentType::Source)
 }
 
+/// Whether the redo of `step` is refused: the undo wrote the text without the
+/// blanks that a file left at its end, and the redo looks for them. A redo of a
+/// join would put the two texts together without them.
+fn redo_misses_a_blank(step: &PageStep, page: &Page) -> bool {
+    let rows = page.last().expect("the rows");
+    let text = match step {
+        PageStep::Join(line) => &rows[line_above(rows, line + 1)],
+        PageStep::Write {
+            line,
+            field: "content",
+            ..
+        } => &rows[line + 1],
+        _ => return false,
+    };
+    in_a_row(text) != text.content
+}
+
 /// The undo of step `k` writes a text that the step wrote, or removed with its
 /// line, into the row again. This cuts blanks that only a file can put there,
 /// so no page from before the step comes back with them.
@@ -1118,10 +1135,28 @@ pub async fn undo_gives_the_page_back(
             count_blanks(counts, step, &pages[k], &pages[k + 1]);
         }
     }
+    let cannot_redo = (0..steps.len()).find(|k| redo_misses_a_blank(&steps[*k], &pages[*k]));
     undo_all(&mut pages, "after the steps").await?;
     for (k, step) in steps.iter().enumerate() {
         let outcome = engine.redo().await;
         let actual = read(&root).await;
+        if cannot_redo == Some(k) {
+            same(
+                &pages[k],
+                &actual,
+                format!("redo of step {k} {step:?} answered {outcome:?}"),
+            )?;
+            prop_assert!(
+                matches!(&outcome, Ok(UndoOutcome::StaleDropped { reason })
+                    if reason.contains("state changed under undo")),
+                "{outcome:?}"
+            );
+            counts.add(format!(
+                "{}: the redo misses a blank at the end of a text and is refused",
+                step.name()
+            ));
+            return Ok(());
+        }
         same(
             &pages[k + 1],
             &actual,
@@ -1814,12 +1849,15 @@ fn file_examples(kind: Kind) -> Vec<Case> {
             vec![PageStep::Delete(1)],
             ThereAndBack,
         )],
-        Kind::Join => vec![case(
-            "two texts",
-            lines(),
-            vec![PageStep::Join(1)],
-            ThereAndBack,
-        )],
+        Kind::Join => vec![
+            case("two texts", lines(), vec![PageStep::Join(1)], ThereAndBack),
+            case(
+                "a text below a text without a blank",
+                vec![plain("one"), plain("title\nwords \nlast ")],
+                vec![PageStep::Join(1)],
+                ThereAndBack,
+            ),
+        ],
         Kind::Split => vec![
             case("in the title", lines(), vec![split], ThereAndBack),
             case(
@@ -1830,9 +1868,9 @@ fn file_examples(kind: Kind) -> Vec<Case> {
             ),
         ],
         Kind::Steps => vec![case(
-            "Enter, then Backspace in the line below",
+            "Enter, then Backspace in the new line",
             lines(),
-            vec![split, PageStep::Join(1)],
+            vec![split, PageStep::Join(2)],
             WalksBack,
         )],
         Kind::RefusedJoin => Vec::new(),

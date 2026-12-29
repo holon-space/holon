@@ -25,6 +25,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use holon_api::ContentType;
 use holon_api::EntityName;
 use holon_api::EntityUri;
 use holon_api::OperationDescriptor;
@@ -32,6 +33,7 @@ use holon_api::Value;
 use holon_api::block::Block;
 use holon_api::capability::Consolidator;
 use holon_api::capability::SessionCapabilities;
+use holon_api::content_canonical::canonicalize_stored_content;
 use holon_core::BlockDataSourceHelpers;
 use holon_core::BlockNotInWriteAuthority;
 use holon_core::BlockOperations;
@@ -554,6 +556,10 @@ impl BlockDataSourceHelpers<Block> for SqlBlockOperations {
             .ok_or_else(|| "SqlBlockOperations::create_at: missing 'id'".to_string())?;
         let result = self.sql_ops.create_row(fields, Some(position)).await?;
         Ok((id, result))
+    }
+
+    fn text_as_kept(&self, text: &str, kind: ContentType) -> String {
+        canonicalize_stored_content(text, kind == ContentType::Source)
     }
 
     async fn rewrite_lines(

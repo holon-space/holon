@@ -1308,6 +1308,13 @@ where
         self.create(fields).await
     }
 
+    /// `text` as [`Self::rewrite_lines`] keeps it in a line of `kind`. A store
+    /// that changes a text on a write MUST override this, because the undo and
+    /// the redo of a step compare the line with it.
+    fn text_as_kept(&self, text: &str, _: ContentType) -> String {
+        text.to_string()
+    }
+
     /// Write the text and marks of `target` and make or remove `other`. A
     /// store that can fail between two writes MUST override this with one
     /// transaction. `ordering` places the lines below a removed line.
@@ -1472,13 +1479,25 @@ where
             .rewrite_lines(&target.id, text, marks, stored, store.ordering())
             .await?;
     }
-    let mut written = target.clone();
-    written.content = text.to_string();
+    let kept = |line: &holon_api::Block, text: &str| holon_api::Block {
+        content: match routed {
+            true => text.to_string(),
+            false => store.text_as_kept(text, line.content_type),
+        },
+        ..line.clone()
+    };
+    let mut written = kept(target, text);
     written.marks = (!marks.is_empty()).then(|| marks.to_vec());
+    // A redo compares the old texts as the undo wrote them. Only a join runs
+    // again in a redo: with another text above, it would write another text.
+    let before = match &other {
+        OtherLine::Put { .. } => kept(target, &target.content),
+        OtherLine::Remove { .. } => target.clone(),
+    };
     let mut changes = line_deltas(
         &target.id,
         &["content", "marks"],
-        Some(target),
+        Some(&before),
         Some(&written),
     );
     let (id, made) = match other {
@@ -1493,8 +1512,8 @@ where
     changes.extend(line_deltas(
         id,
         &holon_api::Block::LINE_FIELDS,
-        removed,
-        made,
+        removed.map(|line| kept(line, &line.content)).as_ref(),
+        made.map(|line| kept(line, &line.content)).as_ref(),
     ));
     Ok(changes)
 }
