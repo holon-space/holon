@@ -124,18 +124,31 @@ impl InvOrgRenderFixedPoint {
     fn first_mismatch(pairs: &[(String, String, String)]) -> Option<(&str, &str, &str)> {
         pairs.iter().find_map(|(path, disk, rendered)| {
             let written = without_share_ids(rendered);
-            let same =
-                disk == rendered || *disk == written || without_empty_source_end(disk) == written;
+            let same = disk == rendered || *disk == written || same_but_source_ends(disk, &written);
             (!same).then_some((path.as_str(), disk.as_str(), rendered.as_str()))
         })
     }
 }
 
-/// An empty last line that a person types into a source block stays in the
-/// file. The render of the store does not show it. The other way round is a
-/// mismatch.
-fn without_empty_source_end(text: &str) -> String {
-    text.replace("\n\n#+END_SRC", "\n#+END_SRC")
+/// Blanks and empty lines that somebody leaves at the end of a source block
+/// stay in the file, and the store may hold fewer of them. The other way round
+/// is a mismatch.
+fn same_but_source_ends(disk: &str, rendered: &str) -> bool {
+    let end = "\n#+END_SRC";
+    let (disk, rendered): (Vec<_>, Vec<_>) =
+        (disk.split(end).collect(), rendered.split(end).collect());
+    let last = rendered.len() - 1;
+    let same = disk.len() == rendered.len()
+        && disk[last] == rendered[last]
+        && disk.iter().zip(&rendered).all(|(disk, rendered)| {
+            (disk.strip_prefix(rendered)).is_some_and(|more| more.trim().is_empty())
+        });
+    if same {
+        eprintln!(
+            "[inv-org-render-fixed-point] blanks at the end of a source block only in the file"
+        );
+    }
+    same
 }
 
 /// The file sync does not write the id of a share into a file. The render of
@@ -153,16 +166,30 @@ mod tests {
 
     /// Fixed inputs: the rule has one text and two directions.
     #[test]
-    fn only_the_file_may_have_an_empty_last_source_line() {
-        let block = |end: &str| format!("* A\n#+BEGIN_SRC yaml\nk: 2\n{end}#+END_SRC\n");
-        let (with, without) = (block("\n"), block(""));
-        let differs = |disk: &String, rendered: &String| {
-            let pair = ("a.org".to_string(), disk.clone(), rendered.clone());
+    fn only_the_file_may_have_blanks_at_the_end_of_a_source_block() {
+        let two = |a: &str, b: &str| {
+            format!(
+                "* A\n#+BEGIN_SRC yaml\nk: 2{a}\n#+END_SRC\n#+BEGIN_SRC sh\nls{b}\n#+END_SRC\n* B\n"
+            )
+        };
+        let differs = |disk: &str, rendered: &str| {
+            let pair = ("a.org".to_string(), disk.into(), rendered.into());
             InvOrgRenderFixedPoint::first_mismatch(&[pair]).is_some()
         };
-        assert!(!differs(&with, &without));
-        assert!(!differs(&with, &with));
-        assert!(differs(&without, &with));
-        assert!(differs(&with, &without.replace("k: 2", "k: 3")));
+        for (file, store) in [("\n", ""), (" ", ""), (" \n\n", ""), (" \n", " ")] {
+            for (disk, rendered) in [
+                (two(file, ""), two(store, "")),
+                (two(file, " "), two(store, " ")),
+                (two(" ", file), two(" ", store)),
+            ] {
+                assert!(!differs(&disk, &rendered));
+                assert!(!differs(&disk, &disk));
+                assert!(differs(&rendered, &disk));
+                assert!(differs(&disk, &rendered.replace("k: 2", "k: 3")));
+                assert!(differs(&disk, &rendered.replace("* B", "* B ")));
+                assert!(differs(&disk.replace("* A", "* A "), &rendered));
+                assert!(differs(&disk.replace("k: 2", "k: 2x"), &rendered));
+            }
+        }
     }
 }
