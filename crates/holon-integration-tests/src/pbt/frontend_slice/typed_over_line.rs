@@ -12,8 +12,11 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use holon_api::DEFAULT_DOC_BLOCK_ID;
+use holon_api::EntityName;
 use holon_api::EntityUri;
+use holon_api::InlineMark;
 use holon_api::MarkSpan;
+use holon_api::OpOrigin;
 use holon_api::UndoOutcome;
 use holon_api::Value;
 use holon_api::query_engine::EditorSource;
@@ -59,19 +62,46 @@ enum Place {
     /// Enter cuts the one text behind its first letter; the second half is
     /// typed into.
     Split,
+    /// As [`Place::Joined`], and the last word of the joined line is bold.
+    JoinedMarked,
+    /// A code block, whose text has no marks.
+    Code,
+    /// As [`Place::Line`], and each line is made a page.
+    LinePage,
 }
 
 fn vault(place: Place, texts: &[String]) -> Vec<(String, String)> {
     match place {
-        Place::Line | Place::Joined | Place::Split => {
+        Place::Line | Place::Joined | Place::Split | Place::JoinedMarked | Place::LinePage => {
             let lines: String = texts
                 .iter()
                 .enumerate()
-                .map(|(n, text)| format!("* {text}\n:PROPERTIES:\n:ID: typed-over-{n}\n:END:\n"))
+                .map(|(n, text)| {
+                    let (head, body) = text.split_once('\n').unwrap_or((text, ""));
+                    let body = if body.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{body}\n")
+                    };
+                    format!("* {head}\n:PROPERTIES:\n:ID: typed-over-{n}\n:END:\n{body}")
+                })
                 .collect();
             vec![(
                 "typed-over.org".into(),
                 format!("#+ID: typed-over-page\n{lines}"),
+            )]
+        }
+        Place::Code => {
+            let blocks: String = texts
+                .iter()
+                .enumerate()
+                .map(|(n, code)| {
+                    format!("#+BEGIN_SRC bash :id typed-over-{n}\n{code}\n#+END_SRC\n")
+                })
+                .collect();
+            vec![(
+                "typed-over.org".into(),
+                format!("#+ID: typed-over-page\n* a line\n{blocks}"),
             )]
         }
         Place::PageName => texts
@@ -82,8 +112,12 @@ fn vault(place: Place, texts: &[String]) -> Vec<(String, String)> {
     }
 }
 
-/// The row of `id` once it holds `content`, when one is named.
-async fn row(reactive: &ReactiveEngine, id: &EntityUri, content: Option<&str>) -> EditorSource {
+/// The row of `id` once it is `ready`.
+async fn row(
+    reactive: &ReactiveEngine,
+    id: &EntityUri,
+    ready: impl Fn(&EditorSource) -> bool,
+) -> EditorSource {
     let query = reactive.query_engine().expect("a session with SQL");
     let read = async {
         loop {
@@ -91,9 +125,7 @@ async fn row(reactive: &ReactiveEngine, id: &EntityUri, content: Option<&str>) -
                 .block_editor_source_by_id(id)
                 .await
                 .expect("read the row");
-            if let Some(row) = row
-                && content.is_none_or(|content| row.content.as_deref() == Some(content))
-            {
+            if let Some(row) = row.filter(&ready) {
                 return row;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -101,7 +133,7 @@ async fn row(reactive: &ReactiveEngine, id: &EntityUri, content: Option<&str>) -
     };
     tokio::time::timeout(LIMIT, read)
         .await
-        .unwrap_or_else(|_| panic!("the row of {id} does not hold {content:?} within {LIMIT:?}"))
+        .unwrap_or_else(|_| panic!("the row of {id} is not ready within {LIMIT:?}"))
 }
 
 async fn editor(reactive: &ReactiveEngine, id: &EntityUri) -> EditorViewModel {
@@ -118,7 +150,7 @@ async fn editor(reactive: &ReactiveEngine, id: &EntityUri) -> EditorViewModel {
         .expect("read the task keywords")
         .expect("a session with SQL");
     vm.set_task_vocabulary(vocabulary);
-    let row = row(reactive, id, None).await;
+    let row = row(reactive, id, |_| true).await;
     let seed = vm.project_authority(
         &row.content.expect("a line has text"),
         &row.marks,
@@ -180,6 +212,51 @@ async fn open(app: &HeadlessFrontendComponent, id: &EntityUri) -> String {
     app.editor_live_text(id).expect("the editor is open")
 }
 
+async fn apply_mark(app: &HeadlessFrontendComponent, id: &EntityUri, span: &MarkSpan) {
+    let mark = serde_json::to_string(&span.mark).expect("a mark is JSON");
+    let params = [
+        ("id", Value::String(id.to_string())),
+        ("range_start", Value::Integer(span.start as i64)),
+        ("range_end", Value::Integer(span.end as i64)),
+        ("mark_json", Value::String(mark)),
+    ];
+    app.engine()
+        .execute_operation(
+            &EntityName::new("block"),
+            "apply_mark",
+            params
+                .into_iter()
+                .map(|(key, value)| (key.into(), value))
+                .collect(),
+            OpOrigin::User,
+        )
+        .await
+        .expect("mark the letters");
+    row(&app.reactive(), id, |row| row.marks.contains(span)).await;
+}
+
+async fn make_page(app: &HeadlessFrontendComponent, id: &EntityUri) {
+    let params = [
+        ("id", Value::String(id.to_string())),
+        ("tag", Value::String(holon_api::PAGE_TAG.to_string())),
+    ];
+    app.engine()
+        .execute_operation(
+            &EntityName::new("block"),
+            "add_tag",
+            params
+                .into_iter()
+                .map(|(key, value)| (key.into(), value))
+                .collect(),
+            OpOrigin::User,
+        )
+        .await
+        .expect("make the line a page");
+    let authority = app.injector().resolve::<dyn WriteAuthorityReads>();
+    let block = authority.block(id).await.expect("read the block");
+    assert!(block.is_some_and(|b| b.is_page()), "{id} is a page");
+}
+
 async fn answered(reactive: &ReactiveEngine) {
     let journal = reactive.ui_state().dispatch_journal();
     tokio::time::timeout(LIMIT, async {
@@ -239,16 +316,31 @@ async fn targets(
         .map(|n| EntityUri::block(&format!("typed-over-{n}")))
         .collect();
     match place {
-        Place::Line => {}
+        Place::Line | Place::Code => {}
+        Place::LinePage => {
+            for id in &ids {
+                make_page(app, id).await;
+            }
+        }
         Place::PageName => {
             ids.push(EntityUri::parse(DEFAULT_DOC_BLOCK_ID).expect("a block id"));
         }
-        Place::Joined => {
+        Place::Joined | Place::JoinedMarked => {
             for (pair, texts) in ids.chunks(2).zip(texts.chunks(2)) {
                 open(app, &pair[1]).await;
                 app.apply_move_cursor(0).await;
                 app.apply_delete_backward(1).await;
-                row(&reactive, &pair[0], Some(&texts.concat())).await;
+                let joined: String = texts.iter().map(|t| extract_block_marks(t).0).collect();
+                row(&reactive, &pair[0], |row| {
+                    row.content.as_ref() == Some(&joined)
+                })
+                .await;
+                if matches!(place, Place::JoinedMarked) {
+                    let (rest, word) = joined.rsplit_once(' ').expect("two words");
+                    let start = rest.chars().count() + 1;
+                    let span = MarkSpan::new(start, start + word.chars().count(), InlineMark::Bold);
+                    apply_mark(app, &pair[0], &span).await;
+                }
             }
             ids = ids.into_iter().step_by(2).collect();
         }
@@ -264,42 +356,67 @@ async fn targets(
             let lines = authority.children(&page).await.expect("the lines");
             ids = lines.into_iter().filter(|id| *id != ids[0]).collect();
             assert_eq!(ids.len(), 1, "Enter makes one new line");
-            row(&reactive, &ids[0], Some(&texts[0][1..])).await;
+            row(&reactive, &ids[0], |row| {
+                row.content.as_deref() == Some(&texts[0][1..])
+            })
+            .await;
         }
     }
     ids
 }
 
+async fn boot(place: Place, texts: &[String]) -> HeadlessFrontendComponent {
+    let files = vault(place, texts);
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    HeadlessFrontendComponent::new_for_wiring(
+        &files,
+        Duration::from_millis(300),
+        true,
+        EditorLeg::Dispatch,
+        keystone_boot_clock(),
+        None,
+        IntegrationConnectTiming::Instant,
+        &BootFault::None,
+        None,
+    )
+    .await
+}
+
 fn check(way: Way, place: Place, texts: &[String]) -> Result<(), String> {
+    match place {
+        Place::Code => check_typed(way, place, texts, |_| " x".into()),
+        Place::LinePage => check_typed(way, place, texts, |_| " *c*".into()),
+        _ => check_typed(way, place, texts, |first| format!("{first} typed twice")),
+    }
+}
+
+/// `typed` gets a first letter of its own for each block, which keeps two
+/// pages from one name.
+fn check_typed(
+    way: Way,
+    place: Place,
+    texts: &[String],
+    typed: fn(char) -> String,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     runtime.block_on(async {
-        let files = vault(place, texts);
-        let files: Vec<(&str, &str)> = files
-            .iter()
-            .map(|(name, text)| (name.as_str(), text.as_str()))
-            .collect();
-        let app = HeadlessFrontendComponent::new_for_wiring(
-            &files,
-            Duration::from_millis(300),
-            true,
-            EditorLeg::Dispatch,
-            keystone_boot_clock(),
-            None,
-            IntegrationConnectTiming::Instant,
-            &BootFault::None,
-            None,
-        )
-        .await;
+        let app = boot(place, texts).await;
         let authority = app.injector().resolve::<dyn WriteAuthorityReads>();
         let ids = targets(&app, authority.as_ref(), place, texts).await;
         let mut wrong = Vec::new();
         for (id, first) in ids.iter().zip('a'..='z') {
-            // A first letter of its own keeps two pages from one name.
-            let typed = format!("{first} typed twice");
+            let typed = typed(first);
             let before = stored(authority.as_ref(), id).await;
             let (shown, text) = type_into(&app, way, id, &typed).await;
             let after = stored(authority.as_ref(), id).await;
-            let wanted = extract_block_marks(&text);
+            let wanted = match place {
+                // A page name is plain text.
+                Place::Code | Place::PageName => (text.clone(), Vec::new()),
+                _ => extract_block_marks(&text),
+            };
             let keys = shown.chars().count() + typed.chars().count();
             let history = undo_and_redo(&app, authority.as_ref(), id, &before, &after, keys).await;
             let row = format!(
@@ -319,12 +436,68 @@ fn check(way: Way, place: Place, texts: &[String]) -> Result<(), String> {
     })
 }
 
+/// Letters typed behind a line leave the mark that an operation put on it,
+/// also one that org cannot write, such as bold inside a word.
+fn check_marks(place: Place, texts: &[String], spans: &[MarkSpan]) -> Result<(), String> {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let app = boot(place, texts).await;
+        let authority = app.injector().resolve::<dyn WriteAuthorityReads>();
+        let ids = targets(&app, authority.as_ref(), place, texts).await;
+        let mut wrong = Vec::new();
+        for (id, span) in ids.iter().zip(spans) {
+            let (text, _) = stored(authority.as_ref(), id).await;
+            apply_mark(&app, id, span).await;
+            let before = stored(authority.as_ref(), id).await;
+            assert_eq!(before, (text.clone(), vec![span.clone()]));
+            type_into(&app, Way::Appended, id, " x").await;
+            let after = stored(authority.as_ref(), id).await;
+            let history =
+                undo_and_redo(&app, authority.as_ref(), id, &before, &after, " x".len()).await;
+            if after != (format!("{text} x"), before.1.clone()) || history.is_err() {
+                wrong.push(format!(
+                    "{id}: stored {before:?}, then {after:?}, undo and redo {history:?}"
+                ));
+            }
+        }
+        if wrong.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("{} wrong:\n{}", wrong.len(), wrong.join("\n")))
+        }
+    })
+}
+
 fn check_fixed(way: Way, place: Place) {
     let texts = match place {
         Place::Line => &FIXED[..],
         // The seeded default page is there under this name already.
         Place::PageName => &FIXED[1..],
-        Place::Joined => &["__in", "it__", "**bo", "ld**", "plain", "words"][..],
+        Place::Joined => &[
+            "__in",
+            "it__",
+            "**bo",
+            "ld**",
+            "plain",
+            "words",
+            "*bold* __in",
+            "it__",
+            "~__x__~ __in",
+            "it__",
+        ][..],
+        // An emoji and a letter with dots before the mark.
+        Place::JoinedMarked => &[
+            "__in",
+            "it__ bold",
+            "__in",
+            "it__ 😀 bold",
+            "**ab",
+            "cd** übel",
+        ][..],
+        // A page that was a line keeps the lines below its name, and the mark
+        // in its name, as org text.
+        Place::LinePage => &["plain\nsee *b*", "*foo*"][..],
+        Place::Code => &["a *b* c", "def __init__ (self)", "x = [[ -f y ]] z"][..],
         Place::Split => &["a__init__"][..],
     };
     let texts: Vec<String> = texts.iter().map(|text| text.to_string()).collect();
@@ -356,6 +529,27 @@ fn fixed_page_names_typed_on_hold_the_shown_text() {
     check_fixed(Way::Appended, Place::PageName);
 }
 
+/// The seeded default page is there under the first name already.
+fn check_page_names(way: Way, typed: fn(char) -> String) {
+    let texts: Vec<String> = FIXED[1..].iter().map(|text| text.to_string()).collect();
+    check_typed(way, Place::PageName, &texts, typed).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn fixed_page_names_typed_on_after_a_space_keep_their_signs() {
+    check_page_names(Way::Appended, |first| format!(" {first} x"));
+}
+
+#[test]
+fn fixed_page_names_replaced_by_signs_keep_them() {
+    check_page_names(Way::Replaced, |first| format!("__{first}x__"));
+}
+
+#[test]
+fn fixed_pages_made_of_lines_parse_their_marks() {
+    check_fixed(Way::Appended, Place::LinePage);
+}
+
 #[test]
 fn fixed_joined_lines_backspaced_and_typed_hold_the_typed_text() {
     check_fixed(Way::Backspaced, Place::Joined);
@@ -374,6 +568,50 @@ fn fixed_joined_lines_typed_on_hold_the_shown_text() {
 #[test]
 fn fixed_split_line_replaced_holds_the_typed_text() {
     check_fixed(Way::Replaced, Place::Split);
+}
+
+#[test]
+fn fixed_joined_line_with_a_mark_behind_its_signs_holds_the_typed_text() {
+    check_fixed(Way::Replaced, Place::JoinedMarked);
+}
+
+/// Fixed lines only: drawn code also meets letters that go to a wrong place
+/// because the dispatcher reads code as org text.
+#[test]
+fn fixed_code_typed_on_keeps_its_letters() {
+    check_fixed(Way::Appended, Place::Code);
+}
+
+#[test]
+fn fixed_mark_inside_a_word_stays() {
+    let span = MarkSpan::new(3, 6, InlineMark::Bold);
+    check_marks(Place::Line, &["foobar baz".into()], &[span]).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The plain signs `*init*` read as bold must not stand in for the bold on
+/// `bar`.
+#[test]
+fn fixed_mark_inside_a_word_of_a_joined_line_stays() {
+    let texts = ["*in", "it* foobar baz"].map(String::from);
+    let span = MarkSpan::new(10, 13, InlineMark::Bold);
+    check_marks(Place::Joined, &texts, &[span]).unwrap_or_else(|e| panic!("{e}"));
+}
+
+fn a_marked_line() -> impl Strategy<Value = (String, MarkSpan)> {
+    use InlineMark::*;
+    let mark = prop::sample::select(vec![Bold, Italic, Code, Verbatim, Strike, Underline]);
+    (
+        "[a-z]{2,6}( [a-z]{1,5}){0,2}",
+        mark,
+        any::<[prop::sample::Index; 2]>(),
+    )
+        .prop_map(|(text, mark, [a, b])| {
+            // Letters typed behind a mark up to the last letter that org
+            // cannot write take the mark, a fault this test does not judge.
+            let (a, b) = (a.index(text.len() - 1), b.index(text.len() - 1));
+            let span = MarkSpan::new(a.min(b), a.max(b) + 1, mark);
+            (text, span)
+        })
 }
 
 fn a_sign() -> impl Strategy<Value = &'static str> {
@@ -425,5 +663,13 @@ fn drawn_joined_lines_hold_the_shown_text() {
         lines in prop::collection::vec(a_joined_line(), 1..=5),
     )| {
         check(way, Place::Joined, &lines.concat()).map_err(TestCaseError::fail)?;
+    });
+}
+
+#[test]
+fn drawn_marks_stay_when_letters_go_behind_the_line() {
+    proptest!(few_cases(), |(lines in prop::collection::vec(a_marked_line(), 1..=8))| {
+        let (texts, spans): (Vec<String>, Vec<MarkSpan>) = lines.into_iter().unzip();
+        check_marks(Place::Line, &texts, &spans).map_err(TestCaseError::fail)?;
     });
 }
