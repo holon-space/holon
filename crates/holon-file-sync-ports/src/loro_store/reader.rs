@@ -194,6 +194,10 @@ pub(super) struct Mounts {
     duplicated: Mutex<BTreeSet<String>>,
 }
 
+/// The node before each child of the parents that one view has read, in one
+/// document. A write makes it wrong.
+pub(super) type Before = HashMap<TreeID, Option<TreeID>>;
+
 pub(super) struct Reader<'a> {
     pub(super) name: StoreDoc,
     doc: &'a LoroDocument,
@@ -206,6 +210,7 @@ pub(super) struct Reader<'a> {
     /// document.
     container: Option<EntityUri>,
     blocks_read: &'a AtomicUsize,
+    lists_read: &'a AtomicUsize,
     blocks_proved: &'a AtomicUsize,
     whole: OnceCell<Whole>,
     /// Each share with a live mount in this global document, its first mount
@@ -220,6 +225,7 @@ impl<'a> Reader<'a> {
         raw: &'a LoroDoc,
         mounts: Option<&'a Mounts>,
         blocks_read: &'a AtomicUsize,
+        lists_read: &'a AtomicUsize,
         blocks_proved: &'a AtomicUsize,
     ) -> Self {
         let tree = raw.get_tree(TREE_NAME);
@@ -231,6 +237,7 @@ impl<'a> Reader<'a> {
             tree,
             container: None,
             blocks_read,
+            lists_read,
             blocks_proved,
             whole: OnceCell::new(),
             live: OnceCell::new(),
@@ -379,6 +386,7 @@ impl<'a> Reader<'a> {
     /// live nodes of one id are one block with the children of all, as the rows
     /// of the app show it.
     pub(super) fn children(&self, node: Option<TreeID>) -> anyhow::Result<Vec<TreeID>> {
+        self.lists_read.fetch_add(1, Ordering::Relaxed);
         let all = match node {
             None => self.nodes_below(None),
             Some(node) => {
@@ -470,6 +478,16 @@ impl<'a> Reader<'a> {
 
     /// `None`: the name of the parent or of the neighbour before is not known.
     pub(super) fn place(&self, node: TreeID) -> anyhow::Result<Option<Place>> {
+        self.place_in(node, &mut Before::new())
+    }
+
+    /// [`Self::place`], reading the children of a parent only when `before`
+    /// does not have them.
+    pub(super) fn place_in(
+        &self,
+        node: TreeID,
+        before: &mut Before,
+    ) -> anyhow::Result<Option<Place>> {
         let node = self.shown(node)?;
         let parent = self.parent(node);
         let parent_uri = match parent {
@@ -479,14 +497,18 @@ impl<'a> Reader<'a> {
                 None => return Ok(None),
             },
         };
-        let siblings = self.children(parent)?;
-        let at = siblings
-            .iter()
-            .position(|s| *s == node)
+        if !before.contains_key(&node) {
+            let mut last = None;
+            for child in self.children(parent)? {
+                before.insert(child, last.replace(child));
+            }
+        }
+        let neighbour = *before
+            .get(&node)
             .expect("the first node of a block is a child of its parent");
-        let after = match at.checked_sub(1) {
+        let after = match neighbour {
             None => None,
-            Some(i) => match self.name_of(siblings[i])?.uri() {
+            Some(n) => match self.name_of(n)?.uri() {
                 Some(u) => Some(u.clone()),
                 None => return Ok(None),
             },

@@ -16,6 +16,7 @@ use holon_file_sync::store_port::Wants;
 use loro::TreeID;
 
 use super::change_no;
+use super::reader::Before;
 use super::reader::Mount;
 use super::reader::MountOf;
 use super::reader::Name;
@@ -84,6 +85,7 @@ pub(super) fn view(
         .map(|(page, _)| page.clone())
         .collect();
     let mut lines = BTreeMap::new();
+    let mut before = vec![Before::new(); readers.len()];
     for line in &wants.lines {
         let now = line_now(
             readers,
@@ -92,6 +94,7 @@ pub(super) fn view(
             &doubtful,
             older_than_known,
             mounted_before,
+            &mut before,
         );
         let now = planted_faults::fault!(
             "holon-file-sync-ports::damaged-line-stops-the-look",
@@ -354,6 +357,7 @@ fn page_view(
 
 /// `doubtful`: the wanted pages whose view says nothing about their lines.
 /// `mounted_before`: the shares that [`Wants::known`] names as mounted.
+/// `before`: one for each reader.
 fn line_now(
     readers: &[Reader],
     wanted: &WantedLine,
@@ -361,6 +365,7 @@ fn line_now(
     doubtful: &[EntityUri],
     older: bool,
     mounted_before: &BTreeSet<String>,
+    before: &mut [Before],
 ) -> anyhow::Result<LineNow> {
     let line = &wanted.line;
     let on_page = |page: EntityUri, block: Box<StoredBlock>| {
@@ -372,7 +377,7 @@ fn line_now(
     };
     if let Some((mount, share)) = container(readers, line)? {
         let g = global(readers);
-        let Some(place) = g.place(mount)? else {
+        let Some(place) = g.place_in(mount, &mut before[0])? else {
             return Ok(LineNow::NotHeld);
         };
         let row = g.container_row(mount, line, &share, place)?;
@@ -420,7 +425,7 @@ fn line_now(
         });
     };
     let r = &readers[i];
-    let Some(place) = r.place(node)? else {
+    let Some(place) = r.place_in(node, &mut before[i])? else {
         return Ok(LineNow::NotHeld);
     };
     let Ok(mut page) = r.page_of(node)? else {

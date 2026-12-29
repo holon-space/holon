@@ -78,6 +78,7 @@ pub struct LoroStore {
     /// The highest number that each share had in a call of this store.
     numbers: Mutex<HashMap<String, ChangeNo>>,
     blocks_read: AtomicUsize,
+    lists_read: AtomicUsize,
     blocks_proved: AtomicUsize,
     #[cfg(feature = "test-helpers")]
     hold: Option<Hold>,
@@ -120,6 +121,7 @@ impl LoroStore {
             mounts: Mounts::default(),
             numbers: Mutex::default(),
             blocks_read: AtomicUsize::new(0),
+            lists_read: AtomicUsize::new(0),
             blocks_proved: AtomicUsize::new(0),
             #[cfg(feature = "test-helpers")]
             hold: None,
@@ -204,6 +206,11 @@ impl LoroStore {
     /// it has looked at to find one.
     pub fn blocks_read(&self) -> usize {
         self.blocks_read.load(Ordering::Relaxed)
+    }
+
+    /// The lists of children that the port has read since it was made.
+    pub fn lists_read(&self) -> usize {
+        self.lists_read.load(Ordering::Relaxed)
     }
 
     /// The blocks that needed a proof before a change since the port was made.
@@ -421,6 +428,7 @@ impl LoroStore {
                             raw,
                             mounts,
                             &self.blocks_read,
+                            &self.lists_read,
                             &self.blocks_proved,
                         )
                     })

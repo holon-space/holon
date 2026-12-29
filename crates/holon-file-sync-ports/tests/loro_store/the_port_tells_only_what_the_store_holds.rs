@@ -49,6 +49,7 @@ use loro::LoroText;
 use loro::LoroTree;
 use loro::LoroValue;
 use proptest::prelude::*;
+use proptest::sample::Index;
 use proptest::test_runner::Config;
 use proptest::test_runner::TestRunner;
 use tempfile::TempDir;
@@ -1093,6 +1094,174 @@ fn the_port_reads_one_page_not_the_document() {
             Ok(())
         })
         .unwrap();
+}
+
+/// What is shared of the last page of [`ManyLines`].
+#[derive(Clone, Copy, Debug)]
+enum Shared {
+    Nothing,
+    Page,
+    Line(Index),
+}
+
+/// The pages of a document, and what a merge can leave on each but the last.
+#[derive(Clone, Debug)]
+struct ManyLines {
+    pages: Vec<usize>,
+    /// A line below each of these lines.
+    below: Vec<Index>,
+    /// A second node of a line: the line, and the page and place of the node.
+    twins: Vec<(Index, Index, Index)>,
+    /// A node without an id: its page and place.
+    nameless: Vec<(Index, Index)>,
+    shared: Shared,
+    first: usize,
+}
+
+fn many_lines() -> impl Strategy<Value = ManyLines> {
+    let shared = prop_oneof![
+        Just(Shared::Nothing),
+        Just(Shared::Page),
+        any::<Index>().prop_map(Shared::Line),
+    ];
+    (
+        prop::collection::vec(1usize..8, 2..4),
+        prop::collection::vec(any::<Index>(), 0..5),
+        prop::collection::vec(any::<(Index, Index, Index)>(), 0..3),
+        prop::collection::vec(any::<(Index, Index)>(), 0..2),
+        shared,
+        any::<usize>(),
+    )
+        .prop_map(|(pages, below, twins, nameless, shared, first)| ManyLines {
+            pages,
+            below,
+            twins,
+            nameless,
+            shared,
+            first,
+        })
+}
+
+async fn look_at_many_lines(drawn: ManyLines) {
+    let dir = TempDir::new().unwrap();
+    let device = open_store(dir.path());
+    let global = device.global().await;
+    let mut model = Model::new(&drawn.pages);
+    for (i, line) in drawn.below.iter().enumerate() {
+        let lines = model.lines();
+        model.insert(&format!("d{i}"), &lines[line.index(lines.len())], 0);
+    }
+    seed(&global, &model.seed());
+    let (last, others) = model.pages.split_last().expect("two pages or more");
+    let rows = model.rows(last);
+    let mut wanted: Vec<String> = model.text.keys().cloned().collect();
+    wanted.push("nowhere".into());
+    match drawn.shared {
+        Shared::Nothing => {}
+        Shared::Page => {
+            device.share_page(last).await;
+        }
+        Shared::Line(line) => {
+            device
+                .share_page(&rows[1 + line.index(rows.len() - 1)].0)
+                .await;
+            let seen = view(&device, std::slice::from_ref(last), &[], None).await;
+            let PageView::Loaded { below, .. } = &seen.pages[0] else {
+                panic!("the page of the shared line is {:?}", seen.pages[0]);
+            };
+            wanted.push(below[0].page.id().to_string());
+        }
+    }
+    let lines: Vec<String> = others
+        .iter()
+        .flat_map(|page| model.rows(page).into_iter().skip(1).map(|row| row.0))
+        .collect();
+    raw(&global, |doc, tree, node| {
+        let place = |page: Index, at: Index| {
+            let page = node(&others[page.index(others.len())]);
+            let count = tree.children(page).map_or(0, |kids| kids.len());
+            (page, at.index(count + 1))
+        };
+        for (line, page, at) in &drawn.twins {
+            let (page, at) = place(*page, *at);
+            raw_node(doc, tree, page, at, &lines[line.index(lines.len())])?;
+        }
+        for (page, at) in &drawn.nameless {
+            let (page, at) = place(*page, *at);
+            tree.create_at(page, at)?;
+        }
+        Ok(())
+    });
+    let first = drawn.first % wanted.len();
+    wanted.rotate_left(first);
+    let wanted: Vec<&str> = wanted.iter().map(String::as_str).collect();
+
+    let start = device.store.lists_read();
+    let together = view(&device, &[], &wanted, None).await;
+    let read = device.store.lists_read() - start;
+    // The top of a shared document is one more parent.
+    let parents = model.kids.len() + usize::from(!matches!(drawn.shared, Shared::Nothing));
+    assert!(
+        read <= parents,
+        "a view of {} lines below {parents} parents read {read} lists of children",
+        wanted.len()
+    );
+    for line in wanted {
+        let alone = view(&device, &[], &[line], None).await;
+        assert_eq!(
+            together.lines[&uri(line)],
+            alone.lines[&uri(line)],
+            "{line} among others and alone, in {drawn:?}"
+        );
+        if model.text.contains_key(line) && alone.lines[&uri(line)] == LineNow::NotHeld {
+            count("many lines: one behind a node without a name".into());
+        }
+    }
+    count(format!("many lines: twins {}", !drawn.twins.is_empty()));
+    let shared = match drawn.shared {
+        Shared::Line(_) => "a line",
+        Shared::Page => "a page",
+        Shared::Nothing => "nothing",
+    };
+    count(format!("many lines: shared {shared}"));
+}
+
+/// What no other test assures: a line is told the same among many as alone,
+/// and the work for many lines below one parent grows with their number only.
+#[test]
+fn many_lines_are_told_as_each_alone_and_no_list_is_read_twice() {
+    let rt = runtime();
+    rt.block_on(look_at_many_lines(ManyLines {
+        pages: vec![100, 1],
+        below: vec![],
+        twins: vec![],
+        nameless: vec![],
+        shared: Shared::Nothing,
+        first: 0,
+    }));
+    let mut runner = TestRunner::new(Config {
+        cases: 64,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    runner
+        .run(&many_lines(), |drawn| {
+            rt.block_on(look_at_many_lines(drawn));
+            Ok(())
+        })
+        .unwrap();
+    let seen = counts().lock().unwrap();
+    for case in [
+        "one behind a node without a name",
+        "twins true",
+        "shared a line",
+        "shared a page",
+        "shared nothing",
+    ] {
+        let n = seen.get(&format!("many lines: {case}")).copied();
+        println!("many lines: {case}: {n:?}");
+        assert!(n.is_some(), "never drawn: {case}");
+    }
 }
 
 // ---- a doubt is never Absent or Deleted ----
