@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import random
@@ -18,6 +19,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 WALKS = 4
@@ -152,6 +154,43 @@ def verdict(code: int, lines: list[str]):
 
 def calls(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def reads_the_same(data: bytes, other: bytes) -> bool:
+    try:
+        return json.loads(data) == json.loads(other)
+    except ValueError:
+        return False
+
+
+def flipped(data: bytes, rng) -> bytes:
+    """`data` with one bit changed, so that it reads as other values. A bit in the last digit of `seconds` can leave the number equal: that damages nothing."""
+    for again in itertools.count():
+        at = rng.randrange(len(data))
+        other = data[:at] + bytes([data[at] ^ 1]) + data[at + 1:]
+        if not reads_the_same(data, other):
+            if again:
+                print(f"flip: {again} drawn again", flush=True)
+            return other
+
+
+def test_a_flip_that_leaves_every_value_equal_is_no_damage():
+    """Fixed case: the first drawn bit gives another text of the same number."""
+    with tempfile.TemporaryDirectory() as tmp:
+        _, tlc = modules_under_test(Path(tmp) / "tool")
+        entry = Path(tmp) / "entry.json"
+        tlc.write_entry(entry, {"exit": 0, "log": "", "seconds": 0.052687284882248026})
+        data = entry.read_bytes()
+        same = data.index(b"0.052687284882248026") + len(b"0.052687284882248026") - 1
+        first = data[:same] + bytes([data[same] ^ 1]) + data[same + 1:]
+        assert first != data and reads_the_same(data, first)
+        draws = iter([same, 0])
+        entry.write_bytes(flipped(data, SimpleNamespace(randrange=lambda _: next(draws))))
+        try:
+            tlc.read_entry(entry)
+        except tlc.ToolError:
+            return
+        raise Red("a damaged entry was read")
 
 
 class Red(AssertionError):
@@ -351,8 +390,7 @@ class Walk:
         data = entry.read_bytes()
         how = self.rng.choice(["flip", "truncate", "exit"])
         if how == "flip":
-            at = self.rng.randrange(len(data))
-            entry.write_bytes(data[:at] + bytes([data[at] ^ 1]) + data[at + 1:])
+            entry.write_bytes(flipped(data, self.rng))
         elif how == "truncate":
             entry.write_bytes(data[:len(data) // 2])
         else:
