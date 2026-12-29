@@ -128,6 +128,17 @@ impl Delivery {
         render.routed(handed);
         handed
     }
+
+    /// The seq that an event of a drawing begun at `begun` settles. A trigger
+    /// that the drawing did not read stays owed until the next drawing, even
+    /// when the rows already hold that change.
+    fn settled_by(&self, begun: u64, seq: u64) -> u64 {
+        if self.triggers.cursor().sent() > begun {
+            seq.min(begun)
+        } else {
+            seq
+        }
+    }
 }
 
 /// Start watching a block's UI, returning a stream of UiEvents and a command
@@ -514,7 +525,7 @@ async fn render_and_forward(
         released,
         predecessor,
     } = handover;
-    let (rendered, begin_claim) = delivery.begin_render();
+    let (begun, begin_claim) = delivery.begin_render();
     let mut held_stream = None;
     'rendered: {
         // Advice-rule status surface (ADR 0022 "rule blocks render their own
@@ -528,7 +539,7 @@ async fn render_and_forward(
                     render_expr: error_render_expr(&format!("advice rule: {status}")),
                     candidates: Vec::new(),
                     generation,
-                    seq: rendered,
+                    seq: begun,
                 }))
                 .await;
             break 'rendered;
@@ -543,7 +554,7 @@ async fn render_and_forward(
         {
             Ok((render_expr, mut data_stream)) => {
                 let rendered =
-                    delivery.take_over(rendered, render_cursor.cursor(), predecessor.as_deref());
+                    delivery.take_over(begun, render_cursor.cursor(), predecessor.as_deref());
                 drop(release_predecessor.take());
                 tracing::info!(
                     "[UiWatcher] render_entity('{}') OK: gen={}, render={:?}",
@@ -570,7 +581,7 @@ async fn render_and_forward(
                         &tx,
                         profile_resolver,
                         generation,
-                        rendered,
+                        |seq| delivery.settled_by(begun, seq.max(rendered)),
                     )
                     .await;
                 }
@@ -594,7 +605,7 @@ async fn render_and_forward(
                             render_expr: error_render_expr(&format!("{e:#}")),
                             candidates: Vec::new(),
                             generation,
-                            seq: rendered,
+                            seq: begun,
                         }))
                         .await;
                     break 'rendered;
@@ -611,7 +622,7 @@ async fn render_and_forward(
                             render_expr: error_render_expr(&format!("{e:#}")),
                             candidates: Vec::new(),
                             generation,
-                            seq: rendered,
+                            seq: begun,
                         }))
                         .await;
                     break 'rendered;
@@ -633,7 +644,7 @@ async fn render_and_forward(
                             render_expr: disclosed_render_expr(verdict),
                             candidates: Vec::new(),
                             generation,
-                            seq: rendered,
+                            seq: begun,
                         }))
                         .await;
                     break 'rendered;
@@ -670,7 +681,7 @@ async fn render_and_forward(
                         render_expr: error_render_expr(&format!("{e:#}{attribution}")),
                         candidates: Vec::new(),
                         generation,
-                        seq: rendered,
+                        seq: begun,
                     }))
                     .await;
             }
@@ -690,7 +701,7 @@ async fn forward_data_stream(
     output_tx: &mpsc::Sender<Drawn>,
     profile_resolver: Arc<dyn ProfileResolving>,
     generation: u64,
-    rendered: u64,
+    settled_by: impl Fn(u64) -> u64,
 ) {
     let mut first = true;
     loop {
@@ -725,7 +736,7 @@ async fn forward_data_stream(
             .map(|c| c.map(EnrichedRow::into_inner))
             .collect();
 
-        let seq = metadata.seq.max(rendered);
+        let seq = settled_by(metadata.seq);
         let batch = BatchMapChangeWithMetadata {
             inner: BatchMapChange { items: map_changes },
             metadata,
@@ -1064,15 +1075,19 @@ mod handover {
 
     #[derive(Clone, Debug)]
     enum Op {
-        /// A new generation supersedes the current one. A structural trigger
-        /// first routes its batch to the trigger cursor.
+        /// A trigger is on its way to the watcher. A structural one first
+        /// routes its batch to the trigger cursor.
         Trigger {
             structural: bool,
         },
+        /// The watcher takes the next trigger. It keeps it until the current
+        /// generation is finished, then a new generation starts.
+        Arrive,
         Begin(usize),
         /// The router hands its next batch to the subscribed generations
-        /// among `to`.
+        /// among `to`, and first to the triggers when it changes the block.
         Route {
+            structural: bool,
             to: Vec<usize>,
             gap: u64,
         },
@@ -1080,7 +1095,10 @@ mod handover {
         /// The render fails: the generation sends its error structure and
         /// ends, which releases its predecessor.
         Fail(usize),
-        /// The consumer applies the next event of the current generation.
+        /// The watcher hands on the next event of the current generation. The
+        /// first one finishes it.
+        Forward,
+        /// The consumer applies the next event that was handed on.
         Deliver,
         /// A superseded generation that took over or failed ends once its
         /// successor released it.
@@ -1099,12 +1117,21 @@ mod handover {
         events: VecDeque<u64>,
         handed_over: bool,
         released: bool,
+        finished: bool,
     }
 
     struct Watcher {
         delivery: Delivery,
         generations: Vec<Generation>,
         last_seq: u64,
+        /// Triggers on their way to the watcher.
+        coming: usize,
+        kept: bool,
+        /// Events handed on: the seq that each settles, and the seq that its
+        /// generation began at.
+        output: VecDeque<(u64, u64)>,
+        /// Where the newest generation that the consumer shows began.
+        shown: u64,
     }
 
     impl Watcher {
@@ -1113,22 +1140,39 @@ mod handover {
                 delivery: Delivery::enclosing(),
                 generations: Vec::new(),
                 last_seq: 0,
+                coming: 0,
+                kept: false,
+                output: VecDeque::new(),
+                shown: 0,
             }
         }
 
+        /// Counted from the newest.
         fn pick(&self, i: usize) -> Option<usize> {
-            (!self.generations.is_empty()).then(|| i % self.generations.len())
+            (!self.generations.is_empty())
+                .then(|| self.generations.len() - 1 - i % self.generations.len())
         }
 
         fn apply(&mut self, op: &Op) {
             match op {
-                Op::Trigger { structural } => self.trigger(*structural),
+                Op::Trigger { structural } => {
+                    if *structural {
+                        self.last_seq += 1;
+                        self.delivery.triggers.cursor().routed(self.last_seq);
+                    }
+                    self.coming += 1;
+                }
+                Op::Arrive => self.arrive(),
                 Op::Begin(i) => {
                     if let Some(g) = self.pick(*i) {
                         self.begin(g);
                     }
                 }
-                Op::Route { to, gap } => self.route(to, *gap),
+                Op::Route {
+                    structural,
+                    to,
+                    gap,
+                } => self.route(*structural, to, *gap),
                 Op::TakeOver(i) => {
                     if let Some(g) = self.pick(*i) {
                         self.take_over(g);
@@ -1139,6 +1183,7 @@ mod handover {
                         self.fail(g);
                     }
                 }
+                Op::Forward => self.forward(),
                 Op::Deliver => self.deliver(),
                 Op::End(i) => {
                     if let Some(g) = self.pick(*i) {
@@ -1148,10 +1193,18 @@ mod handover {
             }
         }
 
-        fn trigger(&mut self, structural: bool) {
-            if structural {
-                self.last_seq += 1;
-                self.delivery.triggers.cursor().routed(self.last_seq);
+        fn arrive(&mut self) {
+            if self.coming > 0 {
+                self.coming -= 1;
+                self.kept = true;
+                self.start_the_next();
+            }
+        }
+
+        fn start_the_next(&mut self) {
+            let free = self.generations.last().is_none_or(|g| g.finished);
+            if !free || !std::mem::take(&mut self.kept) {
+                return;
             }
             let render = self.delivery.data.owed_child();
             let cursor = render.cursor().clone();
@@ -1167,6 +1220,7 @@ mod handover {
                 events: VecDeque::new(),
                 handed_over: false,
                 released: false,
+                finished: false,
             });
         }
 
@@ -1179,7 +1233,7 @@ mod handover {
             }
         }
 
-        fn route(&mut self, to: &[usize], gap: u64) {
+        fn route(&mut self, structural: bool, to: &[usize], gap: u64) {
             let mut targets: Vec<usize> = to
                 .iter()
                 .filter_map(|i| self.pick(*i))
@@ -1190,11 +1244,15 @@ mod handover {
                 .collect();
             targets.sort_unstable();
             targets.dedup();
-            if targets.is_empty() {
+            if targets.is_empty() && !structural {
                 return;
             }
             self.last_seq += 1 + gap;
             let seq = self.last_seq;
+            if structural {
+                self.delivery.triggers.cursor().routed(seq);
+                self.coming += 1;
+            }
             for g in targets {
                 let generation = &mut self.generations[g];
                 generation.cursor.routed(seq);
@@ -1248,12 +1306,23 @@ mod handover {
             }
         }
 
-        fn deliver(&mut self) {
+        fn forward(&mut self) {
             let Some(current) = self.generations.last_mut() else {
                 return;
             };
             if let Some(seq) = current.events.pop_front() {
+                let begun = current.begun.expect("an event follows the begin");
+                let settled = self.delivery.settled_by(begun, seq);
+                self.output.push_back((settled, begun));
+                current.finished = true;
+                self.start_the_next();
+            }
+        }
+
+        fn deliver(&mut self) {
+            if let Some((seq, begun)) = self.output.pop_front() {
                 self.delivery.data.applied_through(seq);
+                self.shown = begun;
             }
         }
 
@@ -1267,23 +1336,26 @@ mod handover {
             }
         }
 
-        /// Every pending render completes, oldest first, and the consumer
-        /// applies everything the current generation sends.
+        /// Every trigger arrives and is drawn, and the consumer applies every
+        /// event.
         fn drain(&mut self) {
-            for g in 0..self.generations.len() {
-                self.begin(g);
+            loop {
+                while self.coming > 0 {
+                    self.arrive();
+                }
+                for g in 0..self.generations.len() {
+                    self.begin(g);
+                    self.take_over(g);
+                }
+                for g in 0..self.generations.len() {
+                    self.end(g);
+                }
+                if self.generations.last().is_none_or(|g| g.events.is_empty()) {
+                    break;
+                }
+                self.forward();
             }
-            for g in 0..self.generations.len() {
-                self.take_over(g);
-            }
-            for g in 0..self.generations.len() {
-                self.end(g);
-            }
-            while self
-                .generations
-                .last()
-                .is_some_and(|current| !current.events.is_empty())
-            {
+            while !self.output.is_empty() {
                 self.deliver();
             }
         }
@@ -1294,8 +1366,10 @@ mod handover {
         for op in ops {
             watcher.apply(op);
             owes_what_the_current_generation_still_sends(&watcher)?;
+            owes_the_triggers_that_nothing_shown_has_read(&watcher)?;
         }
         watcher.drain();
+        owes_the_triggers_that_nothing_shown_has_read(&watcher)?;
         let data = &watcher.delivery.data;
         if data.is_lagging() {
             return Err(format!(
@@ -1337,15 +1411,34 @@ mod handover {
         Ok(())
     }
 
+    /// A trigger that came after the shown generation began can change what the
+    /// block draws, so a settle cannot accept what is shown.
+    fn owes_the_triggers_that_nothing_shown_has_read(watcher: &Watcher) -> Result<(), String> {
+        let data = &watcher.delivery.data;
+        let trigger = watcher.delivery.triggers.cursor().sent();
+        if trigger > watcher.shown && !data.is_lagging() {
+            return Err(format!(
+                "data settled at {} while trigger {trigger} is not drawn: the shown generation \
+                 began at {}",
+                data.applied(),
+                watcher.shown
+            ));
+        }
+        Ok(())
+    }
+
     fn op() -> impl Strategy<Value = Op> {
-        let generation = 0..6usize;
+        // Only the newest two generations can still act.
+        let generation = 0..2usize;
         prop_oneof![
             2 => any::<bool>().prop_map(|structural| Op::Trigger { structural }),
+            3 => Just(Op::Arrive),
             3 => generation.clone().prop_map(Op::Begin),
-            3 => (prop::collection::vec(generation.clone(), 1..3), 0..3u64)
-                .prop_map(|(to, gap)| Op::Route { to, gap }),
+            3 => (any::<bool>(), prop::collection::vec(generation.clone(), 1..3), 0..3u64)
+                .prop_map(|(structural, to, gap)| Op::Route { structural, to, gap }),
             3 => generation.clone().prop_map(Op::TakeOver),
             1 => generation.clone().prop_map(Op::Fail),
+            3 => Just(Op::Forward),
             2 => Just(Op::Deliver),
             2 => generation.prop_map(Op::End),
         ]
@@ -1356,67 +1449,98 @@ mod handover {
         use Op::*;
         let first_generation_shows_68 = [
             Trigger { structural: false },
+            Arrive,
             Begin(0),
             TakeOver(0),
             Route {
+                structural: false,
                 to: vec![0],
                 gap: 67,
             },
+            Forward,
+            Forward,
             Deliver,
             Deliver,
         ];
         vec![
             (
-                "superseded before its own hand-over",
+                "the predecessor gets a batch while its successor renders",
                 [
                     &first_generation_shows_68[..],
                     &[
                         Trigger { structural: false },
-                        Begin(1),
-                        Trigger { structural: false },
-                        Begin(2),
+                        Arrive,
+                        Begin(0),
                         Route {
-                            to: vec![0],
+                            structural: false,
+                            to: vec![1],
                             gap: 0,
                         },
-                        TakeOver(1),
-                        TakeOver(2),
+                        TakeOver(0),
+                        End(1),
                     ],
                 ]
                 .concat(),
             ),
             (
-                "superseded, hands over after its successor did",
+                "a batch changes the block and its rows while a generation renders",
                 [
                     &first_generation_shows_68[..],
                     &[
                         Trigger { structural: false },
-                        Begin(1),
-                        Trigger { structural: false },
-                        Begin(2),
-                        TakeOver(2),
+                        Arrive,
+                        Begin(0),
                         Route {
-                            to: vec![0],
+                            structural: true,
+                            to: vec![1],
                             gap: 0,
                         },
-                        TakeOver(1),
+                        TakeOver(0),
+                        Arrive,
+                        Forward,
+                        Deliver,
                     ],
                 ]
                 .concat(),
             ),
             (
-                "superseded generation fails while its successor still owes its begin seq",
+                "a new generation reflects a batch that only its predecessor sent",
                 vec![
                     Trigger { structural: false },
+                    Arrive,
+                    Begin(0),
+                    TakeOver(0),
+                    Route {
+                        structural: false,
+                        to: vec![0],
+                        gap: 0,
+                    },
+                    Forward,
+                    Trigger { structural: false },
+                    Arrive,
+                    Begin(0),
+                    TakeOver(0),
+                    End(1),
+                    Deliver,
+                ],
+            ),
+            (
+                "a generation fails while its successor is kept",
+                vec![
+                    Trigger { structural: false },
+                    Arrive,
                     Begin(0),
                     Route {
+                        structural: false,
                         to: vec![0],
                         gap: 0,
                     },
                     Trigger { structural: false },
-                    Begin(1),
+                    Arrive,
                     Fail(0),
-                    Fail(1),
+                    Forward,
+                    Begin(0),
+                    Fail(0),
                 ],
             ),
         ]

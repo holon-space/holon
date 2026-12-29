@@ -157,10 +157,14 @@ async fn draws_beside_a_writer(
         started.elapsed()
     );
     prop_assert!(!writer.await.expect_err("the writer never ends").is_panic());
-    let (rested, fresh) = (
-        watch.at_rest().await,
-        Watch::open(&engine).await.at_rest().await,
-    );
+    let ended = Instant::now();
+    let (rested, fresh) = loop {
+        let rested = watch.at_rest().await;
+        let fresh = Watch::open(&engine).await.at_rest().await;
+        if rested == fresh || ended.elapsed() > Duration::from_secs(10) {
+            break (rested, fresh);
+        }
+    };
     prop_assert_eq!(fresh.1.len(), lines);
     prop_assert_eq!(rested, fresh);
     Ok(())

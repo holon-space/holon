@@ -37,3 +37,7 @@ and one more drawing answers all of them. The property
 `turns::each_drawing_finishes_and_one_more_answers_all_kept_triggers` (same
 file) draws orders of triggers with a hold inside the drawing and compares each
 start, each generation and each variant with this rule.
+
+A kept trigger stays owed to the settle until a drawing that has read it is
+shown. The property of the module `handover` (same file) has kept triggers and
+finds a settle that comes before that drawing.
