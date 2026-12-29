@@ -18,6 +18,8 @@ use holon_api::EntityUri;
 use holon_api::UiEvent;
 use holon_api::UiState;
 use holon_api::WatchHandle;
+use holon_api::live_data::DeliveryCursor;
+use holon_api::live_data::reporting_to;
 use holon_api::render_types::RenderExpr;
 use proptest::prelude::*;
 
@@ -27,6 +29,7 @@ const OTHER_PAGE: &str = "block:other-page";
 const QUERY: &str = "block:page::query";
 const IN_TIME: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_millis(100);
+const HANGS: Duration = Duration::from_secs(10);
 
 async fn write(engine: &BackendEngine, statements: Vec<String>) {
     let statements = statements.into_iter().map(|sql| (sql, Vec::new()));
@@ -42,21 +45,32 @@ type Picture = (RenderExpr, BTreeMap<String, String>);
 
 struct Watch {
     handle: WatchHandle,
+    cursor: Arc<DeliveryCursor>,
     ui: UiState,
 }
 
 impl Watch {
     async fn open(engine: &Arc<BackendEngine>) -> Self {
         let page = EntityUri::parse(PAGE).expect("a block uri");
-        let handle = watch_ui(engine.clone(), page).await.expect("watch");
+        let cursor = Arc::new(DeliveryCursor::default());
+        let handle = reporting_to(cursor.clone(), watch_ui(engine.clone(), page))
+            .await
+            .expect("watch");
         let nothing_yet = RenderExpr::FunctionCall {
             name: "nothing yet".to_string(),
             args: Vec::new(),
         };
         Self {
             handle,
+            cursor,
             ui: UiState::new(nothing_yet),
         }
+    }
+
+    fn apply(&mut self, event: UiEvent) {
+        let seq = event.seq();
+        self.ui.apply_event(event);
+        self.cursor.applied_through(seq);
     }
 
     /// Waits for a drawing that holds `sign`, with its rows.
@@ -64,16 +78,24 @@ impl Watch {
         loop {
             let event = self.handle.recv().await.expect("the watch goes on");
             let rows = matches!(event, UiEvent::Data { .. });
-            self.ui.apply_event(event);
+            self.apply(event);
             if rows && format!("{:?}", self.ui.render_expr()).contains(sign) {
                 return;
             }
         }
     }
 
+    /// The picture once nothing came for `QUIET` and every batch that was sent
+    /// to the watch is applied.
     async fn at_rest(&mut self) -> Picture {
-        while let Ok(event) = tokio::time::timeout(QUIET, self.handle.recv()).await {
-            self.ui.apply_event(event.expect("the watch goes on"));
+        let started = Instant::now();
+        loop {
+            match tokio::time::timeout(QUIET, self.handle.recv()).await {
+                Ok(event) => self.apply(event.expect("the watch goes on")),
+                Err(_) if !self.cursor.is_lagging() => break,
+                Err(_) => {}
+            }
+            assert!(started.elapsed() < HANGS, "still owed: {:?}", self.cursor);
         }
         let rows = self.ui.data().iter().map(|(id, row)| {
             let row: BTreeMap<_, _> = row.iter().filter(|(k, _)| *k != "_rowid").collect();
@@ -174,14 +196,8 @@ async fn draws_beside_a_writer(
         started.elapsed()
     );
     prop_assert!(!writer.await.expect_err("the writer never ends").is_panic());
-    let ended = Instant::now();
-    let (rested, fresh) = loop {
-        let rested = watch.at_rest().await;
-        let fresh = Watch::open(&engine).await.at_rest().await;
-        if rested == fresh || ended.elapsed() > Duration::from_secs(10) {
-            break (rested, fresh);
-        }
-    };
+    let rested = watch.at_rest().await;
+    let fresh = Watch::open(&engine).await.at_rest().await;
     prop_assert_eq!(fresh.1.len(), lines);
     prop_assert_eq!(rested, fresh);
     Ok(())
@@ -222,7 +238,7 @@ async fn leaves_nothing_behind(lines: usize, visits: Vec<u64>) -> Result<(), Tes
         if left.0.is_empty() && left.1.is_empty() {
             break;
         }
-        prop_assert!(closed.elapsed() < Duration::from_secs(10), "left: {left:?}");
+        prop_assert!(closed.elapsed() < HANGS, "left: {left:?}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let made = names(&engine, VIEWS).await;
