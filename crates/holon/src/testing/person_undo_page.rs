@@ -1471,6 +1471,22 @@ pub fn examples(kind: Kind) -> Vec<Case> {
                     WalksBack,
                 ),
                 case(
+                    "a task with a tag and a property goes by Backspace into its parent",
+                    vec![
+                        plain("Above"),
+                        Block {
+                            tags: Tags::from(vec!["kept".to_string()]),
+                            properties: HashMap::from([
+                                ("task_state".into(), "TODO".into()),
+                                ("effort".into(), "large".into()),
+                            ]),
+                            ..plain("the line")
+                        },
+                    ],
+                    vec![op(1, "indent"), PageStep::Join(1)],
+                    WalksBack,
+                ),
+                case(
                     "Enter in a link, a new text, a date and a state, then moves",
                     page(),
                     vec![
