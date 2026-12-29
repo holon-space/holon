@@ -23,6 +23,7 @@ crates/holon-file-sync/src/moves/property.rs	timing	holon_api::duration_budget::
 crates/holon-file-sync/src/net/tests/moves.rs	lower-bound	assert!(waited >= Duration::from_secs(LEFT), "{write}: {waited:?}");
 crates/holon-frontend/src/reactive_view.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-frontend/src/reactive_view.rs	liveness	std::time::Instant::now() < deadline,
+crates/holon-integration-tests/src/pbt/composed/boot_phases.rs	liveness	began.elapsed() < Duration::from_secs(120),
 crates/holon-integration-tests/src/pbt/composed/invariants/settle_budget.rs	harness	assert!(SLO < Duration::from_secs(9));
 crates/holon-integration-tests/src/pbt/composed/live_mcp.rs	liveness	if poll_start.elapsed() > budget {
 crates/holon-integration-tests/src/pbt/composed/wide_e2e.rs	liveness	started.elapsed() < cap,
