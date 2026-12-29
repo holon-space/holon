@@ -1734,7 +1734,10 @@ fn draw_step(kind: u8, m: &Model, k: &mut Pick, lives: &Lives) -> Step {
                 broken: k.chance(1, 5).then(|| k.n(4)),
             }
         }
-        11 if !empty && k.chance(1, 2) => {
+        11 if !empty
+            && Damage::WrongType("sort_key").fits(m, m.kids[&root()].last().unwrap())
+            && k.chance(1, 2) =>
+        {
             let at = m.kids[&root()].last().expect("a block at the root").clone();
             let mut scope = Scope::all(m, k);
             scope.parents = vec![root()];
