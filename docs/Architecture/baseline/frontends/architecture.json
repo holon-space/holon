@@ -854,6 +854,9 @@
                 "name": "bridge_hold.rs"
               },
               {
+                "name": "clipboard.rs"
+              },
+              {
                 "name": "di.rs"
               },
               {
@@ -1176,6 +1179,9 @@
                 "name": "left_sidebar_scroll.rs"
               },
               {
+                "name": "list_keeps_its_place_windowed_pbt.rs"
+              },
+              {
                 "name": "list_max_scroll_reaches_tail.rs"
               },
               {
@@ -1189,6 +1195,9 @@
               },
               {
                 "name": "live_query_context_id_windowed.rs"
+              },
+              {
+                "name": "long_page_opens_at_its_start_windowed.rs"
               },
               {
                 "name": "main.rs"
@@ -1429,6 +1438,9 @@
               },
               {
                 "name": "tree_row_first_line_alignment.rs"
+              },
+              {
+                "name": "typed_line_keeps_its_letters_windowed.rs"
               },
               {
                 "name": "undo_redo_keybinding.rs"

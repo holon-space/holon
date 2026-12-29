@@ -2209,6 +2209,9 @@
                 "name": "a_long_start_ends_ready.rs"
               },
               {
+                "name": "a_quit_takes_in_no_waiting_file.rs"
+              },
+              {
                 "name": "arc_affects_consistency.rs"
               },
               {
@@ -4089,6 +4092,24 @@
                   },
                   {
                     "name": "model.rs"
+                  }
+                ]
+              },
+              {
+                "name": "three_stores",
+                "path": "holon-file-sync-ports/tests/three_stores",
+                "c4_level": "unknown",
+                "description": "One contract, three stores: the store on which the core is tested, the SQL store and the Loro store get the same history and the same questions, and answer alike. [`KNOWN`] lists the differences that may stay.",
+                "pattern_status": "planned",
+                "content": "One contract, three stores: the store on which the core is tested, the SQL\nstore and the Loro store get the same history and the same questions, and\nanswer alike. [`KNOWN`] lists the differences that may stay.\n\nOpen, not decided: a page that another device puts below a deleted one.\n[`Trouble::DeletedWithPages`] gives the test store the answer of Loro.\n\nNot drawn:\n- tags of a block above that nobody can read: only a damaged row has them;\n- the pages that Holon ships: the test store has no document for them;\n- [`StorePort::old_lines`]: the core does not call it.",
+                "source_file": "holon-file-sync-ports/tests/three_stores/mod.rs",
+                "parent": "holon-file-sync-ports",
+                "files": [
+                  {
+                    "name": "core_world.rs"
+                  },
+                  {
+                    "name": "mod.rs"
                   }
                 ]
               }
@@ -7516,6 +7537,9 @@
                       },
                       {
                         "name": "old_recipes.rs"
+                      },
+                      {
+                        "name": "own_page_file.rs"
                       },
                       {
                         "name": "pairing.rs"
