@@ -43,7 +43,7 @@ impl Reports {
 
     /// Inputs that are ready must not hold the report back any longer.
     pub(super) fn is_late(&self, now: Mono) -> bool {
-        now >= self.last + LONGEST_GAP
+        now >= self.last + LONGEST_GAP || self.due().is_some_and(|due| now >= due)
     }
 }
 
@@ -117,7 +117,8 @@ mod tests {
                         says_rest = jobs == 0;
                     } else {
                         waits_since.get_or_insert(now);
-                        prop_assert!(reports.due().is_some(), "nobody makes it later");
+                        let due = reports.due().expect("nobody makes it later");
+                        prop_assert!(reports.is_late(due), "other inputs hold it back");
                     }
                     prop_assert_eq!(says_rest, jobs == 0);
                 }
