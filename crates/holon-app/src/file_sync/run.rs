@@ -471,6 +471,7 @@ impl Loop<'_> {
             let ports = self.ports.clone();
             let (span, page) = match &effect.work {
                 Work::Job(Job::WriteOut(page)) => (self.write_out_span(page), Some(page.clone())),
+                Work::Job(Job::TakeIn(_)) => (tracing::info_span!("file_sync.take_in"), None),
                 _ => (tracing::Span::none(), None),
             };
             let numbers = self.numbers.clone();

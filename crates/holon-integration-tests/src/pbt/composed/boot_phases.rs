@@ -27,6 +27,8 @@ use tracing_subscriber::registry::LookupSpan;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     Work,
+    /// Work of the product that the harness asks for.
+    Asks,
     /// Waits for work that runs in other tasks.
     Waits,
     /// Work in a task of its own, beside the start.
@@ -34,11 +36,11 @@ pub enum Class {
 }
 
 /// `boot.*` is the harness, everything else is the product.
-pub const PHASES: [(&str, Class); 39] = [
+pub const PHASES: [(&str, Class); 29] = [
     ("boot.session", Class::Work),
     ("boot.compose", Class::Work),
     ("boot.finish", Class::Work),
-    ("boot.align_focus", Class::Work),
+    ("boot.align_focus", Class::Asks),
     ("boot.observe", Class::Work),
     ("di.open_and_register_core", Class::Work),
     ("di.setup", Class::Work),
@@ -78,18 +80,8 @@ pub const PHASES: [(&str, Class); 39] = [
     ),
     ("di.factory.FrontendSession.post_ready", Class::Waits),
     ("seed_default_layout", Class::Background),
-    ("vault.startup.file_watcher_new_unarmed", Class::Background),
-    ("org.startup.controller_initialize", Class::Background),
-    ("org.initial_scan.parallel_read", Class::Background),
-    ("org.initial_scan.ingest", Class::Background),
-    ("FileSyncController.ingest_backlog_file", Class::Background),
-    ("org.ingest_file", Class::Background),
-    ("org.on_block_feed", Class::Background),
-    ("org.on_block_changed", Class::Background),
-    ("org.poll_external_changes", Class::Background),
-    ("org.poll_tracked_files", Class::Background),
-    ("org.poll_new_files", Class::Background),
-    ("provider.orgmode.sync_changes", Class::Background),
+    ("file_sync.take_in", Class::Background),
+    ("file_sync.write_out", Class::Background),
     ("loro.projection_pass", Class::Background),
     ("share_rehydration", Class::Background),
 ];
@@ -102,6 +94,7 @@ fn label(phase: &str) -> &'static str {
     match (phase.starts_with("boot."), phase_named(phase)) {
         (_, None) => "outside of every phase",
         (true, Some((_, Class::Waits))) => "harness waits, CPU is product work without a phase",
+        (true, Some((_, Class::Asks))) => "harness asks, CPU is product work",
         (true, Some(_)) => "harness",
         (false, Some((_, Class::Waits))) => "product waits, CPU is product work without a phase",
         (false, Some(_)) => "product",
@@ -450,7 +443,7 @@ mod tests {
             "boot.layout_seed",
             "boot.converge",
             "di.factory.FrontendSession",
-            "org.ingest_file",
+            "file_sync.write_out",
             "seed_default_layout"
         )
     }
