@@ -1401,6 +1401,50 @@ fn goes_in_a_stop(r: &mut Reader<'_>, file: &str) -> bool {
     phase(r) != "stopping" || !r.present(ONLY_READ, file)
 }
 
+/// A recipe that changes all the time takes every second turn, not each.
+fn has_its_turn(r: &mut Reader<'_>, file: &str) -> bool {
+    let backlog_waits = |r: &mut Reader<'_>| {
+        ["OnlyReadLookLine", "OnlyReadFollowLine"]
+            .into_iter()
+            .any(|line| text(r, line, VAULT, "of").is_some())
+    };
+    let is_news =
+        |r: &mut Reader<'_>, place, s| text(r, place, s, "news").is_some_and(|n| n == "1");
+    planted_faults::fault!(
+        "holon-file-sync::a-recipe-that-changes-all-the-time-keeps-the-turn",
+        !is_news(r, ONLY_READ, file) || !is_news(r, ONLY_READ_LAST, VAULT) || !backlog_waits(r),
+        true
+    )
+}
+
+/// `lines`: of a file that Holon writes too, of one that it only reads, and of
+/// such a one that changed while Holon runs.
+fn line_of(r: &mut Reader<'_>, file: &str, lines: [&'static str; 3]) -> &'static str {
+    let news = planted_faults::fault!(
+        "holon-file-sync::a-recipe-that-a-person-changes-waits-behind-the-backlog",
+        text(r, ONLY_READ, file, "news").is_some_and(|news| news == "1"),
+        false
+    );
+    match r.present(ONLY_READ, file) {
+        false => lines[0],
+        true if news => lines[2],
+        true => lines[1],
+    }
+}
+
+/// A follow starts beside no job. Without this rule the looks take the turn
+/// during each job, and the rows of a recipe come after all of them.
+fn no_follow_waits_for_the_job(r: &mut Reader<'_>) -> bool {
+    planted_faults::fault!(
+        "holon-file-sync::the-rows-of-a-recipe-wait-for-the-looks-at-all-the-others",
+        r.free(ONE_CHANGE) > 0
+            || ["OnlyReadFollowLine", "OnlyReadNewsFollowLine"]
+                .into_iter()
+                .all(|line| text(r, line, VAULT, "of").is_none()),
+        true
+    )
+}
+
 fn shown_in_a_file(r: &mut Reader<'_>, page: &str) -> bool {
     text(r, SHOWN, page, "files").is_some_and(|files| !files.is_empty())
 }
@@ -1508,15 +1552,21 @@ static QUEUES: [Queue; 11] = [
         due: follow,
         store: None,
         line: |r, file| {
-            let line = if r.present(ONLY_READ, file) {
-                "OnlyReadFollowLine"
-            } else {
-                "FollowLine"
-            };
-            (line, VAULT.into())
+            (
+                line_of(
+                    r,
+                    file,
+                    ["FollowLine", "OnlyReadFollowLine", "OnlyReadNewsFollowLine"],
+                ),
+                VAULT.into(),
+            )
         },
-        lines: &[("FollowLine", 65), ("OnlyReadFollowLine", 65)],
-        open: |r, file| r.free(ONE_CHANGE) > 0 && goes_in_a_stop(r, file),
+        lines: &[
+            ("FollowLine", 65),
+            ("OnlyReadFollowLine", 65),
+            ("OnlyReadNewsFollowLine", 71),
+        ],
+        open: |r, file| r.free(ONE_CHANGE) > 0 && goes_in_a_stop(r, file) && has_its_turn(r, file),
     },
     Queue {
         job: GIVE_ANSWER,
@@ -1668,15 +1718,26 @@ static QUEUES: [Queue; 11] = [
         due: look,
         store: None,
         line: |r, file| {
-            let line = if r.present(ONLY_READ, file) {
-                "OnlyReadLookLine"
-            } else {
-                "LookLine"
-            };
-            (line, VAULT.into())
+            (
+                line_of(
+                    r,
+                    file,
+                    ["LookLine", "OnlyReadLookLine", "OnlyReadNewsLookLine"],
+                ),
+                VAULT.into(),
+            )
         },
-        lines: &[("LookLine", 0), ("OnlyReadLookLine", 0)],
-        open: goes_in_a_stop,
+        lines: &[
+            ("LookLine", 0),
+            ("OnlyReadLookLine", 0),
+            ("OnlyReadNewsLookLine", 70),
+        ],
+        open: |r, file| {
+            !r.present(ONLY_READ, file)
+                || goes_in_a_stop(r, file)
+                    && has_its_turn(r, file)
+                    && no_follow_waits_for_the_job(r)
+        },
     },
     Queue {
         job: LOOK_SLOT,
@@ -1694,7 +1755,10 @@ static QUEUES: [Queue; 11] = [
 impl Queue {
     fn pool_of(&self, line: &str) -> &'static str {
         match line {
-            "OnlyReadLookLine" | "OnlyReadFollowLine" => ONLY_READ_TURN,
+            "OnlyReadLookLine"
+            | "OnlyReadFollowLine"
+            | "OnlyReadNewsLookLine"
+            | "OnlyReadNewsFollowLine" => ONLY_READ_TURN,
             _ => self.pool,
         }
     }
@@ -2122,6 +2186,7 @@ pub fn file_sync_net() -> NetDef {
         .register(LISTED, Class::Process)
         .register(ONLY_READ, Class::Process)
         .register(ONLY_READ_PAGE, Class::Process)
+        .register(ONLY_READ_LAST, Class::Process)
         .pool(ONLY_READ_TURN, Class::Process, 1)
         .pool(LOOKS, Class::Process, LOOKS_AT_ONCE)
         .pool(ONE_CHANGE, Class::Process, 1)

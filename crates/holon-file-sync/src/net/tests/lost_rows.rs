@@ -135,6 +135,23 @@ impl Vault {
         }
     }
 
+    /// The job takes the text of an earlier look before the one of now.
+    fn takes_older(&self, n: usize, read: &Shown) -> End {
+        let base = record(read).base;
+        End::Job(Box::new(JobEnd {
+            read_before: Some(TextHash::of(&read.text)),
+            seen: Some(DiskSeen::Text(self.disk[n].clone())),
+            after: Some(After {
+                changes: vec![RecordChange::Record(Arc::new(FileRecord {
+                    base,
+                    ..self.record(n)
+                }))],
+                ..After::default()
+            }),
+            ..JobEnd::default()
+        }))
+    }
+
     /// Ends each call well until none runs.
     fn settle(&self, hand: &mut Hand) {
         let synced = |n: usize| saves(&self.disk[n], self.record(n));
@@ -159,7 +176,14 @@ impl Vault {
                         disk: DiskSeen::Text(text),
                     }
                 }
-                Work::Job(Job::TakeIn(file)) => synced(self.number(file)),
+                Work::Job(Job::TakeIn(file)) => {
+                    let n = self.number(file);
+                    let given = effect.given.as_ref().expect("a job");
+                    match &given.read_before {
+                        Some(read) => self.takes_older(n, read),
+                        None => synced(n),
+                    }
+                }
                 Work::Job(Job::WriteOut(page)) => {
                     let home = hand.sync.home_of(page.as_str()).expect("a file");
                     synced(self.number(&file_key(&home)))
@@ -204,6 +228,7 @@ fn lost_slots_beside_files(kinds: &[Kind], slots: &[Slot], edits: &[usize]) {
         starts: BTreeMap::new(),
         clock: 1,
         slot_texts: BTreeMap::new(),
+        ended: 0,
     };
     hand.take(effects);
     vault.settle(&mut hand);

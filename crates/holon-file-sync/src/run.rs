@@ -4972,6 +4972,48 @@ mod tests {
         assert_eq!(met, BTreeSet::from(all));
     }
 
+    // Assures that the last synced text, which a look read before an edit and
+    // which goes first, puts no old value over a newer one of the store and
+    // takes no line away. All cases, not drawn ones: the three texts are the
+    // whole input.
+    #[test]
+    fn the_synced_text_that_goes_before_an_edit_changes_no_value_in_the_store() {
+        const TEXTS: [&str; 5] = ["one", "two", "one\ntwo", "two\none", "one\nmine"];
+        for case in 0..TEXTS.len().pow(3) * 2 {
+            let text_no = |place: u32| TEXTS[case / 2 / TEXTS.len().pow(place) % TEXTS.len()];
+            let (synced_text, store, edit) = (text_no(0), text_no(1), text_no(2));
+            if synced_text == edit {
+                continue;
+            }
+            let of_file = |lines: &str| format!("page\n{lines}");
+            let DiskSeen::Text(read) = text(&of_file(synced_text)) else {
+                panic!("a text")
+            };
+            let world = World {
+                format: &OnlyRead,
+                first_look: case % 2 == 0,
+                lands: Some(0),
+                ..World::new(text(&of_file(edit)), &[(p1(), store)])
+            };
+            let mut job = world.job(
+                Job::TakeIn(file()),
+                Some(&synced(&of_file(synced_text), None)),
+            );
+            job.given.read_before = Some(read.clone());
+            let end = now(job.finish());
+            let case = format!("{synced_text:?}, store {store:?}, edit {edit:?}: {end:?}");
+            assert_eq!(end.read_before, Some(TextHash::of(&read.text)), "{case}");
+            let applied = world.applied.lock().expect("no panic");
+            // A line that only the file has comes to the page.
+            let of_the_file = |write: &BlockWrite| matches!(write, BlockWrite::Create { block, .. } if synced_text.lines().any(|line| line == block.block.content));
+            let mut writes = applied.iter().flat_map(|change| &change.writes);
+            assert!(writes.all(of_the_file), "{case}, {applied:?}");
+            let changes = &end.after.as_ref().expect("no failure").changes;
+            let is_base = |c: &RecordChange| matches!(c, RecordChange::Record(r) if known_text(&r.base).is_some_and(|t| *t == *read.text));
+            assert!(changes.iter().any(is_base), "{case}");
+        }
+    }
+
     // Assures the way over two edits: a line that the first one took out comes
     // back with the second one's text, without a copy or a note, also when
     // another device brought the first edit to the store and this one's record

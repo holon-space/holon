@@ -1,6 +1,7 @@
 //! The lines of the net: which work goes first, and what one step costs.
 
 use std::fmt::Debug;
+use std::slice;
 
 use echoes::Echo;
 use proptest::prelude::*;
@@ -45,6 +46,8 @@ struct World {
     /// While `false` the looks and follows of a file that Holon only reads run
     /// on.
     only_read_ends: bool,
+    /// Their texts name no page.
+    without_id: BTreeSet<FileKey>,
     /// Each job in the order of the starts.
     jobs: Vec<Start>,
     /// Per subject: as [`Start::since`].
@@ -89,7 +92,11 @@ fn page_of(n: usize) -> PageId {
 }
 
 fn number_of(file: &FileKey) -> usize {
-    file.as_str()[1..6].parse().expect("the number of a page")
+    let (_, name) = file
+        .as_str()
+        .rsplit_once('/')
+        .unwrap_or(("", file.as_str()));
+    name[1..6].parse().expect("the number of a page")
 }
 
 fn page_record(n: usize, on_disk: &Shown) -> FileRecord {
@@ -151,6 +158,7 @@ impl World {
             store_saves: true,
             follows_end: true,
             only_read_ends: true,
+            without_id: BTreeSet::new(),
             jobs: Vec::new(),
             waits: BTreeMap::new(),
         }
@@ -230,6 +238,144 @@ impl World {
         self.event(Event::FileTouched(file_of(n)));
     }
 
+    fn recipe_that_runs(&self) -> Option<(usize, String)> {
+        let i = self.hand.open.iter().position(of_only_read)?;
+        let run = &self.hand.sync.running[&self.hand.open[i].id];
+        Some((i, run.subject.clone()))
+    }
+
+    /// The files changed. After three seconds this job started.
+    fn brings_the_job(&mut self, files: &[FileKey], job: &str, subject: &str) {
+        let from = self.jobs.len();
+        for file in files {
+            self.event(Event::FileTouched(file.clone()));
+        }
+        for _ in 0..3 {
+            for _ in 0..6 {
+                self.settle();
+                self.end_job();
+            }
+            self.hand.clock += 1;
+            self.event(Event::Due);
+        }
+        self.settle();
+        self.until_no_job_runs();
+        let started = |j: &Start| j.transition == job && j.subject == subject;
+        assert!(
+            self.jobs[from..].iter().any(started),
+            "no {job} of {subject} beside the recipes: {:?}\n{}",
+            self.jobs,
+            self.hand.table()
+        );
+    }
+
+    /// Their pages stay, and the person is asked. A recipe that Holon knows
+    /// shows that the vault is there, so then the files were deleted.
+    fn all_files_go(&mut self) {
+        let from = self.jobs.len();
+        let (went, stay): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut self.disk)
+            .into_iter()
+            .partition(|(file, _)| !file.as_str().ends_with(".cook"));
+        self.disk = stay;
+        for file in went.into_keys() {
+            self.event(Event::FileTouched(file));
+        }
+        let sync = &self.hand.sync;
+        let knows_a_recipe = sync.records.keys().any(|f| f.as_str().ends_with(".cook"));
+        // The job that starts then asks, or lets the page go.
+        let mut calls = 0;
+        while !self.jobs[from..].iter().any(|j| j.transition == PAGE_LOST) {
+            self.settle();
+            if !self.end_job() {
+                self.hand.clock += 1;
+                self.event(Event::Due);
+            }
+            calls += 1;
+            assert!(calls < 40, "the pages wait\n{}", self.hand.table());
+        }
+        assert_eq!(
+            self.hand.sync.gone_together.pages.is_empty(),
+            knows_a_recipe,
+            "{:?}\n{}",
+            self.jobs,
+            self.hand.table()
+        );
+    }
+
+    /// Ends at most `calls` calls of recipes until this is so.
+    fn after_calls(&mut self, calls: usize, is_so: impl Fn(&Self) -> bool, what: &str) {
+        for _ in 0..calls {
+            for _ in 0..2 {
+                self.settle();
+                self.until_no_job_runs();
+                self.event(Event::Due);
+            }
+            self.settle();
+            self.until_no_job_runs();
+            if is_so(self) {
+                return;
+            }
+            if let Some((i, _)) = self.recipe_that_runs() {
+                self.end(i);
+            }
+            // A second, but no call may hang in all of them.
+            self.hand.clock += 1;
+        }
+        panic!("{what} waits: {:?}\n{}", self.jobs, self.hand.table());
+    }
+
+    /// `news`: so many recipes changed or went, this one too. Each has an owed
+    /// follow, a look and a follow, and one of the others goes between.
+    fn a_recipe_goes(&mut self, file: FileKey, news: usize) {
+        let known = self.hand.sync.records.contains_key(&file);
+        let from = self.jobs.len();
+        self.disk.remove(&file);
+        self.event(Event::FileTouched(file.clone()));
+        let page = page_at(&file);
+        let goes = |world: &Self| {
+            let of_page = |j: &Start| j.transition == PAGE_LOST && j.subject == page.as_str();
+            !known || world.jobs[from..].iter().any(of_page)
+        };
+        self.after_calls(6 * news + 4, goes, "the page of a recipe that went");
+    }
+
+    /// See [`Self::a_recipe_goes`].
+    fn a_recipe_changes_beside_a_backlog(&mut self, file: FileKey, new: Shown, news: usize) {
+        let text = new.text.clone();
+        self.disk.insert(file.clone(), new);
+        self.event(Event::FileTouched(file.clone()));
+        let follows = |world: &Self| {
+            let taken_in = world.hand.sync.records.get(&file).is_some_and(
+                |r| matches!(&r.base, Base::Known { text: base, .. } if *base == text),
+            );
+            taken_in
+                && world
+                    .hand
+                    .open
+                    .iter()
+                    .any(|e| matches!(&e.work, Work::Follow(followed, _) if *followed == file))
+        };
+        self.after_calls(6 * news + 2, follows, "the follow of a changed recipe");
+    }
+
+    /// The backlog has more than `calls` calls.
+    fn a_recipe_changes_all_the_time(&mut self, file: &FileKey, calls: usize) {
+        let mut others = 0;
+        for _ in 0..calls {
+            self.event(Event::FileTouched(file.clone()));
+            let (i, subject) = self.recipe_that_runs().expect("a recipe has work");
+            others += usize::from(subject != file.as_str());
+            self.end(i);
+            self.settle();
+            self.until_no_job_runs();
+        }
+        assert!(
+            others + 1 >= calls / 2,
+            "{others} of {calls} calls for the recipes that wait\n{}",
+            self.hand.table()
+        );
+    }
+
     /// Ends all calls but the one job.
     fn settle(&mut self) {
         self.settle_with(|_, _| {});
@@ -282,6 +428,14 @@ impl World {
         if let (Some(Echo::BeforeTheEnd), Some(page)) = (self.echo, &taken_in) {
             self.pages_change(vec![page.clone()]);
         }
+        if let Work::Scan {
+            known: Some(known), ..
+        } = &effect.work
+        {
+            let read = (self.disk.keys())
+                .find(|file| file.as_str().ends_with(".cook") && !known.contains_key(*file));
+            assert_eq!(read, None, "a listing that proves reads a recipe");
+        }
         let end = match &effect.work {
             Work::Scan { .. } => End::Scan(Ok(Listing {
                 files: self
@@ -300,7 +454,8 @@ impl World {
                 Some(text) => End::Look {
                     disk: DiskSeen::Text(text.clone()),
                     names: Some(Names::Page(
-                        (!file.as_str().ends_with(".cook")).then(|| page_at(file)),
+                        (!file.as_str().ends_with(".cook") && !self.without_id.contains(file))
+                            .then(|| page_at(file)),
                     )),
                 },
                 None => sees_page(DiskSeen::Gone(crate::file_port::GoneProof {
@@ -411,6 +566,10 @@ impl World {
         let synced = FileRecord {
             file: file.clone(),
             page: page_at(&file),
+            owes: match self.hand.sync.format.writes(&file) {
+                true => BTreeSet::new(),
+                false => BTreeSet::from([Owed::Rows]),
+            },
             ..page_record(n, on_disk)
         };
         let record = match home {
@@ -708,6 +867,16 @@ struct Recipes {
 enum Edit {
     Outside,
     InHolon,
+    /// A person changes a recipe.
+    OfARecipe,
+    ARecipeGoes,
+    AFileGoes,
+    AFileMoves,
+    /// All the files that Holon writes too.
+    AllFilesGo,
+    NewFileWithoutId,
+    /// For example of a sync, and then a file of a person changes.
+    ManyRecipesCome,
     /// See [`BESIDE_ITS_RECIPE`].
     BesideItsRecipe,
     /// A page that Holon made.
@@ -725,7 +894,13 @@ fn recipes_hold_back_no_edit_and_no_stop(case: &Recipes) {
         owes: BTreeSet::from([Owed::Rows]),
         ..page_record(case.pages + n, &before)
     });
-    let pages = || (0..case.pages).chain([BESIDE_ITS_RECIPE]);
+    // Each edit has a file of its own that can go.
+    let own = |i: usize| 300 + i;
+    let pages = || {
+        (0..case.pages)
+            .chain([BESIDE_ITS_RECIPE])
+            .chain((0..case.edits.len()).map(own))
+    };
     let files = pages().map(|n| page_record(n, &before));
     let disk = pages()
         .map(file_of)
@@ -740,19 +915,89 @@ fn recipes_hold_back_no_edit_and_no_stop(case: &Recipes) {
         "the start waits for a recipe\n{}",
         world.hand.table()
     );
+    // The recipes that a sync brings take their turns beside a person's.
+    let news = |i: usize| -> usize {
+        let count = |e: &(usize, Edit)| match e.1 {
+            Edit::OfARecipe | Edit::ARecipeGoes => 1,
+            Edit::ManyRecipesCome => 12,
+            _ => 0,
+        };
+        case.edits[..=i].iter().map(count).sum()
+    };
     let recipes_run = |world: &World| world.hand.open.iter().filter(|e| of_only_read(e)).count();
     for (i, (n, edit)) in case.edits.iter().enumerate() {
         let (page, stamp) = (n % case.pages, 10 + i as u64);
         // With recipes that end, the edit comes beside their backlog.
         if !case.calls_end {
             world.until_no_job_runs();
+            // Two edits together can last as long as the time limit of a call,
+            // and a file that hangs holds back the pages of others for a while.
+            if let Some((run, _)) = world.recipe_that_runs().filter(|_| i > 0) {
+                world.end(run);
+                world.settle();
+                world.until_no_job_runs();
+            }
         }
         match edit {
             Edit::Outside => world.edit_file(page, shown(&format!("E{i}"), stamp)),
             Edit::InHolon => world.pages_change(vec![page_of(page)]),
             Edit::BesideItsRecipe => world.pages_change(vec![page_of(BESIDE_ITS_RECIPE)]),
+            Edit::AFileGoes | Edit::AFileMoves => {
+                let (old, page) = (file_of(own(i)), page_of(own(i)));
+                let text = world.disk.remove(&old).expect("its own file");
+                if let Edit::AFileMoves = edit {
+                    let new = FileKey::parse(&format!("moved/{}", old.as_str())).expect("a path");
+                    world.disk.insert(new.clone(), text);
+                    world.brings_the_job(&[old, new.clone()], TAKE_IN, new.as_str());
+                } else {
+                    world.brings_the_job(&[old], PAGE_LOST, page.as_str());
+                }
+                continue;
+            }
+            // With recipes that end, one can be known before the listing.
+            Edit::AllFilesGo if case.calls_end => {}
+            Edit::AllFilesGo => {
+                // The stand-in of the next job cannot ask.
+                world.all_files_go();
+                return;
+            }
+            Edit::ManyRecipesCome => {
+                for n in 0..12 {
+                    let file = recipe_of(500 + 20 * i + n);
+                    world.disk.insert(file.clone(), before.clone());
+                    world.event(Event::FileTouched(file));
+                }
+                for _ in 0..2 {
+                    world.settle();
+                    world.hand.clock += 1;
+                    world.event(Event::Due);
+                }
+                world.settle();
+                world.edit_file(page, shown(&format!("E{i}"), stamp));
+            }
+            Edit::NewFileWithoutId => {
+                let file = file_of(400 + i);
+                world.disk.insert(file.clone(), shown(&format!("E{i}"), 0));
+                world.without_id.insert(file.clone());
+                world.brings_the_job(slice::from_ref(&file), TAKE_IN, file.as_str());
+                continue;
+            }
+            Edit::OfARecipe | Edit::ARecipeGoes
+                if case.calls_end || *n >= case.known + case.new => {}
+            // shortcut: a page that the store has gets a file after its unread
+            // recipe went, and this stand-in has no such file; draw it when the
+            // page goes with its recipe.
+            Edit::ARecipeGoes
+                if !world.hand.sync.records.contains_key(&recipe(*n))
+                    && (case.edits[..i].iter())
+                        .any(|(m, e)| m == n && matches!(e, Edit::PageOfARecipe)) => {}
+            Edit::ARecipeGoes => world.a_recipe_goes(recipe(*n), news(i)),
+            Edit::OfARecipe => {
+                let text = shown(&format!("E{i}"), stamp);
+                world.a_recipe_changes_beside_a_backlog(recipe(*n), text, news(i));
+            }
             Edit::NewPage => world.pages_change(vec![page_of(100 + i)]),
-            Edit::PageOfARecipe if *n >= case.known + case.new => {}
+            Edit::PageOfARecipe if !world.disk.contains_key(&recipe(*n)) => {}
             Edit::PageOfARecipe => {
                 let page = page_at(&recipe(*n));
                 world.pages_change(vec![page.clone()]);
@@ -778,14 +1023,43 @@ fn recipes_hold_back_no_edit_and_no_stop(case: &Recipes) {
             world.waits,
             table()
         );
-        assert!(recipes_run(&world) <= 1, "{}", table());
+        let runs_on = |e: &&Effect| of_only_read(e) && !world.hand.sync.running[&e.id].hung;
+        assert!(
+            world.hand.open.iter().filter(runs_on).count() <= 1,
+            "{}",
+            table()
+        );
+    }
+    let recipes = case.known + case.new;
+    let unread = world.hand.sync.unread.iter();
+    let unread = unread.filter(|f| f.as_str().ends_with(".cook")).count();
+    let mut backlog = if case.calls_end {
+        0
+    } else {
+        unread.saturating_sub(recipes_run(&world))
+    };
+    if backlog > 6 && recipes > 0 {
+        world.until_no_job_runs();
+        world.a_recipe_changes_all_the_time(&recipe(recipes - 1), 6);
+        backlog -= 6;
+    }
+    if backlog > 0 {
+        world.until_no_job_runs();
+        // The one that runs hangs from now on, and the next one goes.
+        world.hand.clock += 11;
+        world.event(Event::Due);
+        world.settle();
+        world.until_no_job_runs();
+        assert!(recipes_run(&world) >= 2, "{}", world.hand.table());
     }
     world.event(Event::Stop);
     world.settle();
     world.until_no_job_runs();
-    if let Some(i) = world.hand.open.iter().position(of_only_read) {
-        world.end(i);
+    for _ in 0..recipes_run(&world) {
+        let i = world.hand.open.iter().position(of_only_read);
+        world.end(i.expect("one runs"));
         world.settle();
+        world.until_no_job_runs();
     }
     assert!(
         world.hand.sync.at_rest(),
@@ -817,6 +1091,26 @@ fn a_backlog_of_recipes_holds_back_no_start_no_edit_and_no_stop() {
                 false,
                 vec![(0, Outside), (1, InHolon), (0, NewPage)],
             )),
+            recipes((1, 0, 12, false, vec![(0, AFileGoes), (0, AFileMoves)])),
+            recipes((1, 0, 12, true, vec![(0, AFileGoes), (0, AFileMoves)])),
+            recipes((1, 0, 12, false, vec![(0, AllFilesGo)])),
+            recipes((1, 12, 0, false, vec![(0, AllFilesGo)])),
+            recipes((2, 0, 4, true, vec![(0, AFileGoes), (0, ManyRecipesCome)])),
+            recipes((1, 0, 12, false, vec![(0, NewFileWithoutId)])),
+            recipes((1, 12, 0, false, vec![(11, ARecipeGoes)])),
+            recipes((1, 0, 12, false, vec![(11, ARecipeGoes)])),
+            recipes((1, 0, 12, false, vec![(11, OfARecipe)])),
+            recipes((1, 12, 0, false, vec![(11, OfARecipe)])),
+            recipes((1, 5, 0, false, vec![(3, OfARecipe), (2, OfARecipe)])),
+            recipes((
+                1,
+                1,
+                0,
+                false,
+                vec![(0, AFileGoes), (0, ManyRecipesCome), (0, AFileGoes)],
+            )),
+            recipes((1, 0, 0, false, vec![(0, ManyRecipesCome)])),
+            recipes((1, 1, 0, false, vec![(0, ManyRecipesCome), (0, OfARecipe)])),
             recipes((2, 0, 12, false, vec![(3, PageOfARecipe), (0, NewPage)])),
             recipes((2, 0, 12, true, vec![(9, PageOfARecipe), (0, NewPage)])),
             recipes((
@@ -847,6 +1141,13 @@ fn a_backlog_of_recipes_holds_back_no_start_no_edit_and_no_stop() {
                     prop::sample::select(vec![
                         Outside,
                         InHolon,
+                        OfARecipe,
+                        ARecipeGoes,
+                        AFileGoes,
+                        AFileMoves,
+                        AllFilesGo,
+                        ManyRecipesCome,
+                        NewFileWithoutId,
                         BesideItsRecipe,
                         NewPage,
                         PageOfARecipe,

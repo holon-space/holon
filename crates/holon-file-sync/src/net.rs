@@ -1236,6 +1236,10 @@ impl FileSync {
                         .is_some_and(|hint| hint.get("touch") != Some(&Value::String("1".into()))),
                     false
                 );
+                if !self.format.writes(&file) {
+                    let news = content([("news", flag(true))]);
+                    self.put(&mut requests, ONLY_READ, file.as_str(), news);
+                }
                 let hint = content([("touch", if asked { "" } else { "1" }.to_string())]);
                 self.put(&mut requests, FILE_HINT, file.as_str(), hint)
             }
@@ -1980,7 +1984,21 @@ impl FileSync {
             LOOK | FOLLOW if self.is_only_read(&run.subject) => Some(ONLY_READ_TURN),
             other => pool_of(other),
         };
-        if let Some(pool) = pool {
+        if pool == Some(ONLY_READ_TURN) {
+            let news = self.text_of(ONLY_READ, &run.subject, "news").as_deref() == Some("1");
+            self.put(
+                requests,
+                ONLY_READ_LAST,
+                VAULT,
+                content([("news", flag(news))]),
+            );
+        }
+        let comes_back = planted_faults::fault!(
+            "holon-file-sync::a-recipe-that-hangs-keeps-the-turn-of-all-recipes",
+            true,
+            !(run.hung && pool == Some(ONLY_READ_TURN))
+        );
+        if let Some(pool) = pool.filter(|_| comes_back) {
             self.put(requests, pool, POOL_SUBJECT, Content::new());
         }
     }
@@ -2008,7 +2026,8 @@ impl FileSync {
                 false
             )
         {
-            self.put(requests, ONLY_READ, subject, Content::new());
+            let news = content([("news", flag(false))]);
+            self.put(requests, ONLY_READ, subject, news);
         }
         self.row_written(place, subject, &c);
         let slot = (place == SLOT).then(|| (subject.to_string(), c.clone()));
@@ -4294,6 +4313,8 @@ mod tests {
         clock: u64,
         /// The last text that was read in each slot.
         slot_texts: BTreeMap<SlotName, Arc<str>>,
+        /// Calls that ended since the last event of another kind.
+        ended: usize,
     }
 
     impl Hand {
@@ -4305,6 +4326,7 @@ mod tests {
                 starts: BTreeMap::new(),
                 clock: 1,
                 slot_texts: BTreeMap::new(),
+                ended: 0,
             };
             hand.take(effects);
             hand.lines_named();
@@ -4326,6 +4348,15 @@ mod tests {
         }
 
         fn event(&mut self, mut event: Event) {
+            self.ended = match event {
+                Event::Ended(..) => self.ended + 1,
+                _ => 0,
+            };
+            assert!(
+                self.ended < 3000 + 100 * self.sync.records.len(),
+                "the net does not come to rest\n{}",
+                self.table()
+            );
             if let Event::Ended(id, Ended(End::Scan(Ok(listing)))) = &mut event
                 && let Some(Work::Scan { scope, .. }) =
                     self.sync.running.get(id).map(|run| &run.work)

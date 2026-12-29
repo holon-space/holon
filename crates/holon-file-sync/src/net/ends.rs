@@ -471,6 +471,13 @@ impl FileSync {
                     .collect()
             ))
             .chain(hung)
+            .chain(planted_faults::fault!(
+                "holon-file-sync::a-listing-that-proves-reads-each-file-that-holon-only-reads",
+                Vec::from_iter(
+                    (self.subjects(ONLY_READ).iter()).map(|file| (file_key(file), None)),
+                ),
+                Vec::new()
+            ))
             .collect()
     }
 
@@ -702,13 +709,14 @@ impl FileSync {
         };
         let unread = (self.unread.iter())
             .filter(|file| !cannot.contains_key(*file) && !holds_nothing(file))
-            .map(|file| {
+            .filter_map(|file| {
                 if self.placeholders.contains(file) {
-                    Told::Placeholder(file.clone())
+                    Some(Told::Placeholder(file.clone()))
                 } else if self.look_hangs(file.as_str()) {
-                    Told::Hangs(file.clone())
+                    Some(Told::Hangs(file.clone()))
                 } else {
-                    Told::NotRead(file.clone())
+                    self.can_have_an_id_of_another(file)
+                        .then(|| Told::NotRead(file.clone()))
                 }
             });
         let can_have_any = |file: &&FileKey| {
@@ -792,6 +800,15 @@ impl FileSync {
     fn is_shown_in(&self, there: &BTreeSet<FileKey>, page: &PageId) -> bool {
         let shown = self.shown.get(page);
         shown.is_some_and(|files| !files.is_disjoint(there))
+    }
+
+    /// The ids of a file that Holon only reads come from its path.
+    fn can_have_an_id_of_another(&self, file: &FileKey) -> bool {
+        planted_faults::fault!(
+            "holon-file-sync::a-page-that-goes-waits-for-the-files-that-holon-only-reads",
+            self.format.writes(file),
+            true
+        )
     }
 
     /// Such a file does not tell that the vault is there: a drive that went can
@@ -888,7 +905,14 @@ impl FileSync {
     /// These rows come before the ones that let a page go.
     fn all_can_be_gone(&mut self) -> Vec<Row> {
         // With a file there, one that is read soon can be a known one.
-        let read_soon = self.unread.iter().any(|file| !self.cannot_be_read(file));
+        let read_soon = self.unread.iter().any(|file| {
+            !self.cannot_be_read(file)
+                && planted_faults::fault!(
+                    "holon-file-sync::files-that-went-together-beside-unread-recipes-count-as-deleted",
+                    self.can_have_an_id_of_another(file),
+                    true
+                )
+        });
         if read_soon && !self.listing.is_empty() || self.a_known_one_is_there() {
             return Vec::new();
         }
@@ -6162,7 +6186,7 @@ impl FileSync {
             // record at this path stays.
             let went = planted_faults::fault!(
                 "holon-file-sync::a-page-behind-a-file-that-went-unread-is-told-nothing",
-                gone && !self.unread.is_empty(),
+                gone && (self.unread.iter()).any(|file| self.can_have_an_id_of_another(file)),
                 false
             ) || planted_faults::fault!(
                 "holon-file-sync::a-page-behind-a-placeholder-is-told-nothing",

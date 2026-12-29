@@ -177,7 +177,8 @@ pub const SAVES: &str = "Saves";
 pub const FOLLOWS: &str = "Follows";
 /// After an update each file owes its rows and images at once.
 pub const FOLLOWS_AT_ONCE: u32 = 4;
-/// Per file that Holon only reads.
+/// Per file that Holon only reads. `news`: it changed while Holon runs, so its
+/// work goes before the backlog of the others.
 pub const ONLY_READ: &str = "OnlyRead";
 /// `file`: per page whose id comes from the path of a listed file that Holon
 /// only reads. While that file is there, the page gets no other one.
@@ -185,6 +186,8 @@ pub const ONLY_READ_PAGE: &str = "OnlyReadPage";
 /// The looks and follows of all these files together: a vault can have
 /// thousands, and a person waits for none of them.
 pub const ONLY_READ_TURN: &str = "OnlyReadTurn";
+/// `news`: whose call had that turn last, see [`ONLY_READ`].
+pub const ONLY_READ_LAST: &str = "OnlyReadLast";
 
 pub fn content<const N: usize>(fields: [(&str, String); N]) -> Content {
     fields
