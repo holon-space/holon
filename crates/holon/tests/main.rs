@@ -61,6 +61,8 @@ mod marks_survive_warm_boot_pbt;
 mod merge_blocks_in_shared_pages;
 #[cfg(feature = "test-helpers")]
 mod no_user_value_reaches_a_log_span_or_error;
+#[cfg(feature = "test-helpers")]
+mod page_opened_beside_a_writer_pbt;
 mod petri_e2e_pbt;
 mod prod_db_skew_dryrun;
 #[cfg(feature = "test-helpers")]
