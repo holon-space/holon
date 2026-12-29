@@ -167,7 +167,6 @@ ENTRIES = {
     "nextest-no-tests": Entry(always=WHOLE),
     "nextest-no-tests-reach": Entry(always=WHOLE),
     "nextest-no-tests-cases": skippable(python("check-nextest-no-tests.py", "test-check-nextest-no-tests.py")),
-    "org-sync-series": python("org-sync-series.py"),
     "count-hash-folders": skippable(python("check-compile-shape.py", "compile-shape-baseline.txt", "count-hash-folders.py", "target-gc.py",
                                            "test-count-hash-folders.py", recipes=("CANON", "CLIPPY_LINTS"))),
     "integrate-track-walls": skippable(python("gate-integrate.sh", "integrate-track-walls.py", "test-integrate-track-walls.py")),

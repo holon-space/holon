@@ -19,13 +19,12 @@ docs/Testing/ModelChecking/test_run_exit_codes.py	its made-up trees, and the fil
 	.cargo/config.toml	copy-tree featuremap lane-check-map model-checking-cache model-checking-keystroke-rows side-by-side two-recipe-runs
 	.cargo/mutants.toml	copy-tree featuremap lane-check-map model-checking-cache model-checking-keystroke-rows side-by-side two-recipe-runs
 	crates/holon-api/src/live_data.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows side-by-side two-recipe-runs
-	crates/holon-api/src/live_data/home_by.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows side-by-side two-recipe-runs
-	crates/holon-filesystem/src/file_sync_controller/writeback.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows side-by-side two-recipe-runs
+	crates/holon-file-sync/src/decide/take.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows side-by-side two-recipe-runs
+	crates/holon-file-sync/src/lines.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows side-by-side two-recipe-runs
 	crates/holon-frontend/src/editor_view_model.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows side-by-side two-recipe-runs
 	crates/holon-frontend/src/reactive.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows side-by-side two-recipe-runs
 	crates/holon-loro/src/doc_lock.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows side-by-side two-recipe-runs
 	crates/holon-net/nets/work-runtime.yaml	copy-tree featuremap lane-check-map model-checking-cache model-checking-keystroke-rows side-by-side two-recipe-runs
-	crates/holon-orgmode/src/di.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows side-by-side two-recipe-runs
 	crates/holon-turso	copy-tree featuremap model-checking-cache model-checking-keystroke-rows model-checking-trigger side-by-side two-recipe-runs
 	crates/holon/src/api/ui_watcher.rs	copy-tree lane-check-map model-checking-cache model-checking-keystroke-rows side-by-side two-recipe-runs
 	crates/petri-workflow	copy-tree featuremap model-checking-cache model-checking-keystroke-rows side-by-side two-recipe-runs
@@ -62,7 +61,7 @@ scripts/check-admission-sites.sh	the files of its run on the real tree, which th
 	crates/holon-macros-test	admission-sites-count every-test-has-a-recipe
 	scripts/admission-sites-fixtures	admission-sites-count
 scripts/check-adr-net-names.py	the files of its run on the real tree, which these checks do not start
-	crates/holon-filesystem/src/writeback_net.rs	adr-net-names-self-check every-test-has-a-recipe lane-check-map
+	crates/holon-file-sync/src/net	adr-net-names-self-check every-test-has-a-recipe
 	crates/holon-net	adr-net-names adr-net-names-self-check every-test-has-a-recipe
 	crates/petri-workflow	adr-net-names adr-net-names-self-check every-test-has-a-recipe
 	docs/adr/0032-petri-net-execution-semantics.md	adr-net-names-self-check every-test-has-a-recipe lane-check-map
@@ -179,19 +178,15 @@ scripts/holon_obs.py	a comment, and the address of a web page
 	crates/holon-integration-tests/src/pbt/run_result.rs	every-test-has-a-recipe lane-check-map
 	observability/report	every-test-has-a-recipe lane-check-map
 scripts/keystone-known-reds-fixture.sh	names in its made-up trees and logs
-	crates/holon-api/src/live_data/supervision.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
 	crates/holon-app/tests/integration_toggle_round_trip.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
-	crates/holon-filesystem/src/file_sync_controller.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
 	crates/holon-integration-tests/src/pbt/composed/boot_fault.rs	every-test-has-a-recipe lane-check-map
 	crates/holon-integration-tests/src/pbt/composed/harness.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
 	crates/holon-integration-tests/src/pbt/composed/wide_e2e.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
-	crates/holon-integration-tests/src/pbt/frontend_slice/components.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
 	crates/holon-integration-tests/src/pbt/hand_authored.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
 	crates/holon-integration-tests/src/pbt/op_write_cap.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
 	crates/holon-integration-tests/tests/editing_suite/undo_prod_session_wiring.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
 	crates/holon-integration-tests/tests/hand_authored_regressions.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
 	crates/holon-integration-tests/tests/latency_slo_gate.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
-	crates/holon-integration-tests/tests/org_suite/writeback_stale_cross_doc_prune.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
 	crates/holon-loro/src/multi_peer.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
 	crates/holon/tests/api_pbt/loro_backend_pbt.rs	every-test-has-a-recipe known-reds-fixture lane-check-map
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
@@ -264,8 +259,6 @@ scripts/measure_latency.py	only comments say them
 	docs/Testing/latency-ceilings.txt	every-test-has-a-recipe lane-check-map
 scripts/nextest_fixture.py	its made-up trees, and the files of its own check, which is another one
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
-scripts/org-sync-series.py	names in its made-up trees and logs
-	crates/holon-orgmode/tests	every-test-has-a-recipe org-sync-series
 scripts/pbt_inventory.py	the files of its run on the real tree, which these checks do not start
 	crates/holon-block-roundtrip-testing/src	every-test-has-a-recipe
 	crates/holon-integration-tests/src	every-test-has-a-recipe
@@ -399,8 +392,8 @@ scripts/test-known-reds-test-scope.py	its made-up trees, and the files of its ow
 scripts/test-lane-check-map.py	its made-up trees, and the files of its own check, which is another one
 	.cargo/config.toml	every-test-has-a-recipe lane-check-map
 	archlint/archlint.py	every-test-has-a-recipe
-	crates/holon-api/src/live_data/home_by.rs	every-test-has-a-recipe lane-check-map
 	crates/holon-app/src/lib.rs	every-test-has-a-recipe lane-check-map
+	crates/holon-file-sync/src/decide/take.rs	every-test-has-a-recipe lane-check-map
 	crates/holon-integration-tests/hand-authored-regressions	every-test-has-a-recipe
 	crates/holon-integration-tests/src/pbt/composed/boot_fault.rs	every-test-has-a-recipe lane-check-map
 	crates/holon-net/nets	every-test-has-a-recipe
@@ -421,8 +414,8 @@ scripts/test-lane-check-map.py	its made-up trees, and the files of its own check
 scripts/test-lane-nextest.py	only comments say them
 	docs/Testing/KeystoneKnownReds.md	every-test-has-a-recipe lane-check-map
 scripts/test-light-paths-gate.py	names in its made-up trees and logs
-	crates/holon-orgmode/tests/empty_file_is_not_a_document.rs	every-test-has-a-recipe lane-check-map
-	crates/holon-orgmode/tests/vault_file_emptied_disclosure.rs	every-test-has-a-recipe lane-check-map
+	crates/holon-orgmode/tests/template_block_roundtrip.rs	every-test-has-a-recipe lane-check-map
+	crates/holon-orgmode/tests/the_seed_keeps_a_users_file.rs	every-test-has-a-recipe lane-check-map
 	docs/Testing	every-test-has-a-recipe lane-check-map
 scripts/test-python311.py	its made-up trees, and the files of its own check, which is another one
 	archlint/archlint	every-test-has-a-recipe
