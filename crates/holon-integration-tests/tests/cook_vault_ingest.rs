@@ -1951,6 +1951,31 @@ async fn refused_files_are(
     }
 }
 
+/// The kept names that a drawer line of an org file can have.
+const KEPT_IN_A_DRAWER: [&str; 20] = [
+    "parent_id",
+    "sort_key",
+    "depth",
+    "created_at",
+    "updated_at",
+    "properties",
+    "content",
+    "content_type",
+    "source_language",
+    "source_name",
+    "marks",
+    "collapsed",
+    "widget_only",
+    "block_type",
+    "tags",
+    "task_state",
+    "_order_rekeys",
+    // ALLOW(routing_payload_key): a name that a person typed in a file
+    "_routing_x",
+    "_expected_x",
+    "_x",
+];
+
 const REFUSED_RECIPES: [&str; 4] = ["Bad1.cook", "Bad2.cook", "Bad3.cook", "Bad4.cook"];
 
 fn file_name(path: &str) -> String {
@@ -2000,6 +2025,53 @@ fn refused_files_are_disclosed_once_per_format() {
         app.start_app(true).await.expect("boot the app again");
         wait_for_recipe(&app, "Pancakes.cook").await;
         refused_files_are(&app, &REFUSED_RECIPES, &["Broken.org"]).await;
+    });
+}
+
+/// A recipe with a name that Holon keeps for itself in its header comes in, and
+/// no such name in a drawer of an org file loses a line of the file. The
+/// adapters read these names, so the input is the list itself.
+#[test]
+fn a_name_that_holon_keeps_loses_no_file_and_no_line() {
+    init_tracing();
+    let rt = runtime();
+    rt.clone().block_on(async {
+        let recipe =
+            "---\ntitle: Suppe\ntags: [Suppe, schnell]\n---\nBoil @water{1%l}.\n".to_string();
+        let org = |name: &str| {
+            format!(
+                "#+ID: page-{name}\n* Line\n:PROPERTIES:\n:ID: line-{name}\n:{name}: 12\n:END:\n"
+            )
+        };
+        let mut builder =
+            TestEnvironmentBuilder::new().with_vault_file("Suppe.cook", recipe.clone());
+        for name in KEPT_IN_A_DRAWER {
+            builder = builder.with_vault_file(format!("{name}.org"), org(name));
+        }
+        let app = builder.build(rt.clone()).await.expect("the vault boots");
+        wait_for_recipe(&app, "Suppe.cook").await;
+        app.settle().await;
+
+        assert_eq!(refused_names(&app, "cooklang"), names(&[]));
+        assert_eq!(read_vault_file(&app, "Suppe.cook").await, Some(recipe));
+        let page = "SELECT id FROM block WHERE properties LIKE '%\"Suppe, schnell\"%'";
+        assert_eq!(rows(&app, page).await.len(), 1, "the value of the header");
+
+        assert_eq!(
+            refused_names(&app, "org"),
+            names(&["task_state.org", "widget_only.org"])
+        );
+        for name in KEPT_IN_A_DRAWER {
+            // The tags of a line stand in its headline.
+            let wanted = match name {
+                "tags" => org(name)
+                    .replace("* Line\n", "* Line :12:\n")
+                    .replace(":tags: 12\n", ""),
+                _ => org(name),
+            };
+            let file = read_vault_file(&app, &format!("{name}.org")).await;
+            assert_eq!(file, Some(wanted), "the file with {name}");
+        }
     });
 }
 

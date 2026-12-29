@@ -6,13 +6,16 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use holon_api::BlockWriteField;
 use holon_api::EntityUri;
 use holon_api::Value;
+use holon_api::schema::is_block_column;
 use holon_core::FormatRegistry;
 use holon_core::file_format::FileFormatAdapter;
 use holon_core::file_format::TypedRowSet;
 use holon_core::file_format::TypedRowSink;
 use holon_file_sync::format::Format;
+use holon_file_sync::format::outside_name;
 use holon_file_sync::record::FollowPort;
 use holon_file_sync::record::Owed;
 use holon_file_sync::store_port::Place;
@@ -39,12 +42,49 @@ static PLUGINS: LazyLock<Arc<FormatRegistry>> = LazyLock::new(|| {
 static FORMAT: LazyLock<VaultFormat> =
     LazyLock::new(|| VaultFormat::new(OrgFormat::default(), PLUGINS.clone()));
 
+/// The names that Holon keeps for itself.
+const KEPT: [&str; 22] = [
+    "",
+    "id",
+    "parent_id",
+    "sort_key",
+    "depth",
+    "created_at",
+    "updated_at",
+    "properties",
+    "content",
+    "content_type",
+    "source_language",
+    "source_name",
+    "marks",
+    "collapsed",
+    "widget_only",
+    "block_type",
+    "tags",
+    "task_state",
+    "_order_rekeys",
+    // ALLOW(routing_payload_key): a name that a person typed in a file
+    "_routing_x",
+    "_expected_x",
+    "_x",
+];
+
+/// The values of a header as a file has them, and the text that Holon shows.
+const HEADER_VALUES: [(&str, &str); 4] = [
+    ("[Suppe, schnell]", "Suppe, schnell"),
+    ("viel Zeit", "viel Zeit"),
+    ("12", "12"),
+    ("2026-12-29", "2026-12-29"),
+];
+
 #[derive(Debug, Clone)]
 struct Recipe {
     folder: &'static str,
     stem: String,
     title: Option<String>,
     servings: Option<u8>,
+    /// A kept name as the name of a header value, and the value.
+    kept: Vec<(&'static str, usize)>,
     /// The amount of the one ingredient of each step.
     steps: Vec<u8>,
     picture: bool,
@@ -58,7 +98,9 @@ impl Recipe {
     fn text(&self) -> String {
         let title = self.title.iter().map(|t| format!("title: {t}\n"));
         let servings = self.servings.iter().map(|n| format!("servings: {n}\n"));
-        let head: String = title.chain(servings).collect();
+        let kept = self.kept.iter();
+        let kept = kept.map(|(name, value)| format!("{name:?}: {}\n", HEADER_VALUES[*value].0));
+        let head: String = title.chain(servings).chain(kept).collect();
         let steps = self.steps.iter().enumerate();
         let steps: Vec<String> = steps
             .map(|(n, g)| format!("Take @salt{n}{{{g}%g}} now."))
@@ -78,17 +120,24 @@ fn recipe() -> impl Strategy<Value = Recipe> {
         "[a-zA-Zäß][a-zA-Z:%.ä ]{0,8}[a-zA-Z]",
         prop::option::of("[A-Z][a-z]{0,8}"),
         prop::option::of(1u8..9),
+        (
+            prop::sample::subsequence(&KEPT[..], 0..=2),
+            0..HEADER_VALUES.len(),
+        ),
         prop::collection::vec(1u8..99, 0..=5),
         any::<bool>(),
     )
-        .prop_map(|(folder, stem, title, servings, steps, picture)| Recipe {
-            folder,
-            stem,
-            title,
-            servings,
-            steps,
-            picture,
-        })
+        .prop_map(
+            |(folder, stem, title, servings, (kept, value), steps, picture)| Recipe {
+                folder,
+                stem,
+                title,
+                servings,
+                kept: kept.into_iter().map(|name| (name, value)).collect(),
+                steps,
+                picture,
+            },
+        )
 }
 
 #[derive(Default)]
@@ -131,50 +180,110 @@ fn rows_of(recipe: &Recipe) -> Vec<TypedRowSet> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(ProptestConfig::with_cases(96))]
 
-    /// The page has the name of the file and the values of the head, each step
-    /// has the id of its path and place, and the typed rows show the picture.
     #[test]
     fn a_recipe_gives_its_page_its_steps_and_its_rows(recipe in recipe()) {
-        let file = FileKey::parse(&recipe.path()).unwrap();
-        prop_assert!(!FORMAT.writes(&file));
-        let read = FORMAT.parse(&file, &recipe.text()).unwrap();
-        let (page, steps) = read.blocks.split_first().unwrap();
-        prop_assert_eq!(&read.page, &None);
-        prop_assert_eq!(read.without_id.iter().collect::<Vec<_>>(), [&page.block.id]);
-        prop_assert!(read.seconds.is_empty());
-        prop_assert!(page.block.is_page());
-        prop_assert_eq!(&page.block.content, &recipe.stem);
-        let title = recipe.title.as_ref().unwrap_or(&recipe.stem);
-        let shown = page.block.get_property_str("title");
-        prop_assert_eq!(shown.as_ref(), Some(title));
-        prop_assert_eq!(
-            page.block.get_property_str("servings"),
-            recipe.servings.map(|n| n.to_string())
-        );
-
-        let path = recipe.path();
-        let segments: Vec<&str> = path.split('/').collect();
-        let id = |n: usize| EntityUri::from_segments("block", &segments, &["b".to_string(), n.to_string()]);
-        prop_assert_eq!(steps.len(), recipe.steps.len());
-        for (n, step) in steps.iter().enumerate() {
-            prop_assert_eq!(&step.block.id, &id(n));
-            prop_assert_eq!(&step.block.content, &format!("Take salt{n} now."));
-            let after = n.checked_sub(1).map(id);
-            prop_assert_eq!(&step.place, &Place { parent: page.block.id.clone(), after });
-        }
-
-        prop_assert!(FORMAT.follows(&file, &recipe.text()).rows);
-        let sets = rows_of(&recipe);
-        let set = |name: &str| &sets.iter().find(|s| s.type_name == name).unwrap().rows;
-        prop_assert_eq!(set("ingredient_use").len(), recipe.steps.len());
-        let picture = match recipe.picture {
-            true => Value::String(format!("{}{}.jpg", recipe.folder, recipe.stem)),
-            false => Value::Null,
-        };
-        prop_assert_eq!(set("recipe")[0].get("image"), Some(&picture));
+        a_recipe_is_read_whole(&recipe)?;
     }
+}
+
+/// Fixed cases of the property above: each kept name alone, with each value.
+#[test]
+fn a_header_with_a_kept_name_refuses_no_recipe() {
+    let wrong: Vec<String> = KEPT
+        .iter()
+        .flat_map(|name| (0..HEADER_VALUES.len()).map(move |value| (*name, value)))
+        .filter_map(|kept| {
+            let recipe = Recipe {
+                folder: "Rezepte/",
+                stem: "Suppe".into(),
+                title: None,
+                servings: Some(2),
+                kept: vec![kept],
+                steps: vec![5],
+                picture: false,
+            };
+            let failed = a_recipe_is_read_whole(&recipe).err()?;
+            Some(format!("{kept:?}: {failed}"))
+        })
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The page has the name of the file and the values of the head, each step
+/// has the id of its path and place, and the typed rows show the picture. The
+/// plugin itself refuses a header value with the name of a store column.
+fn a_recipe_is_read_whole(recipe: &Recipe) -> Result<(), TestCaseError> {
+    let file = FileKey::parse(&recipe.path()).unwrap();
+    prop_assert!(!FORMAT.writes(&file));
+    let read = FORMAT.parse(&file, &recipe.text());
+    if let Some((column, _)) = recipe.kept.iter().find(|(name, _)| is_block_column(name)) {
+        let refused = read.unwrap_err().0;
+        prop_assert!(refused.contains(&format!("{column:?}")), "{refused}");
+        return Ok(());
+    }
+    let read = read.map_err(|e| TestCaseError::fail(format!("refused: {}", e.0)))?;
+    let (page, steps) = read.blocks.split_first().unwrap();
+    prop_assert_eq!(&read.page, &None);
+    prop_assert_eq!(read.without_id.iter().collect::<Vec<_>>(), [&page.block.id]);
+    prop_assert!(read.seconds.is_empty());
+    prop_assert!(page.block.is_page());
+    prop_assert_eq!(&page.block.content, &recipe.stem);
+    let title = recipe.title.as_ref().unwrap_or(&recipe.stem);
+    let shown = page.block.get_property_str("title");
+    prop_assert_eq!(shown.as_ref(), Some(title));
+    prop_assert_eq!(
+        page.block.get_property_str("servings"),
+        recipe.servings.map(|n| n.to_string())
+    );
+    for (name, value) in &recipe.kept {
+        let shown = page.block.get_property_str(&outside_name(name));
+        prop_assert_eq!(shown.as_deref(), Some(HEADER_VALUES[*value].1));
+    }
+    // The core refuses a file with a property of another kind.
+    for name in page.block.properties.keys() {
+        let kind = BlockWriteField::parse(name);
+        prop_assert!(
+            matches!(kind, Ok(BlockWriteField::Property(_))),
+            "{:?}",
+            name
+        );
+    }
+
+    let path = recipe.path();
+    let segments: Vec<&str> = path.split('/').collect();
+    let id =
+        |n: usize| EntityUri::from_segments("block", &segments, &["b".to_string(), n.to_string()]);
+    prop_assert_eq!(steps.len(), recipe.steps.len());
+    for (n, step) in steps.iter().enumerate() {
+        prop_assert_eq!(&step.block.id, &id(n));
+        prop_assert_eq!(&step.block.content, &format!("Take salt{n} now."));
+        let after = n.checked_sub(1).map(id);
+        prop_assert_eq!(
+            &step.place,
+            &Place {
+                parent: page.block.id.clone(),
+                after
+            }
+        );
+    }
+
+    prop_assert!(FORMAT.follows(&file, &recipe.text()).rows);
+    let sets = rows_of(recipe);
+    let set = |name: &str| &sets.iter().find(|s| s.type_name == name).unwrap().rows;
+    prop_assert_eq!(set("ingredient_use").len(), recipe.steps.len());
+    let picture = match recipe.picture {
+        true => Value::String(format!("{}{}.jpg", recipe.folder, recipe.stem)),
+        false => Value::Null,
+    };
+    prop_assert_eq!(set("recipe")[0].get("image"), Some(&picture));
+    Ok(())
 }
 
 /// Cooklang refuses a timer without a duration.

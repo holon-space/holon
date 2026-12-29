@@ -110,7 +110,8 @@ pub trait Merge: Send + Sync {
 const OUTSIDE: &str = "outside-name-";
 
 /// The name in Holon of a property that a file calls `name`. A name that Holon
-/// keeps for itself gets a prefix. A format calls this before its own escape.
+/// keeps for itself gets a prefix. A format that is only read calls this; org
+/// has its own escape, which its files bring back.
 pub fn outside_name(name: &str) -> Cow<'_, str> {
     let free = matches!(
         BlockWriteField::parse(name),

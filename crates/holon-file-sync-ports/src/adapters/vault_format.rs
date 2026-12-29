@@ -17,6 +17,7 @@ use holon_file_sync::format::Follows;
 use holon_file_sync::format::Format;
 use holon_file_sync::format::FormatVersion;
 use holon_file_sync::format::Parsed;
+use holon_file_sync::format::outside_name;
 use holon_file_sync::store_port::Place;
 use holon_file_sync::store_port::StoredBlock;
 use holon_file_sync::types::FileKey;
@@ -105,7 +106,14 @@ impl VaultFormat {
             name_of_file(file).to_string(),
         );
         page.set_page(true);
-        apply_document_metadata(&read.document, &mut page);
+        // Nobody writes the file, so a header name that Holon keeps for itself
+        // needs no way back: its value stands under another name.
+        let mut document = read.document;
+        document.properties = std::mem::take(&mut document.properties)
+            .into_iter()
+            .map(|(name, value)| (outside_name(&name).into_owned(), value))
+            .collect();
+        apply_document_metadata(&document, &mut page);
         let mut blocks = vec![StoredBlock {
             block: without_position(page),
             place: Place {
