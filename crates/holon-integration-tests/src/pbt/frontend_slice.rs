@@ -26,6 +26,9 @@ mod navigation_pbt;
 pub(crate) mod restart_reads_file;
 
 #[cfg(test)]
+mod typed_over_line;
+
+#[cfg(test)]
 mod structural_pbt;
 
 pub use builders::frontend_wide;
