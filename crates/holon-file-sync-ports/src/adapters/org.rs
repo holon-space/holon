@@ -106,6 +106,15 @@ pub(crate) fn sort_source_values(name: &str, value: &mut Value) {
     }
 }
 
+/// The name without the blanks at its ends. As it is, when no file could have
+/// that name: a person can have such a folder.
+fn cut_name(name: &str) -> &str {
+    match name.trim() {
+        cut if cut.is_empty() || cut.starts_with('.') => name,
+        cut => cut,
+    }
+}
+
 fn short_hash(text: &str) -> String {
     hex::encode(&TextHash::of(text).0[..6])
 }
@@ -317,7 +326,8 @@ impl Format for OrgFormat {
 
     fn page_file(&self, titles: &[&str]) -> Result<FileKey, Reason> {
         let vault = Path::new(VAULT);
-        let titles: Vec<String> = titles.iter().map(|title| title.to_string()).collect();
+        // A person who types a title stops behind a blank.
+        let titles: Vec<String> = titles.iter().map(|t| cut_name(t).to_string()).collect();
         let path = VaultPath::page_file_from_name_chain(vault, &titles).map_err(reason)?;
         let path = path.into_path_buf();
         let inside = path
@@ -333,8 +343,14 @@ impl Format for OrgFormat {
         FileKey::parse(inside).map_err(reason)
     }
 
+    /// A person can put blanks at the ends of a name on the disk, and
+    /// `page_file` gives none.
     fn collision_key(&self, file: &FileKey) -> String {
-        holon_api::caseless_fold(file.as_str())
+        let path = file.as_str().trim_end();
+        let ending = Path::new(path).extension().map_or(0, |end| end.len() + 1);
+        let (names, ending) = path.split_at(path.len() - ending);
+        let names: Vec<&str> = names.split('/').map(cut_name).collect();
+        holon_api::caseless_fold(&format!("{}{ending}", names.join("/")))
     }
 
     fn shipped(&self, page: &PageId) -> Option<Arc<str>> {

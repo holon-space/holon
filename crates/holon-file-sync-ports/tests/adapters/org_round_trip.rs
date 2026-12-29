@@ -430,6 +430,62 @@ fn a_blank_in_the_end_of_a_mark_is_no_loss() {
     reads_back_or_names_each_loss(&page).unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// What a person leaves beside a title at a pause.
+fn blank() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(vec!["", " ", "  ", "\t", "\u{a0}"])
+}
+
+fn path_shows_the_name(titles: &[String]) -> Result<(), TestCaseError> {
+    let format = OrgFormat::default();
+    let good = !titles.is_empty()
+        && titles
+            .iter()
+            .all(|t| !t.is_empty() && !t.starts_with('.') && !t.contains('\0'));
+    let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+    let file = format.page_file(&titles);
+    prop_assert_eq!(file.is_ok(), good, "{:?}", file);
+    let Ok(file) = file else {
+        return Ok(());
+    };
+    let read = format.parse(&file, "").expect("an empty file");
+    prop_assert_eq!(read.page, None);
+    let path = file.as_str().strip_suffix(".org").expect("an org file");
+    let names: Vec<&str> = path.split('/').collect();
+    prop_assert_eq!(&read.blocks[0].block.content, names.last().unwrap());
+    prop_assert_eq!(names.len(), titles.len());
+    for (name, title) in names.into_iter().zip(&titles) {
+        let bare = title.trim();
+        prop_assert_eq!(name.trim(), bare);
+        // Without its blanks such a title gives no path.
+        prop_assert!(
+            name == bare || bare.is_empty() || bare.starts_with('.'),
+            "the title {:?} gives the name {:?}",
+            title,
+            name
+        );
+    }
+    // A person can make a file or a folder with these blanks: it has the name
+    // of its page all the same.
+    let by_hand = FileKey::parse(&format!("{}.org", titles.join("/"))).expect("a path");
+    prop_assert_eq!(format.collision_key(&by_hand), format.collision_key(&file));
+    let longer = FileKey::parse(&format!("{path}x.org")).expect("a path");
+    prop_assert_ne!(format.collision_key(&longer), format.collision_key(&file));
+    Ok(())
+}
+
+/// A person types a title and stops for a moment behind a blank.
+#[test]
+fn a_pause_behind_a_blank_leaves_no_blank_in_the_path() {
+    for titles in [
+        &["My notes "][..],
+        &["My notes ", "sub"],
+        &["folder ", "below"],
+    ] {
+        let titles: Vec<String> = titles.iter().map(ToString::to_string).collect();
+        path_shows_the_name(&titles).unwrap_or_else(|e| panic!("{titles:?}: {e}"));
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
@@ -448,32 +504,24 @@ proptest! {
     }
 
     /// The path of a page is inside the vault, a listing shows it, and it
-    /// gives the name back; or there is none.
+    /// gives the name back without the blanks at its ends; or there is none.
     #[test]
     fn a_path_shows_the_name_of_its_page(
         titles in prop::collection::vec(
             prop_oneof![
                 4 => name(),
+                4 => (blank(), name(), blank()).prop_map(|(a, name, b)| format!("{a}{name}{b}")),
                 1 => Just(String::new()),
+                1 => "[ \t]{1,3}",
                 1 => Just(".".to_string()),
                 1 => Just("..".to_string()),
-                1 => "\\.[a-z]{1,4}",
+                1 => " {0,1}\\.[a-z]{1,4}",
                 1 => "[a-z]{1,3}\0",
             ],
             0..=3,
         )
     ) {
-        let format = OrgFormat::default();
-        let good = !titles.is_empty()
-            && titles.iter().all(|t| !t.is_empty() && !t.starts_with('.') && !t.contains('\0'));
-        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
-        let file = format.page_file(&titles);
-        prop_assert_eq!(file.is_ok(), good, "{:?}", file);
-        if let Ok(file) = file {
-            let read = format.parse(&file, "").expect("an empty file");
-            prop_assert_eq!(&read.blocks[0].block.content, titles.last().unwrap());
-            prop_assert_eq!(read.page, None);
-        }
+        path_shows_the_name(&titles)?;
     }
 }
 
