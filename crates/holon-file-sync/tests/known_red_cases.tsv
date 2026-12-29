@@ -377,7 +377,7 @@ special names	27	8	RULES {7, 10}	Make no kept copy when no word goes
 special names	27	9	RULES {10}	Make no kept copy when no word goes
 special names	27	15	RULES {3, 6}	Keep the newest state after a git switch away and back
 special names	28	1	RULES {10}	Make no kept copy when no word goes
-special names	28	5	PANIC at crates/holon-file-sync/tests/world/files/folders.rs::	Make the random tests of the file sync red only for a real fault
+special names	28	5	RULES {7, 10}	Do not say that a deleted line is back when nobody deleted it
 special names	28	8	RULES {7, 10}	Make no kept copy when no word goes
 special names	28	12	RULES {3, 7, 10}	Keep the newest state after a git switch away and back
 special names	29	0	RULES {3}	Keep the newest state after a git switch away and back
