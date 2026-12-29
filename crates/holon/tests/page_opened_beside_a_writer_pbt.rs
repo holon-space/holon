@@ -2,6 +2,7 @@
 //!
 //! The writer writes to `block_raw`, the way every store projection writes.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -13,14 +14,17 @@ use holon::api::ui_watcher::watch_ui;
 use holon::di::test_helpers::create_test_engine;
 use holon_api::EntityUri;
 use holon_api::UiEvent;
+use holon_api::UiState;
 use holon_api::WatchHandle;
+use holon_api::render_types::RenderExpr;
 use proptest::prelude::*;
 
 const PAGE: &str = "block:page";
 const OTHER_PAGE: &str = "block:other-page";
-/// Only the drawing with the page's new query holds this id.
-const SIGN: &str = "block:nowhere";
+/// The page's query child; only a drawing with it holds this id.
+const QUERY: &str = "block:page::query";
 const IN_TIME: Duration = Duration::from_secs(2);
+const QUIET: Duration = Duration::from_millis(100);
 
 async fn write(engine: &BackendEngine, statements: Vec<String>) {
     let statements = statements.into_iter().map(|sql| (sql, Vec::new()));
@@ -31,26 +35,56 @@ async fn write(engine: &BackendEngine, statements: Vec<String>) {
         .expect("write");
 }
 
-async fn open(engine: &Arc<BackendEngine>) -> WatchHandle {
-    let page = EntityUri::parse(PAGE).expect("a block uri");
-    watch_ui(engine.clone(), page).await.expect("watch")
+/// The drawing and its rows, without the id that a row has in its view.
+type Picture = (RenderExpr, BTreeMap<String, String>);
+
+struct Watch {
+    handle: WatchHandle,
+    ui: UiState,
 }
 
-/// Waits for a drawing that holds `sign`.
-async fn draws(watch: &mut WatchHandle, sign: &str) {
-    loop {
-        let event = watch.recv().await.expect("the watch goes on");
-        if let UiEvent::Structure { render_expr, .. } = &event
-            && format!("{render_expr:?}").contains(sign)
-        {
-            return;
+impl Watch {
+    async fn open(engine: &Arc<BackendEngine>) -> Self {
+        let page = EntityUri::parse(PAGE).expect("a block uri");
+        let handle = watch_ui(engine.clone(), page).await.expect("watch");
+        let nothing_yet = RenderExpr::FunctionCall {
+            name: "nothing yet".to_string(),
+            args: Vec::new(),
+        };
+        Self {
+            handle,
+            ui: UiState::new(nothing_yet),
         }
+    }
+
+    /// Waits for a drawing that holds `sign`, with its rows.
+    async fn draws(&mut self, sign: &str) {
+        loop {
+            let event = self.handle.recv().await.expect("the watch goes on");
+            let rows = matches!(event, UiEvent::Data { .. });
+            self.ui.apply_event(event);
+            if rows && format!("{:?}", self.ui.render_expr()).contains(sign) {
+                return;
+            }
+        }
+    }
+
+    async fn at_rest(&mut self) -> Picture {
+        while let Ok(event) = tokio::time::timeout(QUIET, self.handle.recv()).await {
+            self.ui.apply_event(event.expect("the watch goes on"));
+        }
+        let rows = self.ui.data().iter().map(|(id, row)| {
+            let row: BTreeMap<_, _> = row.iter().filter(|(k, _)| *k != "_rowid").collect();
+            (id.clone(), format!("{row:?}"))
+        });
+        (self.ui.render_expr(), rows.collect())
     }
 }
 
 /// Another writer sets the text of one line of `written` after the other. The
 /// watched page then gets a query child: its drawing with the query comes in
-/// time, whether the page was open before or opens now.
+/// time, whether the page was open before or opens now, and once the writer
+/// ends the page equals one opened then.
 async fn draws_beside_a_writer(
     written: &str,
     lines: usize,
@@ -78,8 +112,8 @@ async fn draws_beside_a_writer(
     write(&engine, setup).await;
     let mut watch = None;
     if open_before {
-        let mut open = open(&engine).await;
-        draws(&mut open, "").await;
+        let mut open = Watch::open(&engine).await;
+        open.draws("").await;
         watch = Some(open);
     }
 
@@ -103,7 +137,7 @@ async fn draws_beside_a_writer(
 
     let query = format!(
         "INSERT INTO block_raw (id, parent_id, content, content_type, source_language) VALUES \
-         ('{PAGE}::query', '{PAGE}', 'SELECT * FROM block WHERE parent_id = ''{SIGN}''', 'source', \
+         ('{QUERY}', '{PAGE}', 'SELECT * FROM block WHERE parent_id = ''{written}'' AND id <> ''{QUERY}''', 'source', \
          'holon_sql')"
     );
     write(&engine, vec![query]).await;
@@ -111,9 +145,9 @@ async fn draws_beside_a_writer(
     let started = Instant::now();
     let mut watch = match watch {
         Some(watch) => watch,
-        None => open(&engine).await,
+        None => Watch::open(&engine).await,
     };
-    let drawn = tokio::time::timeout(IN_TIME, draws(&mut watch, SIGN)).await;
+    let drawn = tokio::time::timeout(IN_TIME, watch.draws(QUERY)).await;
     let beside = writes.load(Ordering::Relaxed) - written_before;
     writer.abort();
     prop_assert!(
@@ -123,6 +157,12 @@ async fn draws_beside_a_writer(
         started.elapsed()
     );
     prop_assert!(!writer.await.expect_err("the writer never ends").is_panic());
+    let (rested, fresh) = (
+        watch.at_rest().await,
+        Watch::open(&engine).await.at_rest().await,
+    );
+    prop_assert_eq!(fresh.1.len(), lines);
+    prop_assert_eq!(rested, fresh);
     Ok(())
 }
 

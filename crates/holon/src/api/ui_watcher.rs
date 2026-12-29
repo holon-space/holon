@@ -6,7 +6,6 @@ use holon_api::live_data::DeliveryCursor;
 use holon_api::live_data::OwedChild;
 use holon_api::live_data::reporting_cursor;
 use holon_api::live_data::reporting_to;
-use holon_api::reactive::ReactiveStreamExt;
 use holon_api::render_requirements::RenderRequirements;
 use holon_api::render_types::Arg;
 use holon_api::render_types::RenderExpr;
@@ -30,10 +29,9 @@ use crate::storage::turso::RowChangeStream;
 
 /// Internal trigger that causes a re-render.
 ///
-/// Merging structural CDC, variant commands, and profile changes into a single
-/// stream lets us use `switch_map` to manage the data forwarder lifecycle
-/// automatically — no manual `AbortHandle`, no `Mutex<Option<AbortHandle>>`,
-/// no generation drift race conditions.
+/// Structural CDC, variant commands and profile changes come merged into a
+/// single stream, which [`draw_in_turn`] turns into drawings.
+#[derive(Clone, Debug)]
 enum RenderTrigger {
     /// Block or children changed in the database — increment generation.
     StructuralChange,
@@ -344,9 +342,88 @@ fn merge_triggers(
     ReceiverStream::new(rx)
 }
 
-/// The reactive watcher core. Uses `switch_map` to automatically manage the
-/// data forwarder lifecycle: when any trigger arrives, the previous inner
-/// stream (data forwarder) is aborted and a new one is spawned.
+/// The triggers that no drawing has taken up yet, joined into one.
+#[derive(Default)]
+struct Kept {
+    structural: bool,
+    variant: Option<String>,
+}
+
+impl Kept {
+    fn join(&mut self, trigger: RenderTrigger) {
+        match trigger {
+            RenderTrigger::Initial
+            | RenderTrigger::StructuralChange
+            | RenderTrigger::FocusRootChange
+            | RenderTrigger::LayoutSeedSettled
+            | RenderTrigger::AdviceErrorChange => self.structural = true,
+            RenderTrigger::VariantChange(variant) => self.variant = Some(variant),
+            RenderTrigger::ProfileChange => {}
+        }
+    }
+}
+
+/// What a drawing hands to its watcher.
+enum Drawn {
+    Event(UiEvent),
+    /// The page shows this drawing: its structure and its first rows, or its
+    /// error, were sent before this.
+    Finished,
+}
+
+/// Lets each drawing finish before the next one takes its place.
+///
+/// Triggers that arrive meanwhile are kept, and one drawing answers all of
+/// them. Ending the drawing under way instead would leave a page empty for as
+/// long as its lines change faster than it draws. `draw` starts the drawing of
+/// a generation with a variant; the drawing ends when its receiver is dropped.
+async fn draw_in_turn(
+    block_id: EntityUri,
+    mut triggers: ReceiverStream<RenderTrigger>,
+    output_tx: mpsc::Sender<UiEvent>,
+    mut draw: impl FnMut(u64, Option<String>) -> mpsc::Receiver<Drawn>,
+) {
+    let mut generation = 0;
+    let mut variant = None;
+    let mut kept: Option<Kept> = None;
+    let mut drawing: Option<mpsc::Receiver<Drawn>> = None;
+    let mut finished = true;
+    loop {
+        if finished && let Some(kept) = kept.take() {
+            generation += u64::from(kept.structural);
+            variant = kept.variant.or(variant);
+            drawing = Some(draw(generation, variant.clone()));
+            finished = false;
+        }
+        tokio::select! {
+            trigger = triggers.next() => {
+                let Some(trigger) = trigger else { return };
+                tracing::info!("[UiWatcher] {trigger:?} for block '{block_id}', drawn: {finished}");
+                kept.get_or_insert_default().join(trigger);
+            }
+            () = output_tx.closed() => {
+                tracing::debug!("[UiWatcher] Output channel closed, stopping");
+                return;
+            }
+            // The slot comes first: an event taken from the drawing is never
+            // dropped when a trigger wins the race.
+            (slot, drawn) = async {
+                let slot = output_tx.reserve().await;
+                (slot, drawing.as_mut().expect("a drawing").recv().await)
+            }, if drawing.is_some() => match (slot, drawn) {
+                (Err(_), _) => return,
+                (Ok(slot), Some(Drawn::Event(event))) => slot.send(event),
+                (Ok(_), Some(Drawn::Finished)) => finished = true,
+                (Ok(_), None) => {
+                    drawing = None;
+                    finished = true;
+                }
+            },
+        }
+    }
+}
+
+/// The reactive watcher core: draws the block again for its triggers.
 async fn run_reactive_watcher(
     trigger_stream: ReceiverStream<RenderTrigger>,
     engine: Arc<BackendEngine>,
@@ -355,90 +432,48 @@ async fn run_reactive_watcher(
     output_tx: mpsc::Sender<UiEvent>,
     delivery: Delivery,
 ) {
-    let mut generation: u64 = 0;
-    let mut variant = None;
     // Dropped by the next generation once its watch is registered, which is
     // what lets the current one go.
     let mut release_current: Option<oneshot::Sender<std::convert::Infallible>> = None;
     let mut current_render: Option<Arc<DeliveryCursor>> = None;
+    let drawn_block = block_id.clone();
 
-    // switch_map: each trigger produces an inner stream of UiEvents.
-    // When a new trigger arrives, the previous inner stream is aborted.
-    let mut ui_events = trigger_stream.switch_map(move |trigger| {
-        match &trigger {
-            RenderTrigger::Initial => {
-                generation += 1;
-                tracing::info!("[UiWatcher] Initial render for block '{block_id}'");
-            }
-            RenderTrigger::StructuralChange => {
-                generation += 1;
-                tracing::info!("[UiWatcher] Structural CDC for block '{block_id}' — re-rendering");
-            }
-            RenderTrigger::FocusRootChange => {
-                generation += 1;
-                tracing::info!(
-                    "[UiWatcher] Focus-root membership of block '{block_id}' changed — re-rendering"
-                );
-            }
-            RenderTrigger::LayoutSeedSettled => {
-                generation += 1;
-                tracing::info!("[UiWatcher] Layout seed settled — re-rendering '{block_id}'");
-            }
-            RenderTrigger::AdviceErrorChange => {
-                generation += 1;
-                tracing::info!("[UiWatcher] Advice error of '{block_id}' changed — re-rendering");
-            }
-            RenderTrigger::VariantChange(v) => {
-                variant = Some(v.clone());
-                tracing::info!("[UiWatcher] SetVariant('{v}') for block '{block_id}'");
-            }
-            RenderTrigger::ProfileChange => {
-                tracing::info!("[UiWatcher] Profile changed — re-rendering block '{block_id}'");
-            }
-        }
-
-        let current_gen = generation;
-        let current_var = variant.clone();
-        let engine = engine.clone();
-        let resolver = profile_resolver.clone();
-        let delivery = delivery.clone();
-
-        // Inner stream: Structure event followed by Data events.
-        // Spawned as a task so render_entity can be awaited.
-        let (inner_tx, inner_rx) = mpsc::channel::<UiEvent>(64);
-        let (release_tx, release_rx) = oneshot::channel();
-        let release_predecessor = release_current.replace(release_tx);
-        let render_cursor = delivery.data.owed_child();
-        let predecessor = current_render.replace(render_cursor.cursor().clone());
-        let block_id_clone = block_id.clone();
-        crate::util::spawn_actor(async move {
-            render_and_forward(
-                inner_tx,
-                engine,
-                resolver,
-                &block_id_clone,
-                &current_var,
-                current_gen,
-                Handover {
-                    release_predecessor,
-                    released: release_rx,
-                    predecessor,
-                },
-                render_cursor,
-                &delivery,
-            )
-            .await;
-        });
-        ReceiverStream::new(inner_rx)
-    });
-
-    // Forward switch_map output to the WatchHandle's output channel
-    while let Some(event) = ui_events.next().await {
-        if output_tx.send(event).await.is_err() {
-            tracing::debug!("[UiWatcher] Output channel closed, stopping");
-            break;
-        }
-    }
+    draw_in_turn(
+        block_id,
+        trigger_stream,
+        output_tx,
+        |generation, variant| {
+            let engine = engine.clone();
+            let resolver = profile_resolver.clone();
+            let delivery = delivery.clone();
+            let block_id = drawn_block.clone();
+            let (inner_tx, inner_rx) = mpsc::channel(64);
+            let (release_tx, release_rx) = oneshot::channel();
+            let release_predecessor = release_current.replace(release_tx);
+            let render_cursor = delivery.data.owed_child();
+            let predecessor = current_render.replace(render_cursor.cursor().clone());
+            crate::util::spawn_actor(async move {
+                render_and_forward(
+                    inner_tx,
+                    engine,
+                    resolver,
+                    &block_id,
+                    &variant,
+                    generation,
+                    Handover {
+                        release_predecessor,
+                        released: release_rx,
+                        predecessor,
+                    },
+                    render_cursor,
+                    &delivery,
+                )
+                .await;
+            });
+            inner_rx
+        },
+    )
+    .await;
 }
 
 /// How one render generation hands its place to the next: make before break.
@@ -464,7 +499,7 @@ struct Handover {
 /// On failure: emits Structure event with error WidgetSpec (stream stays open).
 #[allow(clippy::too_many_arguments)] // one generation's inputs; each arg is a distinct concern
 async fn render_and_forward(
-    tx: mpsc::Sender<UiEvent>,
+    tx: mpsc::Sender<Drawn>,
     engine: Arc<BackendEngine>,
     profile_resolver: Arc<dyn ProfileResolving>,
     block_id: &EntityUri,
@@ -489,12 +524,12 @@ async fn render_and_forward(
         // render-failure path; over-cap banner comes later).
         if let Some(status) = engine.advice_status().error(block_id.as_str()) {
             let _ = tx
-                .send(UiEvent::Structure {
+                .send(Drawn::Event(UiEvent::Structure {
                     render_expr: error_render_expr(&format!("advice rule: {status}")),
                     candidates: Vec::new(),
                     generation,
                     seq: rendered,
-                })
+                }))
                 .await;
             break 'rendered;
         }
@@ -521,12 +556,12 @@ async fn render_and_forward(
                 );
 
                 if tx
-                    .send(UiEvent::Structure {
+                    .send(Drawn::Event(UiEvent::Structure {
                         render_expr,
                         candidates: Vec::new(),
                         generation,
                         seq: 0,
-                    })
+                    }))
                     .await
                     .is_ok()
                 {
@@ -555,12 +590,12 @@ async fn render_and_forward(
                          appears"
                     );
                     let _ = tx
-                        .send(UiEvent::Structure {
+                        .send(Drawn::Event(UiEvent::Structure {
                             render_expr: error_render_expr(&format!("{e:#}")),
                             candidates: Vec::new(),
                             generation,
                             seq: rendered,
-                        })
+                        }))
                         .await;
                     break 'rendered;
                 }
@@ -572,12 +607,12 @@ async fn render_and_forward(
                     // itself.
                     tracing::warn!(block_id = %block_id, "[UiWatcher] {unparseable}");
                     let _ = tx
-                        .send(UiEvent::Structure {
+                        .send(Drawn::Event(UiEvent::Structure {
                             render_expr: error_render_expr(&format!("{e:#}")),
                             candidates: Vec::new(),
                             generation,
                             seq: rendered,
-                        })
+                        }))
                         .await;
                     break 'rendered;
                 }
@@ -594,12 +629,12 @@ async fn render_and_forward(
                         verdict.disclosures().join(" · ")
                     );
                     let _ = tx
-                        .send(UiEvent::Structure {
+                        .send(Drawn::Event(UiEvent::Structure {
                             render_expr: disclosed_render_expr(verdict),
                             candidates: Vec::new(),
                             generation,
                             seq: rendered,
-                        })
+                        }))
                         .await;
                     break 'rendered;
                 }
@@ -631,16 +666,17 @@ async fn render_and_forward(
                     attribution
                 );
                 let _ = tx
-                    .send(UiEvent::Structure {
+                    .send(Drawn::Event(UiEvent::Structure {
                         render_expr: error_render_expr(&format!("{e:#}{attribution}")),
                         candidates: Vec::new(),
                         generation,
                         seq: rendered,
-                    })
+                    }))
                     .await;
             }
         }
     }
+    let _ = tx.send(Drawn::Finished).await;
     drop(release_predecessor);
     // The data stream and the begin claim end only once a successor holds its
     // claim or the watcher ended.
@@ -651,11 +687,12 @@ async fn render_and_forward(
 /// Forward a data CDC stream as UiEvent::Data events.
 async fn forward_data_stream(
     stream: &mut RowChangeStream,
-    output_tx: &mpsc::Sender<UiEvent>,
+    output_tx: &mpsc::Sender<Drawn>,
     profile_resolver: Arc<dyn ProfileResolving>,
     generation: u64,
     rendered: u64,
 ) {
+    let mut first = true;
     loop {
         // A superseded generation's output closes while its data stream is
         // quiet; waiting only for the next batch would hold its watch until
@@ -695,16 +732,19 @@ async fn forward_data_stream(
         };
 
         if output_tx
-            .send(UiEvent::Data {
+            .send(Drawn::Event(UiEvent::Data {
                 batch,
                 generation,
                 seq,
-            })
+            }))
             .await
             .is_err()
         {
             tracing::debug!("[UiWatcher] Output channel closed, stopping data forwarder");
             break;
+        }
+        if std::mem::take(&mut first) && output_tx.send(Drawn::Finished).await.is_err() {
+            return;
         }
     }
 }
@@ -1403,5 +1443,219 @@ mod handover {
             failures.push(format!("generated: {e}"));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod turns {
+    use std::sync::Mutex;
+
+    use proptest::prelude::*;
+    use proptest::test_runner::TestCaseError;
+
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        Trigger(RenderTrigger),
+        /// The drawing goes on after its hold: it sends its structure.
+        Structure,
+        /// It sends rows; the first ones finish it.
+        Rows,
+        /// It ends with an error, which it shows.
+        Fail,
+        /// It ends and shows nothing.
+        Vanish,
+        Close,
+    }
+
+    struct Started {
+        generation: u64,
+        variant: Option<String>,
+        tx: Option<mpsc::Sender<Drawn>>,
+    }
+
+    /// The watched page as it has to be.
+    #[derive(Default)]
+    struct Page {
+        /// Generation and variant of each drawing.
+        drawings: Vec<(u64, Option<String>)>,
+        kept: Vec<RenderTrigger>,
+        structure: bool,
+        finished: bool,
+        shown: Vec<u64>,
+        closed: bool,
+    }
+
+    impl Page {
+        fn start_the_next(&mut self) {
+            let free = self.drawings.is_empty() || self.finished;
+            if self.closed || !free || self.kept.is_empty() {
+                return;
+            }
+            let (mut generation, mut variant) = self.drawings.last().cloned().unwrap_or_default();
+            let mut structural = false;
+            for trigger in self.kept.drain(..) {
+                match trigger {
+                    RenderTrigger::VariantChange(newer) => variant = Some(newer),
+                    RenderTrigger::ProfileChange => {}
+                    _ => structural = true,
+                }
+            }
+            if structural {
+                generation += 1;
+            }
+            self.drawings.push((generation, variant));
+            (self.structure, self.finished) = (false, false);
+        }
+    }
+
+    fn structure(generation: u64) -> Drawn {
+        Drawn::Event(UiEvent::Structure {
+            render_expr: error_render_expr("drawn"),
+            candidates: Vec::new(),
+            generation,
+            seq: 0,
+        })
+    }
+
+    async fn each_drawing_finishes(ops: Vec<Op>) -> Result<(), TestCaseError> {
+        let (trigger_tx, trigger_rx) = mpsc::channel(64);
+        let (output_tx, output_rx) = mpsc::channel(64);
+        let mut output = Some(output_rx);
+        let started: Arc<Mutex<Vec<Started>>> = Arc::default();
+        let drawings = started.clone();
+        let watcher = tokio::spawn(draw_in_turn(
+            EntityUri::block("page"),
+            ReceiverStream::new(trigger_rx),
+            output_tx,
+            move |generation, variant| {
+                let (tx, rx) = mpsc::channel(64);
+                drawings.lock().expect("the drawings").push(Started {
+                    generation,
+                    variant,
+                    tx: Some(tx),
+                });
+                rx
+            },
+        ));
+        let mut page = Page::default();
+        let mut shown = Vec::new();
+        // Whatever is still held comes to its end after the drawn part.
+        let end = [Op::Structure, Op::Rows, Op::Structure, Op::Rows];
+        for op in ops.into_iter().chain(end) {
+            let current = |started: &mut Vec<Started>| started.last_mut().and_then(|d| d.tx.take());
+            let tx = current(&mut started.lock().expect("the drawings"));
+            let mut keep = true;
+            match (&op, &tx) {
+                (Op::Trigger(trigger), _) if !page.closed => {
+                    trigger_tx.send(trigger.clone()).await.expect("a watcher");
+                    page.kept.push(trigger.clone());
+                }
+                (Op::Close, _) => {
+                    output = None;
+                    page.closed = true;
+                }
+                (Op::Structure, Some(tx)) if !page.structure && !page.finished => {
+                    let generation = page.drawings.last().expect("a drawing").0;
+                    let sent = tx.send(structure(generation)).await;
+                    prop_assert_eq!(sent.is_err(), page.closed);
+                    page.structure = true;
+                    page.shown.push(generation);
+                }
+                (Op::Rows, Some(tx)) if page.structure => {
+                    let sent = tx.send(Drawn::Finished).await;
+                    prop_assert_eq!(sent.is_err(), page.closed);
+                    page.finished = true;
+                }
+                (Op::Fail, Some(tx)) if !page.structure && !page.finished => {
+                    let generation = page.drawings.last().expect("a drawing").0;
+                    let sent = tx.send(structure(generation)).await;
+                    prop_assert_eq!(sent.is_err(), page.closed);
+                    let _ = tx.send(Drawn::Finished).await;
+                    page.finished = true;
+                    page.shown.push(generation);
+                }
+                (Op::Vanish, Some(_)) => {
+                    keep = false;
+                    page.finished = true;
+                }
+                _ => {}
+            }
+            if let Some(tx) = tx.filter(|_| keep) {
+                let mut started = started.lock().expect("the drawings");
+                started.last_mut().expect("a drawing").tx = Some(tx);
+            }
+            page.start_the_next();
+            // The clock is paused: it moves only once the watcher has nothing
+            // left to do.
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+            let started = started.lock().expect("the drawings");
+            let drawn: Vec<_> = started
+                .iter()
+                .map(|d| (d.generation, d.variant.clone()))
+                .collect();
+            prop_assert_eq!(&drawn, &page.drawings, "after {:?}", op);
+            for (i, drawing) in started.iter().enumerate() {
+                if let Some(tx) = &drawing.tx {
+                    let ended = page.closed || i + 1 < started.len();
+                    prop_assert_eq!(tx.is_closed(), ended, "drawing {} after {:?}", i, op);
+                }
+            }
+            if let Some(output) = &mut output {
+                while let Ok(event) = output.try_recv() {
+                    let UiEvent::Structure { generation, .. } = event else {
+                        return Err(TestCaseError::fail("only structures are sent"));
+                    };
+                    shown.push(generation);
+                }
+                prop_assert_eq!(&shown, &page.shown, "after {:?}", op);
+            }
+        }
+        prop_assert!(page.closed || page.kept.is_empty(), "a trigger is left");
+        prop_assert_eq!(watcher.is_finished(), page.closed);
+        watcher.abort();
+        Ok(())
+    }
+
+    fn trigger() -> impl Strategy<Value = RenderTrigger> {
+        prop_oneof![
+            4 => Just(RenderTrigger::StructuralChange),
+            1 => Just(RenderTrigger::FocusRootChange),
+            1 => Just(RenderTrigger::LayoutSeedSettled),
+            1 => Just(RenderTrigger::AdviceErrorChange),
+            2 => Just(RenderTrigger::ProfileChange),
+            3 => "[a-c]".prop_map(RenderTrigger::VariantChange),
+        ]
+    }
+
+    fn ops() -> impl Strategy<Value = Vec<Op>> {
+        let op = prop_oneof![
+            10 => trigger().prop_map(Op::Trigger),
+            6 => Just(Op::Structure),
+            6 => Just(Op::Rows),
+            2 => Just(Op::Fail),
+            1 => Just(Op::Vanish),
+            1 => Just(Op::Close),
+        ];
+        prop::collection::vec(op, 0..40).prop_map(|mut ops| {
+            ops.insert(0, Op::Trigger(RenderTrigger::Initial));
+            ops
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(512) })]
+
+        #[test]
+        fn each_drawing_finishes_and_one_more_answers_all_kept_triggers(ops in ops()) {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("a runtime")
+                .block_on(each_drawing_finishes(ops))?;
+        }
     }
 }
