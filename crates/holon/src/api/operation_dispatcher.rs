@@ -155,6 +155,59 @@ enum RegistrationPoint {
     CatalogNotSet,
 }
 
+/// Whether `shown` is the stored text with its marks, and a parse takes signs
+/// out of it that are stored as plain letters (a page name, two joined lines)
+/// while it reads every stored mark back.
+fn parse_takes_only_stored_signs(
+    shown: &str,
+    stored: &str,
+    stored_marks: &[holon_api::MarkSpan],
+    classifier: &holon_api::link_parser::LinkTargetClassifier,
+) -> bool {
+    if shown != holon_org_format::render_inline_marks(stored, stored_marks) {
+        return false;
+    }
+    let (read, read_marks) = holon_org_format::extract_block_marks_with(shown, classifier);
+    // Signs taken out before a mark move it, so its place is the number of
+    // letters before it.
+    let letters = |text: &str, end: usize| {
+        let before = text.chars().take(end);
+        before.filter(|c| c.is_alphanumeric()).count()
+    };
+    let place =
+        |text: &str, m: &holon_api::MarkSpan| (letters(text, m.start), letters(text, m.end));
+    read != stored
+        && stored_marks.iter().all(|m| {
+            read_marks
+                .iter()
+                .any(|r| r.mark == m.mark && place(&read, r) == place(stored, m))
+        })
+}
+
+/// A page name is plain text, so its signs stay as typed; a name that holds a
+/// mark already keeps being parsed.
+fn page_name_is_plain(block: &holon_api::Block) -> bool {
+    let name = holon_api::block::title_of(&block.content).chars().count();
+    block.is_page() && block.marks.iter().flatten().all(|m| m.start >= name)
+}
+
+/// `text` with its first line as plain text and the lines below it parsed.
+fn parse_below_first_line(
+    text: &str,
+    classifier: &holon_api::link_parser::LinkTargetClassifier,
+) -> (String, Vec<holon_api::MarkSpan>) {
+    let Some((name, below)) = text.split_once('\n') else {
+        return (text.to_string(), Vec::new());
+    };
+    let (below, marks) = holon_org_format::extract_block_marks_with(below, classifier);
+    let shift = name.chars().count() + 1;
+    let marks = marks
+        .into_iter()
+        .map(|m| holon_api::MarkSpan::new(m.start + shift, m.end + shift, m.mark))
+        .collect();
+    (format!("{name}\n{below}"), marks)
+}
+
 /// What the shape gate (Model.md invariant 17) judges with: the registered
 /// validators, the store they read the pre-write state from, and the bus a
 /// user's refused edit is disclosed on.
@@ -949,6 +1002,16 @@ impl OperationDispatcher {
             )
             .into()),
         }
+    }
+
+    /// The stored block `id`; `None` without a store to read it from.
+    async fn stored_block(&self, id: &str) -> Result<Option<holon_api::Block>> {
+        let Some(gate) = &self.shape_gate else {
+            return Ok(None);
+        };
+        // ALLOW(entity_uri_from_raw): `id` is an operation param.
+        let uri = holon_api::EntityUri::from_raw(id);
+        gate.authority.block(&uri).await
     }
 
     /// The write-tier decision for one dispatched operation.
@@ -1879,6 +1942,12 @@ impl OperationDispatcher {
                 // itself; nothing here has to clear marks for
                 // it (`undo_link_add_restores_prior_pair`,
                 // `undo_of_a_content_edit_restores_raw_previous_bytes`).
+                let shown_before = params
+                    .get(holon_api::BEFORE_TEXT_PARAM)
+                    .and_then(|v| v.as_string())
+                    .map(str::to_string);
+                // The stored block, once a key had to read it.
+                let mut block_read: Option<Option<holon_api::Block>> = None;
                 let content_edit: Option<(String, String, Vec<holon_api::MarkSpan>)> =
                     if resolved_entity_name == "block"
                         && op_name == "set_field"
@@ -1890,15 +1959,34 @@ impl OperationDispatcher {
                             .map(str::to_string)
                         {
                             Some(raw) => {
-                                let (label, marks) = holon_org_format::extract_block_marks_with(
-                                    &raw,
-                                    &self.link_classifier,
-                                );
                                 let id = params
                                     .get("id")
                                     .and_then(|v| v.as_string())
                                     .ok_or("block set_field(content): missing 'id' parameter")?
                                     .to_string();
+                                if holon_org_format::extract_block_marks_with(
+                                    &raw,
+                                    &self.link_classifier,
+                                )
+                                .0 != raw
+                                {
+                                    block_read = Some(self.stored_block(&id).await?);
+                                }
+                                let plain_name = block_read
+                                    .as_ref()
+                                    .and_then(Option::as_ref)
+                                    .is_some_and(page_name_is_plain);
+                                let parse = |text: &str| {
+                                    if plain_name {
+                                        parse_below_first_line(text, &self.link_classifier)
+                                    } else {
+                                        holon_org_format::extract_block_marks_with(
+                                            text,
+                                            &self.link_classifier,
+                                        )
+                                    }
+                                };
+                                let (label, marks) = parse(&raw);
                                 params.insert(
                                     "value".into(),
                                     holon_api::Value::String(label.clone()),
@@ -1911,11 +1999,7 @@ impl OperationDispatcher {
                                     .get(holon_api::BEFORE_TEXT_PARAM)
                                     .and_then(|v| v.as_string())
                                 {
-                                    let (before, shown) =
-                                        holon_org_format::extract_block_marks_with(
-                                            before,
-                                            &self.link_classifier,
-                                        );
+                                    let (before, shown) = parse(before);
                                     for (key, value) in [
                                         (holon_api::BEFORE_TEXT_PARAM, before),
                                         (
@@ -2128,6 +2212,32 @@ impl OperationDispatcher {
                                         }
                                         _ => Vec::new(),
                                     };
+                                // The typed code of a source block is parsed
+                                // above, so its text before must be as well.
+                                if let Some(shown) = &shown_before
+                                    && parse_takes_only_stored_signs(
+                                        shown,
+                                        &stored_content,
+                                        &stored_marks,
+                                        &self.link_classifier,
+                                    )
+                                    && match block_read.take() {
+                                        Some(block) => block,
+                                        None => self.stored_block(&id).await?,
+                                    }
+                                    .is_some_and(|block| !block.is_source_block())
+                                {
+                                    params.insert(
+                                        holon_api::BEFORE_TEXT_PARAM.into(),
+                                        holon_api::Value::String(stored_content.clone()),
+                                    );
+                                    params.insert(
+                                        holon_api::BEFORE_MARKS_PARAM.into(),
+                                        holon_api::Value::String(holon_api::marks_to_json(
+                                            &stored_marks,
+                                        )),
+                                    );
+                                }
                                 // Two independent skip-reasons (mark set
                                 // unchanged; blur re-commit with no marks and
                                 // unchanged label) that both resolve to `None`
