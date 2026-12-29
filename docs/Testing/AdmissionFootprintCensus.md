@@ -69,7 +69,7 @@ Counts: 95 ops; inside 7; outside 9; undeclared 79 (of which 35 failed on the fi
 | block.set_field | block(s=Relocates t=Produces e=Reads) envelope by field | block:b[text:content] | Inside |  | block:b — covers | - |
 | block.split_block | block(s=Produces t=Produces e=Produces) | block:a[structural:sort_key text:content]; block:b[structural:sort_key]; block:c[structural:sort_key]; minted("text")[existence:block_raw+] | Outside | block:b[structural:sort_key]; block:c[structural:sort_key]; minted("text")[existence:block_raw+] | block:a — misses block:b[structural:sort_key]; block:c[structural:sort_key]; minted("text")[existence:block_raw+] | block:a[structural:sort_key]; block:b[structural:sort_key]; block:c[structural:sort_key] |
 | block.update | none | block:b[text:content] | Undeclared |  | block:b — covers | block:b[text:content] |
-| cookware.create | none | ERROR: Failed to execute SQL: Database error: Failed to execute statement: NOT NULL constraint failed: cookware_raw.recipe_id | Undeclared |  | cookware:x — covers | - |
+| cookware.create | none | ERROR: Failed to execute SQL: Database error: Failed to execute statement 0: NOT NULL constraint failed: cookware_raw.recipe_id | Undeclared |  | cookware:x — covers | - |
 | cookware.delete | none | (none) | Undeclared |  | cookware:x — covers | - |
 | cookware.replace_scope | none | ERROR: replace_scope: missing list parameter 'rows' | Undeclared |  | relation cookware — covers | - |
 | cookware.set_field | none | ERROR: set_field('name') on 'cookware:x' matched no row in `cookware_raw`: the subject does not exist | Undeclared |  | cookware:x — covers | - |
@@ -82,7 +82,7 @@ Counts: 95 ops; inside 7; outside 9; undeclared 79 (of which 35 failed on the fi
 | identity.restore_canonical_after_merge | none | ERROR: restore_canonical_after_merge: insert canonical: Database error: Failed to prepare query: no such table: canonical_entity | Undeclared |  | relation identity — covers | - |
 | identity.restore_proposal | none | ERROR: expected integer for 'id', got String("identity-a") | Undeclared |  | relation identity — covers | - |
 | identity.revert_proposal_status | none | ERROR: expected integer for 'id', got String("identity-a") | Undeclared |  | relation identity — covers | - |
-| ingredient-use.create | none | ERROR: Failed to execute SQL: Database error: Failed to execute statement: NOT NULL constraint failed: ingredient_use_raw.recipe_id | Undeclared |  | ingredient-use:x — covers | - |
+| ingredient-use.create | none | ERROR: Failed to execute SQL: Database error: Failed to execute statement 0: NOT NULL constraint failed: ingredient_use_raw.recipe_id | Undeclared |  | ingredient-use:x — covers | - |
 | ingredient-use.delete | none | (none) | Undeclared |  | ingredient-use:x — covers | - |
 | ingredient-use.replace_scope | none | ERROR: replace_scope: missing list parameter 'rows' | Undeclared |  | relation ingredient-use — covers | - |
 | ingredient-use.set_field | none | ERROR: set_field('name') on 'ingredient-use:x' matched no row in `ingredient_use_raw`: the subject does not exist | Undeclared |  | ingredient-use:x — covers | - |
@@ -97,7 +97,7 @@ Counts: 95 ops; inside 7; outside 9; undeclared 79 (of which 35 failed on the fi
 | navigation.new_tab | none | main[text:navigation_cursor+ text:navigation_cursor-]; navigation_history:Integer(3)[existence:navigation_history+] | Undeclared |  | relation navigation — misses main[text:navigation_cursor+ text:navigation_cursor-]; navigation_history:Integer(3)[existence:navigation_history+] | main[text:navigation_cursor+ text:navigation_cursor-]; navigation_history:Integer(3)[existence:navigation_history+] |
 | navigation.open_tab | none | main[text:navigation_cursor+ text:navigation_cursor-]; navigation_history:Integer(4)[existence:navigation_history+] | Undeclared |  | block:a — misses main[text:navigation_cursor+ text:navigation_cursor-]; navigation_history:Integer(4)[existence:navigation_history+] | main[text:navigation_cursor+ text:navigation_cursor-]; navigation_history:Integer(4)[existence:navigation_history+] |
 | pantry-item.consume | none | ERROR: consume: no pantry item with id 'pantry-item:x' | Undeclared |  | pantry-item:x — covers | - |
-| pantry-item.create | none | ERROR: Failed to execute SQL: Database error: Failed to execute statement: NOT NULL constraint failed: pantry_item_raw.quantity | Undeclared |  | pantry-item:x — covers | - |
+| pantry-item.create | none | ERROR: Failed to execute SQL: Database error: Failed to execute statement 0: NOT NULL constraint failed: pantry_item_raw.quantity | Undeclared |  | pantry-item:x — covers | - |
 | pantry-item.delete | none | (none) | Undeclared |  | pantry-item:x — covers | - |
 | pantry-item.replace_scope | none | ERROR: replace_scope: missing list parameter 'rows' | Undeclared |  | relation pantry-item — covers | - |
 | pantry-item.set_field | none | ERROR: set_field('name') on 'pantry-item:x' matched no row in `pantry_item_raw`: the subject does not exist | Undeclared |  | pantry-item:x — covers | - |
@@ -107,22 +107,22 @@ Counts: 95 ops; inside 7; outside 9; undeclared 79 (of which 35 failed on the fi
 | person.replace_scope | none | ERROR: replace_scope: missing list parameter 'rows' | Undeclared |  | relation person — covers | - |
 | person.set_field | none | ERROR: set_field('name') on 'person:x' matched no row in `person_raw`: the subject does not exist | Undeclared |  | person:x — covers | - |
 | person.update | none | (none) | Undeclared |  | person:x — covers | - |
-| recipe.create | none | ERROR: Failed to execute SQL: Database error: Failed to execute statement: NOT NULL constraint failed: recipe_raw.source_path | Undeclared |  | recipe:x — covers | - |
+| recipe.create | none | ERROR: Failed to execute SQL: Database error: Failed to execute statement 0: NOT NULL constraint failed: recipe_raw.source_path | Undeclared |  | recipe:x — covers | - |
 | recipe.delete | none | (none) | Undeclared |  | recipe:x — covers | - |
 | recipe.replace_scope | none | ERROR: replace_scope: missing list parameter 'rows' | Undeclared |  | relation recipe — covers | - |
 | recipe.set_field | none | ERROR: set_field('name') on 'recipe:x' matched no row in `recipe_raw`: the subject does not exist | Undeclared |  | recipe:x — covers | - |
 | recipe.update | none | (none) | Undeclared |  | recipe:x — covers | - |
-| recipe-section.create | none | ERROR: Failed to execute SQL: Database error: Failed to execute statement: NOT NULL constraint failed: recipe_section_raw.recipe_id | Undeclared |  | recipe-section:x — covers | - |
+| recipe-section.create | none | ERROR: Failed to execute SQL: Database error: Failed to execute statement 0: NOT NULL constraint failed: recipe_section_raw.recipe_id | Undeclared |  | recipe-section:x — covers | - |
 | recipe-section.delete | none | (none) | Undeclared |  | recipe-section:x — covers | - |
 | recipe-section.replace_scope | none | ERROR: replace_scope: missing list parameter 'rows' | Undeclared |  | relation recipe-section — covers | - |
 | recipe-section.set_field | none | ERROR: set_field('name') on 'recipe-section:x' matched no row in `recipe_section_raw`: the subject does not exist | Undeclared |  | recipe-section:x — covers | - |
 | recipe-section.update | none | (none) | Undeclared |  | recipe-section:x — covers | - |
-| recipe-timer.create | none | ERROR: Failed to execute SQL: Database error: Failed to execute statement: NOT NULL constraint failed: recipe_timer_raw.recipe_id | Undeclared |  | recipe-timer:x — covers | - |
+| recipe-timer.create | none | ERROR: Failed to execute SQL: Database error: Failed to execute statement 0: NOT NULL constraint failed: recipe_timer_raw.recipe_id | Undeclared |  | recipe-timer:x — covers | - |
 | recipe-timer.delete | none | (none) | Undeclared |  | recipe-timer:x — covers | - |
 | recipe-timer.replace_scope | none | ERROR: replace_scope: missing list parameter 'rows' | Undeclared |  | relation recipe-timer — covers | - |
 | recipe-timer.set_field | none | ERROR: set_field('name') on 'recipe-timer:x' matched no row in `recipe_timer_raw`: the subject does not exist | Undeclared |  | recipe-timer:x — covers | - |
 | recipe-timer.update | none | (none) | Undeclared |  | recipe-timer:x — covers | - |
-| shopping-item.create | none | ERROR: Failed to execute SQL: Database error: Failed to execute statement: NOT NULL constraint failed: shopping_item_raw.cat | Undeclared |  | shopping-item:x — covers | - |
+| shopping-item.create | none | ERROR: Failed to execute SQL: Database error: Failed to execute statement 0: NOT NULL constraint failed: shopping_item_raw.cat | Undeclared |  | shopping-item:x — covers | - |
 | shopping-item.delete | none | (none) | Undeclared |  | shopping-item:x — covers | - |
 | shopping-item.purge | none | (none) | Undeclared |  | shopping-item:x — covers | - |
 | shopping-item.replace_scope | none | ERROR: replace_scope: missing list parameter 'rows' | Undeclared |  | relation shopping-item — covers | - |
