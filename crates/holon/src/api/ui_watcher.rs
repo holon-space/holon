@@ -376,7 +376,7 @@ impl Kept {
 
 /// What a drawing hands to its watcher.
 enum Drawn {
-    Event(UiEvent),
+    Event(Box<UiEvent>),
     /// The page shows this drawing: its structure and its first rows, or its
     /// error, were sent before this.
     Finished,
@@ -423,7 +423,7 @@ async fn draw_in_turn(
                 (slot, drawing.as_mut().expect("a drawing").recv().await)
             }, if drawing.is_some() => match (slot, drawn) {
                 (Err(_), _) => return,
-                (Ok(slot), Some(Drawn::Event(event))) => slot.send(event),
+                (Ok(slot), Some(Drawn::Event(event))) => slot.send(*event),
                 (Ok(_), Some(Drawn::Finished)) => finished = true,
                 (Ok(_), None) => {
                     drawing = None;
@@ -535,12 +535,12 @@ async fn render_and_forward(
         // render-failure path; over-cap banner comes later).
         if let Some(status) = engine.advice_status().error(block_id.as_str()) {
             let _ = tx
-                .send(Drawn::Event(UiEvent::Structure {
+                .send(Drawn::Event(Box::new(UiEvent::Structure {
                     render_expr: error_render_expr(&format!("advice rule: {status}")),
                     candidates: Vec::new(),
                     generation,
                     seq: begun,
-                }))
+                })))
                 .await;
             break 'rendered;
         }
@@ -567,12 +567,12 @@ async fn render_and_forward(
                 );
 
                 if tx
-                    .send(Drawn::Event(UiEvent::Structure {
+                    .send(Drawn::Event(Box::new(UiEvent::Structure {
                         render_expr,
                         candidates: Vec::new(),
                         generation,
                         seq: 0,
-                    }))
+                    })))
                     .await
                     .is_ok()
                 {
@@ -601,12 +601,12 @@ async fn render_and_forward(
                          appears"
                     );
                     let _ = tx
-                        .send(Drawn::Event(UiEvent::Structure {
+                        .send(Drawn::Event(Box::new(UiEvent::Structure {
                             render_expr: error_render_expr(&format!("{e:#}")),
                             candidates: Vec::new(),
                             generation,
                             seq: begun,
-                        }))
+                        })))
                         .await;
                     break 'rendered;
                 }
@@ -618,12 +618,12 @@ async fn render_and_forward(
                     // itself.
                     tracing::warn!(block_id = %block_id, "[UiWatcher] {unparseable}");
                     let _ = tx
-                        .send(Drawn::Event(UiEvent::Structure {
+                        .send(Drawn::Event(Box::new(UiEvent::Structure {
                             render_expr: error_render_expr(&format!("{e:#}")),
                             candidates: Vec::new(),
                             generation,
                             seq: begun,
-                        }))
+                        })))
                         .await;
                     break 'rendered;
                 }
@@ -640,12 +640,12 @@ async fn render_and_forward(
                         verdict.disclosures().join(" · ")
                     );
                     let _ = tx
-                        .send(Drawn::Event(UiEvent::Structure {
+                        .send(Drawn::Event(Box::new(UiEvent::Structure {
                             render_expr: disclosed_render_expr(verdict),
                             candidates: Vec::new(),
                             generation,
                             seq: begun,
-                        }))
+                        })))
                         .await;
                     break 'rendered;
                 }
@@ -677,12 +677,12 @@ async fn render_and_forward(
                     attribution
                 );
                 let _ = tx
-                    .send(Drawn::Event(UiEvent::Structure {
+                    .send(Drawn::Event(Box::new(UiEvent::Structure {
                         render_expr: error_render_expr(&format!("{e:#}{attribution}")),
                         candidates: Vec::new(),
                         generation,
                         seq: begun,
-                    }))
+                    })))
                     .await;
             }
         }
@@ -743,11 +743,11 @@ async fn forward_data_stream(
         };
 
         if output_tx
-            .send(Drawn::Event(UiEvent::Data {
+            .send(Drawn::Event(Box::new(UiEvent::Data {
                 batch,
                 generation,
                 seq,
-            }))
+            })))
             .await
             .is_err()
         {
@@ -1635,12 +1635,12 @@ mod turns {
     }
 
     fn structure(generation: u64) -> Drawn {
-        Drawn::Event(UiEvent::Structure {
+        Drawn::Event(Box::new(UiEvent::Structure {
             render_expr: error_render_expr("drawn"),
             candidates: Vec::new(),
             generation,
             seq: 0,
-        })
+        }))
     }
 
     async fn each_drawing_finishes(ops: Vec<Op>) -> Result<(), TestCaseError> {
