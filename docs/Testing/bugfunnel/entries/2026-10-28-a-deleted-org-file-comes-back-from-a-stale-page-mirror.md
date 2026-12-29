@@ -12,6 +12,9 @@ summary: >-
 ## Bug
 The hand-authored keystone case `deletion-undone-stands-when-a-copy-file-is-deleted-sqlonly-arm` goes red under load at `crates/holon-integration-tests/src/pbt/frontend_slice/components.rs:6067`: `gamma.org exists again after its blocks vanished`. On base b213f46d1edf, alone, 2 of 96 runs at 24 parallel runs (1-min load 59-66), 0 of 40 at 8 parallel runs (load ~50). In both red runs the write-back logs `Wrote …/gamma.org` for `block:ref-doc-2` about 20 ms after `on_file_deleted` cascade-deleted that page. Green runs never write gamma.org after the deletion.
 
+Rules of the new file sync that it broke (holon-work #1987): R9 (a page and its lines come from one look into the store).
+The old write-back broke it: it took the page from its mirror, and the store did not have this page any more.
+
 ## Root cause
 - `FileSyncController::on_file_deleted` (crates/holon-filesystem/src/file_sync_controller.rs:2262) removes the page from the store and forgets the file state (`forget_file_state`, :3154, sets the net's ON_DISK to ABSENT).
 - A block change of that page that arrives afterwards runs `on_block_changed_memoized` (:8458). It finds the path with `doc_id_to_path(…, WriteOwnFile)` (:8505), which asks `DocumentManager::name_chain` → `get_by_id`.
@@ -43,3 +46,11 @@ pay off now: the new file sync has no second copy of the page list that can be l
     yet, the page stays, a notice asks the user, and no file is written.
 - The keystone step that deletes a document still checks that the file does not exist again
   (`delete_document` in `components.rs`).
+- R9 is shown in part. With the planted fault `f14-the-page-and-its-lines-come-from-two-snapshots`
+  the test `no_typed_word_is_lost_and_both_sides_agree_at_rest`
+  (`crates/holon-file-sync/tests/world/property.rs`) was red in four fixed cases: the program stopped
+  itself before it changed the store. This was run u8852, on a trial copy of an earlier commit with
+  one more fault branch, not on the landed commit.
+- The store side has its own test, `a_change_is_never_seen_in_half`
+  (`crates/holon-file-sync-ports/tests/loro_store/a_change_is_never_seen_in_half.rs`): no reader sees
+  a change of the store that is only half written.
