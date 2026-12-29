@@ -1708,12 +1708,27 @@ mod each_layer_has_its_own_cursor {
         /// A right click on the line with the cursor.
         RowMenu,
         /// Closes the row menu that stayed open under the search. `at_once`:
-        /// a letter follows before the next paint.
+        /// a key follows before the next paint.
         ClickIntoSearch {
-            at_once: bool,
+            at_once: Option<Key>,
         },
-        /// Opens the search, with a letter before the next paint.
-        SearchAndType,
+        /// Opens the search, with a key before the next paint.
+        SearchAndType(Key),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Key {
+        Letter,
+        Backspace,
+        Enter,
+    }
+
+    fn key() -> impl Strategy<Value = Key> {
+        prop_oneof![
+            4 => Just(Key::Letter),
+            2 => Just(Key::Backspace),
+            1 => Just(Key::Enter),
+        ]
     }
 
     fn step() -> impl Strategy<Value = Step> {
@@ -1738,8 +1753,8 @@ mod each_layer_has_its_own_cursor {
             1 => Just(Step::Enter),
             1 => Just(Step::SecondStepOfTheMenu),
             1 => Just(Step::RowMenu),
-            2 => any::<bool>().prop_map(|at_once| Step::ClickIntoSearch { at_once }),
-            1 => Just(Step::SearchAndType),
+            2 => prop::option::of(key()).prop_map(|at_once| Step::ClickIntoSearch { at_once }),
+            1 => key().prop_map(Step::SearchAndType),
         ]
     }
 
@@ -1772,6 +1787,8 @@ mod each_layer_has_its_own_cursor {
         menu: bool,
         /// The row menu of the line of the page can be open.
         row_menu: bool,
+        /// Enter chose a hit of the search, so another page can be shown.
+        hit_chosen: bool,
     }
 
     fn line(uri: &Option<String>) -> impl Iterator<Item = Editor> + '_ {
@@ -1867,6 +1884,12 @@ mod each_layer_has_its_own_cursor {
                 .filter(|(id, text)| before.blocks.get(*id) != Some(*text))
                 .map(|(id, _)| Editor::Line(id.clone()))
                 .collect();
+            let gone = before.blocks.keys();
+            changed.extend(
+                gone.filter(|id| !self.blocks.contains_key(*id))
+                    .cloned()
+                    .map(Editor::Line),
+            );
             if self.invite != before.invite {
                 changed.push(Editor::InviteField);
             }
@@ -1913,17 +1936,42 @@ mod each_layer_has_its_own_cursor {
             Ok(now)
         }
 
-        /// A letter right after an act that leaves the search on top.
-        fn letter_at_once(&mut self, before: &Texts) -> Result<(), String> {
-            self.type_letter("z");
+        /// A key right after an act that leaves the search on top.
+        fn key_at_once(&mut self, key: Key, before: &Texts) -> Result<(), String> {
+            let mut press = |name: &str| {
+                self.dispatch(vec![gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke {
+                        modifiers: Default::default(),
+                        key: name.to_string(),
+                        key_char: None,
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                })])
+            };
+            match key {
+                Key::Letter => self.type_letter("z"),
+                Key::Backspace => press("backspace"),
+                Key::Enter => press("enter"),
+            }
             let after = self.wait_for(LATE_LETTER, |now| now != before)?;
             let changed = after.changed_since(before);
             if changed.iter().all(|e| *e == Editor::SearchField) {
                 return Ok(());
             }
-            Err(format!(
-                "a letter before the next paint changed {changed:?}"
-            ))
+            Err(format!("{key:?} before the next paint changed {changed:?}"))
+        }
+
+        /// The painted lines that count as the ones with the focus.
+        fn lines_with_focus(&self) -> Vec<String> {
+            self.bounds
+                .all_elements()
+                .into_iter()
+                .filter(|(_, i)| {
+                    i.widget_type.as_ref() == "editable_text" && i.focused == Some(true)
+                })
+                .map(|(id, _)| id)
+                .collect()
         }
 
         fn focus_given_back(&mut self) -> usize {
@@ -2221,13 +2269,13 @@ mod each_layer_has_its_own_cursor {
                 b.key("enter", Default::default());
                 seen.menu = true;
             }
-            Step::SearchAndType => {
+            Step::SearchAndType(key) => {
                 if seen.menu || seen.layers.contains(&Layer::Search) {
                     return Ok(false);
                 }
                 let before = b.texts()?;
                 b.dispatch_key("k", COMMAND);
-                b.letter_at_once(&before)?;
+                b.key_at_once(key, &before)?;
                 if !b.is_open(Layer::Search) {
                     return Err(format!("the search did not open over {:?}", seen.layers));
                 }
@@ -2261,11 +2309,25 @@ mod each_layer_has_its_own_cursor {
                     gpui::MouseButton::Left,
                     point((width / 2.0, SEARCH_FIELD_Y)),
                 );
-                if at_once {
-                    b.letter_at_once(&before)?;
+                if let Some(key) = at_once {
+                    b.key_at_once(key, &before)?;
+                } else {
+                    // Not `settle`: it paints the window once more.
+                    b.app.run_until_parked();
+                    b.bounds.flush();
+                    let focused = b.lines_with_focus();
+                    if !focused.is_empty() {
+                        return Err(format!(
+                            "behind the search the window shows {focused:?} with the focus"
+                        ));
+                    }
                 }
                 b.settle();
                 if !b.is_open(Layer::Search) {
+                    if at_once == Some(Key::Enter) {
+                        seen.hit_chosen = true;
+                        return Ok(true);
+                    }
                     return Err("the click did not hit the search".to_string());
                 }
                 seen.row_menu = false;
@@ -2314,6 +2376,7 @@ mod each_layer_has_its_own_cursor {
                 settings: false,
                 menu: false,
                 row_menu: false,
+                hit_chosen: false,
             };
             for (n, group) in groups.iter().enumerate() {
                 let before = b.focus_given_back();
@@ -2323,6 +2386,8 @@ mod each_layer_has_its_own_cursor {
                     done.push(*step);
                     if !take(&mut b, &mut seen, *step).map_err(at)? {
                         done.pop();
+                    } else if seen.hit_chosen {
+                        return Ok(());
                     } else {
                         type_and_judge(&mut b, &seen).map_err(at)?;
                         taken = Some(step);
@@ -2421,7 +2486,7 @@ mod each_layer_has_its_own_cursor {
         Step::CursorInPage(2),
         Step::RowMenu,
         Step::Open(Layer::Search),
-        Step::ClickIntoSearch { at_once: false },
+        Step::ClickIntoSearch { at_once: None },
         Step::Close(0),
     ];
     const LINE_UNDER_ROW_MENU: [Step; 3] =
@@ -2433,12 +2498,25 @@ mod each_layer_has_its_own_cursor {
         Step::Close(0),
         Step::CursorInPage(3),
     ];
-    const LETTER_AT_ONCE_OVER_ROW_MENU: [Step; 5] = [
+    const fn at_once_over_row_menu(key: Key) -> [Step; 5] {
+        [
+            Step::CursorInPage(2),
+            Step::RowMenu,
+            Step::SearchAndType(key),
+            Step::ClickIntoSearch { at_once: Some(key) },
+            Step::Close(0),
+        ]
+    }
+    const LETTER_AT_ONCE: [Step; 5] = at_once_over_row_menu(Key::Letter);
+    const BACKSPACE_AT_ONCE: [Step; 5] = at_once_over_row_menu(Key::Backspace);
+    /// The letter finds a hit for Enter.
+    const ENTER_AT_ONCE: [Step; 4] = [
         Step::CursorInPage(2),
         Step::RowMenu,
-        Step::SearchAndType,
-        Step::ClickIntoSearch { at_once: true },
-        Step::Close(0),
+        Step::Open(Layer::Search),
+        Step::ClickIntoSearch {
+            at_once: Some(Key::Enter),
+        },
     ];
 
     first_examples! {
@@ -2463,12 +2541,30 @@ mod each_layer_has_its_own_cursor {
         a_line_under_a_row_menu_of_a_phone: Phone LINE LINE_UNDER_ROW_MENU,
         a_line_under_a_row_menu_of_a_desktop: Desktop LINE LINE_UNDER_ROW_MENU,
         a_line_under_a_slash_menu_of_a_phone: Phone LINE LINE_UNDER_SLASH_MENU,
-        a_letter_at_once_over_a_row_menu_of_a_phone: Phone LINE LETTER_AT_ONCE_OVER_ROW_MENU,
-        a_letter_at_once_over_a_row_menu_of_a_desktop: Desktop LINE LETTER_AT_ONCE_OVER_ROW_MENU,
+        a_letter_at_once_over_a_row_menu_of_a_phone: Phone LINE LETTER_AT_ONCE,
+        a_letter_at_once_over_a_row_menu_of_a_desktop: Desktop LINE LETTER_AT_ONCE,
+        backspace_at_once_over_a_row_menu_of_a_phone: Phone LINE BACKSPACE_AT_ONCE,
+        backspace_at_once_over_a_row_menu_of_a_desktop: Desktop LINE BACKSPACE_AT_ONCE,
+        enter_at_once_over_a_row_menu_of_a_phone: Phone LINE ENTER_AT_ONCE,
+        enter_at_once_over_a_row_menu_of_a_desktop: Desktop LINE ENTER_AT_ONCE,
+    }
+
+    /// Two tests, because one test may take two minutes and a walk takes up to
+    /// twenty seconds.
+    #[test]
+    fn a_letter_goes_where_the_layer_on_top_has_its_cursor() {
+        drawn_walks();
     }
 
     #[test]
-    fn a_letter_goes_where_the_layer_on_top_has_its_cursor() {
+    fn a_letter_goes_where_the_layer_on_top_has_its_cursor_in_other_walks() {
+        drawn_walks();
+    }
+
+    fn drawn_walks() {
+        for count in [&LINE, &SIDEBAR_LINE, &INVITE, &SEARCH, &COVERED] {
+            count.store(0, Ordering::Relaxed);
+        }
         let cases = cases_or("PROPTEST_CASES", 3);
         let mut runner = TestRunner::new(Config {
             cases,
@@ -2507,6 +2603,282 @@ mod each_layer_has_its_own_cursor {
             arrived >= cases as usize && count(&COVERED) >= cases as usize,
             "too few letters judged in {cases} walks: {arrived} had to arrive, {} over covered lines",
             count(&COVERED)
+        );
+    }
+}
+
+/// A notice of the file sync can ask the person a question. Its buttons stand
+/// over the page, which stays usable beside the notice.
+mod a_notice_with_a_question {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::AppContext;
+    use holon_conditions::Condition;
+    use holon_conditions::ConditionKind;
+    use holon_conditions::FileSyncChoice;
+    use holon_conditions::FileSyncKind;
+    use holon_conditions::FileSyncNotice;
+    use holon_conditions::FileSyncQuestion;
+    use holon_conditions::condition_detail::ConditionDetail;
+    use holon_gpui::share_ui::NotifyShareUi;
+    use holon_gpui::share_ui::answer_id;
+
+    use super::*;
+
+    const SUBJECT: &str = "Projects/A page that lost its lines.org";
+    /// How long an answer that must not come may take to show itself.
+    const LATE: Duration = Duration::from_millis(300);
+    const ANSWER: Duration = Duration::from_secs(10);
+
+    #[derive(Debug, Clone)]
+    enum Press {
+        /// By its place in the question; counting goes on at the first.
+        Button(usize, Gesture),
+        /// On the notice, but on no control of it.
+        Beside(Spot, Gesture),
+    }
+
+    #[derive(Debug, Clone)]
+    struct Asked {
+        shape: Shape,
+        choices: Vec<FileSyncChoice>,
+        /// Words of the question.
+        words: usize,
+        presses: Vec<Press>,
+    }
+
+    fn asked() -> impl Strategy<Value = Asked> {
+        let press = prop_oneof![
+            (
+                0..FileSyncChoice::ALL.len(),
+                prop::sample::select(&[Gesture::Tap, Gesture::Click][..])
+            )
+                .prop_map(|(button, gesture)| Press::Button(button, gesture)),
+            (
+                (0..=100u8, 0..=100u8),
+                prop::sample::select(
+                    &[
+                        Gesture::Tap,
+                        Gesture::LongPress,
+                        Gesture::Click,
+                        Gesture::RightClick
+                    ][..]
+                )
+            )
+                .prop_map(|(spot, gesture)| Press::Beside(spot, gesture)),
+        ];
+        (
+            prop::sample::select(&SHAPES[..]),
+            prop::sample::subsequence(FileSyncChoice::ALL.to_vec(), 1..=FileSyncChoice::ALL.len()),
+            1..60usize,
+            prop::collection::vec(press, 4..10),
+        )
+            .prop_map(|(shape, choices, words, presses)| Asked {
+                shape,
+                choices,
+                words,
+                presses,
+            })
+    }
+
+    /// Each button and a place beside them, by finger and by mouse.
+    fn long_question(shape: Shape) -> Asked {
+        let mut presses = vec![
+            Press::Beside((2, 50), Gesture::Tap),
+            Press::Beside((2, 50), Gesture::RightClick),
+        ];
+        for button in 0..FileSyncChoice::ALL.len() {
+            for gesture in [Gesture::Tap, Gesture::Click] {
+                presses.push(Press::Button(button, gesture));
+            }
+        }
+        Asked {
+            shape,
+            choices: FileSyncChoice::ALL.to_vec(),
+            words: 60,
+            presses,
+        }
+    }
+
+    fn holds(info: &ElementInfo, at: Point<Pixels>) -> bool {
+        let (x, y) = (f32::from(at.x), f32::from(at.y));
+        (info.x..=info.x + info.width).contains(&x) && (info.y..=info.y + info.height).contains(&y)
+    }
+
+    static ANSWERED: AtomicUsize = AtomicUsize::new(0);
+    static BESIDE: AtomicUsize = AtomicUsize::new(0);
+
+    fn press(
+        b: &mut Booted,
+        asked: &Asked,
+        told: &Cell<usize>,
+        press: &Press,
+    ) -> Result<(), String> {
+        let (width, height) = b.shape.size();
+        for choice in &asked.choices {
+            let button = b.element(&answer_id(*choice, SUBJECT))?;
+            let inside = button.x >= 0.0
+                && button.y >= 0.0
+                && button.x + button.width <= width
+                && button.y + button.height <= height;
+            if !button.has_visible_area() || !inside {
+                return Err(format!(
+                    "the button {choice:?} is not in the window: {button:?}"
+                ));
+            }
+        }
+        let (at, gesture, choice) = match press {
+            Press::Button(which, gesture) => {
+                let choice = asked.choices[which % asked.choices.len()];
+                let button = b.element(&answer_id(choice, SUBJECT))?;
+                (point(button.center()), *gesture, Some(choice))
+            }
+            Press::Beside(spot, gesture) => {
+                let notice = b.element(holon_gpui::share_ui::DEGRADED_TOAST_STACK)?;
+                let at = self::inside(
+                    *spot,
+                    notice.x + 2.0..notice.x + notice.width - 2.0,
+                    notice.y + 2.0..notice.y + notice.height - 2.0,
+                );
+                let on_a_control = b.bounds.all_elements().iter().any(|(id, i)| {
+                    (id.starts_with("toast-answer-") || id.ends_with("-copy")) && holds(i, at)
+                });
+                if on_a_control {
+                    return Ok(());
+                }
+                (at, *gesture, None)
+            }
+        };
+        let page = b.page()?;
+        told.set(0);
+        b.gesture(gesture, at);
+        // This session has no such question, so each answer comes back as a
+        // notice that it failed.
+        let wait = |most: Duration, enough: usize| {
+            wait_until(
+                &b.app,
+                b.engine.ui_watermark(),
+                &mut || b.settle(),
+                &mut || told.get() >= enough,
+                HANG_DEADLINE.at_most(most),
+            );
+        };
+        let due = usize::from(choice.is_some());
+        if due > 0 {
+            wait(ANSWER, due);
+        }
+        wait(LATE, due + 1);
+        if told.get() != due {
+            return Err(format!("{} answers were given, expected {due}", told.get()));
+        }
+        same(&page, b, "a press on a notice reached the page")?;
+        let state = b.app.update(|cx| b.rebind.share_state(cx));
+        let failed: Vec<String> = b.app.read_entity(&state, |s, _| {
+            s.toasts
+                .iter()
+                .filter(|t| t.question.is_none())
+                .map(|t| format!("{:?}", t.detail))
+                .collect()
+        });
+        match choice {
+            Some(choice) => {
+                if !failed.iter().any(|told| told.contains(choice.op().op())) {
+                    return Err(format!("the answer was not {choice:?}: {failed:?}"));
+                }
+                ANSWERED.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {
+                BESIDE.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        b.share(|s| s.toasts.retain(|t| t.question.is_some()));
+        Ok(())
+    }
+
+    fn judge(asked: &Asked) -> Result<(), String> {
+        let mut b = boot(&Case {
+            shape: asked.shape,
+            kinds: vec![RowKind::Line],
+            cursor: None,
+            popup: None,
+            acts: Vec::new(),
+        });
+        let verdict = (|| {
+            put_cursor(&mut b, 2)?;
+            let frontend = b.bundle.frontend.clone().expect("booted frontend");
+            let bus = frontend.degraded_bus().expect("the session's bus");
+            bus.emit(Condition {
+                subject: SUBJECT.to_string(),
+                reason: ConditionKind::FileSync(FileSyncNotice {
+                    kind: FileSyncKind::Refused,
+                    detail: ConditionDetail::with_body(
+                        "The file has no lines any more",
+                        vec!["lines ".repeat(asked.words)],
+                    ),
+                    question: Some(FileSyncQuestion {
+                        choices: asked.choices.clone(),
+                        saw: "as it was".to_string(),
+                    }),
+                }),
+            });
+            let first = answer_id(asked.choices[0], SUBJECT);
+            wait_until(
+                &b.app,
+                b.engine.ui_watermark(),
+                &mut || b.settle(),
+                &mut || b.bounds.element_info(&first).is_some(),
+                HANG_DEADLINE,
+            );
+            let told = Rc::new(Cell::new(0));
+            let state = b.app.update(|cx| b.rebind.share_state(cx));
+            let count = told.clone();
+            b.app.update(|cx| {
+                cx.subscribe(&state, move |_, _: &NotifyShareUi, _| {
+                    count.set(count.get() + 1)
+                })
+                .detach()
+            });
+            for (n, one) in asked.presses.iter().enumerate() {
+                press(&mut b, asked, &told, one).map_err(|e| format!("press {n} {one:?}: {e}"))?;
+            }
+            Ok(())
+        })();
+        b.shutdown();
+        verdict.inspect_err(|e| eprintln!("RED NOTICE: {e}; {asked:?}"))
+    }
+
+    #[test]
+    fn a_long_question_on_a_phone() {
+        judge(&long_question(Shape::Phone)).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
+    fn a_long_question_on_a_desktop() {
+        judge(&long_question(Shape::Desktop)).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
+    fn a_press_on_it_gives_its_answer_once_and_leaves_the_page_as_it_is() {
+        let cases = cases_or("PROPTEST_CASES", 4);
+        let mut runner = TestRunner::new(Config {
+            cases,
+            max_shrink_iters: 0,
+            failure_persistence: None,
+            ..Config::default()
+        });
+        let drawn = runner.run(&asked(), |asked| judge(&asked).map_err(TestCaseError::fail));
+        let (answered, beside) = (
+            ANSWERED.load(Ordering::Relaxed),
+            BESIDE.load(Ordering::Relaxed),
+        );
+        eprintln!("drawn: {answered} presses on a button, {beside} beside the buttons");
+        if let Err(e) = drawn {
+            panic!("{e}");
+        }
+        assert!(
+            answered >= cases as usize && beside > 0,
+            "too few presses in {cases} cases: {answered} on a button, {beside} beside"
         );
     }
 }
