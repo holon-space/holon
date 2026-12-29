@@ -400,7 +400,8 @@ impl ReferenceState {
                 &block.content,
                 block.content_type,
             );
-            block.content = content;
+            block.content =
+                crate::pbt::types::text_taken_from_file(&block, content, self.enable_loro());
             block.marks = marks;
             let id = block.id.clone();
             self.domain.block_state.blocks.insert(id.clone(), block);

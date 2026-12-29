@@ -317,7 +317,8 @@ impl RefDocumentsMut for ReferenceState {
                 block.marks.as_deref(),
                 block.content_type,
             );
-            block.content = content;
+            block.content =
+                crate::pbt::types::text_taken_from_file(&block, content, self.enable_loro());
             block.marks = marks;
             block.set_sequence(seq as i64);
             let block_uri = block.id.clone();

@@ -2523,12 +2523,14 @@ impl ReferenceState {
         {
             let orig = self.domain.block_state.blocks.get_mut(block_id).unwrap();
             orig.content = kept_content;
+            super::types::cut_end_on_own_write(orig);
             orig.marks = (!kept_marks.is_empty()).then_some(kept_marks);
         }
 
         // Create new block with synthetic ID
         let new_id = EntityUri::block(&format!(":split-{}", self.domain.block_state.next_id));
         let mut new_block = Block::new_text(new_id.clone(), parent_id.clone(), minted_content);
+        super::types::cut_end_on_own_write(&mut new_block);
         new_block.marks = (!minted_marks.is_empty()).then_some(minted_marks);
         // Slot the new block directly ABOVE the original at a position-0 split
         // (it is the empty one) and directly BELOW it otherwise: shift every
@@ -3452,12 +3454,9 @@ impl ReferenceState {
         let join_offset = target_content.len();
 
         // Append block's content to target's content.
-        self.domain
-            .block_state
-            .blocks
-            .get_mut(&target_id)
-            .unwrap()
-            .content = format!("{}{}", target_content, block.content);
+        let target = self.domain.block_state.blocks.get_mut(&target_id).unwrap();
+        target.content = format!("{}{}", target_content, block.content);
+        super::types::cut_end_on_own_write(target);
 
         // Re-parent block's children to target.
         let block_child_ids: Vec<EntityUri> = self
@@ -3898,6 +3897,7 @@ impl ReferenceState {
         self.action.redo_stack.push(entry);
         let restored = self.action.undo_stack.pop().expect("undo stack is empty");
         self.restore_history_entry(restored);
+        self.cut_ends_of_rewritten_texts(&pre_restore);
         self.rematerialize_file_ingested(&pre_restore);
         self.recompute_derived();
         self.clear_focus_for_blocks_dropped_by_restore(&pre_restore);
@@ -3912,6 +3912,7 @@ impl ReferenceState {
         self.action.undo_stack.push(entry);
         let restored = self.action.redo_stack.pop().expect("redo stack is empty");
         self.restore_history_entry(restored);
+        self.cut_ends_of_rewritten_texts(&pre_restore);
         // REDO-direction hazard: `pre_restore` still holds a block this redo is
         // supposed to re-delete, so re-materialising blindly from it would
         // RESURRECT a user-deleted block (spurious `only_in_ref`). What keeps
@@ -3921,6 +3922,15 @@ impl ReferenceState {
         self.rematerialize_file_ingested(&pre_restore);
         self.recompute_derived();
         self.clear_focus_for_blocks_dropped_by_restore(&pre_restore);
+    }
+
+    /// An undo or redo writes only the texts that it changes.
+    fn cut_ends_of_rewritten_texts(&mut self, before: &BlockState) {
+        for (id, block) in self.domain.block_state.blocks.iter_mut() {
+            if before.blocks.get(id).map(|b| &b.content) != Some(&block.content) {
+                super::types::cut_end_on_own_write(block);
+            }
+        }
     }
 
     /// A block a snapshot restore dropped is gone from the tree, so

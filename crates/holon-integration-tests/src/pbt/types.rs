@@ -191,6 +191,34 @@ pub fn normalize_parsed_block_for_org_roundtrip(
     )
 }
 
+/// The text the store takes for `block` from its vault file: only Loro drops
+/// the blanks at the end of a source block and of the last line below a title.
+pub fn text_taken_from_file(block: &Block, normalized: String, loro: bool) -> String {
+    if loro {
+        return normalized;
+    }
+    if block.content_type == ContentType::Source {
+        return block.content.clone();
+    }
+    let text = block.content.trim_end();
+    let end = block.content[text.len()..]
+        .split('\n')
+        .next()
+        .expect("a split has a first part");
+    // A blank inside a link at the end is in `normalized` already.
+    if text.contains('\n') && !normalized.ends_with(' ') {
+        normalized + end
+    } else {
+        normalized
+    }
+}
+
+/// Each write of Holon itself cuts the blanks at the end of the text.
+pub fn cut_end_on_own_write(block: &mut Block) {
+    let end = block.content.trim_end().len();
+    block.content.truncate(end);
+}
+
 /// The render→re-ingest fixed point, started from `(content, seed_marks)`.
 fn normalize_seeded(
     content: &str,
