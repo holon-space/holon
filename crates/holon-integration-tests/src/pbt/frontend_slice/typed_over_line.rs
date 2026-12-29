@@ -1,17 +1,20 @@
 //! A person types over, or on behind, a line or page name whose text carries
-//! format signs. The store then holds the text that the editor shows.
+//! format signs. The store then holds the text that the editor shows. Undo
+//! gives the old text and its marks back, redo the typed ones.
 //!
 //! Booted on the editor leg of the GPUI app ([`EditorLeg::Dispatch`]).
 //!
 //! @pbt kind harness
 //! @pbt covers typed-over-format-signs — the stored text after a line with
-//! format signs is typed over
+//! format signs is typed over, and after undo and redo of that typing
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use holon_api::DEFAULT_DOC_BLOCK_ID;
 use holon_api::EntityUri;
+use holon_api::MarkSpan;
+use holon_api::UndoOutcome;
 use holon_api::Value;
 use holon_api::query_engine::EditorSource;
 use holon_core::WriteAuthorityReads;
@@ -125,13 +128,47 @@ async fn editor(reactive: &ReactiveEngine, id: &EntityUri) -> EditorViewModel {
     vm
 }
 
-async fn stored(authority: &dyn WriteAuthorityReads, id: &EntityUri) -> String {
-    authority
+type Text = (String, Vec<MarkSpan>);
+
+async fn stored(authority: &dyn WriteAuthorityReads, id: &EntityUri) -> Text {
+    let block = authority
         .block(id)
         .await
         .expect("read the block")
-        .unwrap_or_else(|| panic!("{id} is not stored"))
-        .content
+        .unwrap_or_else(|| panic!("{id} is not stored"));
+    (block.content, block.marks.unwrap_or_default())
+}
+
+/// Undo until `id` holds `before`, then redo as often: it holds `after`.
+/// `keys` is the highest number of steps that the typing can have.
+async fn undo_and_redo(
+    app: &HeadlessFrontendComponent,
+    authority: &dyn WriteAuthorityReads,
+    id: &EntityUri,
+    before: &Text,
+    after: &Text,
+    keys: usize,
+) -> Result<(), String> {
+    let mut steps = 0;
+    while stored(authority, id).await != *before {
+        let outcome = app.engine().undo().await.expect("undo");
+        steps += 1;
+        if outcome != UndoOutcome::Applied || steps > keys {
+            let left = stored(authority, id).await;
+            return Err(format!("undo {steps} is {outcome:?} and leaves {left:?}"));
+        }
+    }
+    for step in 1..=steps {
+        let outcome = app.engine().redo().await.expect("redo");
+        if outcome != UndoOutcome::Applied {
+            return Err(format!("redo {step} of {steps} is {outcome:?}"));
+        }
+    }
+    let again = stored(authority, id).await;
+    if again != *after {
+        return Err(format!("{steps} undos and redos leave {again:?}"));
+    }
+    Ok(())
 }
 
 async fn open(app: &HeadlessFrontendComponent, id: &EntityUri) -> String {
@@ -262,13 +299,15 @@ fn check(way: Way, place: Place, texts: &[String]) -> Result<(), String> {
             let before = stored(authority.as_ref(), id).await;
             let (shown, text) = type_into(&app, way, id, &typed).await;
             let after = stored(authority.as_ref(), id).await;
-            let (wanted, _) = extract_block_marks(&text);
+            let wanted = extract_block_marks(&text);
+            let keys = shown.chars().count() + typed.chars().count();
+            let history = undo_and_redo(&app, authority.as_ref(), id, &before, &after, keys).await;
             let row = format!(
                 "{way:?} {place:?} {id}: stored {before:?}, shown {shown:?}, then shown \
-                 {text:?}, stored {after:?}, wanted {wanted:?}"
+                 {text:?}, stored {after:?}, wanted {wanted:?}, undo and redo {history:?}"
             );
             eprintln!("[typed-over] {row}");
-            if after != wanted {
+            if after != wanted || history.is_err() {
                 wrong.push(row);
             }
         }
