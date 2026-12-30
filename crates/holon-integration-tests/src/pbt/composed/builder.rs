@@ -499,6 +499,11 @@ async fn compose_sut_seeded_impl(
                 .await,
             ),
         };
+        if matches!(driver_placement, DriverPlacement::Deferred) {
+            // A window will show this engine, and the thread that boots it
+            // here may be the one that draws.
+            comp.reactive().watch_live_queries();
+        }
         let eng = comp.engine();
         // Share the reconcile resolver so the component's id-taking nav/focus
         // caps (pin_block/navigate_focus/focus_editable_text) translate oracle

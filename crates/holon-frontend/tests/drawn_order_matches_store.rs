@@ -32,6 +32,7 @@ use holon_frontend::config::SessionConfig;
 use holon_frontend::config::VaultConfig;
 use holon_frontend::reactive::BuilderServices;
 use holon_frontend::reactive::ReactiveEngine;
+use holon_frontend::reactive::WatchContext;
 use holon_frontend::reactive_view::ReactiveView;
 use holon_frontend::view_model::ViewKind;
 use holon_frontend::view_model::ViewModel;
@@ -555,17 +556,13 @@ async fn run(booted: &Booted, case: &Case, tally: &Tally) -> Result<(), TestCase
             ],
         )
         .await;
-    let path = booted.path(&uri).await.expect("the page has a path");
+    booted.path(&uri).await.expect("the page has a path");
     let services: Arc<dyn BuilderServices> = booted.engine.clone();
     let (_key, live) = booted.engine.watch_query_live(
         case.source.prql().to_string(),
         QueryLanguage::HolonPrql,
         holon_api::render_dsl::parse_render_dsl(DAY_TREE).expect("the day tree parses"),
-        Some(QueryContext::for_block_with_path(
-            &uri,
-            Some(uri.clone()),
-            path,
-        )),
+        Some(WatchContext::Within(uri.clone())),
         services,
     );
     judge(booted, case, &page, &live, "the first paint").await?;

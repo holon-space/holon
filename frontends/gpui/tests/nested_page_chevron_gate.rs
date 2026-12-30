@@ -243,7 +243,7 @@ impl BuilderServices for ExpandStoreServices {
         _: String,
         _: holon_api::QueryLanguage,
         item_template: RenderExpr,
-        _: Option<holon_frontend::QueryContext>,
+        _: Option<holon_frontend::reactive::WatchContext>,
         services: Arc<dyn BuilderServices>,
     ) -> (holon_api::EntityUri, holon_frontend::LiveBlock) {
         let provider: Arc<dyn holon_api::ReactiveRowProvider> = Arc::new(ChildRowProvider::new());
@@ -273,6 +273,7 @@ impl BuilderServices for ExpandStoreServices {
             tree,
             structural_changes: Box::pin(futures::stream::pending()),
             watch_guard: None,
+            first_delivery: None,
         };
         // ALLOW(entity_uri_from_raw): synthetic canned-watcher key
         (

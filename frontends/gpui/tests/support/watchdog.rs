@@ -4,11 +4,12 @@
 //! with a `HANG WATCHDOG:` line that names it, before the nextest cap kills it
 //! with a bare TIMEOUT.
 //!
-//! The lib tests (`src/lib.rs`, `#[cfg(test)]`) and `tests/main.rs` arm it from
-//! a `#[ctor]`; each `harness = false` target arms it as the first statement of
-//! its own `main`. Each arm appends a record to `$HOLON_WATCHDOG_RECORD`, and
-//! scripts/windowed-gate.py fails every test that ran without one, and every
-//! budget that is not below the cap nextest gives its test.
+//! The lib tests (`src/lib.rs`, `#[cfg(test)]`) and each target with the test
+//! harness arm it from a `#[ctor]`; each `harness = false` target arms it as
+//! the first statement of its own `main`. Each arm appends a record to
+//! `$HOLON_WATCHDOG_RECORD`, and scripts/windowed-gate.py fails every test that
+//! ran without one, and every budget that is not below the cap nextest gives
+//! its test.
 
 #![allow(dead_code)] // each binary reads a different subset
 

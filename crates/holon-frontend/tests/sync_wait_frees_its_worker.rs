@@ -4,6 +4,10 @@
 //! enters before any finishes. Every call must return from runtime workers,
 //! from threads outside the runtime and from threads
 //! inside a current-thread runtime, at any worker count, with the same result.
+//!
+//! The watcher of a live query over the same engine parts: while a query that
+//! failed waits for its next try, its error is the answer and the window owes
+//! no delivery.
 
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
@@ -185,19 +189,31 @@ fn build_engine(
     watch: Result<(), String>,
     snapshot: Result<Vec<Block>, String>,
 ) -> Arc<ReactiveEngine> {
+    engine_over(
+        rt,
+        Arc::new(GatedEngine {
+            gate: gate.clone(),
+            outcome: watch,
+        }),
+        GatedSnapshots {
+            gate: gate.clone(),
+            outcome: snapshot,
+        },
+    )
+}
+
+fn engine_over(
+    rt: &tokio::runtime::Handle,
+    queries: Arc<dyn holon_api::QueryEngine>,
+    snapshots: GatedSnapshots,
+) -> Arc<ReactiveEngine> {
     let _entered = rt.enter();
     let disclosure = BootDisclosure::new(PlatformCapabilities::current());
     disclosure.performed(BootStep::ThemeAndPreferences);
     disclosure.performed(BootStep::PublishErrorTracker);
     let parts = holon_frontend::SessionParts::with_capabilities(
-        Some(Arc::new(GatedEngine {
-            gate: gate.clone(),
-            outcome: watch,
-        }) as Arc<dyn holon_api::QueryEngine>),
-        Arc::new(GatedSnapshots {
-            gate: gate.clone(),
-            outcome: snapshot,
-        }),
+        Some(queries),
+        Arc::new(snapshots),
         None,
         Arc::new(NoUi),
         Arc::new(NoProfiles),
@@ -648,4 +664,167 @@ fn sync_wait_on_the_runtime_returns_from_every_caller_placement() {
             run_case(&case).map_err(TestCaseError::fail)
         })
         .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Try {
+    /// The table is not there yet: the watcher tries again.
+    Fails,
+    /// The query can never succeed: the watcher stops.
+    Refused,
+    Delivers,
+}
+
+/// Each `watch_query` ends as the next drawn try says, once it is let go.
+struct TriedEngine {
+    tries: Vec<Try>,
+    begun: std::sync::atomic::AtomicUsize,
+    go: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl holon_api::QueryEngine for TriedEngine {
+    async fn lookup_block_path(&self, _: &EntityUri) -> Result<String> {
+        anyhow::bail!("TriedEngine has no blocks")
+    }
+
+    async fn watch_query(
+        &self,
+        _: &str,
+        _: QueryLanguage,
+        _: std::collections::HashMap<String, Value>,
+        _: Option<holon_api::QueryContext>,
+        _: holon_api::render_requirements::RenderRequirements,
+    ) -> Result<holon_api::EnrichedChangeStream> {
+        holon_api::live_data::reporting_cursor().expect("the watcher reports to a cursor");
+        let n = self.begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.go.acquire().await.expect("never closed").forget();
+        match self.tries[n] {
+            Try::Fails => Err(anyhow::anyhow!("no such table")),
+            Try::Refused => Err(holon_api::QueryRefused("no such column".into()).into()),
+            Try::Delivers => {
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                tokio::spawn(async move {
+                    tx.send(holon_api::BatchWithMetadata {
+                        inner: holon_api::Batch { items: vec![] },
+                        metadata: Default::default(),
+                    })
+                    .await
+                    .expect("the watcher reads its stream");
+                    tx.closed().await;
+                });
+                Ok(tokio_stream::wrappers::ReceiverStream::new(rx))
+            }
+        }
+    }
+
+    async fn delivery_owed(&self) -> Result<Vec<holon_api::delivery_ledger::Owed>> {
+        Ok(vec![])
+    }
+
+    fn routed_through(&self) -> Result<u64> {
+        Ok(0)
+    }
+
+    fn emitted_through(&self) -> Result<u64> {
+        Ok(0)
+    }
+
+    fn operations_in_flight(&self) -> usize {
+        0
+    }
+
+    fn progress(&self) -> holon_api::query_engine::EngineProgress {
+        Default::default()
+    }
+
+    async fn search_link_candidates(&self, _: &str) -> Result<Vec<holon_api::LinkCandidate>> {
+        anyhow::bail!("TriedEngine has no blocks")
+    }
+
+    async fn block_content_by_id(&self, _: &EntityUri) -> Result<Option<String>> {
+        anyhow::bail!("TriedEngine has no blocks")
+    }
+
+    async fn block_task_state_by_id(&self, _: &EntityUri) -> Result<Option<String>> {
+        anyhow::bail!("TriedEngine has no blocks")
+    }
+}
+
+/// Shorter than the shortest pause between two tries.
+const BEFORE_THE_NEXT_TRY: Duration = Duration::from_millis(100);
+
+async fn within(
+    limit: Duration,
+    what: &str,
+    met: impl Fn() -> bool,
+) -> std::result::Result<(), TestCaseError> {
+    let ends = tokio::time::Instant::now() + limit;
+    while !met() {
+        prop_assert!(tokio::time::Instant::now() < ends, "{}", what);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    Ok(())
+}
+
+proptest! {
+    /// Assures that a window with a failing query comes to rest: it owes a
+    /// delivery during each try and nothing between two tries or at the end.
+    #[test]
+    fn a_failed_query_owes_nothing_until_its_next_try(
+        failures in 0usize..8,
+        last in prop_oneof![Just(Try::Refused), Just(Try::Delivers)],
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a current-thread runtime builds");
+        let mut tries = vec![Try::Fails; failures];
+        tries.push(last);
+        let queries = Arc::new(TriedEngine {
+            tries: tries.clone(),
+            begun: Default::default(),
+            go: tokio::sync::Semaphore::new(0),
+        });
+        let engine = engine_over(
+            rt.handle(),
+            queries.clone(),
+            GatedSnapshots { gate: Gate::new(0), outcome: Ok(vec![]) },
+        );
+        rt.block_on(async {
+            let (_, mut view) = engine.watch_query_live(
+                "SELECT id FROM later".into(),
+                QueryLanguage::HolonSql,
+                holon_api::render_types::RenderExpr::FunctionCall {
+                    name: "table".into(),
+                    args: vec![],
+                },
+                None,
+                engine.clone(),
+            );
+            let mut first = view.first_delivery.take();
+            prop_assert!(first.is_some(), "a new view has no answer yet");
+            let watermark = engine.ui_watermark();
+            for (n, tried) in tries.iter().enumerate() {
+                within(Duration::from_secs(6), "the watcher tries", || {
+                    queries.begun.load(std::sync::atomic::Ordering::SeqCst) == n + 1
+                })
+                .await?;
+                prop_assert!(!watermark.owed().is_empty(), "try {} of {:?} is owed", n, tries);
+                queries.go.add_permits(1);
+                within(
+                    BEFORE_THE_NEXT_TRY,
+                    &format!("still owed after try {n} of {tries:?} ended as {tried:?}"),
+                    || watermark.owed().is_empty(),
+                )
+                .await?;
+                if let Some(first) = first.take() {
+                    let shown = tokio::time::timeout(BEFORE_THE_NEXT_TRY, first).await;
+                    prop_assert!(shown.is_ok(), "the first answer shows");
+                }
+            }
+            Ok(())
+        })?;
+    }
 }
