@@ -552,8 +552,9 @@ FULL_DIRS = frozenset({".cargo", ".config", "workspace-hack"})
 INERT_ROOTS = frozenset({"docs", "devlog", "wiki", "scripts", "assets", "archlint", ".archidoc", ".beads", ".claude",
                          ".devcontainer", ".gc", ".github", ".qlty", ".resolve-scratch", ".runtime", "dist",
                          "lane-logs", ".lane-logs", "observability", "report"})
-# Steps that read the whole tree (docs, scripts, every manifest) and run on every batch.
-TREE_STEPS = ("fmt", "deny", "machete", "gate-arch", "arch-validate", "featuremap", "analyze-arch", "guests-verify")
+# Steps that run on every batch: those that read the whole tree (docs, scripts, every manifest), and the phone build,
+# which breaks through crates that nobody counts as phone crates.
+TREE_STEPS = ("fmt", "deny", "machete", "check-android", "gate-arch", "arch-validate", "featuremap", "analyze-arch", "guests-verify")
 INTEGRATION_STEPS = ("keystone-smoke", "hand-authored", "loro-suite", "projector-lag-lock", "keystone-tour")
 # Steps that build a crate outside the workspace: they run when a workspace crate it names by `path` is reached.
 NON_MEMBER_STEPS = {"check-dioxus-web-wasm": "frontends/dioxus-web", "check-worker-wasm": "frontends/holon-worker"}

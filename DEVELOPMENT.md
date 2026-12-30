@@ -803,8 +803,8 @@ with `--steps`.
 
 The scoped rule, per changed path:
 
-- the tree checks (fmt, deny, machete, the arch checks, guests-verify) run for every
-  batch;
+- the tree checks (fmt, deny, machete, the arch checks, guests-verify) and
+  `check-android` run for every batch;
 - a path inside a workspace crate reaches that crate and every crate that
   depends on it; a crate that reaches it only through a dev-dependency is
   reached without its own dependents, since its library does not change, unless

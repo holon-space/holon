@@ -216,7 +216,7 @@ for l in open(sys.argv[1]):
     r = json.loads(l)
     if r["gate"] == sys.argv[2]: print(r["step"], r["name"], r.get("exit", "skipped"))' "$home/.cache/holon-build/gate-steps.jsonl" "$1" | sort -n
 }
-steps="1 20 23 2 13 17 7 14 5 6 8 18 19 25 15 11 3 4 12 10 22 24 9"
+steps="1 20 23 26 2 13 17 7 14 5 6 8 18 19 25 15 11 3 4 12 10 22 24 9"
 sorted_steps=$(tr ' ' '\n' <<<"$steps" | sort -n | tr '\n' ' ')
 # Without the caller's HOLON_PBT_TIMING, only the gate scripts can set it.
 # The real wrapper asks rustup for rustc; under the scratch HOME rustup would install a toolchain.
@@ -295,6 +295,11 @@ expect "names the step red with the classifier's exit 12" grep -qx 'RED STEP \[1
 expect "names the novel red" grep -qx 'EXTRA NEXTEST NOVEL RED' "$scratch/integrate-org.out"
 expect "names no candidate tip" [ -z "$(grep '^candidate tip' "$scratch/integrate-org.out")" ]
 
+section "the integrate run whose phone build is red"
+rc=0; in_stubs STUB_RED=check-android "$integrate" g8 "1 2" "$tip" >"$scratch/integrate-android.out" 2>&1 || rc=$?
+expect "exits 1 (got $rc)" [ "$rc" = 1 ]
+expect "ends before the long steps (got $(rows_of g8 | tr '\n' ','))" [ "$(rows_of g8 | tr '\n' ',')" = "1 fmt 0,20 deny 0,23 machete 0,26 check-android 1," ]
+
 section "the integrate run with one red step after gate-compile"
 rc=0; in_stubs STUB_RED=gate-arch "$integrate" g2 "1 2" "$tip" >"$scratch/integrate-red.out" 2>&1 || rc=$?
 expect "exits 1 (got $rc)" [ "$rc" = 1 ]
@@ -345,7 +350,7 @@ expect "runs no step" [ -z "$(grep -v -- ' --evaluate ' "$probe")" ]
 
 # Integrate runs that flow's own judge reads from their rows.
 read -ra names <<<"$("$integrate" --steps)"
-pre_steps=("${names[@]:0:4}") post=("${names[@]:4}") killable=()
+pre_steps=("${names[@]:0:5}") post=("${names[@]:5}") killable=()
 for name in "${post[@]}"; do
   case $name in hand-authored | keystone-smoke | extra-nextest | keystone-tour) ;; *) killable+=("$name") ;; esac
 done
@@ -529,7 +534,7 @@ section "integrate runs that flow's own judge reads from their rows"
 for k in "$@"; do
   reds="" pre="" kill="" early=""
   for name in "${post[@]}"; do ((RANDOM % 5)) || { draw_code; reds+="$name:$code "; }; done
-  ((RANDOM % 7)) || { draw_code; pre="${pre_steps[RANDOM % 4]}:$code"; }
+  ((RANDOM % 7)) || { draw_code; pre="${pre_steps[RANDOM % ${#pre_steps[@]}]}:$code"; }
   ((RANDOM % 7)) || kill=${killable[RANDOM % ${#killable[@]}]}
   ((RANDOM % 6)) || early=${earlies[RANDOM % ${#earlies[@]}]}
   part_sel=""; for name in "${names[@]}"; do ((RANDOM % 2)) || part_sel+="$name "; done; part_sel=${part_sel% }
@@ -1143,7 +1148,7 @@ reuse_case() {
   in_rstubs HOLON_BUILD_HOLD_LOG="$d/holds.jsonl" FLOW_JOB_ID="$job" FLOW_JOB_LOG="$d/jobs/$job.log" ${full:+GATE_FULL=1} ${rednow:+STUB_RED_NEXTEST=1} \
     "$integrate" g5 "1 2" "$tip" >"$d/out" 2>&1 || rc=$?
   while read -r prop ok detail; do expect "reuse $reuse_k full=${full:-off} red=${rednow:-off} [$hist]: $prop ($detail)" [ "$ok" = 1 ]; done \
-    < <(TRACK_SPEC=$track_spec reuse_py judge "$d" "$tip" "$hist" "$full" "$rednow" "$job" "$rc" "$rprobe" fmt deny machete gate-compile)
+    < <(TRACK_SPEC=$track_spec reuse_py judge "$d" "$tip" "$hist" "$full" "$rednow" "$job" "$rc" "$rprobe" fmt deny machete check-android gate-compile)
 }
 part_reuse_a() {
 section "a plain integrate run reuses the steps its tip already passed"
@@ -1171,7 +1176,7 @@ reuse_case "" "" "gate-arch:red@same;loro-suite:green@same,bare@same"
 reuse_case 1 1 "extra-nextest:green@same;windowed-gate:red@same"
 reuse_case "" 1 "extra-nextest:green@same;windowed-gate:green@same"
 }
-read -ra track_names <<<"$("$integrate" --steps)"; track_names=("${track_names[@]:4}")
+read -ra track_names <<<"$("$integrate" --steps)"; track_names=("${track_names[@]:5}")
 states=(green green gone red bare skipped only sel) tips=(same same same other at change none)
 drawn_reuses() {
 section "a plain integrate run reuses the steps its tip already passed"

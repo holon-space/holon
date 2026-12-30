@@ -65,7 +65,7 @@ TRACKS=(
 )
 QUIET_TRACK=1
 read -ra STEPS <<<"${TRACKS[*]}"
-step_names() { echo fmt deny machete gate-compile "${STEPS[@]#*:}"; }
+step_names() { echo fmt deny machete check-android gate-compile "${STEPS[@]#*:}"; }
 # Sets the positional parameters to the command of track step $1.
 step_command() {
   case $1 in
@@ -478,6 +478,8 @@ trap 'rm -rf "$GATE_STEP_TMP"' EXIT
 GATE_REUSE= gate_step 1 fmt cargo fmt --all -- --check
 GATE_REUSE= gate_step 20 deny just deny
 GATE_REUSE= gate_step 23 machete just machete
+# Before the long steps: a phone build that does not compile ends the run here.
+GATE_REUSE= gate_step 26 check-android just check-android
 GATE_REUSE= gate_step 2 gate-compile just gate-compile
 GATE_ALONE=""
 for entry in "${STEPS[@]}"; do

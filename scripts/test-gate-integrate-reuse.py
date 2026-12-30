@@ -666,7 +666,7 @@ def main():
         f"the sources and the table of reader modules differ: only in the sources {sorted(found - READER_MODULES.keys())}, " \
         f"only in the table {sorted(READER_MODULES.keys() - found)}"
     steps = sh(REPO, "bash", str(harness.INTEGRATE), "--steps").split()
-    assert set(steps) - {"fmt", "deny", "machete", "gate-compile"} == READS.keys(), "a track step is missing in the table of this test"
+    assert set(steps) - {"fmt", "deny", "machete", "check-android", "gate-compile"} == READS.keys(), "a track step is missing in the table of this test"
 
     seed_ = int(os.environ.get("SEED", random.randrange(1 << 30)))
     print(f"SEED={seed_}")

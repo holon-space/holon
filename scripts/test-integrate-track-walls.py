@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent / "integrate-track-walls.py"
-PRE = ["fmt", "deny", "machete", "gate-compile"]
+PRE = ["fmt", "deny", "machete", "check-android", "gate-compile"]
 NAMES = [f"step{i}" for i in range(17)]
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 # One directory for the whole run: a directory per case made file creation and removal the bulk of the run time.

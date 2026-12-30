@@ -2001,6 +2001,8 @@ landing-gate:
     cargo fmt --all -- --check
     echo "== landing [1b/17]: licences and advisories (cargo-deny) =="
     just deny
+    echo "== landing [1c/17]: the phone app typechecks for Android =="
+    just check-android
     echo "== landing [2/17]: typecheck incl. every test target =="
     just gate-compile
     echo "== landing [3/17]: typecheck of the release feature set =="
