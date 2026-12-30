@@ -65,6 +65,7 @@ const SITUATIONS: &[&str] = &[
     "the line opens again before the store has the key",
     "an outside change at rest",
     "an outside change while typing",
+    "an outside change between letters",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,6 +98,9 @@ enum Close {
 enum Outside {
     AtRest,
     WhileTyping,
+    /// After the press of this index, while its write is on its way; more
+    /// letters follow.
+    BetweenLetters(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -189,6 +193,22 @@ fn fixed_cases() -> Vec<Case> {
             case(Open::ClickTask, &[Letter('v'), Letter('w')], 0),
             Outside::WhileTyping,
         ),
+        outside(
+            case(Open::Click, &[Letter('v'), Letter('w'), Letter('x')], 0),
+            Outside::BetweenLetters(0),
+        ),
+        outside(
+            case(Open::ClickTask, &[Letter('v'), Letter('w')], 0),
+            Outside::BetweenLetters(0),
+        ),
+        outside(
+            case(
+                Open::EnterAtEnd,
+                &[Letter('v'), Letter('w'), Letter('x')],
+                3,
+            ),
+            Outside::BetweenLetters(1),
+        ),
     ]
 }
 
@@ -215,6 +235,7 @@ fn arb_case() -> impl Strategy<Value = Case> {
         2 => Just(None),
         1 => Just(Some(Outside::AtRest)),
         1 => Just(Some(Outside::WhileTyping)),
+        1 => any::<prop::sample::Index>().prop_map(|at| Some(Outside::BetweenLetters(at.index(64)))),
     ];
     (
         open,
@@ -223,6 +244,22 @@ fn arb_case() -> impl Strategy<Value = Case> {
         close,
         outside,
     )
+        .prop_map(|(open, mut presses, at, close, mut outside)| {
+            if let Some(Outside::BetweenLetters(after)) = &mut outside {
+                // At least one letter on each side of the outside change.
+                if presses.len() < 2 {
+                    presses.push(presses[0]);
+                }
+                *after %= presses.len() - 1;
+                for (i, press) in presses.iter_mut().enumerate() {
+                    press.stored = false;
+                    if !matches!(press.key, Key::Letter(_)) {
+                        press.key = Key::Letter(char::from(b'r' + i as u8));
+                    }
+                }
+            }
+            (open, presses, at, close, outside)
+        })
         .prop_map(|(open, presses, at, close, outside)| Case {
             open,
             answer: at.index(presses.len() + 1),
@@ -403,6 +440,11 @@ impl Walk<'_> {
         let last = case.presses.len() - 1;
         let mut workers = None;
         let mut lettered_line = false;
+        let between = match case.outside {
+            Some(Outside::BetweenLetters(after)) => Some(after),
+            _ => None,
+        };
+        let mut later = String::new();
         eprintln!("[first key]");
         for (i, press) in case.presses.iter().enumerate() {
             // Without tokio workers the write of the last key stays on its way.
@@ -420,6 +462,16 @@ impl Walk<'_> {
             self.press(press.key, &mut lines, &mut caret)?;
             lettered_line =
                 lines.len() == before && (lettered_line || matches!(press.key, Key::Letter(_)));
+            if between == Some(i) {
+                self.outside_change(
+                    lines.last().expect("a line"),
+                    "an outside change between letters",
+                );
+            }
+            match (between, press.key) {
+                (Some(after), Key::Letter(c)) if i > after => later.push(c),
+                _ => {}
+            }
             if !press.stored {
                 self.answer_at(i + 1, case, &mut hold, &lines)?;
             }
@@ -433,7 +485,10 @@ impl Walk<'_> {
                 self.pump();
                 self.counts.hit("the next key waits for the store");
             }
-            self.check_editor(line, hold.is_none(), &format!("key {i}"))?;
+            // After the outside change the typed text is no longer the line.
+            if between.is_none_or(|after| i < after) {
+                self.check_editor(line, hold.is_none(), &format!("key {i}"))?;
+            }
             if press.stored {
                 self.answer_at(i + 1, case, &mut hold, &lines)?;
             }
@@ -449,8 +504,12 @@ impl Walk<'_> {
             );
         }
         win.settle();
-        if let Some(outside) = case.outside {
-            self.outside_shown(outside, lines.last_mut().expect("a line"))?;
+        match case.outside {
+            Some(Outside::BetweenLetters(_)) => {
+                self.letters_and_outside_stand(&later, lines.last_mut().expect("a line"))?
+            }
+            Some(outside) => self.outside_shown(outside, lines.last_mut().expect("a line"))?,
+            None => {}
         }
         self.check_editor(lines.last().expect("a line"), true, "all is at rest")?;
         win.blur();
@@ -513,6 +572,49 @@ impl Walk<'_> {
         let win = self.win;
         set_block_field(win.runtime, win.env, line.id.id(), "content", OUTSIDE);
         self.counts.hit(situation);
+    }
+
+    /// The outside change and each letter typed after it stand in the store,
+    /// or the letters are kept as unsaved text; the open and the closed editor
+    /// show what the store holds.
+    fn letters_and_outside_stand(&self, later: &str, line: &mut Line) -> Result<(), TestCaseError> {
+        let win = self.win;
+        let (text, _) = stored(win.runtime, win.env, &line.id).expect("the line is stored");
+        let within = |part: &str, whole: &str| {
+            let mut rest = whole.chars();
+            part.chars().all(|c| rest.any(|w| w == c))
+        };
+        let kept = win
+            .env
+            .session_arc()
+            .unconfirmed_typed_text()
+            .into_iter()
+            .any(|unsaved| unsaved.block == line.id.as_str() && within(later, &unsaved.value));
+        let open = self.shown_open(line);
+        let outside_stands = within(OUTSIDE, &text);
+        let letters_stand = within(later, &text) || kept;
+        let open_shows_it = open.as_deref() == Some(text.as_str());
+        prop_assert!(
+            outside_stands && letters_stand && open_shows_it,
+            "letters {:?} typed after an outside change: the store holds {:?} (outside change \
+             stands: {}; letters stand or are kept: {}), the open editor shows {:?} (ok: {})",
+            later,
+            text,
+            outside_stands,
+            letters_stand,
+            open,
+            open_shows_it
+        );
+        win.blur();
+        let closed = self.shown(&line.id);
+        prop_assert_eq!(
+            closed.as_deref(),
+            Some(text.as_str()),
+            "the closed {}",
+            line.id
+        );
+        line.text = text;
+        Ok(())
     }
 
     /// The open line shows what the store holds, without the keyword of a task.
