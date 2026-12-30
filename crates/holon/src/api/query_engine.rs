@@ -356,7 +356,10 @@ impl QueryEngine for BackendEngine {
             return Ok(None);
         };
         Ok(Some(holon_api::query_engine::EditorSource {
-            content: Some(block.content),
+            content: Some(holon_api::content_canonical::canonicalize_stored_content(
+                &block.content,
+                block.content_type == holon_api::ContentType::Source,
+            )),
             marks: block.marks.unwrap_or_default(),
             task_state: block
                 .properties
