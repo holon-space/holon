@@ -4719,12 +4719,21 @@ impl BuilderServices for ReactiveEngine {
                 )
             });
         }
+        let t_dispatch = std::time::Instant::now();
         let run = dispatch_span
             .in_scope(|| session.execute_intent_parts(keystroke, &entity_name, &op_name, params));
         MarkedTask::new(dispatch_span, async move {
             let _owed = owed;
             match run.await {
                 Ok(response) => {
+                    tracing::info!(
+                        target: "holon_latency",
+                        stage = "dispatch",
+                        action = %op_name,
+                        block = %latency_target.as_deref().unwrap_or(entity_name.as_str()),
+                        ms = t_dispatch.elapsed().as_millis() as u64,
+                        "holon_latency",
+                    );
                     apply_structural_focus(
                         &focused_block,
                         &caret_seed,
