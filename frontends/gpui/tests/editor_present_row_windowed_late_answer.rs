@@ -68,7 +68,17 @@ const SITUATIONS: &[&str] = &[
     "an outside change while typing",
     "an outside change between letters",
     "an outside change while a letter waits at the store",
+    "an Enter after a refused write",
+    "an Enter while the last write is open",
 ];
+
+/// What happens to the write of the letter before a last Enter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LastWrite {
+    Answered,
+    Refused,
+    Open,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Open {
@@ -131,6 +141,7 @@ struct Case {
     /// The Loro document is held while the line is read after the answer of
     /// the last key.
     held_document: bool,
+    last_write: LastWrite,
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +160,7 @@ fn case(open: Open, keys: &[Key], answer: usize) -> Case {
         close: Close::AtRest,
         outside: None,
         held_document: false,
+        last_write: LastWrite::Answered,
     }
 }
 
@@ -249,10 +261,33 @@ fn fixed_cases() -> Vec<Case> {
             close: Close::AtRest,
             outside: None,
             held_document: false,
+            last_write: LastWrite::Answered,
         },
         Case {
             held_document: true,
             ..case(Open::EnterAtEnd, &[Letter('v'), Letter('w')], 0)
+        },
+        // The store cuts the blank: the new line is empty, the old keeps
+        // "word".
+        case(
+            Open::EnterAtEnd,
+            &[
+                Letter('w'),
+                Letter('o'),
+                Letter('r'),
+                Letter('d'),
+                Letter(' '),
+                Enter,
+            ],
+            0,
+        ),
+        Case {
+            last_write: LastWrite::Refused,
+            ..case(Open::EnterAtEnd, &[Letter('v'), Letter(' '), Enter], 0)
+        },
+        Case {
+            last_write: LastWrite::Open,
+            ..case(Open::EnterAtEnd, &[Letter('v'), Letter(' '), Enter], 0)
         },
         // Last, so that a hang here hides no other case.
         outside(
@@ -327,6 +362,7 @@ fn arb_case() -> impl Strategy<Value = Case> {
             },
             outside,
             held_document: false,
+            last_write: LastWrite::Answered,
         })
 }
 
@@ -527,7 +563,65 @@ impl Walk<'_> {
             if held == Some(i) {
                 dispatch_hold.hold_next("block", "set_field");
             }
-            self.press(press.key, &mut lines, &mut caret)?;
+            let loro_held = case.held_document && i == last && win.env.loro_doc_store().is_some();
+            if loro_held {
+                // A foreign row comes while the last write waits at the store.
+                set_block_field(
+                    win.runtime,
+                    win.env,
+                    lines.last().expect("a line").id.id(),
+                    "content",
+                    OUTSIDE,
+                );
+                dispatch_hold.hold_next("block", "set_field");
+            }
+            let before_enter =
+                case.last_write != LastWrite::Answered && i + 2 == case.presses.len();
+            match case.last_write {
+                LastWrite::Refused if before_enter => dispatch_hold.fail_next("block", "set_field"),
+                LastWrite::Open if before_enter => dispatch_hold.hold_next("block", "set_field"),
+                _ => {}
+            }
+            if case.last_write != LastWrite::Answered && i == last {
+                self.enter_after_last_write(case.last_write, &mut lines, &mut caret)?;
+            } else {
+                self.press(press.key, &mut lines, &mut caret)?;
+            }
+            if before_enter {
+                match case.last_write {
+                    LastWrite::Refused => {
+                        self.until("the letter's write was refused", || {
+                            dispatch_hold.take_failed("block", "set_field") == 1
+                        })?;
+                        self.pump();
+                    }
+                    _ => self.until("the letter's write waits at the store", || {
+                        dispatch_hold.parked() == 1
+                    })?,
+                }
+            }
+            if loro_held {
+                let line = lines.last().expect("a line");
+                self.until("the foreign row never came to the store", || {
+                    stored(win.runtime, win.env, &line.id).is_some_and(|(text, _)| text == OUTSIDE)
+                })?;
+                self.pump();
+                win.runtime
+                    .block_on(dispatch_hold.release(1, Duration::from_secs(10)))
+                    .map_err(|e| TestCaseError::fail(format!("release: {e:#}")))?;
+                // Without a paint, so that the window takes the answer only
+                // while the document is held.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !stored(win.runtime, win.env, &line.id)
+                    .is_some_and(|(text, _)| text == line.text || text == kept(&line.text))
+                {
+                    prop_assert!(
+                        std::time::Instant::now() < deadline,
+                        "the held letter never came to the store"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
             lettered_line =
                 lines.len() == before && (lettered_line || matches!(press.key, Key::Letter(_)));
             if held == Some(i) {
@@ -667,15 +761,12 @@ impl Walk<'_> {
         );
         win.blur();
         let reads = usize::try_from(reads_asked() - reads_before).expect("a count of reads");
-        let pauses = lines.len()
-            + case.presses.iter().filter(|p| p.stored).count()
-            + usize::from(case.close != Close::AtRest)
-            + usize::from(case.held_document);
-        eprintln!("[reads per pause] {reads} reads, {pauses} pauses");
-        if reads > pauses {
-            self.too_many_reads
-                .borrow_mut()
-                .push(format!("{reads} reads in {pauses} pauses: {case:?}"));
+        let outside = usize::from(case.outside.is_some()) + usize::from(case.held_document);
+        eprintln!("[reads per outside change] {reads} reads, {outside} outside changes");
+        if reads > outside {
+            self.too_many_reads.borrow_mut().push(format!(
+                "{reads} reads for {outside} outside changes: {case:?}"
+            ));
         }
         self.typed.borrow_mut().extend(lines);
         Ok(())
@@ -949,9 +1040,14 @@ impl Walk<'_> {
 
     /// Enter cuts the last line at the caret; the caret goes to the new line.
     fn enter(&self, lines: &mut Vec<Line>, caret: &mut usize) -> Result<(), TestCaseError> {
+        self.win.key("enter");
+        self.entered(lines, caret)
+    }
+
+    /// The line cut by an Enter pressed before.
+    fn entered(&self, lines: &mut Vec<Line>, caret: &mut usize) -> Result<(), TestCaseError> {
         let old = lines.last_mut().expect("a line");
         let tail = old.text.split_off(*caret);
-        self.win.key("enter");
         let id = self.ready_editor(Some(&old.id))?;
         lines.push(Line {
             id,
@@ -960,6 +1056,45 @@ impl Walk<'_> {
         });
         *caret = 0;
         Ok(())
+    }
+
+    /// Enter after a letter whose write was refused (no split: the typed text
+    /// stays) or still waits at the store (the split comes with its answer).
+    fn enter_after_last_write(
+        &self,
+        last_write: LastWrite,
+        lines: &mut Vec<Line>,
+        caret: &mut usize,
+    ) -> Result<(), TestCaseError> {
+        let win = self.win;
+        win.key("enter");
+        self.pump();
+        let line = lines.last().expect("a line");
+        self.check_editor(line, true, "an Enter before its line is stored")?;
+        prop_assert_eq!(
+            win.focused().as_ref(),
+            Some(&line.id),
+            "the Enter split before the last write of its line was accepted"
+        );
+        match last_write {
+            LastWrite::Refused => {
+                self.counts.hit("an Enter after a refused write");
+                Ok(())
+            }
+            LastWrite::Open => {
+                win.runtime
+                    .block_on(
+                        win.env
+                            .engine()
+                            .dispatch_hold()
+                            .release(1, Duration::from_secs(10)),
+                    )
+                    .map_err(|e| TestCaseError::fail(format!("release: {e:#}")))?;
+                self.counts.hit("an Enter while the last write is open");
+                self.entered(lines, caret)
+            }
+            LastWrite::Answered => unreachable!("an answered write takes the plain Enter"),
+        }
     }
 
     fn press(
@@ -1059,7 +1194,7 @@ fn run(title: &'static str, loro: bool) {
         let too_many = walk.too_many_reads.into_inner();
         assert!(
             too_many.is_empty(),
-            "more reads than typing pauses: {too_many:#?}"
+            "more reads than outside changes: {too_many:#?}"
         );
         walk.typed.into_inner()
     };
