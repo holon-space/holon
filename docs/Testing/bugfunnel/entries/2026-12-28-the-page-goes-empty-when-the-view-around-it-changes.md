@@ -41,8 +41,8 @@ summary: >-
   - Drawn steps: sidebar, width, keyboard, page inside the page, line fold, typed letter, outside change, mouse wheel
 - The sidebar wakes only the view that holds it; a panel that is made again keeps its rows when its query is the same
 - Late content keeps its own reads and is made again when one of them changes
-- The scroll place: a temporary repair in `apply_diff`; the lasting one is in holon-work #2212
+- The scroll place: the list keeps the person's place over each change of its rows (holon-work #2212, on main before this change)
 - Open:
-  - Desktop width (800 px or more) to phone width (500 px or less): the old columns leave the main panel 0 px for some pictures; the drawn test leaves this step out. Seen in the log; the claim that main does the same is read from the code, not measured
+  - Desktop width (800 px or more) to phone width (500 px or less): the old columns leave the main panel 0 px for some pictures; the drawn test leaves this step out. Measured with the page test, 10 tries each: 1200 to 360 px and 1200 to 500 px are red 10 of 10 before the repair and after it; 800 to 500 px is red 10 of 10 before and green 10 of 10 after
   - A list that no making holds (a named source) keeps the width of its creation; read from main's code, not measured on main
   - The number of rows main makes again at a size change (100 of 100) is read from the code, not measured

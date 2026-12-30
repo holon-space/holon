@@ -29,6 +29,8 @@ use holon_api::Clock;
 use holon_api::EntityName;
 use holon_api::EntityUri;
 use holon_api::Value;
+use holon_frontend::block_bullet_id_for;
+use holon_frontend::expand_toggle_id_for;
 use holon_frontend::geometry::GeometryProvider;
 use holon_frontend::reactive::BuilderServices;
 use holon_gpui::geometry::BoundsRegistry;
@@ -247,8 +249,11 @@ fn step_strategy(page: &Page) -> BoxedStrategy<Step> {
 fn case_strategy() -> impl Strategy<Value = Case> {
     (
         prop_oneof![Just(Shape::Phone), Just(Shape::Desktop)],
-        0..=300usize,
-        prop::option::weighted(0.3, 0..=300usize),
+        // A page whose only child is a page has no line of its own.
+        prop_oneof![
+            9 => (0..=300usize, prop::option::weighted(0.3, 0..=300usize)),
+            1 => Just((0, Some(0))),
+        ],
         prop_oneof![
             11 => Just((false, false)),
             6 => Just((true, false)),
@@ -257,7 +262,7 @@ fn case_strategy() -> impl Strategy<Value = Case> {
         prop::option::weighted(0.6, 0..ROWS_IN_SIGHT),
     )
         .prop_map(
-            |(shape, lines, nested_at, (if_space, two_lists), cursor)| Page {
+            |(shape, (lines, nested_at), (if_space, two_lists), cursor)| Page {
                 shape,
                 lines,
                 nested_at: nested_at.map(|at| at.min(lines)),
@@ -394,29 +399,55 @@ struct Picture {
     lines: BTreeMap<String, Line>,
 }
 
+/// The smallest rect (x, y, width, height) around both.
+fn around([ax, ay, aw, ah]: [f32; 4], [bx, by, bw, bh]: [f32; 4]) -> [f32; 4] {
+    let (x, y) = (ax.min(bx), ay.min(by));
+    [x, y, (ax + aw).max(bx + bw) - x, (ay + ah).max(by + bh) - y]
+}
+
 impl Picture {
     fn of(bounds: &BoundsRegistry) -> Picture {
         let mut lines: BTreeMap<String, Line> = BTreeMap::new();
-        for (_, info) in bounds.all_elements() {
-            let Some(uri) = info.entity_id.as_deref() else {
-                continue;
+        let nested = EntityUri::block(NESTED).to_string();
+        // The row of the page inside the page, by the bullet at its left end
+        // and the fold arrow at its right end. Its text has one id with the
+        // title in the sidebar, which must not stand in for the page.
+        let title_marks = [block_bullet_id_for(&nested), expand_toggle_id_for(&nested)];
+        for (id, info) in bounds.all_elements() {
+            let is_title = title_marks.contains(&id);
+            let uri = match info.entity_id.as_deref() {
+                _ if is_title => nested.as_str(),
+                Some(uri)
+                    if uri.starts_with(LINE_PREFIX)
+                        && matches!(
+                            info.widget_type.as_ref(),
+                            "editable_text" | "rendered_text"
+                        ) =>
+                {
+                    uri
+                }
+                _ => continue,
             };
-            if !uri.starts_with(LINE_PREFIX)
-                || !matches!(info.widget_type.as_ref(), "editable_text" | "rendered_text")
-                || !info.has_visible_area()
-            {
+            if !info.has_visible_area() {
                 continue;
             }
             let line = Line {
                 full: info.shows_full_line(),
                 rect: [info.x, info.y, info.width, info.height],
-                text: info.displayed_text.as_deref().map(str::to_string),
+                text: info
+                    .displayed_text
+                    .as_deref()
+                    .filter(|_| !is_title)
+                    .map(str::to_string),
             };
             lines
                 .entry(uri.to_string())
                 .and_modify(|seen| {
                     seen.full |= line.full;
                     seen.text = seen.text.clone().max(line.text.clone());
+                    if is_title {
+                        seen.rect = around(seen.rect, line.rect);
+                    }
                 })
                 .or_insert(line);
         }
@@ -925,26 +956,27 @@ impl Run {
             .ok_or("no line of the page to turn the wheel over")?;
         let at: Point<Pixels> = gpui::point(gpui::px(x + width / 2.0), gpui::px(y + height / 2.0));
         let window = self.window.rebind.window();
-        self.window.app.update(|cx| {
-            window
-                .update(cx, |_, win, cx| {
-                    let pointer = gpui::MouseMoveEvent {
-                        position: at,
-                        pressed_button: None,
-                        modifiers: Default::default(),
-                    };
-                    win.dispatch_event(pointer.to_platform_input(), cx);
-                    let wheel = gpui::ScrollWheelEvent {
-                        position: at,
-                        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-dy))),
-                        modifiers: Default::default(),
-                        touch_phase: gpui::TouchPhase::Moved,
-                    };
-                    win.dispatch_event(wheel.to_platform_input(), cx);
-                })
-                .unwrap_or_else(|e| panic!("the window is gone: {e}"))
-        });
-        self.film.look(&self.window.bounds, Phase::Update);
+        let pointer = gpui::MouseMoveEvent {
+            position: at,
+            pressed_button: None,
+            modifiers: Default::default(),
+        };
+        let wheel = gpui::ScrollWheelEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-dy))),
+            modifiers: Default::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        };
+        for event in [pointer.to_platform_input(), wheel.to_platform_input()] {
+            self.window.app.update(|cx| {
+                window
+                    .update(cx, |_, win, cx| {
+                        win.dispatch_event(event, cx);
+                    })
+                    .unwrap_or_else(|e| panic!("the window is gone: {e}"))
+            });
+            self.film.look(&self.window.bounds, Phase::Update);
+        }
         let after = self.come_to_rest()?;
         Ok(after.first_full(|_| false) != picture.first_full(|_| false))
     }
@@ -1554,11 +1586,12 @@ fn the_check_sees_a_page_that_is_gone_for_a_moment() {
     );
 }
 
-/// The drawn cases only; each fixed case is a test of its own. A gate draws
-/// few cases. Before a change of what a view reads or keeps, draw 32 (about 7
-/// minutes), in runs that each stay below the hang watchdog's budget:
-/// `cargo nextest run -p holon-gpui --features holon-gpui/pbt --test main
-/// --stress-count 8 the_page_stays_when_the_view_around_it_changes`
+/// One static example, then the drawn cases; each other fixed case is a test
+/// of its own. A gate draws few cases. Before a change of what a view reads or
+/// keeps, draw 32 (about 7 minutes), in runs that each stay below the hang
+/// watchdog's budget: `cargo nextest run -p holon-gpui --features
+/// holon-gpui/pbt --test main --stress-count 8
+/// the_page_stays_when_the_view_around_it_changes`
 #[test]
 fn the_page_stays_when_the_view_around_it_changes() {
     let mut runner = TestRunner::new(Config {
@@ -1600,18 +1633,40 @@ fn the_page_stays_when_the_view_around_it_changes() {
         }
         Ok(())
     };
-    // The first case is drawn among those that type at once into a single
-    // list, so that the count of judged letters does not hang on chance.
-    let types_at_once = case_strategy().prop_filter("a letter at once in one list", |c| {
-        matches!(c.steps[0], Step::Type(_)) && !c.page.two_lists
+    // Only letters and wheels can go unjudged. The first case is drawn among
+    // those with one of each that must be judged, so no count hangs on chance.
+    let types_and_wheels = case_strategy().prop_filter("a letter at once, then a wheel", |c| {
+        let mut open_page = c
+            .steps
+            .iter()
+            .take_while(|s| !matches!(s, Step::SidebarOpens | Step::Resize { .. }));
+        matches!(c.steps[0], Step::Type(_))
+            && !c.page.two_lists
+            && open_page.any(|s| matches!(s, Step::Wheel(_)))
     });
     let mut one = TestRunner::new(Config {
         cases: 1,
         ..runner.config().clone()
     });
-    let verdict = one
-        .run(&types_at_once, play)
-        .map_err(|e| e.to_string())
+    let only_a_page_inside = Case {
+        page: Page {
+            nested_at: Some(0),
+            ..page(Shape::Desktop, 0)
+        },
+        setup: vec![],
+        steps: vec![
+            Step::Resize {
+                width: 800.0,
+                height: 800.0,
+            },
+            Step::SidebarOpens,
+            Step::NestedPageExpanded(true),
+            Step::NestedPageExpanded(false),
+        ],
+        switches_branch: false,
+    };
+    let verdict = run_case(&only_a_page_inside)
+        .and_then(|_| one.run(&types_and_wheels, play).map_err(|e| e.to_string()))
         .and_then(|()| {
             runner
                 .run(&case_strategy(), play)
@@ -1628,8 +1683,7 @@ fn the_page_stays_when_the_view_around_it_changes() {
     }
     let unjudged: Vec<_> = kinds
         .iter()
-        // One or two draws can all fall under an open overlay.
-        .filter(|(_, (drawn, judged))| *drawn > 2 && *judged == 0)
+        .filter(|(_, (_, judged))| *judged == 0)
         .collect();
     assert!(
         unjudged.is_empty(),
