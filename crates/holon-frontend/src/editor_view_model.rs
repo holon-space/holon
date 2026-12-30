@@ -531,9 +531,12 @@ impl EditorViewModel {
         surface: &str,
         surface_byte: usize,
     ) -> anyhow::Result<StructuralCaret> {
+        let content_byte = self.surface_offset_to_content(surface, surface_byte)?;
+        // The store cuts the blanks at the end: a caret behind them is at the end.
+        let end = self.surface_offset_to_content(surface, surface.trim_end().len())?;
         Ok(StructuralCaret {
             surface_byte,
-            content_byte: self.surface_offset_to_content(surface, surface_byte)?,
+            content_byte: content_byte.min(end),
         })
     }
 

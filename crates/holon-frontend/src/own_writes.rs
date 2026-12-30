@@ -2,9 +2,9 @@
 //! line may do to the editor while they are on their way.
 //!
 //! Rows of one line come in the order of the writes, but a row may be left
-//! out. While a write is open only the last sent text is shown; once the last
-//! write has its answer, one read of the line from the store says what the
-//! editor shows.
+//! out. While a write is open only the last sent text is shown; a foreign row
+//! that came meanwhile is held, and once the last write has its answer, one
+//! read of the line from the store says what the editor shows.
 
 #[cfg(feature = "pbt")]
 use std::sync::atomic::AtomicU64;
@@ -46,6 +46,8 @@ pub struct OwnWrites {
     refused: bool,
     /// A read is on its way.
     reading: bool,
+    /// A foreign row was held and no read shows it yet.
+    held_foreign: bool,
     /// Grows with each sent text.
     typed: u64,
 }
@@ -56,11 +58,12 @@ impl OwnWrites {
         self.open += 1;
         self.typed += 1;
         self.refused = false;
+        self.held_foreign |= self.reading;
         self.reading = false;
     }
 
     /// The answer of one sent write. After the last answer, unless a write
-    /// was refused, the line is read once.
+    /// was refused, the line is read once if a foreign row was held.
     pub fn answered(&mut self, accepted: bool) -> Option<ReadTicket> {
         assert!(
             self.open > 0,
@@ -68,9 +71,10 @@ impl OwnWrites {
         );
         self.open -= 1;
         self.refused |= !accepted;
-        if self.open > 0 || self.refused {
+        if self.open > 0 || self.refused || !self.held_foreign {
             return None;
         }
+        self.held_foreign = false;
         if let Some(at) = self.read_at.take() {
             self.sent.drain(..=at);
         }
@@ -91,22 +95,33 @@ impl OwnWrites {
         true
     }
 
+    /// A write since the last sent text was refused.
+    pub fn refused(&self) -> bool {
+        self.refused
+    }
+
     pub fn row(&mut self, text: &str) -> RowVerdict {
         let Some((last, earlier)) = self.sent.split_last() else {
             return RowVerdict::Show;
         };
-        if text == last {
+        // The store cuts the blanks at the ends of a sent text.
+        let own = |sent: &String| {
+            sent == text
+                || holon_api::content_canonical::canonicalize_stored_content(sent, false) == text
+        };
+        if own(last) {
             if self.read_at == Some(earlier.len()) {
                 self.forget();
             }
             return RowVerdict::Show;
         }
-        if let Some(at) = earlier.iter().position(|sent| sent == text) {
+        if let Some(at) = earlier.iter().position(own) {
             self.sent.drain(..=at);
             self.read_at = self.read_at.and_then(|read| read.checked_sub(at + 1));
             return RowVerdict::Drop;
         }
         if self.open > 0 || self.reading || self.refused {
+            self.held_foreign = true;
             return RowVerdict::Hold;
         }
         self.forget();
@@ -127,63 +142,104 @@ mod tests {
 
     #[derive(Debug, Clone)]
     enum Step {
-        Send(u8),
+        /// A key; `true`: its text ends in a blank.
+        Send(bool),
         Answer(bool),
         Read(u8),
-        Row(u8),
-    }
-
-    fn text(n: u8) -> String {
-        format!("t{n}")
+        /// A row of a sent text that may still come, in write order; `true`:
+        /// with the end blank cut as the store cuts it.
+        Own(u8, bool),
+        Foreign(u8),
     }
 
     proptest! {
-        /// A row of a text sent before the last one is never shown while a
-        /// later text of this editor may still come, and a read is shown only
-        /// when no key came after its last answer. A refused write since the
-        /// last sent text asks no read.
+        /// Rows of own texts, also with the end blanks cut, are never held and
+        /// ask no read; a row of an earlier text is dropped. A foreign row that
+        /// came while a write was open, a read was on its way or a write was
+        /// refused asks exactly one read at the next last accepted answer; a
+        /// read is shown only when no key came after its last answer.
         #[test]
         fn an_earlier_sent_text_never_comes_back(steps in prop::collection::vec(
             prop_oneof![
-                3 => (0u8..6).prop_map(Step::Send),
-                2 => any::<bool>().prop_map(Step::Answer),
+                3 => any::<bool>().prop_map(Step::Send),
+                3 => any::<bool>().prop_map(Step::Answer),
                 1 => (0u8..6).prop_map(Step::Read),
-                3 => (0u8..6).prop_map(Step::Row),
+                3 => (any::<u8>(), any::<bool>()).prop_map(|(k, cut)| Step::Own(k, cut)),
+                1 => (0u8..3).prop_map(Step::Foreign),
             ],
             0..40,
         )) {
             let mut own = OwnWrites::default();
             let mut ticket = None;
-            let mut typed: Vec<String> = Vec::new();
+            let mut keys = 0u32;
+            let mut open = 0usize;
             let mut refused = false;
+            let mut reading = false;
+            let mut foreign_held = false;
+            // Sent texts whose rows may still come.
+            let mut coming: Vec<String> = Vec::new();
             for step in steps {
                 match step {
-                    Step::Send(n) => {
-                        own.sent(text(n));
-                        typed.push(text(n));
+                    Step::Send(blank) => {
+                        keys += 1;
+                        let text = if blank { format!("t{keys} ") } else { format!("t{keys}") };
+                        own.sent(text.clone());
+                        coming.push(text);
+                        open += 1;
                         refused = false;
+                        foreign_held |= reading;
+                        reading = false;
                     }
-                    Step::Answer(ok) if own.open > 0 => {
+                    Step::Answer(ok) if open > 0 => {
+                        open -= 1;
                         refused |= !ok;
+                        let wanted = open == 0 && !refused && foreign_held;
                         let asked = own.answered(ok);
-                        prop_assert!(asked.is_none() || own.open == 0);
-                        prop_assert!(asked.is_none() || !refused, "a refused write asked a read");
-                        ticket = asked.or(ticket);
+                        prop_assert_eq!(asked.is_some(), wanted, "a read iff a foreign row waits");
+                        if wanted {
+                            foreign_held = false;
+                            reading = true;
+                            ticket = asked;
+                        }
                     }
                     Step::Answer(_) => {}
                     Step::Read(n) => {
                         if let Some(t) = ticket.take() {
-                            let fresh = t.0 == own.typed;
-                            let shown = own.read(t, &text(n));
-                            prop_assert!(!shown || (fresh && own.open == 0));
+                            let shown = own.read(t, &format!("r{n}"));
+                            prop_assert_eq!(shown, reading, "a read is shown iff no key came since");
+                            if shown {
+                                reading = false;
+                                coming.clear();
+                            }
                         }
                     }
-                    Step::Row(n) => {
-                        let row = text(n);
-                        let open = own.open;
+                    Step::Own(k, cut) => {
+                        if coming.is_empty() {
+                            continue;
+                        }
+                        let at = usize::from(k) % coming.len();
+                        let row = if cut {
+                            holon_api::content_canonical::canonicalize_stored_content(&coming[at], false)
+                        } else {
+                            coming[at].clone()
+                        };
                         let verdict = own.row(&row);
-                        if open > 0 && typed.last() != Some(&row) {
-                            prop_assert_ne!(verdict, RowVerdict::Show);
+                        if at + 1 == coming.len() {
+                            prop_assert_eq!(verdict, RowVerdict::Show, "the row of the last text {:?}", row);
+                            coming.drain(..at);
+                        } else {
+                            prop_assert_eq!(verdict, RowVerdict::Drop, "the row of an earlier text {:?}", row);
+                            coming.drain(..=at);
+                        }
+                    }
+                    Step::Foreign(n) => {
+                        let verdict = own.row(&format!("f{n}"));
+                        if open > 0 || reading || refused {
+                            prop_assert_eq!(verdict, RowVerdict::Hold);
+                            foreign_held = true;
+                        } else {
+                            prop_assert_eq!(verdict, RowVerdict::Show);
+                            coming.clear();
                         }
                     }
                 }

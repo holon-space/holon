@@ -1780,6 +1780,19 @@ impl Render for EditorView {
                                     return;
                                 }
                             };
+                            // The split cuts the stored text, which is not the
+                            // typed one after a refused write.
+                            if ctrl.lock().unwrap().own_writes().refused() {
+                                services.surface_op_failure(
+                                    "block",
+                                    "split_block",
+                                    &anyhow::anyhow!(
+                                        "{target_id} is not split: its last typed change was refused"
+                                    ),
+                                );
+                                cx.stop_propagation();
+                                return;
+                            }
                             if let Some(intent) =
                                 structural_block_action(EditorKey::Enter, &target_id, caret)
                             {
