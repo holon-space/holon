@@ -14,6 +14,8 @@
 //!   by a live block, or by a `live_query` in a render source; `blockbelow-1` /
 //!   `livebelow-1` for `from descendants` in a block above the typed lines,
 //!   `livecontext-1` for one that names the page as its context
+//! - `WAITS_VAULT`: this many other pages; the run then counts what each letter
+//!   within one line builds again, and holds nothing
 //! - `WAITS_DIR`: the folder of the vault and the database; a second process on
 //!   the same folder is the second start
 
@@ -65,6 +67,7 @@ const LINES: [&str; 3] = ["block:w-one", "block:w-two", "block:w-three"];
 const WAIT: Duration = Duration::from_secs(60);
 /// A letter that is not drawn by then never comes as typed.
 const LETTER_WAIT: Duration = Duration::from_secs(15);
+const BOOT_WAIT: Duration = Duration::from_secs(180);
 const HOLDS: [Duration; 3] = [
     Duration::ZERO,
     Duration::from_millis(500),
@@ -247,7 +250,7 @@ struct Rig {
 }
 
 impl Rig {
-    fn boot(root: &std::path::Path, page: &str) -> Self {
+    fn boot(root: &std::path::Path, page: &str, others: usize) -> Self {
         let (vault, config) = (root.join("vault"), root.join("config"));
         if !vault.exists() {
             std::fs::create_dir_all(&vault).expect("vault");
@@ -260,6 +263,16 @@ impl Rig {
                 ("wpage.org", page),
             ] {
                 std::fs::write(vault.join(name), body).expect("seed");
+            }
+            for n in 0..others {
+                let lines: String = (0..10)
+                    .map(|l| format!("* line {l}\n:PROPERTIES:\n:ID: other-{n}-{l}\n:END:\n"))
+                    .collect();
+                std::fs::write(
+                    vault.join(format!("other-{n}.org")),
+                    format!("#+ID: other-{n}\n{lines}"),
+                )
+                .expect("seed");
             }
         }
         let rt = tokio::runtime::Runtime::new().expect("runtime");
@@ -633,8 +646,12 @@ fn a_letter_is_drawn_while_the_database_or_the_workers_are_held() {
     let name = format!("page={page} start={start}");
 
     NAME_SITES.store(true, Ordering::Relaxed);
-    let mut rig = Rig::boot(&root, &page_org(kind, queries));
-    let ready = rig.pump_until(WAIT, |rig| {
+    let others: Option<usize> = std::env::var("WAITS_VAULT")
+        .ok() // ALLOW(ok): not given means the runs with a hold
+        .map(|n| n.parse().expect("a number of pages"));
+    let name = format!("{name} others={}", others.unwrap_or(0));
+    let mut rig = Rig::boot(&root, &page_org(kind, queries), others.unwrap_or(0));
+    let ready = rig.pump_until(BOOT_WAIT, |rig| {
         LINES.iter().all(|line| rig.painted(line).is_some())
             && (0..queries).all(|q| rig.query_drawn(kind, q))
     });
@@ -692,6 +709,14 @@ fn a_letter_is_drawn_while_the_database_or_the_workers_are_held() {
         }
     }
     NAME_SITES.store(false, Ordering::Relaxed);
+    if others.is_some() {
+        count_within_a_line(&mut rig, &name, &root.join("vault").join("wpage.org"));
+        rig.app.update(|cx| cx.shutdown());
+        rig.app.run_until_parked();
+        // The end of the process ends the rest of the session.
+        std::mem::forget(rig);
+        return;
+    }
 
     let mut all = Vec::new();
     for what in [Held::Database, Held::Workers] {
@@ -750,5 +775,39 @@ fn report_count(name: &str, line: &str, act: &str, before: usize) {
     println!("COUNT {name} line={line} act={act:?} waits={}", waits.len());
     for (site, time) in waits {
         println!("  WAIT {} ms at {site}", ms(time));
+    }
+}
+
+/// What each letter within one line builds again: at the pace of a person, and
+/// with a pause until the letter is in the file. The key router builds its
+/// path again after each new root, and each query on the way is one wait.
+fn count_within_a_line(rig: &mut Rig, name: &str, file: &std::path::Path) {
+    let line = LINES[0];
+    rig.open_line(line);
+    rig.type_letter();
+    rig.settle(line);
+    for (shape, letters) in [("pace", 30), ("file", 10)] {
+        let (mut waits, mut passes) = (Vec::new(), Vec::new());
+        for _ in 0..letters {
+            let (mark, pass) = (mark(), holon_frontend::reactive::interpretation_passes());
+            rig.type_letter();
+            if shape == "pace" {
+                rig.pump_for(Duration::from_millis(150));
+            } else {
+                rig.settle(line);
+                let text = rig.painted(line).expect("the line is on screen");
+                let written = rig.pump_until(WAIT, |_| {
+                    std::fs::read_to_string(file)
+                        .expect("the page's file")
+                        .contains(&text)
+                });
+                assert!(written, "{text:?} is in the file");
+                rig.pump_for(Duration::from_millis(400));
+            }
+            waits.push(waits_since(mark).len());
+            passes.push(holon_frontend::reactive::interpretation_passes() - pass);
+        }
+        println!("FLOW {name} shape={shape} waits={waits:?} panels_again={passes:?}");
+        rig.settle(line);
     }
 }
