@@ -418,8 +418,8 @@ impl Walk<'_> {
             }
             let before = lines.len();
             self.press(press.key, &mut lines, &mut caret)?;
-            lettered_line = lines.len() == before
-                && (lettered_line || matches!(press.key, Key::Letter(_)));
+            lettered_line =
+                lines.len() == before && (lettered_line || matches!(press.key, Key::Letter(_)));
             if !press.stored {
                 self.answer_at(i + 1, case, &mut hold, &lines)?;
             }
@@ -515,7 +515,19 @@ impl Walk<'_> {
         self.counts.hit(situation);
     }
 
-    /// At rest the closed editor shows what the store holds.
+    /// The open line shows what the store holds, without the keyword of a task.
+    fn shown_open(&self, line: &Line) -> Option<String> {
+        let shown = self.shown(&line.id)?;
+        let keyword = format!("{} ", line.keyword);
+        Some(match shown.strip_prefix(keyword.as_str()) {
+            Some(rest) if !line.keyword.is_empty() => rest.to_string(),
+            _ => shown,
+        })
+    }
+
+    /// At rest the open editor shows the outside change, the next letter
+    /// stands in the text the person sees, and the closed editor shows what
+    /// the store holds.
     fn outside_shown(&self, outside: Outside, line: &mut Line) -> Result<(), TestCaseError> {
         let win = self.win;
         if outside == Outside::AtRest {
@@ -528,6 +540,33 @@ impl Walk<'_> {
             "the store holds {:?} after an outside change at rest",
             text
         );
+        let text = if outside == Outside::AtRest {
+            let seen = self.shown_open(line);
+            win.key("q");
+            win.settle();
+            let after = self.shown_open(line);
+            let (now, _) = stored(win.runtime, win.env, &line.id).expect("the line is stored");
+            let open_shows_it = seen.as_deref() == Some(OUTSIDE);
+            let letter_where_seen = after.as_deref() == Some(now.as_str())
+                && seen.as_deref().is_some_and(|seen| {
+                    (0..=seen.len())
+                        .filter(|at| seen.is_char_boundary(*at))
+                        .any(|at| format!("{}q{}", &seen[..at], &seen[at..]) == now)
+                });
+            prop_assert!(
+                open_shows_it && letter_where_seen,
+                "after an outside change at rest the open editor shows {:?} (ok: {}); \
+                 after the letter q it shows {:?}, the store holds {:?} (ok: {})",
+                seen,
+                open_shows_it,
+                after,
+                now,
+                letter_where_seen
+            );
+            now
+        } else {
+            text
+        };
         win.blur();
         let closed = self.shown(&line.id);
         prop_assert!(
