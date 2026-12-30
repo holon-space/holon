@@ -1850,7 +1850,7 @@ where
         // The stored content has its end blanks cut while the editor keeps
         // them: a caret behind the stored end is the end only if the store
         // holds the text the caret was measured on.
-        if stored_only && let Some(typed) = typed {
+        if let Some(typed) = typed.filter(|_| stored_only) {
             if holon_api::content_canonical::canonicalize_stored_content(typed, false) != content {
                 return Err(anyhow::anyhow!(
                     "{id_str} is not split: the store holds {content:?}, the editor split {typed:?}"
