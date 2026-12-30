@@ -24,11 +24,13 @@ use tracing::field::Visit;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::layer::Layer;
 
-/// The worker threads of this test's runtime, where its actors run. Other tests
-/// of this binary boot databases at the same time and emit the same events.
-const OWN_WORKERS: &str = "warm-reboot-workers";
+/// The worker threads of each recording test's runtime, where its actors run.
+/// Other tests of this binary boot databases at the same time and emit the same
+/// events, so a recorder hears only the threads of its own test.
+const REBOOT_WORKERS: &str = "warm-reboot-workers";
+const UPGRADE_WORKERS: &str = "stopped-upgrade-workers";
 
-/// The object name of every `matview_ddl` event an actor of this test emitted.
+/// The object name of every `matview_ddl` event from [`REBOOT_WORKERS`].
 #[derive(Clone, Default)]
 struct DdlTargets(Arc<Mutex<Vec<String>>>);
 
@@ -56,10 +58,10 @@ impl Visit for LatencyFields {
     fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
 }
 
-/// The object of the DDL statement whose end this event tells.
-fn ddl_target(event: &tracing::Event<'_>) -> Option<String> {
+/// The object of the DDL statement whose end this event of `workers` tells.
+fn ddl_target(event: &tracing::Event<'_>, workers: &str) -> Option<String> {
     if event.metadata().target() != "holon_latency"
-        || std::thread::current().name() != Some(OWN_WORKERS)
+        || std::thread::current().name() != Some(workers)
     {
         return None;
     }
@@ -71,7 +73,7 @@ fn ddl_target(event: &tracing::Event<'_>) -> Option<String> {
 
 impl<S: tracing::Subscriber> Layer<S> for DdlTargets {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-        if let Some(target) = ddl_target(event) {
+        if let Some(target) = ddl_target(event, REBOOT_WORKERS) {
             self.0.lock().unwrap().push(target);
         }
     }
@@ -90,7 +92,7 @@ struct Stops {
 
 impl<S: tracing::Subscriber> Layer<S> for Stops {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-        let Some(target) = ddl_target(event) else {
+        let Some(target) = ddl_target(event, UPGRADE_WORKERS) else {
             return;
         };
         let mut files: Files = std::fs::read_dir(&self.dir)
@@ -265,7 +267,7 @@ fn rebuilt_views<'a>(ran: &'a [String], existing: &HashMap<String, String>) -> V
 #[test]
 fn warm_reboot_rebuilds_no_matview_and_a_changed_base_rebuilds_its_dependents() {
     tokio::runtime::Builder::new_multi_thread()
-        .thread_name(OWN_WORKERS)
+        .thread_name(REBOOT_WORKERS)
         .enable_all()
         .build()
         .expect("test runtime")
@@ -362,7 +364,7 @@ async fn store(handle: &DbHandle) -> Vec<(String, Vec<String>)> {
 #[test]
 fn an_upgrade_stopped_after_any_statement_is_finished_by_the_next_start() {
     tokio::runtime::Builder::new_multi_thread()
-        .thread_name(OWN_WORKERS)
+        .thread_name(UPGRADE_WORKERS)
         .enable_all()
         .build()
         .expect("test runtime")
