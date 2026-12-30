@@ -1113,8 +1113,8 @@ impl Walk<'_> {
         let line = lines.last().expect("a line");
         self.check_editor(line, true, "an Enter before its line is stored")?;
         prop_assert_eq!(
-            win.focused().as_ref(),
-            Some(&line.id),
+            win.focused(),
+            Some(line.id.clone()),
             "the Enter split before the last write of its line was accepted"
         );
         match last_write {
