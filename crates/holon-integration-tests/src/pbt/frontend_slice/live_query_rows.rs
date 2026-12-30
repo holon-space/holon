@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use holon_api::QueryLanguage;
-use holon_frontend::QueryContext;
 use holon_frontend::reactive::BuilderServices;
 use holon_frontend::reactive::LiveBlock;
 use holon_frontend::reactive::ReactiveEngine;
+use holon_frontend::reactive::WatchContext;
 use holon_frontend::render_interpreter::render_spec_block_uri;
 use holon_frontend::view_model::ViewModel;
 use holon_mcp::describe_ui_expand::DeferredPolicy;
@@ -96,16 +96,7 @@ impl DeferredResolver for LiveQueryRows {
                 Some(id) => {
                     let uri =
                         render_spec_block_uri("context_id", id).map_err(anyhow::Error::msg)?;
-                    let query_engine = self
-                        .engine
-                        .query_engine()
-                        .ok_or_else(|| anyhow::anyhow!("no query engine"))?;
-                    let path = query_engine.lookup_block_path(&uri).await?;
-                    Some(QueryContext::for_block_with_path(
-                        &uri,
-                        Some(uri.clone()),
-                        path,
-                    ))
+                    Some(WatchContext::Within(uri))
                 }
                 None => None,
             };

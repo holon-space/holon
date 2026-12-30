@@ -14,7 +14,40 @@
 //! to the test scope owning the emitting thread) loses what a bridge does
 //! unless [`capture`] carries the spawner's context across.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
+
+/// Places that still wait on a thread that must not wait; remove each one with
+/// its repair.
+const KNOWN_WAITS: [&str; 3] = [
+    "ReactiveEngine::list_templates",
+    "ReactiveEngine::resolve_block",
+    "BlockCellRegistry::arm_text_undo",
+];
+
+/// Tests only: the rigs judge a tree through this service on the thread that
+/// also draws their window. No window uses it.
+const WAITS_OF_TEST_RIGS: [&str; 1] = ["HeadlessBuilderServices::watch_query"];
+
+thread_local! {
+    static MUST_NOT_WAIT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The calling thread draws a window and takes its keys: from now on
+/// [`block_on_runtime`] on it is a programming error.
+pub fn forbid_waits_on_this_thread() {
+    MUST_NOT_WAIT.set(true);
+}
+
+fn check_may_wait(site: &str) {
+    if MUST_NOT_WAIT.get() && !KNOWN_WAITS.contains(&site) && !WAITS_OF_TEST_RIGS.contains(&site) {
+        let refusal = format!("{site}: the thread of the window must not wait for the runtime");
+        if cfg!(debug_assertions) {
+            panic!("{refusal}");
+        }
+        tracing::error!("{refusal}");
+    }
+}
 
 /// Wait for `fut` on `rt` from synchronous code. `site` names the caller in the
 /// panic of a bridge thread.
@@ -28,6 +61,7 @@ where
     F: std::future::Future + Send,
     F::Output: Send,
 {
+    check_may_wait(site);
     #[cfg(not(target_arch = "wasm32"))]
     if tokio::runtime::Handle::try_current()
         .is_ok_and(|current| current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)

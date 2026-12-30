@@ -19,6 +19,7 @@ use holon_api::render_types::RenderExpr;
 use holon_frontend::reactive_view_model::ReactiveSlot;
 use holon_frontend::reactive_view_model::ReactiveViewModel;
 use support::render_reactive_fixture_quiescent_sized;
+use support::render_reactive_fixture_quiescent_sized_with_services;
 
 use crate::support;
 
@@ -93,4 +94,31 @@ fn a_context_id_that_forms_no_uri_paints_the_error_banner(cx: &mut TestAppContex
         painted.iter().any(|t| t.contains("my task")),
         "no painted error names the value the vault wrote. Tracked: {painted:?}",
     );
+}
+
+/// Two fixed cases: the input of this drawing is one bit, whether the first
+/// delivery is there.
+#[gpui::test]
+fn a_query_without_a_first_delivery_says_so(cx: &mut TestAppContext) {
+    let drawn = |cx: &mut TestAppContext, end: support::FirstDelivery| {
+        let services = support::TestServices::with_registry_quiescent(Default::default());
+        services.set_first_delivery(end);
+        let snap = render_reactive_fixture_quiescent_sized_with_services(
+            cx,
+            live_query_node("block:some-page"),
+            size(px(900.0), px(600.0)),
+            services,
+        );
+        let texts = |kind: &str| -> Vec<String> {
+            snap.of_type(kind)
+                .filter_map(|info| info.displayed_text.as_ref().map(|t| t.to_string()))
+                .collect()
+        };
+        (texts("loading"), snap.entries.len())
+    };
+    let (loading, elements) = drawn(cx, Box::pin(std::future::pending()));
+    assert_eq!(loading, ["Loading…"], "before the first delivery");
+    let (loading, with_rows) = drawn(cx, Box::pin(std::future::ready(())));
+    assert!(loading.is_empty(), "after it: {loading:?}");
+    assert!(with_rows > elements, "the rows are drawn: {with_rows}");
 }
