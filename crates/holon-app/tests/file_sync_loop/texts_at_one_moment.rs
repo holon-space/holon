@@ -388,6 +388,43 @@ fn texts_at_one_moment_a_program_writes_the_page_whole_again_and_again() {
     }
 }
 
+/// #2450: the store has no blank at the end of a headline. Holon writes the
+/// file for a word in another line, and each blank of the file stays.
+async fn blank_beside_a_word(kind: StoreKind) {
+    let what = format!("2450 {kind:?}, a word of Holon beside an end blank");
+    let mut w = World::new(kind).await;
+    let path = w.file("P");
+    std::fs::write(&path, "* first line \ntext below \n* second\n").expect("write");
+    taken_in(&w, &what, &["first line", "text below", "second"]).await;
+    let second = line_row(&w, "second").await;
+    w.type_word(&second, "holonword").await;
+    ends(&w, &what, async |w| {
+        let file = std::fs::read_to_string(&path).expect("read");
+        if !file.contains("second holonword") {
+            return Err(format!("Holon's word is not in the file: {file:?}"));
+        }
+        let blanks = ["* first line ", "text below "].map(|l| file.lines().any(|f| f == l));
+        match blanks == [true, true] && kept_files(w).is_empty() {
+            true => Ok(()),
+            false => Err(format!("the blanks stand {blanks:?}: {file:?}")),
+        }
+    })
+    .await;
+    w.stop().await.expect("a stop");
+}
+
+#[test]
+fn texts_at_one_moment_an_end_blank_stays_beside_a_word_of_holon_sql() {
+    let rt = tokio::runtime::Runtime::new().expect("a runtime");
+    rt.block_on(blank_beside_a_word(StoreKind::Sql));
+}
+
+#[test]
+fn texts_at_one_moment_an_end_blank_stays_beside_a_word_of_holon_loro() {
+    let rt = tokio::runtime::Runtime::new().expect("a runtime");
+    rt.block_on(blank_beside_a_word(StoreKind::Loro));
+}
+
 /// #2267: a person saves a word into a line while Holon turns this line into
 /// a page; the write of Holon is held, so the save comes between the turn in
 /// the store and its files.
