@@ -101,6 +101,14 @@ enum Outside {
     /// After the press of this index, while its write is on its way; more
     /// letters follow.
     BetweenLetters(usize),
+    /// Like `BetweenLetters`, but the write of that press waits at the store
+    /// until the outside change is in.
+    HeldLetter(usize),
+}
+
+/// What the store keeps of a typed line: blanks at the end are cut.
+fn kept(text: &str) -> String {
+    holon_api::content_canonical::canonicalize_stored_content(text, false)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -209,6 +217,35 @@ fn fixed_cases() -> Vec<Case> {
             ),
             Outside::BetweenLetters(1),
         ),
+        outside(
+            case(
+                Open::EnterAtEnd,
+                &[Letter('v'), Letter('w'), Letter('x')],
+                0,
+            ),
+            Outside::HeldLetter(0),
+        ),
+        // A blank at the end, the last answer, then the next letter.
+        Case {
+            open: Open::EnterAtEnd,
+            presses: vec![
+                Press {
+                    key: Letter('v'),
+                    stored: false,
+                },
+                Press {
+                    key: Letter(' '),
+                    stored: true,
+                },
+                Press {
+                    key: Letter('w'),
+                    stored: false,
+                },
+            ],
+            answer: 0,
+            close: Close::AtRest,
+            outside: None,
+        },
     ]
 }
 
@@ -221,6 +258,7 @@ fn arb_case() -> impl Strategy<Value = Case> {
     ]);
     let key = prop_oneof![
         5 => proptest::char::range('r', 'z').prop_map(Key::Letter),
+        1 => Just(Key::Letter(' ')),
         1 => Just(Key::Enter),
         1 => Just(Key::Backspace),
         1 => Just(Key::Paste),
@@ -303,9 +341,10 @@ fn lines_are_stored(
     when: &str,
 ) -> Result<(), String> {
     for line in lines {
-        let wanted = Some((line.text.clone(), line.keyword.to_string()));
+        let wanted = Some((kept(&line.text), line.keyword.to_string()));
         let there = stored(runtime, app, &line.id);
-        if there != wanted {
+        let typed = Some((line.text.clone(), line.keyword.to_string()));
+        if there != wanted && there != typed {
             return Err(format!(
                 "{when} the store holds {there:?} for {}, typed was {wanted:?}",
                 line.id
@@ -441,9 +480,14 @@ impl Walk<'_> {
         let mut workers = None;
         let mut lettered_line = false;
         let between = match case.outside {
-            Some(Outside::BetweenLetters(after)) => Some(after),
+            Some(Outside::BetweenLetters(after) | Outside::HeldLetter(after)) => Some(after),
             _ => None,
         };
+        let held = match case.outside {
+            Some(Outside::HeldLetter(after)) => Some(after),
+            _ => None,
+        };
+        let dispatch_hold = win.env.engine().dispatch_hold().clone();
         let mut later = String::new();
         eprintln!("[first key]");
         for (i, press) in case.presses.iter().enumerate() {
@@ -459,14 +503,35 @@ impl Walk<'_> {
                 workers = Some(hold_tokio_workers_until_released(win.runtime.handle()));
             }
             let before = lines.len();
+            if held == Some(i) {
+                dispatch_hold.hold_next("block", "set_field");
+            }
             self.press(press.key, &mut lines, &mut caret)?;
             lettered_line =
                 lines.len() == before && (lettered_line || matches!(press.key, Key::Letter(_)));
+            if held == Some(i) {
+                self.until("the write of the letter waits at the store", || {
+                    dispatch_hold.parked() == 1
+                })?;
+            }
             if between == Some(i) {
+                eprintln!(
+                    "[probe before outside] key {i} {:?}: store {:?}",
+                    press.key,
+                    stored(win.runtime, win.env, &lines.last().expect("a line").id)
+                        .map(|(text, _)| text)
+                );
                 self.outside_change(
                     lines.last().expect("a line"),
                     "an outside change between letters",
                 );
+                if held == Some(i) {
+                    win.runtime
+                        .block_on(dispatch_hold.release(1, std::time::Duration::from_secs(10)))
+                        .map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
+                    self.counts
+                        .hit("an outside change while a letter waits at the store");
+                }
             }
             match (between, press.key) {
                 (Some(after), Key::Letter(c)) if i > after => later.push(c),
@@ -488,7 +553,7 @@ impl Walk<'_> {
             if press.stored {
                 self.until("a key did not come to the store", || {
                     stored(win.runtime, win.env, &line.id)
-                        .is_some_and(|(text, _)| text == line.text)
+                        .is_some_and(|(text, _)| text == line.text || text == kept(&line.text))
                 })?;
                 self.pump();
                 self.counts.hit("the next key waits for the store");
@@ -513,7 +578,7 @@ impl Walk<'_> {
         }
         win.settle();
         match case.outside {
-            Some(Outside::BetweenLetters(_)) => {
+            Some(Outside::BetweenLetters(_) | Outside::HeldLetter(_)) => {
                 self.letters_and_outside_stand(&later, lines.last_mut().expect("a line"))?
             }
             Some(outside) => self.outside_shown(outside, lines.last_mut().expect("a line"))?,
@@ -523,7 +588,13 @@ impl Walk<'_> {
         win.blur();
         for line in &lines {
             let shown = self.shown(&line.id);
-            prop_assert_eq!(shown.as_ref(), Some(&line.text), "the closed {}", line.id);
+            prop_assert!(
+                shown == Some(kept(&line.text)) || shown.as_ref() == Some(&line.text),
+                "the closed {} shows {:?}, typed was {:?}",
+                line.id,
+                shown,
+                line.text
+            );
         }
         lines_are_stored(win.runtime, win.env, &lines, "after the typing")
             .map_err(TestCaseError::fail)?;
@@ -600,7 +671,7 @@ impl Walk<'_> {
             .any(|unsaved| unsaved.block == line.id.as_str() && within(later, &unsaved.value));
         let open = self.shown_open(line);
         let outside_stands = within(OUTSIDE, &text);
-        let letters_stand = within(later, &text) || kept;
+        let letters_stand = within(later.trim_end(), &text) || kept;
         let open_shows_it = open.as_deref() == Some(text.as_str());
         prop_assert!(
             outside_stands && letters_stand && open_shows_it,
@@ -709,7 +780,8 @@ impl Walk<'_> {
             _ => "the answer between two keys",
         });
         // After an outside change the typed text is no longer the line.
-        if matches!(case.outside, Some(Outside::BetweenLetters(after)) if keys > after) {
+        if matches!(case.outside, Some(Outside::BetweenLetters(after) | Outside::HeldLetter(after)) if keys > after)
+        {
             return Ok(());
         }
         let line = lines.last().expect("a line");
@@ -748,6 +820,11 @@ impl Walk<'_> {
             Key::Enter => {
                 self.counts.hit("a second Enter");
                 return self.enter(lines, caret);
+            }
+            Key::Letter(' ') => {
+                self.win.key("space");
+                line.text.insert(*caret, ' ');
+                *caret += 1;
             }
             Key::Letter(c) => {
                 self.win.key(&c.to_string());
