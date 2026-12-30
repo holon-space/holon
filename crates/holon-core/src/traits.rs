@@ -1838,7 +1838,8 @@ where
         // block not yet in Loro tree).
         let split_uri = id.clone();
         let live = read_content_via_cells(self.cells(), &split_uri);
-        let stored_only = live.is_none();
+        // The SqlOnly registry reads its content cell from the store copy too.
+        let stored_only = live.is_none() || !self.cells().is_some_and(|c| c.has_loro_backing());
         let content_owned = live.unwrap_or_else(|| block.content().to_string());
         let content: &str = &content_owned;
 
@@ -1851,7 +1852,9 @@ where
         // them: a caret behind the stored end is the end only if the store
         // holds the text the caret was measured on.
         if let Some(typed) = typed.filter(|_| stored_only) {
-            if holon_api::content_canonical::canonicalize_stored_content(typed, false) != content {
+            let cut =
+                |text: &str| holon_api::content_canonical::canonicalize_stored_content(text, false);
+            if cut(typed) != cut(content) {
                 return Err(anyhow::anyhow!(
                     "{id_str} is not split: the store holds {content:?}, the editor split {typed:?}"
                 )
