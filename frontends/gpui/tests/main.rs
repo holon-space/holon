@@ -42,6 +42,7 @@ mod editor_present_row_windowed_enter;
 mod editor_present_row_windowed_late_answer;
 mod editor_present_row_windowed_letters;
 mod editor_present_row_windowed_steps;
+mod editor_read_after_answer;
 mod editor_task_keyword_promotion;
 mod editor_trailing_space_echo;
 mod element_builder_panic_paints_error_windowed;
