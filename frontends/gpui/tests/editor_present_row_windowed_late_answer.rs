@@ -13,12 +13,14 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use holon_api::EntityUri;
 use holon_frontend::reactive::BuilderServices;
 use holon_gpui::bridge_hold::AnswerHold;
 use holon_gpui::bridge_hold::hold_vocabulary_answers;
+use holon_gpui::views::LINE_READS;
 use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
 use holon_integration_tests::pbt::window_slice::seed::graft_displayed_text_tree;
 use holon_integration_tests::test_environment::TestEnvironment;
@@ -66,6 +68,7 @@ const SITUATIONS: &[&str] = &[
     "an outside change at rest",
     "an outside change while typing",
     "an outside change between letters",
+    "an outside change while a letter waits at the store",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,6 +129,9 @@ struct Case {
     answer: usize,
     close: Close,
     outside: Option<Outside>,
+    /// The Loro document is held while the line is read after the answer of
+    /// the last key.
+    held_document: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +149,7 @@ fn case(open: Open, keys: &[Key], answer: usize) -> Case {
         answer,
         close: Close::AtRest,
         outside: None,
+        held_document: false,
     }
 }
 
@@ -217,14 +224,6 @@ fn fixed_cases() -> Vec<Case> {
             ),
             Outside::BetweenLetters(1),
         ),
-        outside(
-            case(
-                Open::EnterAtEnd,
-                &[Letter('v'), Letter('w'), Letter('x')],
-                0,
-            ),
-            Outside::HeldLetter(0),
-        ),
         // A blank at the end, the last answer, then the next letter.
         Case {
             open: Open::EnterAtEnd,
@@ -245,7 +244,21 @@ fn fixed_cases() -> Vec<Case> {
             answer: 0,
             close: Close::AtRest,
             outside: None,
+            held_document: false,
         },
+        Case {
+            held_document: true,
+            ..case(Open::EnterAtEnd, &[Letter('v'), Letter('w')], 0)
+        },
+        // Last, so that a hang here hides no other case.
+        outside(
+            case(
+                Open::EnterAtEnd,
+                &[Letter('v'), Letter('w'), Letter('x')],
+                0,
+            ),
+            Outside::HeldLetter(0),
+        ),
     ]
 }
 
@@ -309,6 +322,7 @@ fn arb_case() -> impl Strategy<Value = Case> {
                 close
             },
             outside,
+            held_document: false,
         })
 }
 
@@ -360,6 +374,8 @@ struct Walk<'a> {
     next_id: Cell<u32>,
     /// The lines of the finished cases, for the check after the next start.
     typed: RefCell<Vec<Line>>,
+    held_reads: Cell<usize>,
+    too_many_reads: RefCell<Vec<String>>,
 }
 
 impl Walk<'_> {
@@ -420,6 +436,7 @@ impl Walk<'_> {
 
     fn check(&self, case: &Case) -> Result<(), TestCaseError> {
         eprintln!("[case start] {case:?}");
+        let reads_before = LINE_READS.load(Ordering::SeqCst);
         let win = self.win;
         let n = self.next_id.get();
         self.next_id.set(n + 1);
@@ -530,11 +547,24 @@ impl Walk<'_> {
                     params.insert("field".into(), holon_api::Value::String("content".into()));
                     params.insert("value".into(), holon_api::Value::String(OUTSIDE.into()));
                     let outside = win.env.test_ctx().execute_op("block", "set_field", params);
+                    let admission = win.env.engine().admission();
+                    let waiting = admission.census().waiting;
                     let release = async {
-                        tokio::task::yield_now().await;
-                        dispatch_hold
-                            .release(1, std::time::Duration::from_secs(10))
-                            .await
+                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        while admission.census().waiting == waiting {
+                            anyhow::ensure!(
+                                std::time::Instant::now() < deadline,
+                                "the outside change never waited behind the held letter"
+                            );
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        eprintln!(
+                            "[held order] the outside change waits behind the held letter: \
+                             waiting {waiting} -> {}, parked {}",
+                            admission.census().waiting,
+                            dispatch_hold.parked()
+                        );
+                        dispatch_hold.release(1, Duration::from_secs(10)).await
                     };
                     let (outside, release) =
                         win.runtime.block_on(async { tokio::join!(outside, release) });
@@ -554,6 +584,9 @@ impl Walk<'_> {
             }
             if !press.stored {
                 self.answer_at(i + 1, case, &mut hold, &lines)?;
+            }
+            if case.held_document && i == last {
+                self.read_while_document_held(&mut lines, &mut caret)?;
             }
             self.pump();
             let line = lines.last().expect("a line");
@@ -628,7 +661,103 @@ impl Walk<'_> {
             "the typed line that is opened again"
         );
         win.blur();
+        let reads = LINE_READS.load(Ordering::SeqCst) - reads_before;
+        let pauses = lines.len()
+            + case.presses.iter().filter(|p| p.stored).count()
+            + usize::from(case.close != Close::AtRest)
+            + usize::from(case.held_document);
+        eprintln!("[reads per pause] {reads} reads, {pauses} pauses");
+        if reads > pauses {
+            self.too_many_reads
+                .borrow_mut()
+                .push(format!("{reads} reads in {pauses} pauses: {case:?}"));
+        }
         self.typed.borrow_mut().extend(lines);
+        Ok(())
+    }
+
+    /// The last key's write is in the Loro document and the document is held
+    /// when the window takes its answer: the read it asks must not hold the
+    /// window, so a key typed then is drawn at once.
+    fn read_while_document_held(
+        &self,
+        lines: &mut Vec<Line>,
+        caret: &mut usize,
+    ) -> Result<(), TestCaseError> {
+        let win = self.win;
+        let Some(store) = win.env.loro_doc_store() else {
+            return Ok(());
+        };
+        let doc = win
+            .runtime
+            .block_on(async { store.read().await.get_doc(holon_loro::DocScope::Global).await })
+            .map_err(|e| TestCaseError::fail(format!("the global Loro document: {e:#}")))?;
+        let query = win
+            .env
+            .reactive_engine
+            .get()
+            .expect("reactive engine")
+            .query_engine()
+            .expect("a session with SQL");
+        let line = lines.last().expect("a line").clone();
+        let reads = LINE_READS.load(Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let read = win
+                .runtime
+                .block_on(query.block_editor_source_of_authority(&line.id))
+                .map_err(|e| TestCaseError::fail(format!("read {}: {e:#}", line.id)))?;
+            if read.and_then(|r| r.content) == Some(kept(&line.text)) {
+                break;
+            }
+            prop_assert!(
+                std::time::Instant::now() < deadline,
+                "the last key of {} never came to the document",
+                line.id
+            );
+            self.pump();
+        }
+        if LINE_READS.load(Ordering::SeqCst) != reads {
+            eprintln!("[held document] the read came before the hold: not counted");
+            return Ok(());
+        }
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            doc.with_write(holon_loro::WriteOrigin::BlockOps, |_| {
+                held_tx.send(()).expect("the test waits for the hold");
+                // The hold ends at the release or after 3 s, so a window that
+                // waits for the read comes back and the time shows it.
+                let _timed_out = end_rx.recv_timeout(Duration::from_secs(3));
+                Ok(())
+            })
+        });
+        held_rx
+            .recv()
+            .map_err(|e| TestCaseError::fail(format!("the hold of the document: {e}")))?;
+        let start = std::time::Instant::now();
+        self.pump();
+        self.press(Key::Letter('y'), lines, caret)?;
+        self.pump();
+        let took = start.elapsed();
+        let asked = LINE_READS.load(Ordering::SeqCst) - reads;
+        let shown = self.shown(&line.id);
+        let _holder_gone = end_tx.send(());
+        holder
+            .join()
+            .expect("the holder of the document")
+            .map_err(|e| TestCaseError::fail(format!("the hold of the document: {e:#}")))?;
+        eprintln!(
+            "[held document] {asked} reads asked while held, the window took {took:?}, shows {shown:?}"
+        );
+        prop_assert_eq!(asked, 1, "reads asked while the document was held");
+        prop_assert!(
+            took < Duration::from_millis(1500),
+            "the window waited {:?} while the Loro document was held",
+            took
+        );
+        self.check_editor(lines.last().expect("a line"), true, "a key while the document is held")?;
+        self.held_reads.set(self.held_reads.get() + 1);
         Ok(())
     }
 
@@ -898,10 +1027,22 @@ fn run(title: &'static str, loro: bool) {
             counts: Counts::new(SITUATIONS),
             next_id: Cell::new(0),
             typed: RefCell::new(Vec::new()),
+            held_reads: Cell::new(0),
+            too_many_reads: RefCell::new(Vec::new()),
         };
         run_part(part, fixed_cases(), arb_case(), CASES, &walk.counts, |c| {
             walk.check(c)
         });
+        eprintln!(
+            "[held document] {part}: {} reads while the document was held",
+            walk.held_reads.get()
+        );
+        assert!(
+            !loro || walk.held_reads.get() > 0,
+            "vacuity: no read was asked while the Loro document was held"
+        );
+        let too_many = walk.too_many_reads.into_inner();
+        assert!(too_many.is_empty(), "more reads than typing pauses: {too_many:#?}");
         walk.typed.into_inner()
     };
     assert!(!typed.is_empty(), "vacuity: no line was typed");
