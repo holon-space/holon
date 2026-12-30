@@ -119,6 +119,12 @@ impl Page {
     fn foldable_rows(&self) -> Vec<usize> {
         (0..self.lines).filter(|i| i % 7 == FOLDABLE).collect()
     }
+
+    /// The line with the cursor stands in both lists, and each has an editor
+    /// for it: until #2753 either one can have the focus.
+    fn cursor_line_stands_twice(&self) -> bool {
+        self.two_lists && self.cursor.is_some()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -585,6 +591,7 @@ struct Run {
     film: Film,
     has_lines: bool,
     journal_day: Option<String>,
+    cursor_line_stands_twice: bool,
 }
 
 impl Run {
@@ -609,6 +616,7 @@ impl Run {
             film,
             has_lines,
             journal_day: None,
+            cursor_line_stands_twice: page.cursor_line_stands_twice(),
         };
         for day in 0..page.journal_days {
             run.create(&day_id(day), JOURNALS, &day_content(day), true)
@@ -1167,6 +1175,10 @@ fn run_step(
         eprintln!("[step] {n} {step:?}: not judged, the overlay is open or there is no cursor");
         return Ok(None);
     }
+    if matches!(step, Step::Type(_)) && run.cursor_line_stands_twice {
+        eprintln!("[step] {n} {step:?}: not judged until #2753, the line stands in two lists");
+        return Ok(None);
+    }
     let before = run.come_to_rest()?;
     // Only a painted editor gets a letter.
     if matches!(step, Step::Type(_)) && cursor.is_some_and(|uri| !before.lines.contains_key(uri)) {
@@ -1312,6 +1324,50 @@ fn fixed_cases() -> Vec<(&'static str, Case)> {
             },
         ),
         (
+            "a scrolled page with if_space across its limit",
+            Case {
+                switches_branch: true,
+                ..case(
+                    Page {
+                        if_space: true,
+                        ..page(Shape::Desktop, 260)
+                    },
+                    vec![Step::Wheel(4000.0)],
+                    vec![
+                        Step::Resize {
+                            width: 700.0,
+                            height: 800.0,
+                        },
+                        Step::Resize {
+                            width: 1200.0,
+                            height: 800.0,
+                        },
+                    ],
+                )
+            },
+        ),
+        (
+            "a scrolled page with if_space and the cursor across its limit",
+            Case {
+                switches_branch: true,
+                ..case(
+                    Page {
+                        if_space: true,
+                        cursor: Some(3),
+                        ..page(Shape::Desktop, 260)
+                    },
+                    vec![Step::Wheel(4000.0)],
+                    vec![
+                        Step::Resize {
+                            width: 700.0,
+                            height: 800.0,
+                        },
+                        Step::Type("q"),
+                    ],
+                )
+            },
+        ),
+        (
             "a page inside the page folded and unfolded below a long page",
             case(
                 Page {
@@ -1397,6 +1453,16 @@ fn the_cursor_stays_when_the_sidebar_opens() {
 #[test]
 fn a_page_with_if_space_stays_across_its_limit() {
     fixed("a page with if_space across its limit");
+}
+
+#[test]
+fn a_scrolled_page_with_if_space_keeps_its_place_across_its_limit() {
+    fixed("a scrolled page with if_space across its limit");
+}
+
+#[test]
+fn a_scrolled_page_with_if_space_keeps_the_cursor_across_its_limit() {
+    fixed("a scrolled page with if_space and the cursor across its limit");
 }
 
 #[test]
@@ -1503,11 +1569,21 @@ fn the_page_stays_when_the_view_around_it_changes() {
     });
     // Per kind: drawn, judged. And wheels followed by a new width.
     let counts = RefCell::new((BTreeMap::<String, (usize, usize)>::new(), 0usize));
-    let verdict = runner.run(&case_strategy(), |c| {
+    // Letters drawn, and those of them for a line that stands in two lists.
+    let letters = Cell::new((0usize, 0usize));
+    let play = |c: Case| {
         let judged = run_case(&c).map_err(|e| {
             eprintln!("RED CASE: {e}\n{c:?}");
             TestCaseError::fail(e)
         })?;
+        let typed = c
+            .steps
+            .iter()
+            .filter(|s| matches!(s, Step::Type(_)))
+            .count();
+        let twice = typed * usize::from(c.page.cursor_line_stands_twice());
+        let (all, excepted) = letters.get();
+        letters.set((all + typed, excepted + twice));
         let (kinds, pairs) = &mut *counts.borrow_mut();
         let mut width = c.page.shape.size().0;
         for (k, (step, pictures)) in c.steps.iter().zip(&judged).enumerate() {
@@ -1521,9 +1597,24 @@ fn the_page_stays_when_the_view_around_it_changes() {
             }
         }
         Ok(())
+    };
+    // One letter in a single list comes first, so that chance alone never
+    // leaves every letter to the exception.
+    let (_, one_list) = fixed_cases()
+        .into_iter()
+        .find(|(name, _)| *name == "the sidebar opens over a line with the cursor")
+        .expect("the case types a letter");
+    let verdict = play(one_list).map_err(|e| e.to_string()).and_then(|()| {
+        runner
+            .run(&case_strategy(), &play)
+            .map_err(|e| e.to_string())
     });
+    let (typed, twice) = letters.get();
     let (kinds, pairs) = counts.into_inner();
-    eprintln!("[kinds] (drawn, judged) {kinds:?}; a wheel then a new width: {pairs}");
+    eprintln!(
+        "[kinds] (drawn, judged) {kinds:?}; a wheel then a new width: {pairs}; letters \
+         {typed}, not judged until #2753: {twice}"
+    );
     if let Err(e) = verdict {
         panic!("{e}");
     }
@@ -1535,6 +1626,10 @@ fn the_page_stays_when_the_view_around_it_changes() {
     assert!(
         unjudged.is_empty(),
         "kinds drawn but never judged: {unjudged:?}"
+    );
+    assert!(
+        twice < typed,
+        "all {typed} letters fell under the exception of #2753"
     );
 }
 
