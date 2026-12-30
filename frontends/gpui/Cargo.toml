@@ -43,6 +43,9 @@ name = "main"
 path = "tests/main.rs"
 
 [[test]]
+name = "letter_waits_for_database"
+
+[[test]]
 name = "reactive_vm_test"
 harness = false
 

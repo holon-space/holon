@@ -937,20 +937,19 @@ pub fn shared_live_query_build<W>(
 
     let (spec, context_id) = parse_row_source(ba)?;
 
-    // Validate-by-doing for the `Query` arm: start (and immediately drop) a
-    // watch. A compilation error and a missing live-query capability both
-    // surface as an error render node, exactly as the old compile +
-    // start_query pair did; the platform layer starts the *real* watcher from
-    // the node props. A named source has nothing to start — its holder is
-    // already live — so it skips this.
-    if let holon_api::row_source::RowSourceSpec::Query {
-        lang,
-        text,
-        context,
-    } = &spec
-    {
-        if let Err(e) = ba.services.watch_query(text, *lang, context.clone()) {
-            return Err(format!("Query error: {e}"));
+    // A frontend that starts no watcher from the node's props would show a
+    // query that cannot run as an empty list, so a watch is started and
+    // dropped here to find the error.
+    if !ba.services.watches_live_queries() {
+        if let holon_api::row_source::RowSourceSpec::Query {
+            lang,
+            text,
+            context,
+        } = &spec
+        {
+            if let Err(e) = ba.services.watch_query(text, *lang, context.clone()) {
+                return Err(format!("Query error: {e}"));
+            }
         }
     }
 
