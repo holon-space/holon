@@ -6,8 +6,8 @@
 //! the hold ends, and the window waits for nothing. The milliseconds are for
 //! the reader only.
 //!
-//! A test program of its own: the counter of the waits is the process-wide
-//! bridge hook, and the first one that is installed stays.
+//! A test program of its own: the counter of the waits and the panic hook
+//! belong to the whole process.
 //!
 //! One process measures one page and one start:
 //! - `WAITS_PAGE`: `none`, or `block-N` / `live-N` for N queries that are drawn
@@ -86,6 +86,9 @@ struct Wait {
 
 static WINDOW_THREAD: OnceLock<ThreadId> = OnceLock::new();
 static WAITS: Mutex<Vec<Wait>> = Mutex::new(Vec::new());
+/// The waits that the guard stopped. The app catches the panic of a builder
+/// and goes on, so a stopped wait does not end the test by itself.
+static STOPPED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Reading the caller is slow, so it is off while letters are timed.
 static NAME_SITES: AtomicBool = AtomicBool::new(false);
 
@@ -121,6 +124,35 @@ fn watch_window_thread() {
             WAITS.lock().unwrap()[wait as usize].end = Some(Instant::now());
         },
     });
+}
+
+fn watch_guard() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let text = info.payload_as_str().unwrap_or_default();
+        if text.contains("the thread of the window must not wait") {
+            STOPPED.lock().unwrap().push(text.to_string());
+        }
+        previous(info);
+    }));
+}
+
+/// The guard stopped nothing so far, and it does stop a wait on this thread.
+fn guard_stopped_nothing(name: &str, rt: &tokio::runtime::Runtime) {
+    let stopped = std::mem::take(&mut *STOPPED.lock().unwrap());
+    assert!(
+        stopped.is_empty(),
+        "{name}: the guard stopped waits of the window: {stopped:?}"
+    );
+    let control = std::panic::catch_unwind(|| {
+        holon_api::bridge_thread::block_on_runtime("control", rt.handle(), async {})
+    });
+    assert!(control.is_err(), "{name}: the guard stops a wait");
+    assert_eq!(
+        STOPPED.lock().unwrap().len(),
+        1,
+        "{name}: the test sees what the guard stops"
+    );
 }
 
 /// The functions of Holon above the wait, the nearest first.
@@ -734,6 +766,7 @@ fn ms(time: Duration) -> String {
 #[test]
 fn a_letter_is_drawn_while_the_database_or_the_workers_are_held() {
     watch_window_thread();
+    watch_guard();
     let page = std::env::var("WAITS_PAGE").unwrap_or_else(|_| "live-1".into());
     let (kind, queries) = match page.split_once('-') {
         Some((kind, n)) => (kind, n.parse::<usize>().expect("a number of queries")),
@@ -799,6 +832,7 @@ fn a_letter_is_drawn_while_the_database_or_the_workers_are_held() {
     NAME_SITES.store(false, Ordering::Relaxed);
     if others.is_some() {
         count_within_a_line(&mut rig, &name, &root.join("vault").join("wpage.org"));
+        guard_stopped_nothing(&name, &rig.rt);
         rig.app.update(|cx| cx.shutdown());
         rig.app.run_until_parked();
         // The end of the process ends the rest of the session.
@@ -826,6 +860,7 @@ fn a_letter_is_drawn_while_the_database_or_the_workers_are_held() {
     }
 
     rig.dropped_views_leave_nothing();
+    guard_stopped_nothing(&name, &rig.rt);
 
     let Rig {
         mut app,
