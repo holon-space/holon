@@ -2210,7 +2210,7 @@ fn rename2(from: &Path, to: &Path, how: Rename) -> std::io::Result<()> {
 /// The raw call: the `renameat2` of the C library is missing on older ones.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn rename2(from: &Path, to: &Path, how: Rename) -> std::io::Result<()> {
-    let flags: libc::c_uint = match how {
+    let flags = match how {
         Rename::Exchange => libc::RENAME_EXCHANGE,
         Rename::NoReplace => libc::RENAME_NOREPLACE,
     };
