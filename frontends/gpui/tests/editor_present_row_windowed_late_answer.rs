@@ -521,16 +521,31 @@ impl Walk<'_> {
                     stored(win.runtime, win.env, &lines.last().expect("a line").id)
                         .map(|(text, _)| text)
                 );
-                self.outside_change(
-                    lines.last().expect("a line"),
-                    "an outside change between letters",
-                );
+                let line = lines.last().expect("a line");
                 if held == Some(i) {
-                    win.runtime
-                        .block_on(dispatch_hold.release(1, std::time::Duration::from_secs(10)))
-                        .map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
+                    // The outside change is admitted behind the held letter, so
+                    // it waits on the letter's claim until the release.
+                    let mut params: holon_api::StorageEntity = std::collections::HashMap::new();
+                    params.insert("id".into(), holon_api::Value::String(line.id.to_string()));
+                    params.insert("field".into(), holon_api::Value::String("content".into()));
+                    params.insert("value".into(), holon_api::Value::String(OUTSIDE.into()));
+                    let outside = win.env.test_ctx().execute_op("block", "set_field", params);
+                    let release = async {
+                        tokio::task::yield_now().await;
+                        dispatch_hold
+                            .release(1, std::time::Duration::from_secs(10))
+                            .await
+                    };
+                    let (outside, release) =
+                        win.runtime.block_on(async { tokio::join!(outside, release) });
+                    release.map_err(|e| TestCaseError::fail(format!("release: {e:#}")))?;
+                    outside.map_err(|e| {
+                        TestCaseError::fail(format!("outside change of {}: {e:#}", line.id))
+                    })?;
                     self.counts
                         .hit("an outside change while a letter waits at the store");
+                } else {
+                    self.outside_change(line, "an outside change between letters");
                 }
             }
             match (between, press.key) {
