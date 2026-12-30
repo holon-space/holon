@@ -860,7 +860,6 @@ fn a_letter_is_drawn_while_the_database_or_the_workers_are_held() {
     }
 
     rig.dropped_views_leave_nothing();
-    guard_stopped_nothing(&name, &rig.rt);
 
     let Rig {
         mut app,
@@ -890,6 +889,7 @@ fn a_letter_is_drawn_while_the_database_or_the_workers_are_held() {
         late.is_empty(),
         "{name}: letters for which the window waited: {late:#?}"
     );
+    guard_stopped_nothing(&name, &rt);
 }
 
 fn report_count(name: &str, line: &str, act: &str, before: usize) {
