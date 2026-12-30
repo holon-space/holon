@@ -110,7 +110,8 @@ fn interpret_at(expr: &RenderExpr, width: f32) -> ReactiveViewModel {
     let services = StubBuilderServices::new();
     let ctx = RenderContext {
         ..Default::default()
-    }.with_optional_space(Some(space(width)));
+    }
+    .with_optional_space(Some(space(width)));
     services.interpret(expr, &ctx)
 }
 
@@ -119,7 +120,8 @@ fn interpret_no_space(expr: &RenderExpr) -> ReactiveViewModel {
     let services = StubBuilderServices::new();
     let ctx = RenderContext {
         ..Default::default()
-    }.with_optional_space(None);
+    }
+    .with_optional_space(None);
     services.interpret(expr, &ctx)
 }
 
@@ -325,7 +327,8 @@ fn snapshot_data_rows_path_partitions() {
     let ctx = RenderContext {
         data_rows: rows.into(),
         ..Default::default()
-    }.with_optional_space(Some(space(800.0)));
+    }
+    .with_optional_space(Some(space(800.0)));
     let vm = services.interpret(&expr, &ctx);
     let texts = collect_texts(&vm);
 

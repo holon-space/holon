@@ -123,7 +123,7 @@ impl Page {
     }
 
     /// The line with the cursor stands in both lists, and each has an editor
-    /// for it: until #2753 either one can have the focus.
+    /// for it. Either one can have the focus.
     fn cursor_line_stands_twice(&self) -> bool {
         self.two_lists && self.cursor.is_some()
     }
@@ -1209,15 +1209,13 @@ fn run_step(
         return Ok(None);
     }
     if matches!(step, Step::Type(_)) && run.cursor_line_stands_twice {
-        eprintln!("[step] {n} {step:?}: not judged until #2753, the line stands in two lists");
+        eprintln!("[step] {n} {step:?}: not judged, the line stands in two lists");
         return Ok(None);
     }
     let before = run.come_to_rest()?;
     // Only a painted editor gets a letter.
     if matches!(step, Step::Type(_)) && cursor.is_some_and(|uri| !before.lines.contains_key(uri)) {
-        eprintln!(
-            "[step] {n} {step:?}: not judged until #2673, the line with the cursor is off the screen"
-        );
+        eprintln!("[step] {n} {step:?}: not judged, the line with the cursor is off the screen");
         return Ok(None);
     }
     let contents = run.contents()?;
@@ -1603,8 +1601,8 @@ fn the_page_stays_when_the_view_around_it_changes() {
     });
     // Per kind: drawn, judged. And wheels followed by a new width.
     let counts = RefCell::new((BTreeMap::<String, (usize, usize)>::new(), 0usize));
-    // Letters drawn, judged, and left to #2753. The page's two lists hold the
-    // same rows, so every letter for two lists is left to it.
+    // Letters drawn, judged, and not judged for a line in two lists. The page's
+    // two lists hold the same rows, so that is every letter on such a page.
     let letters = Cell::new((0usize, 0usize, 0usize));
     let play = |c: Case| {
         let judged = run_case(&c).map_err(|e| {
@@ -1676,7 +1674,7 @@ fn the_page_stays_when_the_view_around_it_changes() {
     let (kinds, pairs) = counts.into_inner();
     eprintln!(
         "[kinds] (drawn, judged) {kinds:?}; a wheel then a new width: {pairs}; letters \
-         drawn {typed}, judged {seen}, not judged until #2753: {twice}"
+         drawn {typed}, judged {seen}, in two lists: {twice}"
     );
     if let Err(e) = verdict {
         panic!("{e}");
@@ -1691,7 +1689,7 @@ fn the_page_stays_when_the_view_around_it_changes() {
     );
     assert!(
         seen > 0,
-        "none of the {typed} drawn letters was judged; {twice} were left to #2753"
+        "none of the {typed} drawn letters was judged; {twice} were for a line in two lists"
     );
 }
 

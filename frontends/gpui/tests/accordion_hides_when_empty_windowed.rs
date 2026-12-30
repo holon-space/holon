@@ -156,7 +156,8 @@ fn interpret_panel(
     );
     let ctx = RenderContext {
         ..Default::default()
-    }.with_optional_space(Some(space));
+    }
+    .with_optional_space(Some(space));
     let interp = holon_frontend::shadow_builders::build_shadow_interpreter();
     let panel_vm = interp.interpret(&panel_expr, &ctx, &**services);
 
