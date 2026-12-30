@@ -140,7 +140,8 @@ mod tests {
     proptest! {
         /// A row of a text sent before the last one is never shown while a
         /// later text of this editor may still come, and a read is shown only
-        /// when no key came after its last answer.
+        /// when no key came after its last answer. A refused write since the
+        /// last sent text asks no read.
         #[test]
         fn an_earlier_sent_text_never_comes_back(steps in prop::collection::vec(
             prop_oneof![
@@ -154,15 +155,19 @@ mod tests {
             let mut own = OwnWrites::default();
             let mut ticket = None;
             let mut typed: Vec<String> = Vec::new();
+            let mut refused = false;
             for step in steps {
                 match step {
                     Step::Send(n) => {
                         own.sent(text(n));
                         typed.push(text(n));
+                        refused = false;
                     }
                     Step::Answer(ok) if own.open > 0 => {
+                        refused |= !ok;
                         let asked = own.answered(ok);
                         prop_assert!(asked.is_none() || own.open == 0);
+                        prop_assert!(asked.is_none() || !refused, "a refused write asked a read");
                         ticket = asked.or(ticket);
                     }
                     Step::Answer(_) => {}
