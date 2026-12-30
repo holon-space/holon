@@ -148,9 +148,6 @@ pub(crate) const UNDO_RESEED: &str = "undo_reseed";
 /// The `source` of a converge onto the line read after the last answer.
 const OWN_WRITE_READ: &str = "own_write_read";
 
-/// Reads of a line after its last answer, in this process.
-pub static LINE_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 impl EditorView {
     // Renders from many independently-owned pieces of view state; grouping them
     // is a view refactor, not a lint fix.
@@ -903,7 +900,6 @@ impl EditorView {
             .services
             .query_engine()
             .expect("an editor that writes its line has a query engine");
-        LINE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let read = self
             .services
             .runtime_handle()

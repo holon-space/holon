@@ -6,12 +6,16 @@
 //! write has its answer, one read of the line from the store says what the
 //! editor shows.
 
+#[cfg(feature = "pbt")]
 use std::sync::atomic::AtomicU64;
+#[cfg(feature = "pbt")]
 use std::sync::atomic::Ordering;
 
+#[cfg(feature = "pbt")]
 static READS: AtomicU64 = AtomicU64::new(0);
 
 /// How many reads all editors of this process asked for.
+#[cfg(feature = "pbt")]
 pub fn reads_asked() -> u64 {
     READS.load(Ordering::Relaxed)
 }
@@ -71,6 +75,7 @@ impl OwnWrites {
             self.sent.drain(..=at);
         }
         self.reading = true;
+        #[cfg(feature = "pbt")]
         READS.fetch_add(1, Ordering::Relaxed);
         Some(ReadTicket(self.typed))
     }

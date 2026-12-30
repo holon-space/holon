@@ -13,14 +13,13 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use holon_api::EntityUri;
 use holon_frontend::reactive::BuilderServices;
 use holon_gpui::bridge_hold::AnswerHold;
 use holon_gpui::bridge_hold::hold_vocabulary_answers;
-use holon_gpui::views::LINE_READS;
+use holon_frontend::own_writes::reads_asked;
 use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
 use holon_integration_tests::pbt::window_slice::seed::graft_displayed_text_tree;
 use holon_integration_tests::test_environment::TestEnvironment;
@@ -436,7 +435,7 @@ impl Walk<'_> {
 
     fn check(&self, case: &Case) -> Result<(), TestCaseError> {
         eprintln!("[case start] {case:?}");
-        let reads_before = LINE_READS.load(Ordering::SeqCst);
+        let reads_before = reads_asked();
         let win = self.win;
         let n = self.next_id.get();
         self.next_id.set(n + 1);
@@ -661,7 +660,7 @@ impl Walk<'_> {
             "the typed line that is opened again"
         );
         win.blur();
-        let reads = LINE_READS.load(Ordering::SeqCst) - reads_before;
+        let reads = usize::try_from(reads_asked() - reads_before).expect("a count of reads");
         let pauses = lines.len()
             + case.presses.iter().filter(|p| p.stored).count()
             + usize::from(case.close != Close::AtRest)
@@ -700,7 +699,7 @@ impl Walk<'_> {
             .query_engine()
             .expect("a session with SQL");
         let line = lines.last().expect("a line").clone();
-        let reads = LINE_READS.load(Ordering::SeqCst);
+        let reads = reads_asked();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             let read = win
@@ -717,7 +716,7 @@ impl Walk<'_> {
             );
             self.pump();
         }
-        if LINE_READS.load(Ordering::SeqCst) != reads {
+        if reads_asked() != reads {
             eprintln!("[held document] the read came before the hold: not counted");
             return Ok(());
         }
@@ -740,7 +739,7 @@ impl Walk<'_> {
         self.press(Key::Letter('y'), lines, caret)?;
         self.pump();
         let took = start.elapsed();
-        let asked = LINE_READS.load(Ordering::SeqCst) - reads;
+        let asked = reads_asked() - reads;
         let shown = self.shown(&line.id);
         let _holder_gone = end_tx.send(());
         holder
