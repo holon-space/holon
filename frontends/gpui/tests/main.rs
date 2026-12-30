@@ -45,6 +45,7 @@ mod editor_present_row_windowed_letters;
 mod editor_present_row_windowed_steps;
 mod editor_task_keyword_promotion;
 mod editor_trailing_space_echo;
+mod enter_after_blank_windowed;
 mod element_builder_panic_paints_error_windowed;
 mod empty_block_hint_windowed;
 mod empty_line_ends_the_page_windowed;
