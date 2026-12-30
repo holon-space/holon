@@ -903,7 +903,7 @@ impl EditorView {
         let read = self
             .services
             .runtime_handle()
-            .spawn(async move { query.block_editor_source_by_id(&block).await });
+            .spawn(async move { query.block_editor_source_of_authority(&block).await });
         cx.spawn_in(window, async move |this, cx| {
             let read = read.await.expect("the read of a line ran to its end");
             // A closed editor has nothing to show.

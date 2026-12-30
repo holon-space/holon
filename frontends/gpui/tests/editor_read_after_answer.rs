@@ -112,7 +112,7 @@ fn run(title: &'static str, loro: bool) {
                 answer.map_err(|e| TestCaseError::fail(format!("a write is refused: {e:#}")))?;
             }
             let read = runtime
-                .block_on(query.block_editor_source_by_id(&id))
+                .block_on(query.block_editor_source_of_authority(&id))
                 .map_err(|e| TestCaseError::fail(format!("read {id}: {e:#}")))?
                 .ok_or_else(|| TestCaseError::fail(format!("{id} is not in the store")))?;
             reads.set(reads.get() + 1);
@@ -144,7 +144,7 @@ fn run(title: &'static str, loro: bool) {
         }
     }
     let mut runner = TestRunner::new(Config {
-        cases: 32,
+        cases: 128,
         failure_persistence: None,
         ..Config::default()
     });
@@ -166,4 +166,95 @@ fn a_read_after_the_last_answer_sees_the_last_write_with_loro() {
 #[test]
 fn a_read_after_the_last_answer_sees_the_last_write_without_loro() {
     run("Holon-Read-After-Answer-Sql", false);
+}
+/// Pieces of a line whose stored form differs from the typed one: marks,
+/// blanks at the end, line breaks and the task keyword.
+fn arb_line() -> impl Strategy<Value = String> {
+    let piece = prop::sample::select(vec!["ab", " ", "\n", "*b*", "/i/", "[[start]]", "c  "]);
+    (any::<bool>(), prop::collection::vec(piece, 1..6)).prop_map(|(task, pieces)| {
+        let text: String = pieces.concat();
+        if task {
+            format!("{KEYWORD}{text}")
+        } else {
+            text
+        }
+    })
+}
+
+/// At rest, the line read from the Loro document is the line its row brings:
+/// a row after the read must look like the editor's own text.
+#[test]
+fn the_document_gives_the_line_in_the_form_of_its_row() {
+    let booted = boot("Holon-Read-Form-Loro", true);
+    let (runtime, env) = (booted.runtime.clone(), &booted.env);
+    let engine = env.reactive_engine.get().expect("reactive engine").clone();
+    runtime
+        .block_on(graft_displayed_text_tree(&env))
+        .expect("graft the main-panel tree");
+    let query = engine.query_engine().expect("a session with SQL");
+    let next = std::cell::Cell::new(0u32);
+    let compared = std::cell::Cell::new(0u32);
+    let mut runner = TestRunner::new(Config {
+        cases: 64,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let result = runner.run(&arb_line(), |line| {
+        next.set(next.get() + 1);
+        let id = EntityUri::block(&format!("read-form-{}", next.get()));
+        runtime
+            .block_on(env.create_block(id.as_str(), GRAFT_PAGE_ID, START))
+            .map_err(|e| TestCaseError::fail(format!("create {id}: {e:#}")))?;
+        let mut vm = EditorViewModel::new(
+            Vec::new(),
+            Vec::new(),
+            HashMap::from([("id".to_string(), Value::String(id.to_string()))]),
+            "content".into(),
+            String::new(),
+        );
+        let vocabulary = runtime
+            .block_on(vocabulary_for_block(engine.as_ref(), &id))
+            .expect("read the task keywords")
+            .expect("a session with SQL");
+        vm.set_task_vocabulary(vocabulary);
+        let seed = vm.project_authority(START, &[], None);
+        vm.set_buffer_from_authority(&seed, 0);
+        let intent = vm
+            .apply_local_edit(&line)
+            .expect("the editor takes the line")
+            .expect("a changed line sends a write");
+        runtime
+            .block_on(engine.dispatch_intent_awaitable(intent))
+            .map_err(|e| TestCaseError::fail(format!("the write is refused: {e:#}")))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let read = runtime
+                .block_on(query.block_editor_source_of_authority(&id))
+                .map_err(|e| TestCaseError::fail(format!("read {id}: {e:#}")))?
+                .expect("the line is in the document");
+            let mut row = runtime
+                .block_on(query.block_editor_source_by_id(&id))
+                .map_err(|e| TestCaseError::fail(format!("row {id}: {e:#}")))?
+                .expect("the line has a row");
+            row.write_seq = None;
+            if read == row {
+                compared.set(compared.get() + 1);
+                return Ok(());
+            }
+            prop_assert!(
+                std::time::Instant::now() < deadline,
+                "typed {:?}: the document gives {:?}, the row at rest {:?}",
+                line,
+                read,
+                row
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+    eprintln!("[form] {} lines compared", compared.get());
+    booted.shutdown();
+    if let Err(e) = result {
+        panic!("{e}");
+    }
+    assert!(compared.get() > 0, "vacuity: no line compared");
 }

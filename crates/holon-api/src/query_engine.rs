@@ -275,6 +275,17 @@ pub trait QueryEngine: Send + Sync {
         anyhow::bail!("QueryEngine::block_editor_source_by_id not implemented by this impl")
     }
 
+    /// The same columns, read from whoever accepts block writes: once a write
+    /// has its answer, this read holds it. No `write_seq`. `None` when the
+    /// block does not exist.
+    async fn block_editor_source_of_authority(
+        &self,
+        id: &EntityUri,
+    ) -> Result<Option<EditorSource>> {
+        let _ = id;
+        anyhow::bail!("QueryEngine::block_editor_source_of_authority not implemented by this impl")
+    }
+
     /// The `#+TODO:` keywords declared by the document that owns `id` — its
     /// nearest `Page`-tagged ancestor, the block itself included. `None` when
     /// the document declares none, which is the caller's cue to apply the

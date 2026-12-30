@@ -345,6 +345,28 @@ impl QueryEngine for BackendEngine {
         }
     }
 
+    async fn block_editor_source_of_authority(
+        &self,
+        id: &EntityUri,
+    ) -> Result<Option<holon_api::query_engine::EditorSource>> {
+        let Some(block) = self.block_write_authority.block(id).await.map_err(|e| {
+            anyhow::anyhow!("editor-source read of {id} from the write authority: {e}")
+        })?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(holon_api::query_engine::EditorSource {
+            content: Some(block.content),
+            marks: block.marks.unwrap_or_default(),
+            task_state: block
+                .properties
+                .get("task_state")
+                .and_then(|v| v.as_string())
+                .map(str::to_string),
+            write_seq: None,
+        }))
+    }
+
     async fn block_editor_source_by_id(
         &self,
         id: &EntityUri,

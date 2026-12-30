@@ -274,7 +274,7 @@ pub struct BackendEngine {
     op_engine: DispatchingOperationEngine,
     /// Whoever accepts block writes; handed to every `op_engine` this engine
     /// builds.
-    block_write_authority: Arc<dyn holon_core::WriteAuthorityReads>,
+    pub(crate) block_write_authority: Arc<dyn holon_core::WriteAuthorityReads>,
     /// Manages materialized view lifecycle (creation, CDC, querying).
     matview_manager: crate::sync::MatviewManager,
     search: Arc<dyn holon_api::EntitySearch>,
