@@ -16,10 +16,10 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use holon_api::EntityUri;
+use holon_frontend::own_writes::reads_asked;
 use holon_frontend::reactive::BuilderServices;
 use holon_gpui::bridge_hold::AnswerHold;
 use holon_gpui::bridge_hold::hold_vocabulary_answers;
-use holon_frontend::own_writes::reads_asked;
 use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
 use holon_integration_tests::pbt::window_slice::seed::graft_displayed_text_tree;
 use holon_integration_tests::test_environment::TestEnvironment;
@@ -222,6 +222,11 @@ fn fixed_cases() -> Vec<Case> {
                 3,
             ),
             Outside::BetweenLetters(1),
+        ),
+        // Enter after a blank at the end of a new line.
+        outside(
+            case(Open::EnterAtEnd, &[Letter(' '), Enter], 0),
+            Outside::AtRest,
         ),
         // A blank at the end, the last answer, then the next letter.
         Case {
@@ -565,8 +570,9 @@ impl Walk<'_> {
                         );
                         dispatch_hold.release(1, Duration::from_secs(10)).await
                     };
-                    let (outside, release) =
-                        win.runtime.block_on(async { tokio::join!(outside, release) });
+                    let (outside, release) = win
+                        .runtime
+                        .block_on(async { tokio::join!(outside, release) });
                     release.map_err(|e| TestCaseError::fail(format!("release: {e:#}")))?;
                     outside.map_err(|e| {
                         TestCaseError::fail(format!("outside change of {}: {e:#}", line.id))
@@ -689,7 +695,13 @@ impl Walk<'_> {
         };
         let doc = win
             .runtime
-            .block_on(async { store.read().await.get_doc(holon_loro::DocScope::Global).await })
+            .block_on(async {
+                store
+                    .read()
+                    .await
+                    .get_doc(holon_loro::DocScope::Global)
+                    .await
+            })
             .map_err(|e| TestCaseError::fail(format!("the global Loro document: {e:#}")))?;
         let query = win
             .env
@@ -755,7 +767,11 @@ impl Walk<'_> {
             "the window waited {:?} while the Loro document was held",
             took
         );
-        self.check_editor(lines.last().expect("a line"), true, "a key while the document is held")?;
+        self.check_editor(
+            lines.last().expect("a line"),
+            true,
+            "a key while the document is held",
+        )?;
         self.held_reads.set(self.held_reads.get() + 1);
         Ok(())
     }
@@ -1041,7 +1057,10 @@ fn run(title: &'static str, loro: bool) {
             "vacuity: no read was asked while the Loro document was held"
         );
         let too_many = walk.too_many_reads.into_inner();
-        assert!(too_many.is_empty(), "more reads than typing pauses: {too_many:#?}");
+        assert!(
+            too_many.is_empty(),
+            "more reads than typing pauses: {too_many:#?}"
+        );
         walk.typed.into_inner()
     };
     assert!(!typed.is_empty(), "vacuity: no line was typed");
