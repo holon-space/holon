@@ -34,6 +34,8 @@ turso_sqlite.workspace = true
 sqlparser.workspace = true
 gql-transform.workspace = true
 gql-parser.workspace = true
+# turso_core takes branches without `std`; its no-std abort calls core::intrinsics::abort, which nightly removed.
+branches = { version = "0.4", default-features = false, features = ["std"] }
 planted-faults.workspace = true
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
@@ -65,8 +67,6 @@ held-lock-seam = []
 # get the lib's `cfg(test)`) can reach `execute_unguarded`. Downstream crates are
 # unaffected — they never see the feature unless they ask for it.
 [dev-dependencies]
-# turso_core takes branches without `std`; its no-std abort calls core::intrinsics::abort, which nightly removed.
-branches = { version = "0.4", default-features = false, features = ["std"] }
 holon-turso = { path = ".", features = ["unguarded-writes"] }
 planted-faults = { workspace = true, features = ["on"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
