@@ -500,6 +500,159 @@ fn the_surface_reclassifies_when_the_vocabulary_resolves(cx: &mut TestAppContext
     );
 }
 
+/// One event around the late answer about the page's task words.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Late {
+    /// A typed letter; it also ends a composition.
+    Key(char),
+    /// An input method begins a letter.
+    Compose,
+    /// The store has the last typed write, and its row reaches the editor.
+    Stored,
+    Answer,
+}
+
+/// Letters typed before, around and after the late answer. The editor always
+/// shows each letter once and in order; the keyword of a task stands before
+/// them as soon as the answer is there and the row holds the typed letters.
+#[gpui::test]
+fn typed_letters_stay_when_the_answer_about_the_task_words_comes_late(cx: &mut TestAppContext) {
+    use Late::*;
+    use proptest::prelude::*;
+
+    let cx = RefCell::new(cx);
+    let counts = Counts::new(&[
+        "nothing typed before the answer",
+        "the row is older than the letters at the answer",
+        "the row holds the letters at the answer",
+        "the answer while a letter is composed",
+        "a letter after the answer",
+        "the keyword comes with a later row",
+        "the keyword comes when the composed letter is finished",
+    ]);
+    let fixed: Vec<(&str, &str, Vec<Late>)> = vec![
+        ("", "", vec![Key('a'), Key('b'), Key('c'), Answer]),
+        ("", "", vec![Key('a'), Answer, Key('b'), Key('c')]),
+        ("milk", "TODO", vec![Answer, Key('s')]),
+        ("milk", "TODO", vec![Key('a'), Answer, Key('b'), Stored]),
+        ("milk", "TODO", vec![Key('a'), Stored, Answer, Key('b')]),
+        ("milk", "TODO", vec![Compose, Answer, Key('ü')]),
+        ("", "", vec![Key('a'), Compose, Answer, Key('ü'), Key('b')]),
+    ];
+    let event = prop_oneof![
+        4 => proptest::char::range('a', 'f').prop_map(Key),
+        1 => Just(Compose),
+        2 => Just(Stored),
+    ];
+    let drawn = (
+        // Not an empty task line: its editor shows the keyword without a space,
+        // and a letter typed there joins the keyword.
+        prop::sample::select(vec![("", ""), ("milk", ""), ("milk", "TODO")]),
+        proptest::collection::vec(event, 0..7),
+        any::<prop::sample::Index>(),
+    )
+        .prop_map(|((content, keyword), mut events, at)| {
+            let at = at.index(events.len() + 1);
+            events.insert(at, Answer);
+            (content, keyword, events)
+        });
+    run_part(
+        "late answer",
+        fixed,
+        drawn,
+        96,
+        &counts,
+        |(content, keyword, events)| {
+            let mut cx = cx.borrow_mut();
+            let (engine, release) = support::DeclaresNothingQueryEngine::gated();
+            let mut release = Some(release);
+            let data = Mutable::new(tasked_row(content, keyword));
+            let services = TestServices::with_query_engine(Arc::new(engine));
+            let (entity, vcx, services) = mount_editor_with(&mut cx, &data, services);
+            let input = entity.read_with(vcx, |ev, _| ev.input_entity().clone());
+            input.update_in(vcx, |s, _, cx| s.set_cursor_offset(content.len(), cx));
+
+            let (mut text, mut composing) = (content.to_string(), false);
+            let (mut typed, mut stored) = (0, 0);
+            let (mut keyword_shown, mut keyword_waits) = (false, false);
+            for event in events {
+                match event {
+                    Key(c) => {
+                        type_char(vcx, &entity, &c.to_string());
+                        text.push(*c);
+                        composing = false;
+                        typed += 1;
+                        if release.is_none() {
+                            counts.hit("a letter after the answer");
+                        }
+                    }
+                    Compose if !composing => {
+                        marked(vcx, &entity, "u");
+                        composing = true;
+                    }
+                    Compose => {}
+                    Stored => {
+                        if let Some(write) = services.recorded_intents().last() {
+                            let value = write.params["value"].as_string().expect("a text");
+                            let seq = write.params["write_seq"].as_i64().expect("a number");
+                            let value = value.strip_prefix("TODO ").unwrap_or(value);
+                            data.set(seq_row(Some(value), keyword, seq));
+                            vcx.run_until_parked();
+                            stored = typed;
+                        }
+                    }
+                    Answer => {
+                        let release = release.take().expect("one answer");
+                        release.send(()).expect("the editor waits for the answer");
+                        vcx.run_until_parked();
+                        counts.hit(match () {
+                            _ if composing => "the answer while a letter is composed",
+                            _ if typed == 0 => "nothing typed before the answer",
+                            _ if stored < typed => {
+                                "the row is older than the letters at the answer"
+                            }
+                            _ => "the row holds the letters at the answer",
+                        });
+                    }
+                }
+                let taken = release.is_none() && stored == typed && !keyword.is_empty();
+                if !composing && (taken || keyword_waits) {
+                    if !keyword_shown && matches!(event, Stored) {
+                        counts.hit("the keyword comes with a later row");
+                    }
+                    if !keyword_shown && keyword_waits {
+                        counts.hit("the keyword comes when the composed letter is finished");
+                    }
+                    keyword_shown = true;
+                }
+                keyword_waits = composing && (taken || keyword_waits);
+                // The person's own letters never take a shown keyword away. A
+                // composed letter over an answer that waits brings it along.
+                let shown = visible(vcx, &entity);
+                let letters = if composing {
+                    format!("{text}u")
+                } else {
+                    text.clone()
+                };
+                let with_keyword = format!("{keyword} {letters}");
+                prop_assert!(
+                    shown == letters && !keyword_shown
+                        || !keyword.is_empty() && release.is_none() && shown == with_keyword,
+                    "after {:?} the editor shows {:?}, typed {:?}, the keyword is due: {}",
+                    event,
+                    shown,
+                    letters,
+                    keyword_shown
+                );
+                keyword_shown |= shown == with_keyword;
+            }
+            vcx.update(|window, _| window.remove_window());
+            vcx.run_until_parked();
+            Ok(())
+        },
+    );
+}
+
 // ── Cell-attached (Loro / Full) arm ──────────────────────────────────────
 
 /// A `Cell<String>` over an in-memory string — enough to make `EditorView`

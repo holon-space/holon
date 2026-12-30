@@ -39,6 +39,7 @@ mod editor_ime_commit_sequence;
 mod editor_ime_deferred_replay;
 mod editor_present_row_windowed;
 mod editor_present_row_windowed_enter;
+mod editor_present_row_windowed_late_answer;
 mod editor_present_row_windowed_letters;
 mod editor_present_row_windowed_steps;
 mod editor_task_keyword_promotion;

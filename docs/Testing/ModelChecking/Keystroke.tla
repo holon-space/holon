@@ -280,6 +280,28 @@ DeliverEcho ==
            /\ UNCHANGED <<nk, home, stopped, focus, mounted, clock, queue, hold, create, born, ex,
                           sc, ss, st, pch, pv, extDone, extHome, sop, moved, snap>>
 
+\* The late answer about the task words: not drawn, unless a cfg replaces this
+\* by Ruled (it follows the echo rule) or Overwrites (it takes the row unseen).
+LateAnswer == "none"
+Ruled == "ruled"
+Overwrites == "overwrites"
+
+\* The answer about the task words of the page comes, and the editor takes the
+\* row it has now once more. The row cell has each stored row at once, also
+\* one that is still in transit to the editor.
+\* Models: frontends/gpui/src/views/editor_view.rs:EditorView::follow_row
+AnswerWords ==
+    /\ LateAnswer # "none" /\ mounted /\ ex[focus]
+    /\ LET c == sc[focus]
+           s == RowSeq(ss[focus])
+           d == IF LateAnswer = "overwrites" THEN "Converge" ELSE Decide(buf, c, s, last)
+       IN /\ dec' = d
+          /\ buf' = IF d = "Converge" THEN c ELSE buf
+          /\ base' = IF d \in {"Converge", "AdoptBaseline"} THEN c ELSE base
+          /\ last' = IF d \in {"InSync", "AdoptBaseline", "Converge"} THEN Max(last, s) ELSE last
+    /\ UNCHANGED <<nk, home, stopped, focus, mounted, clock, queue, hold, create, born, ex, sc,
+                   ss, st, ech, pch, pv, extDone, extHome, sop, moved, snap>>
+
 \* A focus leave: the pending text goes to the store before the editor goes.
 \* Models: crates/holon-frontend/src/editor_view_model.rs:EditorViewModel::on_blur
 FlushOf(b) ==
@@ -529,6 +551,7 @@ DeliverPanel ==
 Next ==
     \/ Type
     \/ DeliverEcho
+    \/ AnswerWords
     \/ BlurAway
     \/ Structural
     \/ FollowFocus

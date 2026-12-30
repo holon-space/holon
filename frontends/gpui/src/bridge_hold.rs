@@ -85,6 +85,51 @@ pub(crate) async fn wait_while_held(row: &EntityUri) {
     }
 }
 
+static ANSWER_HOLD: Mutex<Option<Gate>> = Mutex::new(None);
+
+/// Shut until [`AnswerHold::open`] or drop: no editor takes the answer about
+/// the task words of its page.
+#[must_use = "dropping the hold opens it"]
+pub struct AnswerHold {
+    gate: Gate,
+}
+
+/// Hold the answers of all editors, also of those that open later.
+pub fn hold_vocabulary_answers() -> AnswerHold {
+    let gate = Gate {
+        opened: Mutable::new(false),
+        engaged: Arc::default(),
+    };
+    let previous = ANSWER_HOLD.lock().unwrap().replace(gate.clone());
+    assert!(previous.is_none(), "the answers already have a hold");
+    AnswerHold { gate }
+}
+
+impl AnswerHold {
+    /// Whether an answer waits on the hold.
+    pub fn engaged(&self) -> bool {
+        self.gate.engaged.load(Ordering::SeqCst)
+    }
+
+    pub fn open(self) {}
+}
+
+impl Drop for AnswerHold {
+    fn drop(&mut self) {
+        ANSWER_HOLD.lock().unwrap().take();
+        self.gate.opened.set(true);
+    }
+}
+
+/// Waits while the answers have a shut hold.
+pub(crate) async fn wait_while_answers_held() {
+    let gate = ANSWER_HOLD.lock().unwrap().clone();
+    if let Some(gate) = gate {
+        gate.engaged.store(true, Ordering::SeqCst);
+        gate.opened.signal().wait_for(true).await;
+    }
+}
+
 /// Waits while a row that `diff` writes has a shut hold.
 pub(crate) async fn wait_while_diff_held(diff: &VecDiff<Arc<ReactiveViewModel>>) {
     for row in &diff_rows(diff) {

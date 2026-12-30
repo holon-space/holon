@@ -1,0 +1,509 @@
+//! A person opens a line, with Enter or with a click, and types on. The answer
+//! about the task words of the page comes at a drawn moment between the keys.
+//! Each letter stands once, in its order and in its line, on the screen and in
+//! the store, and also after the app was closed and started again.
+//!
+//! The person waits for the first drawing of a new line before the next key:
+//! what happens to a key before it is not judged here (part 2 of #2690).
+//!
+//! The session saves typed text as the app does, without a text cell. A settle
+//! waits for the answer, so nothing settles while the answer is held.
+
+use std::cell::Cell;
+use std::cell::RefCell;
+use std::time::Duration;
+
+use holon_api::EntityUri;
+use holon_frontend::reactive::BuilderServices;
+use holon_gpui::bridge_hold::AnswerHold;
+use holon_gpui::bridge_hold::hold_vocabulary_answers;
+use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
+use holon_integration_tests::pbt::window_slice::seed::graft_displayed_text_tree;
+use holon_integration_tests::test_environment::TestEnvironment;
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseError;
+
+use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::Pump;
+use crate::pbt_harness::settle::pump_parks;
+use crate::pbt_harness::settle::wait_until;
+use crate::pbt_harness::window::Booted;
+use crate::pbt_harness::window::Counts;
+use crate::pbt_harness::window::TEXT_PAD;
+use crate::pbt_harness::window::Win;
+use crate::pbt_harness::window::boot;
+use crate::pbt_harness::window::painted;
+use crate::pbt_harness::window::run_part;
+use crate::pbt_harness::window::set_block_field;
+use crate::pbt_harness::window::text_box;
+
+const WIDTH: f32 = 700.0;
+/// All lines of all cases stay in view.
+const HEIGHT: f32 = 4000.0;
+const CASES: u32 = 8;
+const TEXT: &str = "alphabeta";
+const PASTED: &str = "pq";
+
+const SITUATIONS: &[&str] = &[
+    "Enter at the end",
+    "Enter inside the text",
+    "a click on a line",
+    "a click on a task line",
+    "the answer before the first key",
+    "the answer between two keys",
+    "the answer after the last key",
+    "a second Enter",
+    "a Backspace",
+    "a paste",
+    "the next key waits for the store",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Open {
+    EnterAtEnd,
+    EnterInside,
+    Click,
+    ClickTask,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Key {
+    Letter(char),
+    Enter,
+    Backspace,
+    Paste,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    key: Key,
+    /// The next key comes only when the store holds this one.
+    stored: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Case {
+    open: Open,
+    presses: Vec<Press>,
+    /// The answer comes after this many presses.
+    answer: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Line {
+    id: EntityUri,
+    text: String,
+    keyword: &'static str,
+}
+
+fn case(open: Open, keys: &[Key], answer: usize) -> Case {
+    let press = |key| Press { key, stored: false };
+    Case {
+        open,
+        presses: keys.iter().copied().map(press).collect(),
+        answer,
+    }
+}
+
+fn fixed_cases() -> Vec<Case> {
+    use Key::*;
+    let mut stored_first = case(Open::ClickTask, &[Letter('v'), Letter('w')], 1);
+    stored_first.presses[0].stored = true;
+    vec![
+        case(
+            Open::EnterAtEnd,
+            &[Letter('v'), Letter('w'), Letter('x')],
+            2,
+        ),
+        case(Open::EnterAtEnd, &[Letter('v'), Letter('w')], 2),
+        case(Open::EnterInside, &[Letter('v'), Paste, Letter('w')], 1),
+        case(Open::Click, &[Letter('v'), Backspace, Letter('w')], 1),
+        case(
+            Open::EnterAtEnd,
+            &[Letter('v'), Enter, Letter('w'), Letter('x')],
+            3,
+        ),
+        case(Open::EnterInside, &[Letter('v'), Letter('w')], 0),
+        case(Open::ClickTask, &[Letter('v'), Letter('w')], 1),
+        case(Open::ClickTask, &[Letter('v')], 1),
+        stored_first,
+    ]
+}
+
+fn arb_case() -> impl Strategy<Value = Case> {
+    let open = prop::sample::select(vec![
+        Open::EnterAtEnd,
+        Open::EnterInside,
+        Open::Click,
+        Open::ClickTask,
+    ]);
+    let key = prop_oneof![
+        5 => proptest::char::range('r', 'z').prop_map(Key::Letter),
+        1 => Just(Key::Enter),
+        1 => Just(Key::Backspace),
+        1 => Just(Key::Paste),
+    ];
+    let press = (key, prop::bool::weighted(0.25)).prop_map(|(key, stored)| Press { key, stored });
+    (
+        open,
+        proptest::collection::vec(press, 1..7),
+        any::<prop::sample::Index>(),
+    )
+        .prop_map(|(open, presses, at)| Case {
+            open,
+            answer: at.index(presses.len() + 1),
+            presses,
+        })
+}
+
+/// `(content, task_state)` of a stored line.
+fn stored(
+    runtime: &tokio::runtime::Runtime,
+    app: &TestEnvironment,
+    id: &EntityUri,
+) -> Option<(String, String)> {
+    let rows = runtime
+        .block_on(app.query_sql(&format!(
+            "SELECT content, json_extract(properties, '$.task_state') AS task_state FROM \
+             block_raw WHERE id = '{id}'"
+        )))
+        .unwrap_or_else(|e| panic!("read {id}: {e:#}"));
+    let row = rows.first()?;
+    let field = |key: &str| {
+        row.get(key)
+            .and_then(|v| v.as_string())
+            .unwrap_or_default()
+            .to_string()
+    };
+    Some((field("content"), field("task_state")))
+}
+
+fn lines_are_stored(
+    runtime: &tokio::runtime::Runtime,
+    app: &TestEnvironment,
+    lines: &[Line],
+    when: &str,
+) -> Result<(), String> {
+    for line in lines {
+        let wanted = Some((line.text.clone(), line.keyword.to_string()));
+        let there = stored(runtime, app, &line.id);
+        if there != wanted {
+            return Err(format!(
+                "{when} the store holds {there:?} for {}, typed was {wanted:?}",
+                line.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct Walk<'a> {
+    win: &'a Win<'a>,
+    counts: Counts,
+    next_id: Cell<u32>,
+    /// The lines of the finished cases, for the check after the next start.
+    typed: RefCell<Vec<Line>>,
+}
+
+impl Walk<'_> {
+    fn pump(&self) {
+        let app = self.win.app.borrow();
+        assert!(
+            pump_parks(|go_on| Pump::run_until_parked(&**app, go_on)),
+            "a window task wakes itself on every poll"
+        );
+        self.win.bounds.flush();
+    }
+
+    /// Pump until `ready`, for a state in which the answer may be held.
+    fn until(&self, what: &str, ready: impl Fn() -> bool) -> Result<(), TestCaseError> {
+        let engine = self.win.env.reactive_engine.get().expect("reactive engine");
+        let reached = wait_until(
+            &**self.win.app.borrow(),
+            engine.ui_watermark(),
+            &mut || self.pump(),
+            &mut || ready(),
+            HANG_DEADLINE.at_most(Duration::from_secs(20)),
+        );
+        prop_assert!(reached, "hang guard: {}", what);
+        Ok(())
+    }
+
+    /// The line with the cursor, once its editor is drawn with the focus.
+    fn ready_editor(&self, other_than: Option<&EntityUri>) -> Result<EntityUri, TestCaseError> {
+        let ready = || {
+            let id = self.win.focused().filter(|id| Some(id) != other_than)?;
+            let els = self.win.elements();
+            let has_focus = painted(&els, &id, "editable_text")?.focused == Some(true);
+            has_focus.then_some(id)
+        };
+        self.until("no new editor has the focus", || ready().is_some())?;
+        Ok(ready().expect("it was ready"))
+    }
+
+    fn shown(&self, id: &EntityUri) -> Option<String> {
+        text_box(&self.win.elements(), id).and_then(|el| el.displayed_text.clone())
+    }
+
+    /// The open editor shows the typed text; the keyword of a task may stand
+    /// before it once the answer is there.
+    fn check_editor(&self, line: &Line, answered: bool, after: &str) -> Result<(), TestCaseError> {
+        let shown = self.shown(&line.id);
+        let with_keyword = format!("{} {}", line.keyword, line.text);
+        prop_assert!(
+            shown.as_deref() == Some(line.text.as_str())
+                || answered && !line.keyword.is_empty() && shown == Some(with_keyword),
+            "after {} the editor shows {:?}, typed was {:?}",
+            after,
+            shown,
+            line.text
+        );
+        Ok(())
+    }
+
+    fn check(&self, case: &Case) -> Result<(), TestCaseError> {
+        let win = self.win;
+        let n = self.next_id.get();
+        self.next_id.set(n + 1);
+        let name = format!("late-{n}");
+        win.runtime
+            .block_on(win.env.create_block(&name, GRAFT_PAGE_ID, TEXT))
+            .unwrap_or_else(|e| panic!("graft {name}: {e:#}"));
+        let keyword = if case.open == Open::ClickTask {
+            set_block_field(win.runtime, win.env, &name, "task_state", "TODO");
+            "TODO"
+        } else {
+            ""
+        };
+        win.settle();
+        let els = win.rows_painted(&[name.as_str()], None, WIDTH);
+        let mut lines = vec![Line {
+            id: EntityUri::block(&name),
+            text: TEXT.to_string(),
+            keyword,
+        }];
+        let mut caret = TEXT.len();
+
+        let split_at = match case.open {
+            Open::EnterAtEnd => Some(TEXT.len()),
+            Open::EnterInside => Some(5),
+            Open::Click | Open::ClickTask => None,
+        };
+        if let Some(at) = split_at {
+            win.edit(&name, WIDTH);
+            win.key("home");
+            (0..at).for_each(|_| win.key("right"));
+            win.settle();
+            caret = at;
+        }
+        let mut hold = Some(hold_vocabulary_answers());
+        if split_at.is_some() {
+            self.enter(&mut lines, &mut caret)?;
+        } else {
+            let read = win.text_rect(&els, &name, WIDTH);
+            win.click_without_settle(read.x + TEXT_PAD + 4.0, read.y + 2.0);
+            self.ready_editor(None)?;
+            win.key("end");
+        }
+        let held = hold.as_ref().expect("the hold is shut");
+        self.until("no answer came to the hold", || held.engaged())?;
+        self.counts.hit(match case.open {
+            Open::EnterAtEnd => "Enter at the end",
+            Open::EnterInside => "Enter inside the text",
+            Open::Click => "a click on a line",
+            Open::ClickTask => "a click on a task line",
+        });
+
+        // The answer follows its key with nothing between them, so the row
+        // still has the text from before the key, unless the key waited for the
+        // store.
+        self.answer_at(0, case, &mut hold, &lines)?;
+        for (i, press) in case.presses.iter().enumerate() {
+            self.press(press.key, &mut lines, &mut caret)?;
+            if !press.stored {
+                self.answer_at(i + 1, case, &mut hold, &lines)?;
+            }
+            self.pump();
+            let line = lines.last().expect("a line");
+            if press.stored {
+                self.until("a key did not come to the store", || {
+                    stored(win.runtime, win.env, &line.id)
+                        .is_some_and(|(text, _)| text == line.text)
+                })?;
+                self.pump();
+                self.counts.hit("the next key waits for the store");
+            }
+            self.check_editor(line, hold.is_none(), &format!("key {i}"))?;
+            if press.stored {
+                self.answer_at(i + 1, case, &mut hold, &lines)?;
+            }
+        }
+
+        win.settle();
+        self.check_editor(lines.last().expect("a line"), true, "all is at rest")?;
+        win.blur();
+        for line in &lines {
+            let shown = self.shown(&line.id);
+            prop_assert_eq!(shown.as_ref(), Some(&line.text), "the closed {}", line.id);
+        }
+        lines_are_stored(win.runtime, win.env, &lines, "after the typing")
+            .map_err(TestCaseError::fail)?;
+        // With Loro the stored row has no write number, so an editor that is
+        // typed into before the answer shows the keyword only when it opens
+        // again.
+        if let Some(task) = lines.iter().find(|line| !line.keyword.is_empty()) {
+            win.edit(task.id.id(), WIDTH);
+            prop_assert_eq!(
+                self.shown(&task.id),
+                Some(format!("{} {}", task.keyword, task.text)),
+                "the task line that is opened again"
+            );
+            win.blur();
+        }
+        self.typed.borrow_mut().extend(lines);
+        Ok(())
+    }
+
+    /// Open the hold if the answer comes after `keys` keys.
+    fn answer_at(
+        &self,
+        keys: usize,
+        case: &Case,
+        hold: &mut Option<AnswerHold>,
+        lines: &[Line],
+    ) -> Result<(), TestCaseError> {
+        if keys != case.answer {
+            return Ok(());
+        }
+        hold.take().expect("one answer").open();
+        self.pump();
+        self.counts.hit(match keys {
+            0 => "the answer before the first key",
+            _ if keys == case.presses.len() => "the answer after the last key",
+            _ => "the answer between two keys",
+        });
+        let line = lines.last().expect("a line");
+        self.check_editor(line, true, &format!("the answer after {keys} keys"))
+    }
+
+    /// Enter cuts the last line at the caret; the caret goes to the new line.
+    fn enter(&self, lines: &mut Vec<Line>, caret: &mut usize) -> Result<(), TestCaseError> {
+        let old = lines.last_mut().expect("a line");
+        let tail = old.text.split_off(*caret);
+        self.win.key("enter");
+        let id = self.ready_editor(Some(&old.id))?;
+        lines.push(Line {
+            id,
+            text: tail,
+            keyword: "",
+        });
+        *caret = 0;
+        Ok(())
+    }
+
+    fn press(
+        &self,
+        key: Key,
+        lines: &mut Vec<Line>,
+        caret: &mut usize,
+    ) -> Result<(), TestCaseError> {
+        let line = lines.last_mut().expect("a line");
+        match key {
+            // At the start of a line these two join it with the line above or
+            // open a line above it: no key goes into an editor that waits.
+            Key::Enter | Key::Backspace if *caret == 0 => return Ok(()),
+            // What a cut does with a keyword is the subject of
+            // `editor_present_row_windowed_enter`.
+            Key::Enter if !line.keyword.is_empty() => return Ok(()),
+            Key::Enter => {
+                self.counts.hit("a second Enter");
+                return self.enter(lines, caret);
+            }
+            Key::Letter(c) => {
+                self.win.key(&c.to_string());
+                line.text.insert(*caret, c);
+                *caret += 1;
+            }
+            Key::Paste => {
+                self.win.app.borrow_mut().update(|cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(PASTED.into()))
+                });
+                self.win.key("secondary-v");
+                line.text.insert_str(*caret, PASTED);
+                *caret += PASTED.len();
+                self.counts.hit("a paste");
+            }
+            Key::Backspace => {
+                self.win.key("backspace");
+                *caret -= 1;
+                line.text.remove(*caret);
+                self.counts.hit("a Backspace");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn run(title: &'static str, loro: bool) {
+    let Booted {
+        mut app,
+        runtime,
+        mut env,
+        rebind,
+        window,
+        bounds,
+    } = boot(title, loro);
+    let engine = env.reactive_engine.get().expect("reactive engine");
+    assert!(
+        !engine.cell_registry_wired(),
+        "the session types as the app does, without a text cell"
+    );
+    runtime
+        .block_on(graft_displayed_text_tree(&env))
+        .expect("graft the main-panel tree");
+    let part = if loro { "with Loro" } else { "without Loro" };
+    let typed = {
+        let win = Win {
+            app: RefCell::new(&mut app),
+            window,
+            bounds: &bounds,
+            runtime: &runtime,
+            env: &env,
+        };
+        win.resize(WIDTH, HEIGHT);
+        let walk = Walk {
+            win: &win,
+            counts: Counts::new(SITUATIONS),
+            next_id: Cell::new(0),
+            typed: RefCell::new(Vec::new()),
+        };
+        run_part(part, fixed_cases(), arb_case(), CASES, &walk.counts, |c| {
+            walk.check(c)
+        });
+        walk.typed.into_inner()
+    };
+    assert!(!typed.is_empty(), "vacuity: no line was typed");
+
+    drop(rebind);
+    app.update(|cx| cx.shutdown());
+    app.run_until_parked();
+    std::mem::forget(app);
+    runtime.block_on(async {
+        env.stop_app().await.expect("the app closes");
+        env.start_app(true).await.expect("the app starts again");
+    });
+    let after = lines_are_stored(&runtime, &env, &typed, "after the next start");
+    std::mem::forget(env);
+    after.unwrap_or_else(|e| panic!("{part}: {e}"));
+    eprintln!("[restart] {part}: {} lines are as typed", typed.len());
+}
+
+#[test]
+fn letters_typed_around_a_late_answer_stay_with_loro() {
+    run("Holon-Late-Answer-Loro", true);
+}
+
+#[test]
+fn letters_typed_around_a_late_answer_stay_without_loro() {
+    run("Holon-Late-Answer-Sql", false);
+}

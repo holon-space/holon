@@ -29,8 +29,8 @@ Cell mode (Loro) is a follow-up card (draft at the end).
      trimmed content, and `split_block` refuses it.
   4. A key typed after Backspace-at-0 and before focus moves writes to the
      deleted block; the write fails and the key is lost.
-- Replays: 8 of the 15 keystroke bugs are design variants of the spec; each
-  violates a user-level property. 7 are not expressible; each names why and
+- Replays: a keystroke bug that is a design variant of the spec violates a
+  user-level property there. Each bug that is not expressible names why and
   the test that covers it.
 - Conformance: a PBT drives the real `EditorViewModel`,
   `evaluate_data_sync_echo` and `TypedWrites`, and tla-checker replays every
@@ -85,6 +85,7 @@ looks at their text.
 |---|---|
 | `Type` (via `LocalEdit`) | `EditorViewModel::apply_local_edit`, SqlOnly arm; `EditorView` Change arm dispatches at once |
 | `DeliverEcho` (via `Decide`) | `evaluate_data_sync_echo`, `converge_from_data_sync`, `set_buffer_from_authority` |
+| `AnswerWords` (off while `LateAnswer` is "none") | `EditorView::follow_row`, called when the answer about the task words of the page comes |
 | `BlurAway` (via `FlushOf`) | `EditorViewModel::on_blur` |
 | `Structural` | `dispatch_structural_key`, `chord_commit_intent` |
 | `FollowFocus` | `apply_structural_focus`, a new `EditorViewModel` seeded from the row |
@@ -196,6 +197,7 @@ config has `External = "none"`, so `ExternalWriteKept` is no row there.
 |---|---|---|---|---|---|
 | `main` | current, 3 keys, one trailing whitespace key, chord, blur | holds | n/a (no external write) | holds | holds |
 | `innerspace` | current, as `main` with the whitespace key inside the text | holds | n/a (no external write) | holds | holds |
+| `answer` | as `main`, and the answer about the task words comes at any time | holds | n/a (no external write) | holds | holds |
 | `quiet` | current, external write after the last key | holds | holds | holds | holds |
 | `split` | current, Enter at the end, no whitespace key | holds | n/a (no external write) | holds | holds |
 | `birth` | current, the first key births the block | holds | n/a (no external write) | holds | holds |
@@ -292,10 +294,10 @@ external write comes after a key was typed and lands before it.
     only caller of `write_seq::next` outside tests. A second writer that
     stamps its writes would open it.
 
-## Replays of the 15 keystroke bugs
+## Replays of the keystroke bugs
 
-The gap-table query of the contract sheet gives the same 15 entries at the
-base. Entries after the table: one keyword hit,
+The gap-table query of the contract sheet gives the same entries at its
+base, all but 2026-12-29. Entries after the table: one keyword hit,
 2026-11-24-main-view-bump-after-last-frame-leaves-chrome-stale (navigation
 chrome, out of scope). Logs: below the table.
 
@@ -309,6 +311,7 @@ chrome, out of scope). Logs: below the table.
 | 2026-08-17-editor-drops-external-write-with-no-write-seq | `r_noseq`: `SeqColumn = FALSE` | NoLostKeystroke, ExternalWriteKept | ExternalWriteKept: state 9 stores the external text, state 12 decides DropNoSeq on its echo |
 | 2026-10-01-first-keystroke-into-a-slot-races-the-detached-create | `r_detached`: `Born = "detached"` | NoLostKeystroke | state 4 applies the key to a missing row (matches no row), state 5 creates the row empty |
 | 2026-10-04-slash-command-strip-drops-a-key-queued-behind-enter | `r_strip`: `Strip = "spawn"` | NoLostKeystroke, MonotoneViews | state 8 applies the strip from the text read at Enter ("1") after key 2 was typed: key 2 leaves the buffer and the store |
+| 2026-12-29-late-task-words-answer-writes-old-text-over-typed-letters | `r_answer`: `LateAnswer <- Overwrites` | NoLostKeystroke, MonotoneViews | MonotoneViews: a key is typed, the row still has the text before it, and `AnswerWords` puts that text into the editor: the key leaves the editor |
 | 2026-07-10-editor-buffer-goes-stale-after-join | not expressible: cell-attached editor | - | covered by `cell_editor_converges_only_on_focus_gain`, `no_cell_editor_keeps_full_backstop` (`frontends/gpui/src/render/builders/editable_text.rs`) and `cell_authority_reflects_merged_content_after_external_join` (`crates/holon-frontend/src/editor_view_model.rs`); cell-mode card |
 | 2026-07-13-live-edit-link-marks-wiped-blur | not expressible: inline marks are not modelled | - | `crates/holon/tests/live_edit_link_marks.rs` |
 | 2026-07-13-martin-live-report-reproduced-dogfood-typed | not expressible: inline marks (the same defect) | - | `crates/holon/tests/live_edit_link_marks.rs` |

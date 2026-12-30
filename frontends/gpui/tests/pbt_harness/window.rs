@@ -271,6 +271,11 @@ impl Win<'_> {
     }
 
     pub(crate) fn click(&self, x: f32, y: f32) {
+        self.click_without_settle(x, y);
+        self.settle();
+    }
+
+    pub(crate) fn click_without_settle(&self, x: f32, y: f32) {
         use gpui::InputEvent;
         let position = gpui::Point {
             x: gpui::px(x),
@@ -304,7 +309,18 @@ impl Win<'_> {
                 })
                 .expect("window alive for a click")
         });
-        self.settle();
+    }
+
+    pub(crate) fn key(&self, k: &str) {
+        let ks = gpui::Keystroke::parse(k).unwrap_or_else(|e| panic!("key {k:?}: {e:?}"));
+        let window = self.window;
+        self.app.borrow_mut().update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_keystroke(ks.clone(), cx)
+                })
+                .expect("the window is alive for a key")
+        });
     }
 
     pub(crate) fn layout(&self, el: &RenderedElement) -> holon_frontend::geometry::Rect {

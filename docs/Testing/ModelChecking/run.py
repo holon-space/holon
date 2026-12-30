@@ -651,6 +651,9 @@ KEYSTROKE = {
                                    "NoLostKeystroke"),
     "Keystroke_r_strip": replay("2026-10-04-slash-command-strip-drops-a-key-queued-behind-enter",
                                 "NoLostKeystroke", "MonotoneViews"),
+    "Keystroke_r_answer": replay("2026-12-29-late-task-words-answer-writes-old-text-over-typed-letters",
+                                 "NoLostKeystroke", "MonotoneViews"),
+    "Keystroke_answer": keystroke_rows(),
     "Keystroke_queue": keystroke_rows(witnesses=[
         ("NothingWaits", "NoLostKeystroke"), ("NoKeysJoin", "NoLostKeystroke"),
         ("NoStaleEcho", "NoLostKeystroke"), ("NoAdoptBaseline", "NoLostKeystroke")]),

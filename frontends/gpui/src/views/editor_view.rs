@@ -275,10 +275,8 @@ impl EditorView {
             let services_for_vocab = services.clone();
             let block_for_vocab = row_uri.clone();
             let ctrl_for_vocab = controller.clone();
-            // The editor is not seated for typing until this task ends: a key
-            // typed before then commits on the vocabulary-free channel, and the
-            // converge below rewrites the buffer. The watermark owes the check
-            // until the task drops it.
+            // A key typed before this task ends commits on the vocabulary-free
+            // channel. The watermark owes the check until the task drops it.
             let vocabulary_check = services.ui_watermark().map(|watermark| {
                 watermark.register_check(format!("task vocabulary of {row_uri}"), || true)
             });
@@ -289,6 +287,7 @@ impl EditorView {
                     &block_for_vocab,
                 )
                 .await;
+                crate::bridge_hold::wait_while_answers_held().await;
                 let vocabulary = match vocabulary {
                     Ok(Some(v)) => v,
                     // No query capability: nothing to read, so the surface
@@ -330,8 +329,7 @@ impl EditorView {
                                 else {
                                     return;
                                 };
-                                let (target, _) = this.surface_of(&row);
-                                this.converge_to("vocabulary_resolved", &target, window, cx);
+                                this.follow_row("vocabulary_resolved", &row, window, cx);
                             });
                         });
                     }
@@ -683,18 +681,7 @@ impl EditorView {
                     for window_handle in cx.windows() {
                         let _ = window_handle.update(cx, |_, window, cx| {
                             view.update(cx, |this, cx| {
-                                // The echo rule runs in the VM against the
-                                // surface: a row older than the typed letters
-                                // changes nothing, the next row carries them.
-                                let (surface, write_seq) = this.surface_of(&row);
-                                let directive = this
-                                    .controller
-                                    .lock()
-                                    .unwrap()
-                                    .converge_from_data_sync(surface, write_seq);
-                                if let Some(directive) = directive {
-                                    this.converge_or_defer("data_sync", directive, window, cx);
-                                }
+                                this.follow_row("data_sync", &row, window, cx);
                             });
                         });
                     }
@@ -739,6 +726,26 @@ impl EditorView {
         let just_blurred = !is_focused && prev;
         self.prev_focused.set(is_focused);
         (just_focused, just_blurred)
+    }
+
+    /// Show a version of the row under the echo rule of the VM: a row older
+    /// than the typed letters changes nothing, the next row carries them.
+    fn follow_row(
+        &mut self,
+        source: &'static str,
+        row: &DataRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (surface, write_seq) = self.surface_of(row);
+        let directive = self
+            .controller
+            .lock()
+            .unwrap()
+            .converge_from_data_sync(surface, write_seq);
+        if let Some(directive) = directive {
+            self.converge_or_defer(source, directive, window, cx);
+        }
     }
 
     /// Apply a convergence `ConvergeDirective` now, or defer it on the view

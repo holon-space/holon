@@ -808,15 +808,7 @@ impl Probe<'_> {
     }
 
     fn key(&self, k: &str) {
-        let ks = gpui::Keystroke::parse(k).unwrap_or_else(|e| panic!("key {k:?}: {e:?}"));
-        let window = self.win.window;
-        self.win.app.borrow_mut().update(|cx| {
-            window
-                .update(cx, |_, window, cx| {
-                    window.dispatch_keystroke(ks.clone(), cx)
-                })
-                .expect("the window is alive for a key")
-        });
+        self.win.key(k);
     }
 
     fn type_text(&self, text: &str) {
