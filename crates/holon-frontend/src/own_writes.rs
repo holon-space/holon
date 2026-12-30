@@ -95,6 +95,11 @@ impl OwnWrites {
         true
     }
 
+    /// A sent write has no answer yet.
+    pub fn waiting(&self) -> bool {
+        self.open > 0
+    }
+
     /// A write since the last sent text was refused.
     pub fn refused(&self) -> bool {
         self.refused

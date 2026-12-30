@@ -881,6 +881,28 @@ impl EditorView {
                     .unwrap()
                     .own_writes()
                     .answered(answer.is_ok());
+                let enter = {
+                    let mut vm = this.controller.lock().unwrap();
+                    if vm.own_writes().waiting() {
+                        None
+                    } else {
+                        vm.pending_enter().take()
+                    }
+                };
+                if let Some(enter) = enter {
+                    if this.input.read(cx).value().as_ref() == enter.live_text {
+                        split_on_enter(&this.controller, &this.services, enter);
+                    } else {
+                        this.services.surface_op_failure(
+                            "block",
+                            "split_block",
+                            &anyhow::anyhow!(
+                                "{} is not split: it was typed on before its Enter was sent",
+                                enter.target_id
+                            ),
+                        );
+                    }
+                }
                 if let Some(ticket) = ticket {
                     this.read_line(block, ticket, window, cx);
                 }
@@ -1131,6 +1153,34 @@ impl EditorView {
 /// The edit that made `typed` out of `before`, made in `target`: the new
 /// letters stand where a caret at their place in `before` stands in `target`,
 /// and only letters of `before` go.
+/// Split at an Enter unless the last typed write of the line was refused: the
+/// store then has not the typed text the caret was measured on.
+fn split_on_enter(
+    ctrl: &Mutex<EditorViewModel>,
+    services: &Arc<dyn BuilderServices>,
+    enter: holon_frontend::editor_view_model::PendingEnter,
+) {
+    if ctrl.lock().unwrap().own_writes().refused() {
+        services.surface_op_failure(
+            "block",
+            "split_block",
+            &anyhow::anyhow!(
+                "{} is not split: its last typed change was refused",
+                enter.target_id
+            ),
+        );
+        return;
+    }
+    if let Some(intent) = structural_block_action(EditorKey::Enter, &enter.target_id, enter.caret) {
+        holon_frontend::editor_view_model::dispatch_structural_key(
+            ctrl,
+            services,
+            &enter.live_text,
+            intent,
+        );
+    }
+}
+
 fn typed_into(before: &str, typed: &str, target: &str) -> String {
     let (mut at, mut gone, mut put) = (0, 0..0, String::new());
     for op in compute_text_delta(before, typed) {
@@ -1780,26 +1830,20 @@ impl Render for EditorView {
                                     return;
                                 }
                             };
-                            // The split cuts the stored text, which is not the
-                            // typed one after a refused write.
-                            if ctrl.lock().unwrap().own_writes().refused() {
-                                services.surface_op_failure(
-                                    "block",
-                                    "split_block",
-                                    &anyhow::anyhow!(
-                                        "{target_id} is not split: its last typed change was refused"
-                                    ),
-                                );
-                                cx.stop_propagation();
-                                return;
-                            }
-                            if let Some(intent) =
-                                structural_block_action(EditorKey::Enter, &target_id, caret)
+                            let enter = holon_frontend::editor_view_model::PendingEnter {
+                                target_id: target_id.to_string(),
+                                live_text,
+                                caret,
+                            };
                             {
-                                holon_frontend::editor_view_model::dispatch_structural_key(
-                                    &ctrl, &services, &live_text, intent,
-                                );
+                                let mut vm = ctrl.lock().unwrap();
+                                if vm.own_writes().waiting() {
+                                    *vm.pending_enter() = Some(enter);
+                                    cx.stop_propagation();
+                                    return;
+                                }
                             }
+                            split_on_enter(&ctrl, &services, enter);
                             cx.stop_propagation();
                         }
                         EditorAction::Propagate => {

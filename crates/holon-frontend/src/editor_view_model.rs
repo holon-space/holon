@@ -259,6 +259,8 @@ pub struct EditorViewModel {
     /// adapter when the composition ends via `take_pending_directive`.
     pending_directive: Option<ConvergeDirective>,
     own_writes: crate::own_writes::OwnWrites,
+    /// An Enter that waits for the answer of the last typed write.
+    pending_enter: Option<PendingEnter>,
     /// Handle to the reaper's registry, when this editor was mounted by a
     /// frontend that births blocks from creation affordances. `None` for
     /// headless/unit editors, which have no reaper to race.
@@ -318,6 +320,7 @@ impl EditorViewModel {
             last_local_seq: holon_api::write_seq::WriteSeq::ZERO.get(),
             pending_directive: None,
             own_writes: Default::default(),
+            pending_enter: None,
             ephemeral_newborns: None,
             hidden_command: None,
             own_write: None,
@@ -531,12 +534,9 @@ impl EditorViewModel {
         surface: &str,
         surface_byte: usize,
     ) -> anyhow::Result<StructuralCaret> {
-        let content_byte = self.surface_offset_to_content(surface, surface_byte)?;
-        // The store cuts the blanks at the end: a caret behind them is at the end.
-        let end = self.surface_offset_to_content(surface, surface.trim_end().len())?;
         Ok(StructuralCaret {
             surface_byte,
-            content_byte: content_byte.min(end),
+            content_byte: self.surface_offset_to_content(surface, surface_byte)?,
         })
     }
 
@@ -560,6 +560,10 @@ impl EditorViewModel {
     /// The texts this editor sent and their answers.
     pub fn own_writes(&mut self) -> &mut crate::own_writes::OwnWrites {
         &mut self.own_writes
+    }
+
+    pub fn pending_enter(&mut self) -> &mut Option<PendingEnter> {
+        &mut self.pending_enter
     }
 
     /// What this editor's buffer means — see [`crate::editor_source::Surface`].
@@ -1491,6 +1495,15 @@ pub fn structural_block_action(
         EditorKey::BackTab => Some(intent("outdent", None)),
         EditorKey::Backspace | EditorKey::Up | EditorKey::Down | EditorKey::Escape => None,
     }
+}
+
+/// An Enter pressed while a typed write of its line had no answer: it splits
+/// only once that write is accepted, on the text it was pressed on.
+#[derive(Debug, Clone)]
+pub struct PendingEnter {
+    pub target_id: String,
+    pub live_text: String,
+    pub caret: StructuralCaret,
 }
 
 /// One caret, in the two coordinate systems a structural key needs.

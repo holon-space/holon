@@ -1832,15 +1832,25 @@ where
         // or when the cell registry can't resolve the field (SqlOnly mode,
         // block not yet in Loro tree).
         let split_uri = id.clone();
-        let content_owned = read_content_via_cells(self.cells(), &split_uri)
-            .unwrap_or_else(|| block.content().to_string());
+        let live = read_content_via_cells(self.cells(), &split_uri);
+        let stored_only = live.is_none();
+        let content_owned = live.unwrap_or_else(|| block.content().to_string());
         let content: &str = &content_owned;
 
         // Convert i64 to usize (validate it's non-negative and fits in usize)
         if position < 0 {
             return Err(anyhow::anyhow!("Position must be non-negative").into());
         }
-        let position = position as usize;
+        let mut position = position as usize;
+        // The stored content has its end blanks cut while the editor keeps
+        // them; this store cannot tell such a caret from a stale one.
+        if stored_only && position > content.len() {
+            tracing::debug!(
+                "split_block {id_str}: position {position} behind the stored end {} taken as the end",
+                content.len()
+            );
+            position = content.len();
+        }
 
         // Validate offset is within bounds
         if position > content.len() {
