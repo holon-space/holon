@@ -1013,6 +1013,24 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if source != UNDO_RESEED {
+            let vm = self.controller.lock().unwrap();
+            let typed = vm.buffer();
+            // The store cuts blanks at the ends; the person goes on typing
+            // after them.
+            if typed != seed.text
+                && holon_api::content_canonical::canonicalize_stored_content(typed, false)
+                    == seed.text
+            {
+                tracing::debug!(
+                    target: "editor.converge_input",
+                    source,
+                    row_id = %self.row_id,
+                    "the typed text without its end blanks: typed text kept"
+                );
+                return;
+            }
+        }
         if source != UNDO_RESEED && source != OWN_WRITE_READ {
             let verdict = self.controller.lock().unwrap().own_writes().row(&seed.text);
             if verdict != RowVerdict::Show {
