@@ -148,6 +148,32 @@ pub fn peer_insert_text(doc: &LoroDoc, stable_id: &str, pos_codepoint: usize, te
     doc.commit();
 }
 
+/// The editor cell's write of a typed change: the changed span as one char
+/// delete and one char insert.
+pub fn peer_type_text(doc: &LoroDoc, stable_id: &str, want: &str) {
+    let node = find_node_by_stable_id(doc, stable_id)
+        .unwrap_or_else(|| panic!("peer_type_text: block {} not found", stable_id));
+    let have: Vec<char> = multi_peer::read_text(&doc.get_tree(multi_peer::TREE_NAME), node)
+        .chars()
+        .collect();
+    let want: Vec<char> = want.chars().collect();
+    let start = have.iter().zip(&want).take_while(|(a, b)| a == b).count();
+    let end = have[start..]
+        .iter()
+        .rev()
+        .zip(want[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let deleted = have.len() - start - end;
+    if deleted > 0 {
+        peer_delete_text(doc, stable_id, start, deleted);
+    }
+    let inserted: String = want[start..want.len() - end].iter().collect();
+    if !inserted.is_empty() {
+        peer_insert_text(doc, stable_id, start, &inserted);
+    }
+}
+
 /// Delete text from a block's LoroText container on a peer.
 // legacy-convert migration pending — task #12
 #[allow(deprecated)]

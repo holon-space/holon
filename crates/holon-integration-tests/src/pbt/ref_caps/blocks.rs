@@ -419,6 +419,11 @@ impl RefBlockTreeMut for ReferenceState {
 
     fn commit_editor_text(&mut self, id: &EntityUri, text: &str) {
         self.record_typed_step(&parse_id_must(id), text, false);
+        if self.harness.wiring.editor_leg == holon_pbt_core::EditorLeg::Cell {
+            self.loro
+                .typed_blocks
+                .insert(parse_id_must(id).id().to_string());
+        }
         self.set_block_content(id, text);
     }
 

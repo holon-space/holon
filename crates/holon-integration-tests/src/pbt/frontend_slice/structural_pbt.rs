@@ -3362,10 +3362,7 @@ entities:
         let oracle_c1 = oracle.domain.block_state.blocks[&ids.c1]
             .content_text()
             .to_string();
-        {
-            let node = crate::pbt::peer_ops::find_node_by_stable_id(&shadow_primary, "c1").unwrap();
-            multi_peer::update_block(&shadow_primary, node, &oracle_c1);
-        }
+        crate::pbt::peer_ops::peer_type_text(&shadow_primary, "c1", &oracle_c1);
         TransitionImpl::apply_to_sut(&typ, &oracle, &mut caps).await;
         comp.settle().await;
 
