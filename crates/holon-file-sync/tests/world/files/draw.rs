@@ -161,6 +161,65 @@ fn persons_step() -> impl Strategy<Value = Step> {
     ]
 }
 
+/// A program opens a file, Holon writes its page 0 to 3 times, and the program
+/// saves its old text with an edit, up to 15 minutes later and after a start
+/// in some cases (#2082).
+fn window() -> impl Strategy<Value = Vec<Step>> {
+    let gap = prop_oneof![Just(Step::Rest), (0..12_usize).prop_map(Step::Go)];
+    let write = (op(), 0..8_usize, gap);
+    let wait = prop_oneof![
+        2 => Just(0_u64),
+        2 => 1..=900_000_u64,
+        1 => 595_000..=605_000_u64,
+    ];
+    (
+        name(),
+        prop::collection::vec(write, 0..=3),
+        wait,
+        prop::bool::weighted(0.25),
+        op(),
+        0..8_usize,
+    )
+        .prop_map(|(file, writes, wait, start, op, at)| {
+            let mut steps = vec![Step::Open(file)];
+            for (op, at, gap) in writes {
+                steps.extend([Step::Holon(WINDOW_PAGE, op, at), gap]);
+            }
+            steps.extend(start.then_some(Step::Crash(0)));
+            steps.extend([Step::Wait(wait), Step::SaveOpen(op, at)]);
+            steps
+        })
+}
+
+/// A few drawn steps, then [`window`]. Apart from [`case`], so that the
+/// known red cases of its draws stay the same.
+fn window_case() -> impl Strategy<Value = Case> {
+    let place = prop_oneof![1 => Just(LAST), 3 => 0..8_usize];
+    let order = prop::collection::vec(place, 1..8);
+    let before = prop::collection::vec((persons_step(), any::<bool>()), 0..4);
+    (
+        any::<bool>(),
+        prop::bool::weighted(0.7),
+        prop::collection::vec(order, 2),
+        before,
+        window(),
+    )
+        .prop_map(|(org, merges, orders, before, window)| {
+            let mut steps = Vec::new();
+            for (step, rest) in before {
+                steps.push(step);
+                steps.extend(rest.then_some(Step::Rest));
+            }
+            steps.extend(window);
+            Case {
+                org,
+                merges,
+                orders,
+                steps,
+            }
+        })
+}
+
 /// What Holon does not read in comes before this step and goes before that one.
 fn not_read() -> impl Strategy<Value = Option<(Step, usize, usize)>> {
     let what = prop_oneof![
@@ -1423,6 +1482,15 @@ impl KnownRedCases {
 fn files_random_steps_keep_the_nine_rules() {
     let must_come = [&MUST_COME[..], &super::together::TOGETHER].concat();
     random("nine rules", || case().boxed(), &must_come);
+}
+
+/// Assures that an old window that saves over the writes of Holon takes no
+/// word of Holon in silence within 10 minutes, and that after them its save
+/// stands (#2082).
+#[test]
+fn files_random_old_windows_keep_the_words_of_holon() {
+    let must_come = [OPEN_OVER_SYNCED, OPEN_OVER_LANDED, OPEN_OVER_AFTER_KEPT];
+    random("old window", || window_case().boxed(), &must_come);
 }
 
 fn random(name: &'static str, drawn: fn() -> BoxedStrategy<Case>, must_come: &[&str]) {

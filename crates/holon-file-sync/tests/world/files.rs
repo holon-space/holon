@@ -212,6 +212,17 @@ pub const COPIED_AGAIN_BESIDE: &str = "a line is copied again beside its first c
 pub const PASTED_OLDER: &str = "a carried line came in with an older text";
 const OPEN_OVER_SYNCED: &str =
     "#2082: an old window saves over a word of Holon that the last sync has";
+/// The time for which Holon keeps the texts that its writes took off, as
+/// `SLOT_KEPT_MS` of the net (#2082).
+const KEPT_NS: i128 = 600_000_000_000;
+/// #2082: the save of an old window stands over a word of Holon that a write
+/// brought more than 10 minutes before.
+pub const OPEN_OVER_AFTER_KEPT: &str =
+    "an old window saves over a word of Holon more than 10 minutes after its write";
+/// Another program wrote the word into the file after the window read it.
+pub const OPEN_OVER_OTHER: &str = "an old window saves over a word of another program";
+/// The page of the open window, as the name of a page in a step.
+pub const WINDOW_PAGE: &str = "^w";
 const OPEN_OVER_LANDED: &str = "#2082: an old window saves over a word of Holon that stands at the path, before the last sync has it";
 pub const TYPED_OVER_MOVED: &str =
     "a person typed over a word of a line in its old file, and its new file showed the word too";
@@ -870,6 +881,8 @@ pub struct Files {
     /// The last write of Holon to each page: its time, and the text that it
     /// took off.
     last_write: BTreeMap<String, (i128, String)>,
+    /// Each text that a write of Holon took off a page, with its time (#2082).
+    took_off: BTreeMap<String, Vec<(i128, String)>>,
     /// The new line of that save, when it added one.
     added_by_save_as: Option<String>,
     /// The page id and the words of each new file that a person took away after
@@ -1401,6 +1414,7 @@ impl Files {
             new_names: BTreeMap::new(),
             saved_as: None,
             last_write: BTreeMap::new(),
+            took_off: BTreeMap::new(),
             added_by_save_as: None,
             read_and_gone: Vec::new(),
             ever_stored: BTreeMap::new(),
@@ -3317,6 +3331,7 @@ impl Files {
             let at = call_path.as_ref().unwrap().as_str();
             if let Some(page) = self.page_in(at) {
                 let write = (self.disk.names.clock_ns, off.text.to_string());
+                self.took_off.entry(page.clone()).or_default().push(write.clone());
                 self.last_write.insert(page, write);
             }
             self.file_came_off(at, changed, &off.text);
@@ -4340,11 +4355,20 @@ impl Files {
             let stored = self.store_view().remove(&page).unwrap_or_default();
             let mut before = self.files_view();
             let lines = before.get_mut(&page);
-            let [in_last_sync, landed, read, of_person] = lines.map_or([false; 4], |lines| {
-                (self.ledger).before_the_window(&page, lines, &window, &synced, &stored)
-            });
+            let now = self.disk.names.clock_ns;
+            let recent = (self.took_off.get(&page).into_iter().flatten())
+                .filter(|(at, _)| now - at < KEPT_NS)
+                .filter_map(|(_, text)| Some(view_of_text(&read_outline(text).ok()?)))
+                .collect::<Vec<_>>();
+            let [in_last_sync, landed, read, of_person, after_kept, of_other] =
+                lines.map_or([false; 6], |lines| {
+                    (self.ledger)
+                        .before_the_window(&page, lines, &window, &synced, &stored, &recent)
+                });
             met.extend(in_last_sync.then_some(OPEN_OVER_SYNCED));
             met.extend(landed.then_some(OPEN_OVER_LANDED));
+            met.extend(after_kept.then_some(OPEN_OVER_AFTER_KEPT));
+            met.extend(of_other.then_some(OPEN_OVER_OTHER));
             met.extend(of_person.then_some(OPEN_OVER_PERSON));
             met.extend(read.then_some(OPEN_OVER_READ));
             self.disk.write_in_place(&name, &text);
@@ -7653,8 +7677,13 @@ impl Files {
         of.get(n % of.len().max(1)).cloned().unwrap_or_default()
     }
 
-    /// `@n` is the page n of those that Holon has.
+    /// `@n` is the page n of those that Holon has, `^w` the page of the open
+    /// window.
     fn page_name(&self, name: &str) -> String {
+        if name == WINDOW_PAGE {
+            let page = (self.window.as_ref()).and_then(|(_, text)| read_outline(text).ok()?.page);
+            return page.unwrap_or(name.into());
+        }
         let Some(n) = name.strip_prefix('@') else {
             return name.into();
         };

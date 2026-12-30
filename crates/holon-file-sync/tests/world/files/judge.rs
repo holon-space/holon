@@ -2504,6 +2504,11 @@ fn told_copies_at(seen: &Seen) -> impl Iterator<Item = (&String, &String)> {
 pub const WENT_TO_ITS_COPY: &str =
     "a line that Holon deleted, wrote out and brought back went to the page of its copy";
 
+/// #2082: the sentence of a word of Holon that an old window saved over within
+/// 10 minutes of its write.
+pub const OVER_HOLON_LOST: &str =
+    " under the save of an old window within 10 minutes of the write of Holon, and no told copy has it";
+
 pub const TAKEN_OUT_AND_IN_A_COPY: &str =
     "a person took a word out of a file, and a told copy has it";
 
@@ -7047,7 +7052,11 @@ pub fn judge(seen: &Seen, ledger: &Ledger, excused: &mut Excused) -> Broken {
             } else {
                 ""
             };
-            broken.push((1, format!("{token} is lost{at}, wanted at {:?}", wanted.at)));
+            let under = match ledger.over_holon.contains(token) {
+                true => OVER_HOLON_LOST,
+                false => "",
+            };
+            broken.push((1, format!("{token} is lost{at}{under}, wanted at {:?}", wanted.at)));
         }
         if !wanted.at.is_empty()
             && found.contains(token)

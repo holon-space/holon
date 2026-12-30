@@ -12706,13 +12706,15 @@ fn an_excuse_for_a_lost_word_covers_no_word_beside_it() {
 }
 
 /// Assures that an old window takes a word away without a red only when its
-/// file showed it and Holon had it in the same line (#2082).
+/// file showed it and Holon had it in the same line, and the write of Holon
+/// that brought it is more than 10 minutes old (#2082).
 #[test]
 fn an_old_window_takes_only_a_word_that_the_file_showed_and_holon_had() {
     let everywhere = [true, true, true];
-    let (nothing, holon, read, person) = (None, Some(1), Some(2), Some(3));
+    let (nothing, holon, read, person, after) = (None, Some(1), Some(2), Some(3), Some(4));
     for (what, [in_file, in_store, in_read], other_line, window_has, lost, count) in [
-        ("landed", everywhere, false, false, false, holon),
+        ("landed within 10 minutes", everywhere, false, false, true, holon),
+        ("landed", everywhere, false, false, false, after),
         ("of a person", everywhere, false, false, false, person),
         (
             "before the exchange",
@@ -12752,7 +12754,16 @@ fn an_old_window_takes_only_a_word_that_the_file_showed_and_holon_had() {
         };
         let mut before = if in_file { new.clone() } else { old.clone() };
         let file = before.get_mut("p1").unwrap();
-        let met = ledger.before_the_window("p1", file, &had["p1"], &old["p1"], &stored["p1"]);
+        let within = what.ends_with("within 10 minutes");
+        let took_off = Vec::from_iter(within.then(|| old["p1"].clone()));
+        let met = ledger.before_the_window(
+            "p1",
+            file,
+            &had["p1"],
+            &old["p1"],
+            &stored["p1"],
+            &took_off,
+        );
         assert_eq!(met.iter().position(|met| *met), count, "{what}");
         ledger.did(Side::Outside, &before, had);
         seen.store = old.clone();
@@ -14995,8 +15006,8 @@ fn a_word_that_was_read_goes_for_an_older_text_only_from_the_store() {
         ledger.holon_looked("p1", Some(new["p1"].clone()));
         let mut before = new.clone();
         let file = before.get_mut("p1").unwrap();
-        let met = ledger.before_the_window("p1", file, &old["p1"], &old["p1"], &old["p1"]);
-        assert_eq!(met, [false, false, true, false], "{what}");
+        let met = ledger.before_the_window("p1", file, &old["p1"], &old["p1"], &old["p1"], &[]);
+        assert_eq!(met, [false, false, true, false, false, false], "{what}");
         ledger.did(Side::Outside, &before, &old);
         for (text, store) in looks {
             ledger.file_text_was_read("p1", &text["p1"], store);

@@ -644,6 +644,9 @@ pub struct Ledger {
     /// an old window took them off their page, each with this page, and if a
     /// look read the older text before the store had the word.
     only_read: BTreeMap<String, (String, bool)>,
+    /// Words of Holon that an old window saved over within 10 minutes of the
+    /// write that brought them: the page or a told copy has them (#2082).
+    pub over_holon: BTreeSet<String>,
     /// Those that the store had when a look read the older text, with the same
     /// mark.
     pub taken_in_then_older: BTreeMap<String, bool>,
@@ -1905,7 +1908,10 @@ impl Ledger {
     /// that the last sync or this line of the store has goes. A word of Holon:
     /// #2082, from the time when its text stands at the path. A word of a
     /// person that Holon took in: OLDWINDOWOVERPERSON1987. Tells which of the
-    /// four it met.
+    /// four it met. The first two only for a word of Holon that a text of
+    /// `took_off` (those that writes of Holon took off the path in the last 10
+    /// minutes) lacks in its line: it lives (#2082). The fifth: a word of Holon
+    /// after these 10 minutes; the sixth: a word of another program.
     pub fn before_the_window(
         &mut self,
         page: &str,
@@ -1913,11 +1919,13 @@ impl Ledger {
         window: &[Line],
         synced: &[Line],
         stored: &[Line],
-    ) -> [bool; 4] {
+        took_off: &[Vec<Line>],
+    ) -> [bool; 6] {
         let has = |lines: &[Line], word: &String| {
             (lines.iter()).any(|l| word_list(&l.text).contains(word))
         };
-        let mut met = [false; 4];
+        let mut met = [false; 6];
+        let mut over_holon = Vec::new();
         let mut only_read = Vec::new();
         file.retain_mut(|line| {
             let of_line = stored.iter().find(|l| l.id == line.id);
@@ -1936,12 +1944,21 @@ impl Ledger {
                     !self.holon_typed(&word),
                     false
                 );
-                if landed && of_person {
+                let brought = |off: &Vec<Line>| {
+                    let of_line = off.iter().find(|l| l.id == line.id);
+                    of_line.is_none_or(|l| !word_list(&l.text).contains(&word))
+                };
+                let over = (has(synced, &word) || landed) && !(landed && of_person);
+                if over && self.holon_typed(&word) && took_off.iter().any(brought) {
+                    met[usize::from(!has(synced, &word))] = true;
+                    lives = true;
+                    over_holon.push(word.clone());
+                } else if over && self.holon_typed(&word) {
+                    met[4] = true;
+                } else if over {
+                    met[5] = true;
+                } else if landed && of_person {
                     met[3] = true;
-                } else if has(synced, &word) {
-                    met[0] = true;
-                } else if landed {
-                    met[1] = true;
                 } else if planted_faults::fault!(
                     "holon-file-sync::judge-an-old-window-takes-a-word-that-was-only-read",
                     self.holon_read(page, &word) || self.holon_typed(&word) && has(stored, &word),
@@ -1961,6 +1978,7 @@ impl Ledger {
             old.inspect(|old| line.text.clone_from(&old.text)).is_some()
         });
         self.only_read.extend(only_read);
+        self.over_holon.extend(over_holon);
         met
     }
 
