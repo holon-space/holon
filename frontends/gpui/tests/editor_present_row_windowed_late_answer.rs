@@ -402,23 +402,24 @@ impl Walk<'_> {
         self.answer_at(0, case, &mut hold, &lines)?;
         let last = case.presses.len() - 1;
         let mut workers = None;
-        let mut typed_in_line = false;
+        let mut lettered_line = false;
         eprintln!("[first key]");
         for (i, press) in case.presses.iter().enumerate() {
             // Without tokio workers the write of the last key stays on its way.
-            // The first key of a line waits for a tokio worker itself.
+            // The first letter of a line waits for a tokio worker itself; a
+            // paste does not start that wait.
             if i == last
                 && case.close != Close::AtRest
                 && matches!(press.key, Key::Letter(_))
                 && !press.stored
-                && typed_in_line
+                && lettered_line
             {
                 workers = Some(hold_tokio_workers_until_released(win.runtime.handle()));
             }
-            let before = (lines.len(), lines.last().expect("a line").text.clone());
+            let before = lines.len();
             self.press(press.key, &mut lines, &mut caret)?;
-            typed_in_line = lines.len() == before.0
-                && (typed_in_line || lines.last().expect("a line").text != before.1);
+            lettered_line = lines.len() == before
+                && (lettered_line || matches!(press.key, Key::Letter(_)));
             if !press.stored {
                 self.answer_at(i + 1, case, &mut hold, &lines)?;
             }
