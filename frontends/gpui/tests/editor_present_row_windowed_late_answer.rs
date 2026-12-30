@@ -496,7 +496,13 @@ impl Walk<'_> {
             "no new editor has the focus",
             Duration::from_secs(10),
             || ready().is_some(),
-        )?;
+        )
+        .inspect_err(|_| {
+            eprintln!(
+                "[no new editor] focused {:?}, other than {other_than:?}",
+                self.win.focused()
+            )
+        })?;
         Ok(ready().expect("it was ready"))
     }
 
@@ -662,10 +668,11 @@ impl Walk<'_> {
                     .block_on(dispatch_hold.release(1, Duration::from_secs(10)))
                     .map_err(|e| TestCaseError::fail(format!("release: {e:#}")))?;
                 // Without a paint, so that the window takes the answer only
-                // while the document is held.
+                // while the document is held. The store merges the letter into
+                // the foreign row.
                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                while !stored(win.runtime, win.env, &line.id)
-                    .is_some_and(|(text, _)| text == line.text || text == kept(&line.text))
+                while stored(win.runtime, win.env, &line.id)
+                    .is_some_and(|(text, _)| text == OUTSIDE)
                 {
                     prop_assert!(
                         std::time::Instant::now() < deadline,
@@ -739,7 +746,10 @@ impl Walk<'_> {
                 self.answer_at(i + 1, case, &mut hold, &lines)?;
             }
             if case.held_document && i == last {
-                self.read_while_document_held(&mut lines, &mut caret)?;
+                let Key::Letter(c) = press.key else {
+                    panic!("the held-document case ends with a letter: {case:?}")
+                };
+                self.read_while_document_held(c, &mut lines, &mut caret)?;
             }
             self.pump();
             let line = lines.last().expect("a line");
@@ -831,6 +841,7 @@ impl Walk<'_> {
     /// window, so a key typed then is drawn at once.
     fn read_while_document_held(
         &self,
+        last_letter: char,
         lines: &mut Vec<Line>,
         caret: &mut usize,
     ) -> Result<(), TestCaseError> {
@@ -863,7 +874,8 @@ impl Walk<'_> {
                 .runtime
                 .block_on(query.block_editor_source_of_authority(&line.id))
                 .map_err(|e| TestCaseError::fail(format!("read {}: {e:#}", line.id)))?;
-            if read.and_then(|r| r.content) == Some(kept(&line.text)) {
+            let row = stored(win.runtime, win.env, &line.id).map(|(text, _)| text);
+            if read.and_then(|r| r.content) == row {
                 break;
             }
             prop_assert!(
@@ -912,12 +924,31 @@ impl Walk<'_> {
             "the window waited {:?} while the Loro document was held",
             took
         );
-        self.check_editor(
-            lines.last().expect("a line"),
-            true,
-            "a key while the document is held",
-        )?;
+        prop_assert!(
+            shown.as_ref().is_some_and(|s| s.contains('y')),
+            "the key typed while the document was held is not drawn: {:?}",
+            shown
+        );
         self.held_reads.set(self.held_reads.get() + 1);
+        win.settle();
+        let line = lines.last_mut().expect("a line");
+        let (text, _) = stored(win.runtime, win.env, &line.id).expect("the line is stored");
+        let open = self.shown_open(line);
+        let once = [last_letter, 'y']
+            .iter()
+            .all(|c| text.matches(*c).count() == 1);
+        eprintln!("[held document] at rest the store holds {text:?}, the editor shows {open:?}");
+        prop_assert!(
+            open.as_deref() == Some(text.as_str()) && once,
+            "after the held document the store holds {:?}, the editor shows {:?}; \
+             {:?} and 'y', typed after the foreign row, each stand in it once: {}",
+            text,
+            open,
+            last_letter,
+            once
+        );
+        line.text = text;
+        *caret = line.text.len();
         Ok(())
     }
 

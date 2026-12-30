@@ -1709,6 +1709,9 @@ impl Render for EditorView {
                     //      shared/ancestor editor, the split lands on the
                     //      logically focused leaf.
                     if !input.read(cx).focus_handle(cx).is_focused(window) {
+                        if caret_probe() {
+                            eprintln!("[enter probe] {row_id}: its input has no focus");
+                        }
                         return;
                     }
                     // Births the caret's creation affordance if that is where
@@ -1720,7 +1723,12 @@ impl Render for EditorView {
                             u.as_str().to_string()
                         }
                         // Already disclosed; there is no block to split.
-                        Ok(holon_frontend::creation_slot::EditTarget::Refused(_)) => return,
+                        Ok(holon_frontend::creation_slot::EditTarget::Refused(refusal)) => {
+                            if caret_probe() {
+                                eprintln!("[enter probe] {row_id}: no block to split: {refusal:?}");
+                            }
+                            return;
+                        }
                         Err(e) => {
                             tracing::error!(error = %e, "Enter: cannot resolve the caret's block");
                             return;
@@ -1761,11 +1769,20 @@ impl Render for EditorView {
                         cx,
                     ) {
                         PopupActionOutcome::Handled => {
+                            if caret_probe() {
+                                eprintln!("[enter probe] {target_id}: a popup took the Enter");
+                            }
                             cx.stop_propagation();
                             return;
                         }
                         PopupActionOutcome::NotPopup(action) => action,
                     };
+                    if caret_probe() {
+                        eprintln!(
+                            "[enter probe] {target_id}: split asked: {}",
+                            matches!(action, EditorAction::None)
+                        );
+                    }
                     match action {
                         EditorAction::None => {
                             // No popup active → split the block at the cursor.
@@ -1807,9 +1824,12 @@ impl Render for EditorView {
                                     return;
                                 }
                             };
-                            if let Err(e) =
-                                split_on_enter(&ctrl, &services, &target_id, &live_text, caret)
-                            {
+                            let split =
+                                split_on_enter(&ctrl, &services, &target_id, &live_text, caret);
+                            if caret_probe() {
+                                eprintln!("[enter probe] {target_id}: split sent: {split:?}");
+                            }
+                            if let Err(e) = split {
                                 services.surface_op_failure("block", "split_block", &e);
                             }
                             cx.stop_propagation();

@@ -27,6 +27,11 @@ slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
 filter = "binary_id(holon-gpui::main) & test(/^window_joins_session_windowed_pbt::/)"
 slow-timeout = { period = "60s", terminate-after = 5 }  # 5 min hard cap
 
+# Each of its ~35 cases takes up to ~22 s on the builder.
+[[profile.default.overrides]]
+filter = "binary_id(holon-gpui::main) & test(/^editor_present_row_windowed_late_answer::/)"
+slow-timeout = { period = "60s", terminate-after = 16 }  # 16 min hard cap
+
 # Each step waits for a write, and a much-edited page gets one a second.
 [[profile.default.overrides]]
 filter = "binary_id(holon-gpui::main) & test(/^editor_present_row_windowed/)"

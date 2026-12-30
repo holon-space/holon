@@ -32,6 +32,12 @@ pub const BUDGETS: &[(&str, &str, u64)] = &[
         "window_joins_session_windowed_pbt::",
         270,
     ),
+    // Each of its ~35 cases takes up to ~22 s on the builder.
+    (
+        "holon-gpui::main",
+        "editor_present_row_windowed_late_answer::",
+        900,
+    ),
     // Each step waits for a write, and a much-edited page gets one a second.
     ("holon-gpui::main", "editor_present_row_windowed", 400),
     ("*", "*", DEFAULT_BUDGET),
