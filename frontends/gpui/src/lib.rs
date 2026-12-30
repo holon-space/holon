@@ -2924,6 +2924,7 @@ impl RebindHandle {
         // Re-point the pump's engine and drop the stale panel shells *before*
         // the render so scroll-into-view and the rebuilt tree both see the new
         // engine.
+        engine.watch_live_queries();
         *self.live_engine.write().unwrap() = engine.clone();
         self.entity_cache.write().unwrap().clear();
 
@@ -3262,6 +3263,8 @@ fn launch_holon_window_impl(
     existing: Option<AnyWindowHandle>,
     cx: &mut App,
 ) -> Option<LaunchedWindow> {
+    holon_api::bridge_thread::forbid_waits_on_this_thread();
+    engine.watch_live_queries();
     gpui_component::init(cx);
 
     let window_chords = window_key_bindings();

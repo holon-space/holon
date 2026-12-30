@@ -191,6 +191,13 @@ pub trait BuilderServices: Send + Sync {
         Vec::new()
     }
 
+    /// Whether this frontend starts [`Self::watch_query_live`] for every
+    /// `live_query` it shows. That watcher shows a failed query, so the
+    /// interpretation does not wait for [`Self::watch_query`] to find it.
+    fn watches_live_queries(&self) -> bool {
+        false
+    }
+
     /// Compile a query (PRQL/GQL/SQL) and start a live CDC watch, returning
     /// the enriched change stream. SQL compilation happens *behind* this
     /// capability — builders never see SQL strings or the raw Turso stream.
@@ -692,7 +699,7 @@ pub trait BuilderServices: Send + Sync {
         _: String,
         _: QueryLanguage,
         _: holon_api::render_types::RenderExpr,
-        _: Option<crate::QueryContext>,
+        _: Option<WatchContext>,
         _: Arc<dyn BuilderServices>,
     ) -> (EntityUri, crate::LiveBlock) {
         panic!("watch_query_live not supported by this BuilderServices implementation")
@@ -1369,6 +1376,22 @@ impl ReactiveRenderedRows {
     /// it until their drivers wrote it.
     pub fn delivered(&self, seq: u64) {
         self.delivery.delivered(seq);
+    }
+
+    /// Ends with the first engine batch or the first error; `None` when one of
+    /// them is there.
+    fn first_delivery(&self) -> Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {
+        if self.delivery.delivered_so_far().batches > 0 || self.error().is_some() {
+            return None;
+        }
+        let shown = map_ref! {
+            let delivered = self.delivery.delivered_signal(),
+            let failed = self.error.signal_ref(Option::is_some)
+            => delivered.batches > 0 || *failed
+        };
+        Some(Box::pin(async move {
+            shown.wait_for(true).await;
+        }))
     }
 
     /// Disclose that this query is served by eager re-execution, not an
@@ -2913,6 +2936,8 @@ pub struct ReactiveEngine {
     row_sources: Arc<std::sync::OnceLock<Arc<holon_api::row_source::RowSourceRegistry>>>,
 
     row_notices: Arc<crate::row_notices::RowNotices>,
+
+    watches_live_queries: std::sync::atomic::AtomicBool,
 }
 
 impl ReactiveEngine {
@@ -2974,11 +2999,19 @@ impl ReactiveEngine {
             advice_weaver_started: std::sync::atomic::AtomicBool::new(false),
             row_sources: Arc::new(std::sync::OnceLock::new()),
             row_notices: Arc::default(),
+            watches_live_queries: std::sync::atomic::AtomicBool::new(false),
         };
         engine.register_memstats();
         engine.show_typed_notices();
         engine.leave_blocks_with_the_focus();
         engine
+    }
+
+    /// Call before the first drawing of a frontend that
+    /// [watches its live queries](BuilderServices::watches_live_queries).
+    pub fn watch_live_queries(&self) {
+        self.watches_live_queries
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Show failures of operations through `sink`, first of all that an
@@ -3308,6 +3341,7 @@ impl ReactiveEngine {
             tree,
             structural_changes: structural_stream,
             watch_guard: Some(watch_guard),
+            first_delivery: None,
         }
     }
 
@@ -4064,6 +4098,7 @@ impl ReactiveEngine {
             tree,
             structural_changes: Box::pin(futures::stream::pending()),
             watch_guard: None,
+            first_delivery: None,
         }
     }
 
@@ -4079,12 +4114,12 @@ impl ReactiveEngine {
         query: String,
         lang: QueryLanguage,
         render_expr: RenderExpr,
-        query_context: Option<crate::QueryContext>,
+        query_context: Option<WatchContext>,
         services: Arc<dyn BuilderServices>,
     ) -> (EntityUri, LiveBlock) {
         let context_entity = query_context
             .as_ref()
-            .and_then(|c| c.current_block_id.as_ref().map(|u| u.to_string()));
+            .and_then(|c| c.entity().map(|u| u.to_string()));
         let (key, results) = self.ensure_query_watching(query, lang, render_expr, query_context);
         // `ensure_query_watching` counted +1 for this call; the guard owns
         // that count and releases it on drop.
@@ -4132,6 +4167,7 @@ impl ReactiveEngine {
                 tree,
                 structural_changes: structural_stream,
                 watch_guard: Some(watch_guard),
+                first_delivery: results.first_delivery(),
             },
         )
     }
@@ -4145,7 +4181,7 @@ impl ReactiveEngine {
         query: String,
         lang: QueryLanguage,
         render_expr: RenderExpr,
-        query_context: Option<crate::QueryContext>,
+        query_context: Option<WatchContext>,
     ) -> (EntityUri, Arc<ReactiveRenderedRows>) {
         // ALLOW(entity_uri_from_raw): synthetic 'query:<hash>' registry cache
         // key (no upstream EntityUri)
@@ -4200,17 +4236,17 @@ impl ReactiveEngine {
                 // changes. `unwatch` aborts this task at either await.
                 let mut backoff = Duration::from_millis(250);
                 loop {
-                    match holon_api::live_data::reporting_to(
-                        subscription.cursor().clone(),
-                        session.watch_query(
-                            &query,
-                            lang,
-                            HashMap::new(),
-                            query_context.clone(),
-                            renderer.clone(),
-                        ),
-                    )
-                    .await
+                    let watched = async {
+                        let context = match &query_context {
+                            Some(context) => Some(context.resolve(&session).await?),
+                            None => None,
+                        };
+                        session
+                            .watch_query(&query, lang, HashMap::new(), context, renderer.clone())
+                            .await
+                    };
+                    match holon_api::live_data::reporting_to(subscription.cursor().clone(), watched)
+                        .await
                     {
                         Ok(stream) => {
                             if reactive.error().is_some() {
@@ -4501,6 +4537,11 @@ impl BuilderServices for ReactiveEngine {
         entity_name: &str,
     ) -> Vec<holon_api::render_types::OperationDescriptor> {
         self.session.profiles().operations_for(entity_name)
+    }
+
+    fn watches_live_queries(&self) -> bool {
+        self.watches_live_queries
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn watch_query(
@@ -5262,7 +5303,7 @@ impl BuilderServices for ReactiveEngine {
         query: String,
         lang: QueryLanguage,
         render_expr: holon_api::render_types::RenderExpr,
-        query_context: Option<crate::QueryContext>,
+        query_context: Option<WatchContext>,
         services: Arc<dyn BuilderServices>,
     ) -> (EntityUri, crate::LiveBlock) {
         ReactiveEngine::watch_query_live(self, query, lang, render_expr, query_context, services)
@@ -5766,20 +5807,52 @@ impl BuilderServices for StubBuilderServices {
     }
 }
 
+/// Where a watched query looks from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum WatchContext {
+    /// The context is complete.
+    Given(crate::QueryContext),
+    /// This entity. Its watcher looks up the path that `from descendants`
+    /// matches on.
+    Within(EntityUri),
+}
+
+impl WatchContext {
+    fn entity(&self) -> Option<&EntityUri> {
+        match self {
+            Self::Given(context) => context.current_block_id.as_ref(),
+            Self::Within(id) => Some(id),
+        }
+    }
+
+    async fn resolve(&self, session: &FrontendSession) -> Result<crate::QueryContext> {
+        match self {
+            Self::Given(context) => Ok(context.clone()),
+            Self::Within(id) => {
+                let path = session
+                    .lookup_block_path(id)
+                    .await
+                    .with_context(|| format!("the path of {id}, which the query looks from"))?;
+                Ok(crate::QueryContext::for_block_with_path(
+                    id,
+                    Some(id.clone()),
+                    path,
+                ))
+            }
+        }
+    }
+}
+
 /// Stable watcher-registry key for a live query: source query + language +
 /// context ids. Including the context fixes a latent collision where two
 /// nodes with the same query but different contexts shared one watcher.
-fn hash_query(query: &str, lang: QueryLanguage, ctx: &Option<crate::QueryContext>) -> u64 {
+fn hash_query(query: &str, lang: QueryLanguage, ctx: &Option<WatchContext>) -> u64 {
     use std::hash::Hash;
     use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     query.hash(&mut hasher);
     format!("{lang:?}").hash(&mut hasher);
-    if let Some(ctx) = ctx {
-        format!("{:?}", ctx.current_block_id).hash(&mut hasher);
-        format!("{:?}", ctx.context_parent_id).hash(&mut hasher);
-        ctx.path_context.hash(&mut hasher);
-    }
+    ctx.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -6364,6 +6437,10 @@ pub struct LiveBlock {
     /// was the last consumer. `None` only for stub/test constructors that
     /// don't own a real engine watcher (e.g. layout-testing fixtures).
     pub watch_guard: Option<WatchGuard>,
+    /// Ends when the watched query has delivered its rows or its error. Until
+    /// then `tree` holds no rows, which is not an empty result. `None`: there
+    /// is nothing to wait for.
+    pub first_delivery: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
