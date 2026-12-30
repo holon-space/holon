@@ -708,6 +708,10 @@ impl Walk<'_> {
             _ if keys == case.presses.len() => "the answer after the last key",
             _ => "the answer between two keys",
         });
+        // After an outside change the typed text is no longer the line.
+        if matches!(case.outside, Some(Outside::BetweenLetters(after)) if keys > after) {
+            return Ok(());
+        }
         let line = lines.last().expect("a line");
         self.check_editor(line, true, &format!("the answer after {keys} keys"))
     }

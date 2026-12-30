@@ -767,11 +767,13 @@ impl EditorView {
                 );
             }
         }
-        let directive = self
-            .controller
-            .lock()
-            .unwrap()
-            .converge_from_data_sync(surface, write_seq);
+        // Rows of one line come in write order; while own writes are on their
+        // way `converge_to` holds rows back, so no row counts as older here.
+        let directive = {
+            let mut vm = self.controller.lock().unwrap();
+            let own = vm.last_local_seq();
+            vm.converge_from_data_sync(surface, Some(own))
+        };
         if let Some(directive) = directive {
             self.converge_or_defer(source, directive, window, cx);
         }
