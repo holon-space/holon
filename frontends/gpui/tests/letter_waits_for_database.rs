@@ -11,9 +11,13 @@
 //!
 //! One process measures one page and one start:
 //! - `WAITS_PAGE`: `none`, or `block-N` / `live-N` for N queries that are drawn
-//!   by a live block, or by a `live_query` in a render source
+//!   by a live block, or by a `live_query` in a render source; `blockbelow-1` /
+//!   `livebelow-1` for `from descendants` in a block above the typed lines,
+//!   `livecontext-1` for one that names the page as its context
 //! - `WAITS_DIR`: the folder of the vault and the database; a second process on
 //!   the same folder is the second start
+
+#![recursion_limit = "256"]
 
 use std::backtrace::Backtrace;
 use std::path::PathBuf;
@@ -59,6 +63,8 @@ const INDEX_ORG: &str = include_str!("../../../assets/default/index.org");
 const JOURNALS_ORG: &str = include_str!("../../../assets/default/Journals.org");
 const LINES: [&str; 3] = ["block:w-one", "block:w-two", "block:w-three"];
 const WAIT: Duration = Duration::from_secs(60);
+/// A letter that is not drawn by then never comes as typed.
+const LETTER_WAIT: Duration = Duration::from_secs(15);
 const HOLDS: [Duration; 3] = [
     Duration::ZERO,
     Duration::from_millis(500),
@@ -174,36 +180,51 @@ const MOMENTS: [Moment; 6] = [
 ];
 
 fn page_org(kind: &str, queries: usize) -> String {
-    let mut org = String::from("#+ID: wpage\n");
-    for (id, text) in [
+    let below = kind.ends_with("below");
+    assert!(!below || queries == 1, "the lines are below one query");
+    let stars = if below { "**" } else { "*" };
+    let lines: String = [
         ("w-one", "first"),
         ("w-two", "second"),
         ("w-three", "third"),
-    ] {
-        org.push_str(&format!("* {text}\n:PROPERTIES:\n:ID: {id}\n:END:\n"));
-    }
+    ]
+    .iter()
+    .map(|(id, text)| format!("{stars} {text}\n:PROPERTIES:\n:ID: {id}\n:END:\n"))
+    .collect();
+    let list = "list(#{item_template: text(col(\"content\"))})";
+    let mut blocks = String::new();
     for q in 0..queries {
-        // Each query shows the typed lines, so each letter changes its rows.
+        // Each query shows the typed lines, so each letter changes its rows,
+        // and its own headline, by which the test knows that it is drawn.
         let sql = format!(
-            "SELECT id, parent_id, 'Q{q} ' || content AS content FROM block WHERE parent_id = \
-             'block:wpage' AND id IN ('block:w-one', 'block:w-two', 'block:w-three') ORDER BY id"
+            "SELECT id, parent_id, 'Q{q} ' || content AS content FROM block WHERE id IN \
+             ('block:w-one', 'block:w-two', 'block:w-three', 'block:query-{q}') ORDER BY id"
         );
-        let list = "list(#{item_template: text(col(\"content\"))})";
-        let (source, render) = match kind {
-            "block" => (sql, list.to_string()),
-            "live" => (
-                format!("SELECT id, parent_id, content FROM block WHERE id = 'block:query-{q}'"),
-                format!("column(live_query(#{{sql: \"{sql}\", item_template: {list}}}))"),
+        let own = format!("SELECT id, parent_id, content FROM block WHERE id = 'block:query-{q}'");
+        let live = |query: &str| format!("column(live_query(#{{{query}, item_template: {list}}}))");
+        let (lang, source, render) = match kind {
+            "block" => ("holon_sql", sql, list.to_string()),
+            "live" => ("holon_sql", own, live(&format!("sql: \"{sql}\""))),
+            "blockbelow" => ("holon_prql", "from descendants".into(), list.to_string()),
+            "livebelow" => ("holon_sql", own, live("prql: \"from descendants\"")),
+            "livecontext" => (
+                "holon_sql",
+                own,
+                live("prql: \"from descendants\", context: \"block:wpage\""),
             ),
             other => panic!("WAITS_PAGE names no kind of query: {other}"),
         };
-        org.push_str(&format!(
+        blocks.push_str(&format!(
             "* query {q}\n:PROPERTIES:\n:ID: query-{q}\n:END:\n\
-             #+BEGIN_SRC holon_sql :id query-{q}::src::0\n{source}\n#+END_SRC\n\
+             #+BEGIN_SRC {lang} :id query-{q}::src::0\n{source}\n#+END_SRC\n\
              #+BEGIN_SRC render :id query-{q}::render::0\n{render}\n#+END_SRC\n"
         ));
     }
-    org
+    if below {
+        format!("#+ID: wpage\n{blocks}{lines}")
+    } else {
+        format!("#+ID: wpage\n{lines}{blocks}")
+    }
 }
 
 struct Rig {
@@ -336,17 +357,21 @@ impl Rig {
         })
     }
 
-    fn query_rows(&self, query: usize) -> usize {
-        let prefix = format!("Q{query} ");
-        self.bounds
-            .all_elements()
-            .into_iter()
-            .filter(|(_, e)| {
-                e.displayed_text
+    /// Whether the rows of `query` are in the last drawn frame. The registry
+    /// keeps one text for each row id, so each query is known by a row that no
+    /// other query of its page shows.
+    fn query_drawn(&self, kind: &str, query: usize) -> bool {
+        let (row, prefix) = match kind {
+            "block" | "live" => (format!("block:query-{query}"), format!("Q{query} ")),
+            _ => (LINES[0].to_string(), String::new()),
+        };
+        self.bounds.all_elements().into_iter().any(|(_, e)| {
+            e.widget_type.as_ref() == "text"
+                && e.entity_id.as_deref() == Some(&*row)
+                && e.displayed_text
                     .as_deref()
                     .is_some_and(|text| text.starts_with(&prefix))
-            })
-            .count()
+        })
     }
 
     fn stored(&self, line: &str) -> Option<String> {
@@ -530,7 +555,9 @@ impl Rig {
             self.pump();
         }
         want.push(self.type_letter());
-        let shown = self.pump_until(WAIT, |rig| rig.painted(line).as_deref() == Some(&*want));
+        let shown = self.pump_until(LETTER_WAIT, |rig| {
+            rig.painted(line).as_deref() == Some(&*want)
+        });
         let drawn = Instant::now();
         let waits = waits_since(mark);
         let measured = Measured {
@@ -596,13 +623,15 @@ fn a_letter_is_drawn_while_the_database_or_the_workers_are_held() {
     let mut rig = Rig::boot(&root, &page_org(kind, queries));
     let ready = rig.pump_until(WAIT, |rig| {
         LINES.iter().all(|line| rig.painted(line).is_some())
-            && (0..queries).all(|q| rig.query_rows(q) == LINES.len())
+            && (0..queries).all(|q| rig.query_drawn(kind, q))
     });
     assert!(
         ready,
-        "each line and the rows of each query are drawn; lines {:?}, rows {:?}",
+        "{name}: each line and each query are drawn; lines {:?}, queries {:?}",
         LINES.map(|line| rig.painted(line)),
-        (0..queries).map(|q| rig.query_rows(q)).collect::<Vec<_>>()
+        (0..queries)
+            .map(|q| rig.query_drawn(kind, q))
+            .collect::<Vec<_>>()
     );
     rig.pump_for(Duration::from_secs(2));
     println!(
