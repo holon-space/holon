@@ -477,6 +477,14 @@ impl Walk<'_> {
             }
             self.pump();
             let line = lines.last().expect("a line");
+            if between.is_some() {
+                eprintln!(
+                    "[probe store] key {i} {:?}: store {:?}, editor {:?}",
+                    press.key,
+                    stored(win.runtime, win.env, &line.id).map(|(text, _)| text),
+                    self.shown(&line.id)
+                );
+            }
             if press.stored {
                 self.until("a key did not come to the store", || {
                     stored(win.runtime, win.env, &line.id)

@@ -746,6 +746,27 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         let (surface, write_seq) = self.surface_of(row);
+        {
+            let vm = self.controller.lock().unwrap();
+            let decision = holon_frontend::echo::evaluate_data_sync_echo(
+                vm.buffer(),
+                &surface.text,
+                write_seq,
+                vm.last_local_seq(),
+            );
+            if matches!(
+                decision,
+                holon_frontend::echo::EchoDecision::DropStale
+                    | holon_frontend::echo::EchoDecision::DropNoSeq
+            ) {
+                eprintln!(
+                    "[probe follow_row] {source}: row {:?} write_seq {write_seq:?} dropped by                      {decision:?}, last_local_seq {}, buffer {:?}",
+                    surface.text,
+                    vm.last_local_seq(),
+                    vm.buffer()
+                );
+            }
+        }
         let directive = self
             .controller
             .lock()
