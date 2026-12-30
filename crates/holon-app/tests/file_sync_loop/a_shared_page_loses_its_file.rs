@@ -30,7 +30,7 @@ use super::*;
 
 /// Longer than the wait before the first new try of a refused job.
 const NO_NEW_TRY: Duration = Duration::from_secs(7);
-const QUIET: Duration = Duration::from_secs(2);
+pub(super) const QUIET: Duration = Duration::from_secs(2);
 /// The jobs of the pages below get this long before the page above goes.
 const HEAD_START: Duration = Duration::from_secs(3);
 
@@ -116,7 +116,7 @@ impl StorePort for HeldStore {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Act {
+pub(super) enum Act {
     Deleted,
     MovedOut,
     /// The files go and come back with a new identity, and no empty folder
@@ -125,7 +125,7 @@ enum Act {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Goes {
+pub(super) enum Goes {
     Top,
     /// The page and all pages below it.
     All,
@@ -134,24 +134,24 @@ enum Goes {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Case {
+pub(super) struct Case {
     /// The device whose file goes made the share.
-    own: bool,
-    act: Act,
-    goes: Goes,
-    lines: usize,
-    below: usize,
+    pub(super) own: bool,
+    pub(super) act: Act,
+    pub(super) goes: Goes,
+    pub(super) lines: usize,
+    pub(super) below: usize,
     /// The page above has no file and no other page.
-    folder: bool,
+    pub(super) folder: bool,
     /// The pages below are decided first.
-    below_first: bool,
+    pub(super) below_first: bool,
     /// The app is killed before the device left the share.
-    killed: bool,
-    comes_back: bool,
+    pub(super) killed: bool,
+    pub(super) comes_back: bool,
 }
 
-struct Device {
-    world: World,
+pub(super) struct Device {
+    pub(super) world: World,
     store: Arc<HeldStore>,
 }
 
@@ -228,7 +228,7 @@ impl Device {
     }
 
     /// The headlines of the files with the name of this page.
-    fn files_of(&self, title: &str) -> Vec<Vec<String>> {
+    pub(super) fn files_of(&self, title: &str) -> Vec<Vec<String>> {
         let files = self.files().into_iter();
         let files = files.filter(|(path, _)| path.file_stem().is_some_and(|stem| stem == title));
         files
@@ -290,7 +290,7 @@ impl Device {
     }
 
     /// Nothing changed for so long. Gives what was told on the way.
-    async fn at_rest(&self, quiet: Duration) -> BTreeSet<String> {
+    pub(super) async fn at_rest(&self, quiet: Duration) -> BTreeSet<String> {
         let mut told = BTreeMap::<String, [Duration; 2]>::new();
         let start = Instant::now();
         let end = start + ARRIVES;
@@ -317,13 +317,13 @@ impl Device {
         }
     }
 
-    async fn restart(&mut self) {
+    pub(super) async fn restart(&mut self) {
         self.world.stop().await.expect("a stop");
         self.start().await;
     }
 
     /// What this device still holds for the others reaches them.
-    async fn send(&self, share: &str) {
+    pub(super) async fn send(&self, share: &str) {
         if self.shares().shared_doc(share).is_some() {
             let id = SharedTreeId::try_from(share.to_string()).expect("the id of a share");
             let sent = self.shares().sync_with_peers(&id).await;
@@ -331,7 +331,7 @@ impl Device {
         }
     }
 
-    async fn close(mut self) {
+    pub(super) async fn close(mut self) {
         self.world.stop().await.expect("a stop");
         let closed = self.shares().advertiser_for_test().close_all().await;
         closed.expect("the shares end");
@@ -344,7 +344,7 @@ fn put(path: &Path, text: &str) {
 }
 
 /// The titles of the shared pages, the top page first, each with its lines.
-fn shared_pages(case: &Case) -> Vec<(String, Vec<String>)> {
+pub(super) fn shared_pages(case: &Case) -> Vec<(String, Vec<String>)> {
     let lines = (0..case.lines).map(|i| format!("top{i} Grüße an alle"));
     let mut pages = vec![("Top".to_string(), lines.collect())];
     pages.extend((0..case.below).map(|i| (format!("Below{i}"), vec![format!("below{i} text")])));
@@ -384,7 +384,7 @@ fn first_files(name: char, case: &Case, shares: bool) -> Vec<(String, String)> {
 }
 
 /// The owner, the guest and the id of the share.
-async fn share(case: &Case) -> (Device, Device, String) {
+pub(super) async fn share(case: &Case) -> (Device, Device, String) {
     let owner = Device::new(&first_files('A', case, true)).await;
     let guest = Device::new(&first_files('B', case, false)).await;
     let texts = texts(&shared_pages(case));
@@ -428,7 +428,7 @@ async fn share(case: &Case) -> (Device, Device, String) {
 }
 
 /// The files that went, with their texts.
-fn files_go(device: &Device, case: &Case, titles: &[String]) -> Vec<(PathBuf, String)> {
+pub(super) fn files_go(device: &Device, case: &Case, titles: &[String]) -> Vec<(PathBuf, String)> {
     let world = &device.world;
     let mut gone: Vec<_> = device.files().into_iter().collect();
     gone.retain(|(path, _)| {
@@ -464,7 +464,7 @@ fn files_go(device: &Device, case: &Case, titles: &[String]) -> Vec<(PathBuf, St
     gone
 }
 
-fn files_come_back(device: &Device, act: Act, gone: &[(PathBuf, String)]) {
+pub(super) fn files_come_back(device: &Device, act: Act, gone: &[(PathBuf, String)]) {
     let world = &device.world;
     for (name, text) in gone {
         let path = world.root().join(name);
@@ -534,7 +534,7 @@ fn is_of_a_page_that_waits(notice: &str, pages: &[(String, Vec<String>)]) -> boo
 }
 
 /// Away from this device, and no notice about it stands.
-async fn has_left(device: &Device, case: &Case, pages: &[(String, Vec<String>)], home: &str) {
+pub(super) async fn has_left(device: &Device, case: &Case, pages: &[(String, Vec<String>)], home: &str) {
     is_away(device, case, pages, home).await;
     let mut now = device.notices();
     now.retain(|notice| !is_of_a_folder(notice) && !is_of_a_copy(notice));
@@ -682,7 +682,7 @@ fn case() -> impl Strategy<Value = Case> {
 
 /// A folder with a shared page and two pages below it goes, and the pages below
 /// are decided first.
-const FOLDER: Case = Case {
+pub(super) const FOLDER: Case = Case {
     own: false,
     act: Act::GitSwitch,
     goes: Goes::All,

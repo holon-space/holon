@@ -144,8 +144,10 @@ mod a_pasted_section_stays_whole;
 mod a_quit_leaves_its_memory;
 mod a_quit_while_old_versions_are_due;
 mod a_shared_page_loses_its_file;
+mod moves_at_one_moment;
 mod page_and_file_both_go;
 mod proposals;
+mod texts_at_one_moment;
 mod the_first_take_in_ends;
 
 use page_and_file_both_go::Gate;
@@ -755,10 +757,11 @@ impl Stored {
         let subscribed = projection.install_doc_subscriptions().await;
         subscribed.expect("listen to the documents");
         projection.arm();
+        let shared_trees = Arc::new(SharedTreeSyncManager::new());
         let shares = LoroShareBackend::new_with_sql(
             documents.clone(),
             Arc::new(SharedSnapshotStore::new(dir.to_path_buf(), bus.clone())),
-            Arc::new(SharedTreeSyncManager::new()),
+            shared_trees.clone(),
             IdentitySlot::with_identity(ShareIdentity::new(stable_test_key(dir), bus.clone())),
             bus,
             Arc::new(ShareCredentials::in_memory(&dir.display().to_string())),
@@ -792,7 +795,8 @@ impl Stored {
                 }
             }
         });
-        let edits = Arc::new(LoroBlockOperations::new(documents, Arc::new(SystemClock)));
+        let edits = LoroBlockOperations::new(documents, Arc::new(SystemClock));
+        let edits = Arc::new(edits.with_shared_trees(shared_trees));
         Self {
             port: store.clone(),
             numbers: Arc::new(LoroNumbers(store, projection.clone())),
