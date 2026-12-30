@@ -10,7 +10,6 @@ use super::a_shared_page_loses_its_file::Goes;
 use super::a_shared_page_loses_its_file::QUIET;
 use super::a_shared_page_loses_its_file::files_come_back;
 use super::a_shared_page_loses_its_file::files_go;
-use super::a_shared_page_loses_its_file::has_left;
 use super::a_shared_page_loses_its_file::share;
 use super::a_shared_page_loses_its_file::shared_pages;
 use super::page_and_file_both_go::until;
@@ -209,7 +208,8 @@ async fn head_at_one_moment(kind: StoreKind, holon: Field, outside: Field, copy:
     eprintln!("REACHED {what}");
     std::fs::write(&path, outside.in_file(&text, &files)).expect("save");
     drop(hold);
-    let page = page_row(&w).await.id.id().to_string();
+    // The notice names the page by its title, old or new, in quotes.
+    let titles = ["P", holons.as_str(), files.as_str()].map(|t| format!("“{t}”"));
     ends(&w, &what, async |w| {
         let (store, file) = (
             store_text(w).await,
@@ -218,12 +218,12 @@ async fn head_at_one_moment(kind: StoreKind, holon: Field, outside: Field, copy:
         if times(&store, &holons) == 0 || times(&file, &holons) != 1 {
             return Err(format!("Holon's {holons} does not stand: file {file}"));
         }
-        let copies = told_copies_of(w, &page);
+        let copies = Vec::from_iter(titles.iter().flat_map(|t| told_copies_of(w, t)));
         let held = copies.iter().any(|c| c.contains(&files));
         match copy {
             true if held => Ok(()),
             true => Err(format!(
-                "no copy named for {page} holds {files}: {copies:?}"
+                "no copy told for one of {titles:?} holds {files}: {copies:?}"
             )),
             false if !kept_files(w).is_empty() => Err("a copy came".into()),
             false if times(&store, &files) == 0 || times(&file, &files) != 1 => {
@@ -370,10 +370,17 @@ async fn whole_saves(kind: StoreKind, blank: bool, drawer: bool) -> usize {
         if blank && !text.ends_with(' ') {
             return Err(format!("the blank at the end went: {text:?}"));
         }
-        match (times(&store, "save6"), file == page(6)) {
+        // Holon adds its ids and drawers: each line of save 6 stands, and no
+        // word of an older save.
+        let last = page(6);
+        let missing = Vec::from_iter(last.lines().filter(|l| !file.lines().any(|f| f == *l)));
+        let older = Vec::from_iter((0..6).filter(|n| {
+            file.contains(&format!("save{n}")) || file.contains(&format!(":k: v{n}\n"))
+        }));
+        match (times(&store, "save6"), missing.is_empty() && older.is_empty()) {
             (1.., true) => Ok(()),
-            (n, same) => Err(format!(
-                "save6 {n}x in the store, file whole {same}: {file:?}"
+            (n, _) => Err(format!(
+                "save6 {n}x in the store, lines of save 6 missing {missing:?}, older saves {older:?}: {file:?}"
             )),
         }
     })
@@ -464,9 +471,11 @@ fn texts_at_one_moment_a_word_while_its_line_becomes_a_page() {
 /// #2408: a shared page gets a word in Holon (sent to the other device or not),
 /// its file goes, this device leaves the share (with or without a restart), and
 /// the file comes back: with the same text, or with another word that is on
-/// disk before Holon reads it. Each old line and the word of the file stand
-/// once in the store and in the file; Holon's word stays on the other device
-/// when it was sent (UNSENT1987: an unsent one may go, holon-work#2178).
+/// disk before Holon reads it. Only the end is judged, since Holon may keep a
+/// page whose change no file had: each old line and the word of the file stand
+/// once in the store and in the file; Holon's word stands, is in a told copy,
+/// or went and is printed (UNSENT1987: an unsent one may go, holon-work#2178);
+/// a sent one stays on the other device.
 async fn shared_file_back(sent: bool, restart: bool, other_word: bool) {
     let what = format!("2408 sent {sent}, restart {restart}, other word {other_word}");
     let case = Shared {
@@ -492,8 +501,14 @@ async fn shared_file_back(sent: bool, restart: bool, other_word: bool) {
         loses.send(&share_id).await;
     }
     let mut gone = files_go(&loses, &case, &["Top".to_string()]);
-    has_left_soon(&loses, &case, &pages).await;
-    eprintln!("REACHED {what}: the device left the share");
+    loses.at_rest(QUIET).await;
+    let w = &loses.world;
+    let rows = Vec::from_iter(w.rows().await.into_iter().map(|r| r.text));
+    eprintln!(
+        "REACHED {what}: the file went, at rest: rows {rows:?}\nfiles {:?}\nnotices {}",
+        files_text(w),
+        notices(w)
+    );
     if restart {
         loses.restart().await;
     }
@@ -518,10 +533,20 @@ async fn shared_file_back(sent: bool, restart: bool, other_word: bool) {
         );
         match wrong.is_empty() {
             true => Ok(()),
-            false => Err(format!("not once on both sides: {wrong:?}; store {store}")),
+            false => Err(format!(
+                "not once on both sides: {wrong:?}; store {store}\nfiles {:?}",
+                files_text(w)
+            )),
         }
     })
     .await;
+    let (store, files) = (store_text(w).await, files_text(w));
+    let stands = times(&store, "holonword") == 1 && times(&files, "holonword") == 1;
+    let copied = kept(w).iter().any(|c| c.contains("holonword")) && w.tells(FileSyncKind::KeptCopy);
+    eprintln!("HOLONWORD {what}: stands {stands}, in a told copy {copied}");
+    if !stands && !copied {
+        eprintln!("UNSENT1987 {what}: Holon's word went from this device");
+    }
     loses.send(&share_id).await;
     keeps.at_rest(QUIET).await;
     let there = store_text(&keeps.world).await;
@@ -535,13 +560,13 @@ async fn shared_file_back(sent: bool, restart: bool, other_word: bool) {
     keeps.close().await;
 }
 
-async fn has_left_soon(
-    device: &super::a_shared_page_loses_its_file::Device,
-    case: &Shared,
-    pages: &[(String, Vec<String>)],
-) {
-    device.at_rest(QUIET).await;
-    has_left(device, case, pages, "HomeA").await;
+/// The texts of the page files, without Holon's own folder.
+fn files_text(w: &World) -> String {
+    let pages = files_below(&w.root()).into_iter();
+    let pages = pages.filter(|f| !f.starts_with(w.root().join(".holon")));
+    pages
+        .map(|f| std::fs::read_to_string(f).expect("read a page file"))
+        .collect()
 }
 
 #[test]

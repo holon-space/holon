@@ -165,6 +165,17 @@ fn all_lines_stand(seen: &Seen) -> bool {
     ["l1", "l2", "l3"].iter().all(|id| only_on(seen, id, "p1"))
 }
 
+/// The state that Holon gave l1 stands on l1 in the store and in the file.
+fn state_stands(seen: &Seen) -> bool {
+    let state = if is_org() { "DOING" } else { "w7" };
+    let has = |line: &ledger::Line| is(line, "l1") && line.text.contains(state);
+    let in_store = seen
+        .store
+        .get("p1")
+        .is_some_and(|lines| lines.iter().any(has));
+    all_lines_stand(seen) && in_store && file_lines(seen).into_iter().any(has)
+}
+
 fn first_line_moved(seen: &Seen) -> bool {
     only_on(seen, "l1", "p2")
 }
@@ -227,14 +238,11 @@ fn new_name_after_a_change() -> Vec<Old> {
         .collect();
     changes.push((Holon("p1", Op::Append, 0), W7, all_lines_stand));
     changes.push((ADDED_BELOW, W7, all_lines_stand));
-    changes.push((STATE, NONE, all_lines_stand));
+    changes.push((STATE, NONE, state_stands));
     let mut cases = Vec::new();
     for (change, typed, end) in changes {
         for go in [0, 1, 2, 3, 5, 7, 9, 11, 13] {
-            let mut steps = vec![change, Go(go), Rename(A, C), Rest];
-            // The value of the state has no word of a line: it stands in a
-            // line or in a copy.
-            steps.extend((change == STATE).then_some(AllStand(&["w7"])));
+            let steps = vec![change, Go(go), Rename(A, C), Rest];
             cases.push(Old {
                 name: "2243 a change in Holon, then the file gets a new name",
                 steps,
@@ -456,9 +464,16 @@ fn pasted_beside_its_parent() -> Vec<Old> {
     cases
 }
 
-/// Each case with and without a store that merges, in both formats and in
-/// each order of the looks.
-fn holds(cases: Vec<Old>) {
+/// The cases of one half: every second case, so that each half holds each
+/// kind of case.
+fn half(cases: Vec<Old>, half: usize) -> Vec<Old> {
+    let mine = cases.into_iter().enumerate().filter(|(i, _)| i % 2 == half);
+    mine.map(|(_, case)| case).collect()
+}
+
+/// Each case in one format and with or without a store that merges, in each
+/// order of the looks.
+fn holds(cases: Vec<Old>, merges: bool, org: bool) {
     let mut stats = Stats::default();
     let mut reached: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
     for Old {
@@ -469,43 +484,39 @@ fn holds(cases: Vec<Old>) {
         moments,
     } in cases
     {
-        for merges in [false, true] {
-            for org in [false, true] {
-                let case = Case {
-                    org,
-                    merges,
-                    orders: ORDERS.iter().map(|order| order.to_vec()).collect(),
-                    steps: steps.clone(),
-                };
-                for order in &case.orders {
-                    let result = stats.run(&case, order);
-                    let at = reached.entry(name).or_default();
-                    at.1 += 1;
-                    let here = moments.iter().all(|m| m.reached(&stats.last_trace, &steps));
-                    at.0 += u64::from(here);
-                    let red = match result {
-                        Ok(seen) => match whole(&seen, typed) {
-                            Ok(()) if end(&seen) => continue,
-                            Ok(()) => Red {
-                                class: format!("END {name}"),
-                                why: format!("{:?}\n  {:?}", seen.store, seen.notices),
-                                trace: stats.last_trace.clone(),
-                            },
-                            Err(why) => Red {
-                                class: format!("WHOLE {name}"),
-                                why: format!("{why}\n  {:?}\n  {:?}", seen.store, seen.notices),
-                                trace: stats.last_trace.clone(),
-                            },
-                        },
-                        Err(red) => red,
-                    };
-                    println!(
-                        "REDCASE {}: {name}: moment {here}: {case:?} {order:?}",
-                        red.class
-                    );
-                    stats.red(1, case.clone(), red);
-                }
-            }
+        let case = Case {
+            org,
+            merges,
+            orders: ORDERS.iter().map(|order| order.to_vec()).collect(),
+            steps: steps.clone(),
+        };
+        for order in &case.orders {
+            let result = stats.run(&case, order);
+            let at = reached.entry(name).or_default();
+            at.1 += 1;
+            let here = moments.iter().all(|m| m.reached(&stats.last_trace, &steps));
+            at.0 += u64::from(here);
+            let red = match result {
+                Ok(seen) => match whole(&seen, typed) {
+                    Ok(()) if end(&seen) => continue,
+                    Ok(()) => Red {
+                        class: format!("END {name}"),
+                        why: format!("{:?}\n  {:?}", seen.store, seen.notices),
+                        trace: stats.last_trace.clone(),
+                    },
+                    Err(why) => Red {
+                        class: format!("WHOLE {name}"),
+                        why: format!("{why}\n  {:?}\n  {:?}", seen.store, seen.notices),
+                        trace: stats.last_trace.clone(),
+                    },
+                },
+                Err(red) => red,
+            };
+            println!(
+                "REDCASE {}: {name}: moment {here}: {case:?} {order:?}",
+                red.class
+            );
+            stats.red(1, case.clone(), red);
         }
     }
     for (name, (hit, all)) in &reached {
@@ -525,19 +536,40 @@ fn holds(cases: Vec<Old>) {
     );
 }
 
-#[test]
-fn moves_at_one_moment_a_file_gets_a_new_name_after_a_change_in_holon() {
-    holds(new_name_after_a_change());
+/// One test per format, store and half, so that nextest runs the parts side
+/// by side; each part counts its own moments.
+macro_rules! parts {
+    ($($name:ident: $cases:expr, $merges:expr, $org:expr;)*) => {
+        $(
+            #[test]
+            fn $name() {
+                holds($cases, $merges, $org);
+            }
+        )*
+    };
 }
 
-#[test]
-fn moves_at_one_moment_a_line_moves_while_a_save_is_read() {
-    holds(read_beside_a_move());
-}
-
-#[test]
-fn moves_at_one_moment_a_child_is_pasted_beside_its_parent() {
-    holds(pasted_beside_its_parent());
+parts! {
+    moves_at_one_moment_a_file_gets_a_new_name_after_a_change_in_holon_line_files: new_name_after_a_change(), false, false;
+    moves_at_one_moment_a_file_gets_a_new_name_after_a_change_in_holon_org_files: new_name_after_a_change(), false, true;
+    moves_at_one_moment_a_file_gets_a_new_name_after_a_change_in_holon_merging_line_files: new_name_after_a_change(), true, false;
+    moves_at_one_moment_a_file_gets_a_new_name_after_a_change_in_holon_merging_org_files: new_name_after_a_change(), true, true;
+    moves_at_one_moment_a_line_moves_while_a_save_is_read_line_files_1: half(read_beside_a_move(), 0), false, false;
+    moves_at_one_moment_a_line_moves_while_a_save_is_read_line_files_2: half(read_beside_a_move(), 1), false, false;
+    moves_at_one_moment_a_line_moves_while_a_save_is_read_org_files_1: half(read_beside_a_move(), 0), false, true;
+    moves_at_one_moment_a_line_moves_while_a_save_is_read_org_files_2: half(read_beside_a_move(), 1), false, true;
+    moves_at_one_moment_a_line_moves_while_a_save_is_read_merging_line_files_1: half(read_beside_a_move(), 0), true, false;
+    moves_at_one_moment_a_line_moves_while_a_save_is_read_merging_line_files_2: half(read_beside_a_move(), 1), true, false;
+    moves_at_one_moment_a_line_moves_while_a_save_is_read_merging_org_files_1: half(read_beside_a_move(), 0), true, true;
+    moves_at_one_moment_a_line_moves_while_a_save_is_read_merging_org_files_2: half(read_beside_a_move(), 1), true, true;
+    moves_at_one_moment_a_child_is_pasted_beside_its_parent_line_files_1: half(pasted_beside_its_parent(), 0), false, false;
+    moves_at_one_moment_a_child_is_pasted_beside_its_parent_line_files_2: half(pasted_beside_its_parent(), 1), false, false;
+    moves_at_one_moment_a_child_is_pasted_beside_its_parent_org_files_1: half(pasted_beside_its_parent(), 0), false, true;
+    moves_at_one_moment_a_child_is_pasted_beside_its_parent_org_files_2: half(pasted_beside_its_parent(), 1), false, true;
+    moves_at_one_moment_a_child_is_pasted_beside_its_parent_merging_line_files_1: half(pasted_beside_its_parent(), 0), true, false;
+    moves_at_one_moment_a_child_is_pasted_beside_its_parent_merging_line_files_2: half(pasted_beside_its_parent(), 1), true, false;
+    moves_at_one_moment_a_child_is_pasted_beside_its_parent_merging_org_files_1: half(pasted_beside_its_parent(), 0), true, true;
+    moves_at_one_moment_a_child_is_pasted_beside_its_parent_merging_org_files_2: half(pasted_beside_its_parent(), 1), true, true;
 }
 
 /// Page p3 has the file c.outline with the lines w7, w8 below it and w9.
@@ -551,13 +583,12 @@ const PAGE_C: [Step; 5] = [
 
 /// #2095 point 1: p3 is a line of p2, a save of c.outline without w8 is read
 /// then, and p3 becomes a page again. At rest file and store agree on w8, and a
-/// stop changes nothing of it.
-#[test]
-fn moves_at_one_moment_a_deletion_comes_while_the_page_is_a_line() {
+/// stop changes nothing of it. One half of the waits, in one format and store.
+fn a_deletion_comes(merges: bool, org: bool, half: usize) {
     let mut reached = 0;
     let mut runs = 0;
     let mut red = Vec::new();
-    for go in 0..=8 {
+    for go in (0..=8).filter(|go| go % 2 == half) {
         for later in [0, 2, 6] {
             let mut steps = PAGE_C.to_vec();
             steps.extend([
@@ -570,50 +601,48 @@ fn moves_at_one_moment_a_deletion_comes_while_the_page_is_a_line() {
             ]);
             let edit = PAGE_C.len() + 2;
             let moment = Moment::Read(C, edit, edit + 2);
-            for merges in [false, true] {
-                for org in [false, true] {
-                    for order in ORDERS {
-                        let mut kept = Vec::new();
-                        for stop in [false, true] {
-                            let mut steps = steps.clone();
-                            steps.extend(if stop { vec![Crash(0), Rest] } else { vec![] });
-                            let mut files = Files::new(org, order);
-                            files.merges(merges);
-                            let end = files.run(&steps);
-                            runs += 1;
-                            let here = moment.reached(&files.trace, &steps);
-                            reached += u64::from(here);
-                            let seen = match end {
-                                Ok(seen) => seen,
-                                Err(broken) => {
-                                    red.push(format!(
-                                        "RULE {broken:?}: {steps:?} {org} {merges} {order:?}"
-                                    ));
-                                    continue;
-                                }
-                            };
-                            let store = count(seen.store.values().flatten(), "w8");
-                            let in_files = count(file_lines(&seen), "w8");
-                            if store != in_files || store > 1 {
-                                red.push(format!(
-                                    "W8 store {store}, files {in_files}, stop {stop}: {steps:?} {org} {merges} {order:?}"
-                                ));
-                            }
-                            for word in ["w7", "w9"] {
-                                if count(seen.store.values().flatten(), word) != 1 {
-                                    red.push(format!("{word} lost, stop {stop}: {steps:?} {org} {merges} {order:?}"));
-                                }
-                            }
-                            kept.push(store);
-                        }
-                        if let &[before, after] = kept.as_slice()
-                            && before != after
-                        {
+            for order in ORDERS {
+                let mut kept = Vec::new();
+                for stop in [false, true] {
+                    let mut steps = steps.clone();
+                    steps.extend(if stop { vec![Crash(0), Rest] } else { vec![] });
+                    let mut files = Files::new(org, order);
+                    files.merges(merges);
+                    let end = files.run(&steps);
+                    runs += 1;
+                    let here = moment.reached(&files.trace, &steps);
+                    reached += u64::from(here);
+                    let seen = match end {
+                        Ok(seen) => seen,
+                        Err(broken) => {
                             red.push(format!(
-                                "W8 RESTART {before} before, {after} after: {steps:?} {org} {merges} {order:?}"
+                                "RULE {broken:?}: {steps:?} {org} {merges} {order:?}"
+                            ));
+                            continue;
+                        }
+                    };
+                    let store = count(seen.store.values().flatten(), "w8");
+                    let in_files = count(file_lines(&seen), "w8");
+                    if store != in_files || store > 1 {
+                        red.push(format!(
+                            "W8 store {store}, files {in_files}, stop {stop}: {steps:?} {org} {merges} {order:?}"
+                        ));
+                    }
+                    for word in ["w7", "w9"] {
+                        if count(seen.store.values().flatten(), word) != 1 {
+                            red.push(format!(
+                                "{word} lost, stop {stop}: {steps:?} {org} {merges} {order:?}"
                             ));
                         }
                     }
+                    kept.push(store);
+                }
+                if let &[before, after] = kept.as_slice()
+                    && before != after
+                {
+                    red.push(format!(
+                        "W8 RESTART {before} before, {after} after: {steps:?} {org} {merges} {order:?}"
+                    ));
                 }
             }
         }
@@ -627,6 +656,28 @@ fn moves_at_one_moment_a_deletion_comes_while_the_page_is_a_line() {
         "MOMENT1987: no run read the save while p3 was a line"
     );
     assert_eq!(red, Vec::<String>::new());
+}
+
+macro_rules! deletion_parts {
+    ($($name:ident: $merges:expr, $org:expr, $half:expr;)*) => {
+        $(
+            #[test]
+            fn $name() {
+                a_deletion_comes($merges, $org, $half);
+            }
+        )*
+    };
+}
+
+deletion_parts! {
+    moves_at_one_moment_a_deletion_comes_while_the_page_is_a_line_line_files_1: false, false, 0;
+    moves_at_one_moment_a_deletion_comes_while_the_page_is_a_line_line_files_2: false, false, 1;
+    moves_at_one_moment_a_deletion_comes_while_the_page_is_a_line_org_files_1: false, true, 0;
+    moves_at_one_moment_a_deletion_comes_while_the_page_is_a_line_org_files_2: false, true, 1;
+    moves_at_one_moment_a_deletion_comes_while_the_page_is_a_line_merging_line_files_1: true, false, 0;
+    moves_at_one_moment_a_deletion_comes_while_the_page_is_a_line_merging_line_files_2: true, false, 1;
+    moves_at_one_moment_a_deletion_comes_while_the_page_is_a_line_merging_org_files_1: true, true, 0;
+    moves_at_one_moment_a_deletion_comes_while_the_page_is_a_line_merging_org_files_2: true, true, 1;
 }
 
 const KINDS: [&str; 14] = [
