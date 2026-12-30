@@ -148,6 +148,9 @@ pub struct ReactiveShell {
     /// the guard, which releases the watcher when this was the last
     /// consumer — replaces the old manual `Drop → services.unwatch` path.
     _watch_guard: Option<holon_frontend::WatchGuard>,
+    /// The query behind `current_tree` has delivered neither rows nor an
+    /// error yet.
+    awaits_first_delivery: bool,
 }
 
 impl ReactiveShell {
@@ -225,7 +228,19 @@ impl ReactiveShell {
             tree,
             structural_changes,
             watch_guard,
+            first_delivery,
         } = live_block;
+        let awaits_first_delivery = first_delivery.is_some();
+        if let Some(first_delivery) = first_delivery {
+            cx.spawn(async move |this, cx| {
+                first_delivery.await;
+                let _ = this.update(cx, |view, cx| {
+                    view.awaits_first_delivery = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
 
         // Subscribe to structural changes (render_expr or ui_state changed).
         // We consume the new tree directly from the stream — no need to call
@@ -317,6 +332,7 @@ impl ReactiveShell {
             render_probe_last: std::cell::Cell::new(usize::MAX),
             live_block_ancestors,
             _watch_guard: watch_guard,
+            awaits_first_delivery,
         };
         view.subscribe_inner_collections(cx);
         cx.notify();
@@ -384,6 +400,7 @@ impl ReactiveShell {
             render_probe_last: std::cell::Cell::new(usize::MAX),
             live_block_ancestors,
             _watch_guard: None,
+            awaits_first_delivery: false,
         }
     }
 
@@ -980,6 +997,20 @@ impl Render for ReactiveShell {
             )
             .with_live_block_ancestors(frame_ancestors.clone())
             .with_shell_placement(self.placement);
+            if self.awaits_first_delivery {
+                let text = "Loading…";
+                let loading = ReactiveViewModel::from_widget("loading", Default::default());
+                return crate::geometry::tracked(
+                    format!("loading-{}", self.block_id.as_deref().unwrap_or_default()),
+                    builders::render(&loading, &gpui_ctx),
+                    &self.bounds_registry,
+                    "loading",
+                    None,
+                    true,
+                    Some(text.into()),
+                )
+                .into_any_element();
+            }
             // Eager (non-virtualized) collection rendering: every row is
             // built every frame regardless of viewport. Kept behind
             // `HOLON_EAGER_PANEL_RENDER=1` as a one-release rollback for the

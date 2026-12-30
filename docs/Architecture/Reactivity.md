@@ -40,6 +40,8 @@ Three refinements that make this precise:
    answer a GPUI task applies) holds a `UiWatermark::register_check` entry
    from the dispatch until the apply. `UiWatermark::owed()` names every such
    entry by key.
+   A query that failed owes nothing between two tries: its error is the
+   answer that the view shows.
 2. **Applies to every derived holder, not just SQL matviews.** Turso matviews,
    `LiveData` mirrors, stream combinators, UI row snapshots
    (`ReactiveRenderedRows`) — anything that caches a function of upstream
