@@ -47,7 +47,9 @@ use holon_turso::schema_module::SchemaModule;
 use holon_turso::schema_modules::BlockSchemaModule;
 use holon_turso::schema_modules::CoreSchemaModule;
 use holon_turso::schema_modules::LinkSchemaModule;
+use holon_turso::schema_modules::fixed_view_tables_sql;
 use holon_turso::schema_modules::fixed_views;
+use holon_turso::sql_utils::sql_statements;
 use holon_turso::turso::DbHandle;
 use holon_turso::turso::TursoBackend;
 use holon_turso::turso::TxNext;
@@ -592,7 +594,7 @@ async fn reopen(db: Db, path: &Path) -> Db {
         tokio::task::yield_now().await;
     }
     let db = open_file(path).await;
-    setup(&db.handle).await;
+    schema(&db.handle).await;
     db
 }
 
@@ -603,6 +605,8 @@ struct Writer {
     no: u64,
     id: String,
     what: What,
+    /// Sent by a task that has used up its tokio budget.
+    spent: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -683,9 +687,20 @@ impl Writer {
     /// Sends the write without waiting for it.
     fn send(&self, db: &DbHandle) {
         let (sql, params) = self.sql();
-        let mut write = std::pin::pin!(db.execute(&sql, params));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        // Pending: sent, the answer is not there yet; nobody waits for it.
+        if self.spent {
+            let mut n = 0;
+            while tokio::task::coop::has_budget_remaining() {
+                let _ = std::pin::pin!(tokio::task::coop::consume_budget())
+                    .as_mut()
+                    .poll(&mut cx);
+                n += 1;
+                assert!(n < 1000, "the budget does not end");
+            }
+        }
+        // Unconstrained: with the budget spent, a constrained poll returns
+        // Pending before it sends. Pending here: sent, nobody waits for it.
+        let mut write = std::pin::pin!(tokio::task::unconstrained(db.execute(&sql, params)));
         let _ = write.as_mut().poll(&mut cx);
     }
 
@@ -788,6 +803,7 @@ fn draw_writer(m: &Model, k: &mut Pick, change: &StoreChange) -> Option<Writer> 
             no: fresh(),
             id: k.of(&texts),
             what: What::Short,
+            spent: k.chance(1, 3),
         });
     }
     let mut named: Vec<EntityUri> = Vec::new();
@@ -838,6 +854,7 @@ fn draw_writer(m: &Model, k: &mut Pick, change: &StoreChange) -> Option<Writer> 
         no: fresh(),
         id,
         what,
+        spent: k.chance(1, 3),
     };
     writer.fits(m).then_some(writer)
 }
@@ -1985,6 +2002,7 @@ fn writer(bare: &str, what: What) -> Writer {
     Writer {
         no: fresh(),
         id: pool_id(bare),
+        spent: false,
         what,
     }
 }
@@ -3121,7 +3139,7 @@ async fn call_step(
         }
     };
     let before = db.cdc_emitted_watermark();
-    let mut keys_before = std::pin::pin!(keys_in_turn(db));
+    let mut keys_before = std::pin::pin!(tokio::task::unconstrained(keys_in_turn(db)));
     let mut answered = None;
     if let Some(w) = &first {
         w.send(db);
@@ -3478,6 +3496,7 @@ async fn spoil(
     damage: Damage,
     at: &str,
 ) -> Option<(&'static str, turso::Value)> {
+    drop_fixed_views(db).await;
     if let Damage::WrongEdge(table, _) = damage {
         db.execute(
             &format!("INSERT INTO {table} VALUES (?1, x'ff')"),
@@ -3677,13 +3696,37 @@ async fn rebuild(db: Db, path: &Path, m: &Model, lives: &mut Lives) -> Db {
 }
 
 /// Leaves out the fixed views that an open adds to a file with lines: beside
-/// them the engine refuses most of the damage that [`spoil`] writes.
-pub async fn setup(db: &DbHandle) {
+/// them the engine refuses most of the damage that [`spoil`] writes. The next
+/// open of the file builds them again, at the cost of a new file.
+async fn drop_fixed_views(db: &DbHandle) {
     for view in fixed_views() {
         drop_named_view(db, &view.name)
             .await
             .expect("drop a fixed view");
     }
+}
+
+/// Made on the empty file, so that no open of it needs a new file.
+async fn add_fixed_views(db: &DbHandle) {
+    for ddl in fixed_view_tables_sql().flat_map(sql_statements) {
+        db.execute_ddl(ddl).await.expect(ddl);
+    }
+    for view in fixed_views() {
+        reconcile_named_view(db, &view.name, &view.select)
+            .await
+            .expect("a fixed view");
+        for index in view.index_statements() {
+            db.execute_ddl(&index).await.expect("its index");
+        }
+    }
+}
+
+pub async fn setup(db: &DbHandle) {
+    drop_fixed_views(db).await;
+    schema(db).await;
+}
+
+async fn schema(db: &DbHandle) {
     CoreSchemaModule
         .ensure_schema(db)
         .await
@@ -3747,7 +3790,8 @@ async fn run(mut m: Model, minted_keys: bool, parts: Vec<Steps>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("store.db");
     let mut db = open_file(&path).await;
-    setup(&db.handle).await;
+    schema(&db.handle).await;
+    add_fixed_views(&db.handle).await;
     let mut keys = first_keys(&mut m, minted_keys);
     seed(&db.handle, &m, &keys).await;
     assert_eq!(on_disk(&db.handle).await.0, m.tables(), "the seed");
