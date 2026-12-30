@@ -54,21 +54,28 @@ fn notices(w: &World) -> String {
     format!("{:?}", w.app.told.current())
 }
 
-/// Polls `judge` at each rest until it is green or the time is over.
+/// Polls `judge` at each rest until it stays green for `QUIET`: a rest knows
+/// only what Holon has heard, so a later write could still change the end.
 async fn ends(w: &World, what: &str, judge: impl AsyncFn(&World) -> Result<(), String>) {
     let end = Instant::now() + ARRIVES;
     let mut last = Err("never at rest".to_string());
+    let mut green_since = None;
     while Instant::now() < end {
         if w.app.handle.wait_at_rest().now_or_never_ok() {
             last = judge(w).await;
-            if last.is_ok() {
+            if last.is_err() && green_since.take().is_some() {
+                eprintln!("GREEN WENT {what}: {last:?}");
+            }
+            if last.is_ok() && green_since.get_or_insert_with(Instant::now).elapsed() >= QUIET {
                 eprintln!("GREEN {what}");
                 return;
             }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("RED {what}: {}\nnotices {}", last.unwrap_err(), notices(w));
+    let why = last.err();
+    let why = why.unwrap_or("right, but not for long enough".into());
+    panic!("RED {what}: {why}\nnotices {}", notices(w));
 }
 
 /// The page is in the store with these texts, Holon is at rest and tells

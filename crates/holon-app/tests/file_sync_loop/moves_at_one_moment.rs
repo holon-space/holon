@@ -3,6 +3,7 @@
 //! save is read, a child put beside its parent between two saves. Each case
 //! checks that its moment was reached; a card with no such run is red.
 
+use super::a_shared_page_loses_its_file::QUIET;
 use super::page_and_file_both_go::until;
 use super::*;
 
@@ -40,9 +41,14 @@ fn index_of(world: &World, page: &str) -> usize {
     at.expect("the page is expected")
 }
 
+/// The end is right, and still right after `QUIET`: a rest knows only what
+/// Holon has heard.
 async fn arrives(world: &mut World, case: &str) {
-    let came = world.arrives().await;
-    came.unwrap_or_else(|e| panic!("{case}: {e}\nkept {:?}", kept(world)));
+    for wait in [Duration::ZERO, QUIET] {
+        tokio::time::sleep(wait).await;
+        let came = world.arrives().await;
+        came.unwrap_or_else(|e| panic!("{case}, after {wait:?}: {e}\nkept {:?}", kept(world)));
+    }
 }
 
 /// The first word of each line of the page that `before` lacks.
