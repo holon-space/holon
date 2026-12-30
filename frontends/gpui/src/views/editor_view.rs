@@ -22,6 +22,8 @@ use holon_api::widget_spec::DataRow;
 use holon_frontend::cell::CursorBias;
 use holon_frontend::cell::TextOp;
 use holon_frontend::cell::compute_text_delta;
+use holon_frontend::echo::EchoDecision;
+use holon_frontend::echo::evaluate_data_sync_echo;
 use holon_frontend::editor_source::SurfaceSeed;
 use holon_frontend::editor_view_model::ConvergeDirective;
 use holon_frontend::editor_view_model::EditorAction;
@@ -770,7 +772,8 @@ impl EditorView {
                 .set_pending_directive(directive);
             return;
         }
-        self.converge_to(source, &directive.target, window, cx);
+        let seq = Some(directive.seq);
+        self.converge_to(source, &directive.target, seq, window, cx);
     }
 
     /// The text of the input, once no IME composition is under way. A row that
@@ -823,8 +826,8 @@ impl EditorView {
         let Some(row) = self.row.as_ref().map(|row| row.get_cloned()) else {
             return;
         };
-        let (target, _) = self.surface_of(&row);
-        self.converge_to(source, &target, window, cx);
+        let (target, write_seq) = self.surface_of(&row);
+        self.converge_to(source, &target, write_seq, window, cx);
     }
 
     /// Close an open menu when the caret has left the command typed for it.
@@ -896,16 +899,35 @@ impl EditorView {
     }
 
     /// Set `InputState` to an editor-surface `seed` that a caller has already
-    /// projected. Split out of [`Self::converge_input`] so a directive built
-    /// against the surface (the echo discriminator compares surface text) is
-    /// never projected twice.
+    /// projected, from a row with `write_seq`. Every row reaches the editor
+    /// here, so here the echo rule keeps a row older than the typed letters
+    /// out; only undo, an order of the person, may put back an older text.
     pub(crate) fn converge_to(
         &mut self,
         source: &'static str,
         seed: &SurfaceSeed,
+        write_seq: Option<i64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if source != UNDO_RESEED {
+            let vm = self.controller.lock().unwrap();
+            let decision =
+                evaluate_data_sync_echo(vm.buffer(), &seed.text, write_seq, vm.last_local_seq());
+            let older = matches!(decision, EchoDecision::DropStale | EchoDecision::DropNoSeq);
+            // A Loro row keeps an old write number: the same source is no older
+            // text.
+            if older && seed.text[seed.keyword_prefix..] != *vm.shown_source() {
+                tracing::debug!(
+                    target: "editor.converge_input",
+                    source,
+                    row_id = %self.row_id,
+                    ?decision,
+                    "row older than the typed text: not shown"
+                );
+                return;
+            }
+        }
         let target = seed.text.clone();
         // Re-baseline the blur-commit change tracking to the authority we are
         // converging onto. `converge_input` is the single convergence entry

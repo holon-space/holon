@@ -553,6 +553,11 @@ impl EditorViewModel {
     }
 
     /// What this editor's buffer means — see [`crate::editor_source::Surface`].
+    /// The block source the buffer shows, without the task keyword before it.
+    pub fn shown_source(&self) -> &str {
+        &self.shown.text[self.shown.keyword_prefix..]
+    }
+
     pub fn surface(&self) -> crate::editor_source::Surface {
         self.shown.surface
     }

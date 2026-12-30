@@ -4,7 +4,9 @@
 //! the store, and also after the app was closed and started again.
 //!
 //! The person waits for the first drawing of a new line before the next key:
-//! what happens to a key before it is not judged here (part 2 of #2690).
+//! what happens to a key before it is not judged here. The line may close, and
+//! open again, before the store has the last key: it shows the typed text at
+//! each paint.
 //!
 //! The session saves typed text as the app does, without a text cell. A settle
 //! waits for the answer, so nothing settles while the answer is held.
@@ -24,7 +26,9 @@ use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
 use crate::pbt_harness::settle::HANG_DEADLINE;
+use crate::pbt_harness::settle::HeldWorkers;
 use crate::pbt_harness::settle::Pump;
+use crate::pbt_harness::settle::hold_tokio_workers_until_released;
 use crate::pbt_harness::settle::pump_parks;
 use crate::pbt_harness::settle::wait_until;
 use crate::pbt_harness::window::Booted;
@@ -56,6 +60,8 @@ const SITUATIONS: &[&str] = &[
     "a Backspace",
     "a paste",
     "the next key waits for the store",
+    "the line closes before the store has the key",
+    "the line opens again before the store has the key",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +80,14 @@ enum Key {
     Paste,
 }
 
+/// When the line closes after the last key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Close {
+    AtRest,
+    BeforeTheStore,
+    BeforeTheStoreThenOpen,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Press {
     key: Key,
@@ -87,6 +101,7 @@ struct Case {
     presses: Vec<Press>,
     /// The answer comes after this many presses.
     answer: usize,
+    close: Close,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +117,7 @@ fn case(open: Open, keys: &[Key], answer: usize) -> Case {
         open,
         presses: keys.iter().copied().map(press).collect(),
         answer,
+        close: Close::AtRest,
     }
 }
 
@@ -109,7 +125,23 @@ fn fixed_cases() -> Vec<Case> {
     use Key::*;
     let mut stored_first = case(Open::ClickTask, &[Letter('v'), Letter('w')], 1);
     stored_first.presses[0].stored = true;
+    let closed = |mut case: Case, close| {
+        case.close = close;
+        case
+    };
     vec![
+        closed(
+            case(Open::EnterAtEnd, &[Letter('v'), Letter('w')], 0),
+            Close::BeforeTheStore,
+        ),
+        closed(
+            case(Open::Click, &[Letter('v'), Letter('w')], 0),
+            Close::BeforeTheStoreThenOpen,
+        ),
+        closed(
+            case(Open::ClickTask, &[Letter('v'), Letter('w')], 2),
+            Close::BeforeTheStore,
+        ),
         case(
             Open::EnterAtEnd,
             &[Letter('v'), Letter('w'), Letter('x')],
@@ -144,15 +176,22 @@ fn arb_case() -> impl Strategy<Value = Case> {
         1 => Just(Key::Paste),
     ];
     let press = (key, prop::bool::weighted(0.25)).prop_map(|(key, stored)| Press { key, stored });
+    let close = prop_oneof![
+        2 => Just(Close::AtRest),
+        1 => Just(Close::BeforeTheStore),
+        1 => Just(Close::BeforeTheStoreThenOpen),
+    ];
     (
         open,
         proptest::collection::vec(press, 1..7),
         any::<prop::sample::Index>(),
+        close,
     )
-        .prop_map(|(open, presses, at)| Case {
+        .prop_map(|(open, presses, at, close)| Case {
             open,
             answer: at.index(presses.len() + 1),
             presses,
+            close,
         })
 }
 
@@ -318,8 +357,24 @@ impl Walk<'_> {
         // still has the text from before the key, unless the key waited for the
         // store.
         self.answer_at(0, case, &mut hold, &lines)?;
+        let last = case.presses.len() - 1;
+        let mut workers = None;
+        let mut typed_in_line = false;
         for (i, press) in case.presses.iter().enumerate() {
+            // Without tokio workers the write of the last key stays on its way.
+            // The first key of a line waits for a tokio worker itself.
+            if i == last
+                && case.close != Close::AtRest
+                && matches!(press.key, Key::Letter(_))
+                && !press.stored
+                && typed_in_line
+            {
+                workers = Some(hold_tokio_workers_until_released(win.runtime.handle()));
+            }
+            let before = (lines.len(), lines.last().expect("a line").text.clone());
             self.press(press.key, &mut lines, &mut caret)?;
+            typed_in_line = lines.len() == before.0
+                && (typed_in_line || lines.last().expect("a line").text != before.1);
             if !press.stored {
                 self.answer_at(i + 1, case, &mut hold, &lines)?;
             }
@@ -339,6 +394,9 @@ impl Walk<'_> {
             }
         }
 
+        if let Some(workers) = workers {
+            self.close_before_the_store(case, lines.last().expect("a line"), workers)?;
+        }
         win.settle();
         self.check_editor(lines.last().expect("a line"), true, "all is at rest")?;
         win.blur();
@@ -361,6 +419,36 @@ impl Walk<'_> {
             win.blur();
         }
         self.typed.borrow_mut().extend(lines);
+        Ok(())
+    }
+
+    /// Close `line`, and open it again, while the store does not have its last
+    /// key yet; its text is judged at each paint.
+    fn close_before_the_store(
+        &self,
+        case: &Case,
+        line: &Line,
+        workers: HeldWorkers,
+    ) -> Result<(), TestCaseError> {
+        let engine = self.win.env.reactive_engine.get().expect("reactive engine");
+        let focus = engine.ui_state().focused_block_mutable();
+        focus.set(None);
+        self.counts
+            .hit("the line closes before the store has the key");
+        for paint in 0..3 {
+            self.pump();
+            self.check_editor(line, true, &format!("paint {paint} after the close"))?;
+        }
+        if case.close == Close::BeforeTheStoreThenOpen {
+            focus.set(Some(line.id.clone()));
+            self.counts
+                .hit("the line opens again before the store has the key");
+            for paint in 0..3 {
+                self.pump();
+                self.check_editor(line, true, &format!("paint {paint} after the open"))?;
+            }
+        }
+        drop(workers);
         Ok(())
     }
 

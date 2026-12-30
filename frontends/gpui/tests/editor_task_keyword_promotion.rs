@@ -645,6 +645,18 @@ fn typed_letters_stay_when_the_answer_about_the_task_words_comes_late(cx: &mut T
                     keyword_shown
                 );
                 keyword_shown |= shown == with_keyword;
+                // A letter without a shown keyword must not reach the source
+                // channel: the store would read the line as untasked.
+                if matches!(event, Key(_)) && shown == letters {
+                    let sent = services.recorded_intents();
+                    let field = &sent.last().expect("a letter commits").params["field"];
+                    prop_assert_eq!(
+                        field.as_string(),
+                        Some("content"),
+                        "the letter {:?} is sent on another channel",
+                        event
+                    );
+                }
             }
             vcx.update(|window, _| window.remove_window());
             vcx.run_until_parked();
