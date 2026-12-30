@@ -462,13 +462,22 @@ impl Walk<'_> {
 
     /// Pump until `ready`, for a state in which the answer may be held.
     fn until(&self, what: &str, ready: impl Fn() -> bool) -> Result<(), TestCaseError> {
+        self.until_within(what, Duration::from_secs(20), ready)
+    }
+
+    fn until_within(
+        &self,
+        what: &str,
+        limit: Duration,
+        ready: impl Fn() -> bool,
+    ) -> Result<(), TestCaseError> {
         let engine = self.win.env.reactive_engine.get().expect("reactive engine");
         let reached = wait_until(
             &**self.win.app.borrow(),
             engine.ui_watermark(),
             &mut || self.pump(),
             &mut || ready(),
-            HANG_DEADLINE.at_most(Duration::from_secs(20)),
+            HANG_DEADLINE.at_most(limit),
         );
         prop_assert!(reached, "hang guard: {}", what);
         Ok(())
@@ -482,7 +491,12 @@ impl Walk<'_> {
             let has_focus = painted(&els, &id, "editable_text")?.focused == Some(true);
             has_focus.then_some(id)
         };
-        self.until("no new editor has the focus", || ready().is_some())?;
+        // A split that fails leaves no new editor: say so soon.
+        self.until_within(
+            "no new editor has the focus",
+            Duration::from_secs(10),
+            || ready().is_some(),
+        )?;
         Ok(ready().expect("it was ready"))
     }
 
@@ -655,7 +669,9 @@ impl Walk<'_> {
                 {
                     prop_assert!(
                         std::time::Instant::now() < deadline,
-                        "the held letter never came to the store"
+                        "the held letter never came to the store: it holds {:?}, typed {:?}",
+                        stored(win.runtime, win.env, &line.id),
+                        line.text
                     );
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -1272,7 +1288,12 @@ fn run(title: &'static str, loro: bool) {
             held_reads: Cell::new(0),
             too_many_reads: RefCell::new(Vec::new()),
         };
-        run_part(part, fixed_cases(), arb_case(), CASES, &walk.counts, |c| {
+        // A job may run the fixed cases alone first.
+        let cases = std::env::var("LATE_ANSWER_CASES").map_or(CASES, |n| {
+            n.parse()
+                .expect("LATE_ANSWER_CASES is a number of drawn cases")
+        });
+        run_part(part, fixed_cases(), arb_case(), cases, &walk.counts, |c| {
             walk.check(c)
         });
         eprintln!(
