@@ -447,6 +447,8 @@ struct Walk<'a> {
     /// The lines of the finished cases, for the check after the next start.
     typed: RefCell<Vec<Line>>,
     held_reads: Cell<usize>,
+    /// Held-document cases whose read came before the hold.
+    held_skipped: Cell<usize>,
     too_many_reads: RefCell<Vec<String>>,
 }
 
@@ -875,18 +877,23 @@ impl Walk<'_> {
                 .block_on(query.block_editor_source_of_authority(&line.id))
                 .map_err(|e| TestCaseError::fail(format!("read {}: {e:#}", line.id)))?;
             let row = stored(win.runtime, win.env, &line.id).map(|(text, _)| text);
-            if read.and_then(|r| r.content) == row {
+            let document = read.and_then(|r| r.content);
+            if document == row && row.as_ref().is_some_and(|t| t.contains(last_letter)) {
                 break;
             }
             prop_assert!(
                 std::time::Instant::now() < deadline,
-                "the last key of {} never came to the document",
-                line.id
+                "the last key {:?} of {} never came to the document and the row: document {:?}, row {:?}",
+                last_letter,
+                line.id,
+                document,
+                row
             );
             self.pump();
         }
         if reads_asked() != reads {
             eprintln!("[held document] the read came before the hold: not counted");
+            self.held_skipped.set(self.held_skipped.get() + 1);
             return Ok(());
         }
         let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
@@ -894,9 +901,9 @@ impl Walk<'_> {
         let holder = std::thread::spawn(move || {
             doc.with_write(holon_loro::WriteOrigin::BlockOps, |_| {
                 held_tx.send(()).expect("the test waits for the hold");
-                // The hold ends at the release or after 3 s, so a window that
+                // The hold ends at the release or after 5 s, so a window that
                 // waits for the read comes back and the time shows it.
-                let _timed_out = end_rx.recv_timeout(Duration::from_secs(3));
+                let _timed_out = end_rx.recv_timeout(Duration::from_secs(5));
                 Ok(())
             })
         });
@@ -904,7 +911,19 @@ impl Walk<'_> {
             .recv()
             .map_err(|e| TestCaseError::fail(format!("the hold of the document: {e}")))?;
         let start = std::time::Instant::now();
-        self.pump();
+        while reads_asked() == reads && start.elapsed() < Duration::from_secs(2) {
+            self.pump();
+        }
+        let asked_before_key = reads_asked() - reads;
+        eprintln!(
+            "[held document] {asked_before_key} reads asked {:?} after the hold began",
+            start.elapsed()
+        );
+        prop_assert_eq!(
+            asked_before_key,
+            1,
+            "no read was asked within 2 s while the document was held"
+        );
         self.press(Key::Letter('y'), lines, caret)?;
         self.pump();
         let took = start.elapsed();
@@ -1131,6 +1150,10 @@ impl Walk<'_> {
 
     /// The line cut by an Enter pressed before.
     fn entered(&self, lines: &mut Vec<Line>, caret: &mut usize) -> Result<(), TestCaseError> {
+        let old = lines.last().expect("a line");
+        if kept(&old.text).is_empty() && self.win.env.loro_doc_store().is_none() {
+            return self.entered_on_a_blank_line(lines, caret);
+        }
         let old = lines.last_mut().expect("a line");
         let tail = old.text.split_off(*caret);
         let id = self.ready_editor(Some(&old.id))?;
@@ -1140,6 +1163,77 @@ impl Walk<'_> {
             keyword: "",
         });
         *caret = 0;
+        Ok(())
+    }
+
+    /// The store cut the blanks of the line, so the split is at position 0: it
+    /// keeps the line where the cursor is and opens one empty line above it.
+    fn entered_on_a_blank_line(
+        &self,
+        lines: &mut Vec<Line>,
+        caret: &mut usize,
+    ) -> Result<(), TestCaseError> {
+        let win = self.win;
+        let old = lines.last().expect("a line").id.clone();
+        let before = lines.len().checked_sub(2).map(|at| lines[at].id.clone());
+        let known: Vec<EntityUri> = lines.iter().map(|l| l.id.clone()).collect();
+        let above = |id: &EntityUri| -> Option<(EntityUri, String)> {
+            let mut boxes: Vec<_> = win
+                .elements()
+                .into_iter()
+                .filter(|e| e.widget_type == "editable_text" || e.widget_type == "rendered_text")
+                .filter_map(|e| Some((e.y, e.entity_id?, e.displayed_text.unwrap_or_default())))
+                .collect();
+            boxes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let at = boxes.iter().position(|(_, e, _)| e == id)?;
+            let (_, e, text) = boxes.get(at.checked_sub(1)?)?.clone();
+            Some((e, text))
+        };
+        let minted = || above(&old).filter(|(id, _)| !known.contains(id));
+        self.until("no new line stands directly above the line", || {
+            minted().is_some()
+        })?;
+        let (new, text) = minted().expect("it stands");
+        let above_new = above(&new).map(|(id, _)| id);
+        let focus = win.focused();
+        let has_focus = painted(&win.elements(), &old, "editable_text").and_then(|e| e.focused);
+        eprintln!(
+            "[blank enter] {old}: above it {new} shows {text:?}, above that {above_new:?}, focus {focus:?}"
+        );
+        prop_assert_eq!(text, "", "the new line above {} is not empty", old);
+        prop_assert_eq!(
+            above_new,
+            before,
+            "more than one new line stands above {}",
+            old
+        );
+        prop_assert!(
+            focus.as_ref() == Some(&old) && has_focus == Some(true),
+            "the cursor left {} after an Enter on a blank line: focus {:?}",
+            old,
+            focus
+        );
+        win.key("z");
+        self.until(
+            "the letter after the Enter is not in the lower line",
+            || {
+                stored(win.runtime, win.env, &old).is_some_and(|(text, _)| text == "z")
+                    && stored(win.runtime, win.env, &new).is_some_and(|(text, _)| text.is_empty())
+            },
+        )?;
+        let line = lines.last_mut().expect("a line");
+        line.text = "z".to_string();
+        *caret = 1;
+        self.check_editor(line, true, "the letter after an Enter on a blank line")?;
+        let at = lines.len() - 1;
+        lines.insert(
+            at,
+            Line {
+                id: new,
+                text: String::new(),
+                keyword: "",
+            },
+        );
         Ok(())
     }
 
@@ -1317,6 +1411,7 @@ fn run(title: &'static str, loro: bool) {
             next_id: Cell::new(0),
             typed: RefCell::new(Vec::new()),
             held_reads: Cell::new(0),
+            held_skipped: Cell::new(0),
             too_many_reads: RefCell::new(Vec::new()),
         };
         // A job may run the fixed cases alone first.
@@ -1328,8 +1423,9 @@ fn run(title: &'static str, loro: bool) {
             walk.check(c)
         });
         eprintln!(
-            "[held document] {part}: {} reads while the document was held",
-            walk.held_reads.get()
+            "[held document] {part}: {} reads while the document was held, {} cases not counted",
+            walk.held_reads.get(),
+            walk.held_skipped.get()
         );
         assert!(
             !loro || walk.held_reads.get() > 0,
