@@ -126,7 +126,7 @@ impl ShadowMesh {
             padded_step: StepCell::default(),
             closed_step: StepCell::default(),
         };
-        mesh.catch_up_primary(blocks, unheld);
+        mesh.catch_up_primary(blocks, unheld, &BTreeSet::new());
         mesh
     }
 
@@ -186,7 +186,13 @@ impl ShadowMesh {
     /// Multiple edits in one transition collapse to one diff (accepted).
     /// `unheld` names the ref blocks the SUT primary doc lacks; the shadow
     /// leaves them out so it never outgrows the SUT clock.
-    pub fn catch_up_primary(&self, blocks: &BTreeMap<EntityUri, Block>, unheld: &BTreeSet<String>) {
+    /// `typed` names the blocks whose new content the editor cell typed.
+    pub fn catch_up_primary(
+        &self,
+        blocks: &BTreeMap<EntityUri, Block>,
+        unheld: &BTreeSet<String>,
+        typed: &BTreeSet<String>,
+    ) {
         let doc = self.primary.doc();
 
         let held = |id: &EntityUri| blocks.contains_key(id) && !unheld.contains(id.id());
@@ -262,7 +268,11 @@ impl ShadowMesh {
                 multi_peer::move_block(doc, node, new_parent).expect("shadow primary move_block");
             }
             if have_content != want_content {
-                multi_peer::update_block(doc, node, want_content);
+                if typed.contains(sid) {
+                    peer_ops::peer_type_text(doc, sid, want_content);
+                } else {
+                    multi_peer::update_block(doc, node, want_content);
+                }
             }
         }
     }

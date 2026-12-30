@@ -3538,7 +3538,7 @@ impl ReferenceState {
     /// the same Lamport the SUT's edit lands at — which is what makes the
     /// shadow's concurrent-merge interleaving prediction exact (walking
     /// skeleton #2, `shadow_mesh_predicts_concurrent_primary_peer_merge`).
-    pub fn shadow_catch_up_primary(&self) {
+    pub fn shadow_catch_up_primary(&mut self) {
         self.loro
             .shadow_catch_up_primary(&self.domain.block_state.blocks);
     }

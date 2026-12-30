@@ -128,6 +128,10 @@ pub struct LoroRefExt {
     /// The Loro peer ids forked peers take, in fork order — the SAME ids for
     /// the SUT's peers and their shadows.
     pub peer_ids: Vec<u64>,
+
+    /// Blocks the editor cell wrote this step. The cell writes keystrokes as
+    /// char inserts and deletes, not as a whole new value.
+    pub typed_blocks: BTreeSet<String>,
 }
 
 /// The lowest forked peer id: 1 is the primary's, 2 a second instance's.
@@ -197,6 +201,7 @@ impl Default for LoroRefExt {
             shadow_mesh: None,
             clock_feed: Arc::new(Mutex::new(None)),
             peer_ids: DEFAULT_PEER_IDS.to_vec(),
+            typed_blocks: BTreeSet::new(),
         }
     }
 }
@@ -300,7 +305,7 @@ impl LoroRefExt {
         {
             let doc = &mesh.primary;
             crate::atom_counts::measure("add_peer:edit", "primary", doc, || {
-                mesh.catch_up_primary(primary_blocks, unheld)
+                mesh.catch_up_primary(primary_blocks, unheld, &self.typed_blocks)
             });
             crate::atom_counts::measure("add_peer:pad", "primary", doc, || {
                 if let Some(c) = &clock {
@@ -486,7 +491,7 @@ impl LoroRefExt {
             let unheld = SutClock::unheld_of(&clock);
             let doc = &mesh.primary;
             crate::atom_counts::measure("sync:edit", "primary", doc, || {
-                mesh.catch_up_primary(primary_blocks, unheld)
+                mesh.catch_up_primary(primary_blocks, unheld, &self.typed_blocks)
             });
             crate::atom_counts::measure("sync:pad", "primary", doc, || {
                 if let Some(c) = &clock {
@@ -516,7 +521,7 @@ impl LoroRefExt {
             let unheld = SutClock::unheld_of(&clock);
             let doc = &mesh.primary;
             crate::atom_counts::measure("merge:edit", "primary", doc, || {
-                mesh.catch_up_primary(primary_blocks, unheld)
+                mesh.catch_up_primary(primary_blocks, unheld, &self.typed_blocks)
             });
             crate::atom_counts::measure("merge:pad", "primary", doc, || {
                 if let Some(c) = &clock {
@@ -597,7 +602,8 @@ impl LoroRefExt {
     /// shadow primary to the latest fed SUT Lamport height, then mirror the
     /// ref block map into it. No-op until the mesh exists (first
     /// `AddPeer`).
-    pub fn shadow_catch_up_primary(&self, primary_blocks: &BTreeMap<EntityUri, Block>) {
+    pub fn shadow_catch_up_primary(&mut self, primary_blocks: &BTreeMap<EntityUri, Block>) {
+        let typed = std::mem::take(&mut self.typed_blocks);
         let Some(mesh) = &self.shadow_mesh else {
             return;
         };
@@ -611,7 +617,7 @@ impl LoroRefExt {
             }
         });
         crate::atom_counts::measure("catch_up:edit", "primary", doc, || {
-            mesh.catch_up_primary(primary_blocks, unheld)
+            mesh.catch_up_primary(primary_blocks, unheld, &typed)
         });
     }
 }
@@ -623,7 +629,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "stale clock feed")]
     fn a_ref_step_after_a_tick_without_a_feed_panics() {
-        let ext = LoroRefExt {
+        let mut ext = LoroRefExt {
             shadow_mesh: Some(ShadowMesh::seeded_from_blocks(
                 &BTreeMap::new(),
                 &BTreeSet::new(),
