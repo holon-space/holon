@@ -16,6 +16,7 @@ use holon::core::sql_write_authority::SqlWriteAuthority;
 use holon::testing::person_undo_page::Case;
 use holon::testing::person_undo_page::Page;
 use holon::testing::person_undo_page::PageStep;
+use holon::testing::person_undo_page::join_below_a_blank_of_a_file;
 use holon::testing::person_undo_page::key_cases;
 use holon::testing::person_undo_page::key_examples;
 use holon::testing::person_undo_page::same;
@@ -25,8 +26,10 @@ use holon_api::EntityName;
 use holon_api::EntityUri;
 use holon_api::OpOrigin;
 use holon_core::traits::WriteAuthorityReads;
+use holon_frontend::geometry::GeometryProvider;
 use holon_frontend::reactive::BuilderServices;
 use holon_frontend::user_driver::UserDriver;
+use holon_gpui::share_ui::DEGRADED_TOAST_STACK;
 use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
 use holon_integration_tests::test_environment::TestEnvironment;
 use holon_loro::LoroBlockOperations;
@@ -54,24 +57,41 @@ async fn read(env: &TestEnvironment, root: &EntityUri) -> Page {
     page
 }
 
-fn run(rig: &Rig, case: &Case, number: usize) -> Result<(), TestCaseError> {
+fn press(rig: &Rig, key: &str, with: &[&str]) {
+    block_on(rig.driver.send_raw_keystroke(key, with))
+        .unwrap_or_else(|e| panic!("{with:?} {key}: {e:#}"));
+}
+
+fn settle(rig: &Rig) {
+    settle_frame(rig.app, rig.bounds, rig.env, SETTLE_DEADLINE);
+}
+
+type Key = (&'static str, &'static [&'static str]);
+
+/// The undo key and the redo key.
+const KEYS: [Key; 2] = if cfg!(target_os = "macos") {
+    [("z", &["cmd"]), ("z", &["cmd", "shift"])]
+} else {
+    [("z", &["ctrl"]), ("y", &["ctrl"])]
+};
+
+/// A page on the screen and the step that a key took in it.
+struct Taken {
+    root: EntityUri,
+    line: EntityUri,
+    before: Page,
+    after: Page,
+}
+
+fn take(rig: &Rig, case: &Case, number: usize) -> Result<Taken, TestCaseError> {
     let Rig {
-        app,
         env,
         bounds,
         driver,
         ..
     } = *rig;
-    let settle = || settle_frame(app, bounds, env, SETTLE_DEADLINE);
-    let press = |key: &str, with: &[&str]| {
-        block_on(driver.send_raw_keystroke(key, with))
-            .unwrap_or_else(|e| panic!("{with:?} {key}: {e:#}"));
-    };
-    let [undo, redo]: [(&str, &[&str]); 2] = if cfg!(target_os = "macos") {
-        [("z", &["cmd"]), ("z", &["cmd", "shift"])]
-    } else {
-        [("z", &["ctrl"]), ("y", &["ctrl"])]
-    };
+    let settle = || settle(rig);
+    let press = |key: &str, with: &[&str]| press(rig, key, with);
     let root = EntityUri::block(&format!("keys{number}"));
     let above = EntityUri::block(GRAFT_PAGE_ID).to_string();
     let engine = env.engine();
@@ -94,8 +114,11 @@ fn run(rig: &Rig, case: &Case, number: usize) -> Result<(), TestCaseError> {
         PageStep::Join(line) | PageStep::Split { line, .. } => &before[0][line + 1],
         other => panic!("no key for {other:?}"),
     };
-    let shown = || !painted_texts(bounds, line.id.as_str()).is_empty();
-    prop_assert!(shown(), "the line is on the screen before the key");
+    let painted = painted_texts(bounds, line.id.as_str());
+    prop_assert!(
+        !painted.is_empty(),
+        "the line is on the screen before the key"
+    );
     block_on(driver.click_entity(&line.id, "main")).expect("click the line");
     settle();
     match step {
@@ -118,7 +141,28 @@ fn run(rig: &Rig, case: &Case, number: usize) -> Result<(), TestCaseError> {
         let focus = rig.engine.focused_block();
         TestCaseError::fail(format!("{e}; focus {focus:?}, the line paints {painted:?}"))
     })?;
+    let line = line.id.clone();
+    Ok(Taken {
+        root,
+        line,
+        before,
+        after,
+    })
+}
 
+fn run(rig: &Rig, case: &Case, number: usize) -> Result<(), TestCaseError> {
+    let Taken {
+        root,
+        line,
+        before,
+        after,
+    } = take(rig, case, number)?;
+    let step = &case.steps[0];
+    let env = rig.env;
+    let settle = || settle(rig);
+    let press = |key: &str, with: &[&str]| press(rig, key, with);
+    let shown = || !painted_texts(rig.bounds, line.as_str()).is_empty();
+    let [undo, redo] = KEYS;
     for round in 1..=2 {
         press(undo.0, undo.1);
         settle();
@@ -191,5 +235,40 @@ fn the_undo_key_takes_back_a_backspace_and_an_enter_loro_operations() {
         Editor::LoroOperations,
         "keys-loro",
         "Holon-TestPlatform-UndoKeys-Loro",
+    );
+}
+
+/// The text above ends in a blank that a file left, so the undo of the
+/// Backspace cuts it and the redo is refused. The property of
+/// `person_undo_page` draws this state; here is only what the window says.
+#[test]
+fn a_refused_redo_tells_the_person_that_the_line_is_not_joined_again() {
+    with_two_painted_rows(
+        Editor::Sql,
+        "keys-refused",
+        "Holon-TestPlatform-UndoKeys-RefusedRedo",
+        |rig| {
+            let told = || {
+                let stack = rig.bounds.element_info(DEGRADED_TOAST_STACK);
+                stack.and_then(|stack| stack.displayed_text.map(|text| text.to_string()))
+            };
+            let taken = take(rig, &join_below_a_blank_of_a_file(), 1);
+            let page = taken.unwrap_or_else(|e| panic!("the Backspace: {e}"));
+            let [undo, redo] = KEYS;
+            press(rig, undo.0, undo.1);
+            settle(rig);
+            let undone = block_on(read(rig.env, &page.root));
+            assert_eq!(undone[0].len(), page.before[0].len(), "the undo key");
+            assert_eq!(told(), None, "nothing to tell before the redo key");
+
+            press(rig, redo.0, redo.1);
+            settle(rig);
+            let now = block_on(read(rig.env, &page.root));
+            same(&undone, &now, "the redo key".into()).unwrap_or_else(|e| panic!("{e}"));
+            let told = told().expect("a notice on the screen");
+            println!("the window says: {told}");
+            assert!(told.contains("can no longer be redone"), "{told}");
+            assert!(!told.contains("undone"), "the undo did its work: {told}");
+        },
     );
 }

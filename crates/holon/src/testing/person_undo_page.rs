@@ -607,21 +607,50 @@ fn in_a_row(line: &Block) -> String {
     canonicalize_stored_content(&line.content, line.content_type == ContentType::Source)
 }
 
-/// Whether the redo of `step` is refused: the undo wrote the text without the
-/// blanks that a file left at its end, and the redo looks for them. A redo of a
-/// join would put the two texts together without them.
-fn redo_misses_a_blank(step: &PageStep, page: &Page) -> bool {
-    let rows = page.last().expect("the rows");
-    let text = match step {
+/// The only redo that is refused: in a store without Loro, of a step on a text
+/// with blanks at its end, which only a file brings there. The undo wrote the
+/// text without them. A join would then put the two texts together without
+/// them, so the redo looks for the text with them. Gives the cause that it
+/// answers.
+fn refused_redo(step: &PageStep, page: &Page) -> Option<String> {
+    let [rows] = &page[..] else { return None };
+    let line = match step {
         PageStep::Join(line) => &rows[line_above(rows, line + 1)],
         PageStep::Write {
             line,
             field: "content",
             ..
         } => &rows[line + 1],
-        _ => return false,
+        _ => return None,
     };
-    in_a_row(text) != text.content
+    let [expected, found] = [line.content.clone(), in_a_row(line)].map(Value::from);
+    (expected != found).then(|| {
+        let found = Some(found);
+        let id = &line.id;
+        format!("state changed under undo: {id}.content expected {expected:?} but found {found:?}")
+    })
+}
+
+/// The page after the redo of step `k` when the redo of an older step was
+/// refused and left `page`; `None` when step `k` is no write of a property of a
+/// line that the older steps left as it was.
+fn redone_alone(step: &PageStep, page: &Page, pages: &[Page], k: usize) -> Option<Page> {
+    let PageStep::Write { line, field, .. } = step else {
+        return None;
+    };
+    if *field == "content" {
+        return None;
+    }
+    let mut expected = page.clone();
+    for (copy, lines) in expected.iter_mut().enumerate() {
+        let before = &pages[k][copy][line + 1];
+        let now = lines.iter_mut().find(|now| now.id == before.id)?;
+        if fields(now) != fields(before) {
+            return None;
+        }
+        *now = pages[k + 1][copy][line + 1].clone();
+    }
+    Some(expected)
 }
 
 /// The undo of step `k` writes a text that the step wrote, or removed with its
@@ -970,6 +999,41 @@ async fn walk(
     Ok((taken, outdented))
 }
 
+/// The redo of step `k` was refused. The steps behind it can still be redone,
+/// and then they and the steps before it can be undone.
+async fn steps_beside_a_refused_redo(
+    engine: &BackendEngine,
+    pages: &[Page],
+    steps: &[PageStep],
+    k: usize,
+    read: &impl AsyncFn(&EntityUri) -> Page,
+    root: &EntityUri,
+    counts: &Counts,
+) -> Result<(), TestCaseError> {
+    let mut left = pages[..=k].to_vec();
+    for (behind, step) in steps.iter().enumerate().skip(k + 1) {
+        let page = left.last().expect("a page");
+        let Some(expected) = redone_alone(step, page, pages, behind) else {
+            break;
+        };
+        let outcome = engine.redo().await;
+        let when = format!("redo of {step:?} behind a refused one answered {outcome:?}");
+        same(&expected, &read(root).await, when)?;
+        prop_assert!(matches!(outcome, Ok(UndoOutcome::Applied)), "{outcome:?}");
+        counts.add("a step behind a refused redo: redone".into());
+        left.push(expected);
+    }
+    left.pop();
+    for page in left.iter().rev() {
+        let outcome = engine.undo().await;
+        let when = format!("an undo after a refused redo answered {outcome:?}");
+        same(page, &read(root).await, when)?;
+        prop_assert!(matches!(outcome, Ok(UndoOutcome::Applied)), "{outcome:?}");
+        counts.add("a step beside a refused redo: undone".into());
+    }
+    Ok(())
+}
+
 /// Runs `case` on a new page below `above`. `number` is new for each case of an
 /// engine; `read` gives the page with its root line first.
 pub async fn undo_gives_the_page_back(
@@ -1135,27 +1199,27 @@ pub async fn undo_gives_the_page_back(
             count_blanks(counts, step, &pages[k], &pages[k + 1]);
         }
     }
-    let cannot_redo = (0..steps.len()).find(|k| redo_misses_a_blank(&steps[*k], &pages[*k]));
+    let refused = (0..steps.len()).find_map(|k| Some((k, refused_redo(&steps[k], &pages[k])?)));
     undo_all(&mut pages, "after the steps").await?;
     for (k, step) in steps.iter().enumerate() {
         let outcome = engine.redo().await;
         let actual = read(&root).await;
-        if cannot_redo == Some(k) {
+        if let Some((_, cause)) = refused.as_ref().filter(|(refused, _)| *refused == k) {
             same(
                 &pages[k],
                 &actual,
                 format!("redo of step {k} {step:?} answered {outcome:?}"),
             )?;
             prop_assert!(
-                matches!(&outcome, Ok(UndoOutcome::StaleDropped { reason })
-                    if reason.contains("state changed under undo")),
-                "{outcome:?}"
+                matches!(&outcome, Ok(UndoOutcome::StaleDropped { reason }) if reason == cause),
+                "{outcome:?}, not {cause:?}"
             );
             counts.add(format!(
-                "{}: the redo misses a blank at the end of a text and is refused",
+                "{}: the redo misses a blank of a file at the end of a text and is refused",
                 step.name()
             ));
-            return Ok(());
+            return steps_beside_a_refused_redo(engine, &pages, &steps, k, &read, &root, counts)
+                .await;
         }
         same(
             &pages[k + 1],
@@ -1444,9 +1508,28 @@ pub fn cases(kind: Kind) -> BoxedStrategy<Case> {
         Kind::Join => PageStep::Join(line),
         Kind::Split | Kind::RefusedJoin | Kind::Steps => unreachable!("drawn above"),
     });
-    (lines_of_a_file(), step)
-        .prop_map(move |(lines, step)| case(lines, step, Expect::ThereAndBack))
-        .boxed()
+    let alone = (lines_of_a_file(), step)
+        .prop_map(move |(lines, step)| case(lines, step, Expect::ThereAndBack));
+    if let Kind::Join = kind {
+        let between = lines_of_a_file().prop_map(|lines| Case {
+            name: "drawn".into(),
+            lines,
+            steps: join_between_two_steps(),
+            expect: Expect::ThereAndBack,
+        });
+        return prop_oneof![2 => alone, 1 => between].boxed();
+    }
+    alone.boxed()
+}
+
+/// A join of the second of three lines between two writes of the third.
+fn join_between_two_steps() -> Vec<PageStep> {
+    let write = |line, value: &str| PageStep::Write {
+        line,
+        field: "Note",
+        value: value.into(),
+    };
+    vec![write(2, "before"), PageStep::Join(1), write(1, "behind")]
 }
 
 /// A task with a tag, a date, a link, bold words, an edge and a property.
@@ -1852,6 +1935,12 @@ fn file_examples(kind: Kind) -> Vec<Case> {
         Kind::Join => vec![
             case("two texts", lines(), vec![PageStep::Join(1)], ThereAndBack),
             case(
+                "two texts between two steps",
+                lines(),
+                join_between_two_steps(),
+                ThereAndBack,
+            ),
+            case(
                 "a text below a text without a blank",
                 vec![plain("one"), plain("title\nwords \nlast ")],
                 vec![PageStep::Join(1)],
@@ -1867,12 +1956,24 @@ fn file_examples(kind: Kind) -> Vec<Case> {
                 ThereAndBack,
             ),
         ],
-        Kind::Steps => vec![case(
-            "Enter, then Backspace in the new line",
-            lines(),
-            vec![split, PageStep::Join(2)],
-            WalksBack,
-        )],
+        Kind::Steps => vec![
+            case(
+                "Enter, then Backspace in the new line",
+                lines(),
+                vec![split, PageStep::Join(2)],
+                WalksBack,
+            ),
+            case(
+                "a typed text",
+                lines(),
+                vec![PageStep::Write {
+                    line: 1,
+                    field: "content",
+                    value: "typed".into(),
+                }],
+                WalksBack,
+            ),
+        ],
         Kind::RefusedJoin => Vec::new(),
     }
 }
@@ -2230,6 +2331,16 @@ fn key_case(name: &str, lines: Vec<Block>, step: PageStep) -> Case {
         steps: vec![step],
         expect: Expect::ThereAndBack,
     }
+}
+
+/// Backspace whose redo a store without Loro refuses.
+pub fn join_below_a_blank_of_a_file() -> Case {
+    let lines = vec![plain("one\nupper "), plain("two"), plain("three")];
+    key_case(
+        "Backspace below a blank of a file",
+        lines,
+        PageStep::Join(1),
+    )
 }
 
 /// Each key in a task that holds something in each field that a window shows,
