@@ -749,7 +749,10 @@ mod tests {
             collapsed: false,
         });
 
-        store.split_block(&EntityUri::block("A"), 5).await.unwrap();
+        store
+            .split_block(&EntityUri::block("A"), 5, None)
+            .await
+            .unwrap();
 
         let a = store.get("block:A").unwrap();
         assert_eq!(a.content, "Hello");
@@ -780,7 +783,10 @@ mod tests {
             collapsed: false,
         });
 
-        store.split_block(&EntityUri::block("A"), 0).await.unwrap();
+        store
+            .split_block(&EntityUri::block("A"), 0, None)
+            .await
+            .unwrap();
 
         let a = store.get("block:A").unwrap();
         assert_eq!(a.content, "Hello");
@@ -818,7 +824,10 @@ mod tests {
         });
         let before = snapshot(&store);
 
-        let split = store.split_block(&EntityUri::block("R"), 0).await.unwrap();
+        let split = store
+            .split_block(&EntityUri::block("R"), 0, None)
+            .await
+            .unwrap();
         assert_eq!(
             store.get("R").unwrap().content,
             "Rooted",
@@ -864,7 +873,10 @@ mod tests {
             collapsed: false,
         });
 
-        store.split_block(&EntityUri::block("A"), 5).await.unwrap();
+        store
+            .split_block(&EntityUri::block("A"), 5, None)
+            .await
+            .unwrap();
 
         let a = store.get("A").unwrap();
         assert_eq!(a.content, "Hello");
@@ -890,10 +902,10 @@ mod tests {
             collapsed: false,
         });
 
-        let result = store.split_block(&EntityUri::block("A"), 10).await;
+        let result = store.split_block(&EntityUri::block("A"), 10, None).await;
         assert!(result.is_err());
 
-        let result = store.split_block(&EntityUri::block("A"), -1).await;
+        let result = store.split_block(&EntityUri::block("A"), -1, None).await;
         assert!(result.is_err());
     }
 
@@ -1443,7 +1455,10 @@ mod tests {
 
         // Split "Hello World" at position 5 ("Hello| World"): A -> "Hello",
         // new block -> "World" (leading space trimmed).
-        let split = store.split_block(&EntityUri::block("A"), 5).await.unwrap();
+        let split = store
+            .split_block(&EntityUri::block("A"), 5, None)
+            .await
+            .unwrap();
         assert_eq!(store.get("A").unwrap().content, "Hello");
         let after_split = snapshot(&store);
         assert_ne!(before, after_split, "split must change state");
@@ -1490,7 +1505,10 @@ mod tests {
         });
         let before = snapshot(&store);
 
-        let split = store.split_block(&EntityUri::block("A"), 0).await.unwrap();
+        let split = store
+            .split_block(&EntityUri::block("A"), 0, None)
+            .await
+            .unwrap();
         assert_eq!(
             store.get("A").unwrap().content,
             "Hello",
@@ -1937,7 +1955,10 @@ mod tests {
             let store = seeded();
             let declared = crud_delta(crate::__operations_block_operations::SPLIT_BLOCK_OP);
             check("split_block", declared, &store, || async {
-                store.split_block(&EntityUri::block("A"), 3).await.unwrap();
+                store
+                    .split_block(&EntityUri::block("A"), 3, None)
+                    .await
+                    .unwrap();
             })
             .await;
         }

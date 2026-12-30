@@ -1808,7 +1808,12 @@ where
     #[holon_macros::emits("block.block_type")]
     #[holon_macros::emits(excluded("block.after_block_id", "a positional anchor, not a column"))]
     #[holon_macros::marking_delta(block(structural = produces, text = produces, existence = produces))]
-    async fn split_block(&self, id: &EntityUri, position: i64) -> Result<OperationResult> {
+    async fn split_block(
+        &self,
+        id: &EntityUri,
+        position: i64,
+        typed: Option<&str>,
+    ) -> Result<OperationResult> {
         use uuid::Uuid;
 
         let id_str = id.as_str();
@@ -1843,13 +1848,22 @@ where
         }
         let mut position = position as usize;
         // The stored content has its end blanks cut while the editor keeps
-        // them; this store cannot tell such a caret from a stale one.
-        if stored_only && position > content.len() {
-            tracing::debug!(
-                "split_block {id_str}: position {position} behind the stored end {} taken as the end",
-                content.len()
-            );
-            position = content.len();
+        // them: a caret behind the stored end is the end only if the store
+        // holds the text the caret was measured on.
+        if stored_only && let Some(typed) = typed {
+            if holon_api::content_canonical::canonicalize_stored_content(typed, false) != content {
+                return Err(anyhow::anyhow!(
+                    "{id_str} is not split: the store holds {content:?}, the editor split {typed:?}"
+                )
+                .into());
+            }
+            if position > content.len() {
+                tracing::debug!(
+                    "split_block {id_str}: position {position} behind the stored end {} taken as the end",
+                    content.len()
+                );
+                position = content.len();
+            }
         }
 
         // Validate offset is within bounds

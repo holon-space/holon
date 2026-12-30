@@ -3359,7 +3359,7 @@ mod tests {
             let known: Vec<String> = (0..keys.len()).map(SplitCase::child_id).collect();
             let before = children(&ops, &known).await;
             let origin = SplitCase::child_id(case.origin);
-            ops.split_block(&EntityUri::block(&origin), case.position() as i64)
+            ops.split_block(&EntityUri::block(&origin), case.position() as i64, None)
                 .await
                 .expect("the split of an existing child succeeds");
             (

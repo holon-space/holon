@@ -57,7 +57,7 @@ async fn split_and_compare(case: &SplitCase) -> (Vec<Child>, Vec<Child>) {
     let known: Vec<String> = (0..case.siblings.len()).map(SplitCase::child_id).collect();
     let before = children(&sim, &known).await;
     let origin = SplitCase::child_id(case.origin);
-    sim.split_block(&EntityUri::block(&origin), case.position() as i64)
+    sim.split_block(&EntityUri::block(&origin), case.position() as i64, None)
         .await
         .expect("the split of an existing child succeeds");
     (

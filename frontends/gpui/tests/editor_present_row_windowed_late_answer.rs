@@ -70,6 +70,8 @@ const SITUATIONS: &[&str] = &[
     "an outside change while a letter waits at the store",
     "an Enter after a refused write",
     "an Enter while the last write is open",
+    "a letter after an Enter while the last write is open",
+    "an Enter at the end of a task line",
 ];
 
 /// What happens to the write of the letter before a last Enter.
@@ -78,6 +80,8 @@ enum LastWrite {
     Answered,
     Refused,
     Open,
+    /// Like `Open`, and a letter follows the Enter before the release.
+    OpenThenLetter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -289,6 +293,34 @@ fn fixed_cases() -> Vec<Case> {
             last_write: LastWrite::Open,
             ..case(Open::EnterAtEnd, &[Letter('v'), Letter(' '), Enter], 0)
         },
+        Case {
+            last_write: LastWrite::OpenThenLetter,
+            ..case(
+                Open::EnterAtEnd,
+                &[
+                    Letter('w'),
+                    Letter('o'),
+                    Letter('r'),
+                    Letter('d'),
+                    Enter,
+                    Letter('n'),
+                ],
+                0,
+            )
+        },
+        // The task line writes its source text; the store cuts the blank.
+        case(
+            Open::ClickTask,
+            &[
+                Letter('w'),
+                Letter('o'),
+                Letter('r'),
+                Letter('d'),
+                Letter(' '),
+                Enter,
+            ],
+            0,
+        ),
         // Last, so that a hang here hides no other case.
         outside(
             case(
@@ -575,15 +607,21 @@ impl Walk<'_> {
                 );
                 dispatch_hold.hold_next("block", "set_field");
             }
-            let before_enter =
-                case.last_write != LastWrite::Answered && i + 2 == case.presses.len();
+            let last_enter = case.presses.iter().rposition(|p| p.key == Key::Enter);
+            let before_enter = case.last_write != LastWrite::Answered && last_enter == Some(i + 1);
             match case.last_write {
                 LastWrite::Refused if before_enter => dispatch_hold.fail_next("block", "set_field"),
-                LastWrite::Open if before_enter => dispatch_hold.hold_next("block", "set_field"),
+                LastWrite::Open | LastWrite::OpenThenLetter if before_enter => {
+                    dispatch_hold.hold_next("block", "set_field")
+                }
                 _ => {}
             }
-            if case.last_write != LastWrite::Answered && i == last {
+            if case.last_write != LastWrite::Answered && last_enter == Some(i) {
                 self.enter_after_last_write(case.last_write, &mut lines, &mut caret)?;
+            } else if case.last_write == LastWrite::OpenThenLetter
+                && last_enter.is_some_and(|at| i > at)
+            {
+                // Pressed together with the Enter.
             } else {
                 self.press(press.key, &mut lines, &mut caret)?;
             }
@@ -1068,6 +1106,9 @@ impl Walk<'_> {
     ) -> Result<(), TestCaseError> {
         let win = self.win;
         win.key("enter");
+        if last_write == LastWrite::OpenThenLetter {
+            return self.letter_after_enter(lines, caret);
+        }
         self.pump();
         let line = lines.last().expect("a line");
         self.check_editor(line, true, "an Enter before its line is stored")?;
@@ -1093,8 +1134,56 @@ impl Walk<'_> {
                 self.counts.hit("an Enter while the last write is open");
                 self.entered(lines, caret)
             }
-            LastWrite::Answered => unreachable!("an answered write takes the plain Enter"),
+            LastWrite::OpenThenLetter | LastWrite::Answered => {
+                unreachable!("{last_write:?} takes another way")
+            }
         }
+    }
+
+    /// "n" follows an Enter at once while the write before the Enter waits at
+    /// the store: after the release both lines stand and "n" is in one.
+    fn letter_after_enter(
+        &self,
+        lines: &mut Vec<Line>,
+        caret: &mut usize,
+    ) -> Result<(), TestCaseError> {
+        let win = self.win;
+        win.key("n");
+        win.runtime
+            .block_on(
+                win.env
+                    .engine()
+                    .dispatch_hold()
+                    .release(1, Duration::from_secs(10)),
+            )
+            .map_err(|e| TestCaseError::fail(format!("release: {e:#}")))?;
+        let old = lines.last().expect("a line").id.clone();
+        let new = self.ready_editor(Some(&old))?;
+        let texts = || [&old, &new].map(|id| stored(win.runtime, win.env, id).map(|(t, _)| t));
+        self.until("the letter after the Enter never came to the store", || {
+            texts().iter().flatten().any(|text| text.contains('n'))
+        })?;
+        win.settle();
+        let [old_text, new_text] = texts();
+        eprintln!("[enter then letter] old {old_text:?} new {new_text:?}");
+        let old_text = old_text.expect("the old line is stored");
+        let new_text = new_text
+            .ok_or_else(|| TestCaseError::fail("the Enter made no new line in the store"))?;
+        prop_assert_eq!(
+            old_text.matches('n').count() + new_text.matches('n').count(),
+            1,
+            "\"n\" stands in exactly one line"
+        );
+        self.counts
+            .hit("a letter after an Enter while the last write is open");
+        lines.last_mut().expect("a line").text = old_text;
+        *caret = new_text.len();
+        lines.push(Line {
+            id: new,
+            text: new_text,
+            keyword: "",
+        });
+        Ok(())
     }
 
     fn press(
@@ -1110,8 +1199,11 @@ impl Walk<'_> {
             Key::Enter | Key::Backspace if *caret == 0 => return Ok(()),
             // What a cut does with a keyword is the subject of
             // `editor_present_row_windowed_enter`.
-            Key::Enter if !line.keyword.is_empty() => return Ok(()),
+            Key::Enter if !line.keyword.is_empty() && *caret < line.text.len() => return Ok(()),
             Key::Enter => {
+                if !line.keyword.is_empty() {
+                    self.counts.hit("an Enter at the end of a task line");
+                }
                 self.counts.hit("a second Enter");
                 return self.enter(lines, caret);
             }
