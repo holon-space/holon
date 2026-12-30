@@ -1194,6 +1194,17 @@ done
 }
 part_reuse_drawn_a() { drawn_reuses; reuse_case "" "" "$(printf '%s:green@same;' "${track_names[@]}")"; }
 part_reuse_drawn_b() { drawn_reuses; }
+# The steps before the tracks never take over an earlier run: each one has a green row on this tip, drawn with track steps.
+part_reuse_pre() {
+section "a plain integrate run reruns every step before the tracks"
+read -ra pre_names <<<"$("$integrate" --steps)"; pre_names=("${pre_names[@]:0:5}")
+reuse_case "" "" "$(printf '%s:green@same;' "${pre_names[@]}")"
+for _ in 1 2 3; do
+  hist=""
+  for name in "${pre_names[@]}" "${track_names[@]}"; do ((RANDOM % 2)) || hist+="$name:green@same;"; done
+  reuse_case "" "" "${hist:-check-android:green@same;}"
+done
+}
 
 part_tracks() {
 section "each track alone"
