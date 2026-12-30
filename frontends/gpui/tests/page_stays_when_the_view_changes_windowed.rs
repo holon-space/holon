@@ -284,7 +284,7 @@ fn case_strategy() -> impl Strategy<Value = Case> {
         })
 }
 
-// Known gap, as on main: the old columns give the main panel 0 px for frames.
+// For some frames after such a step the old columns leave the main panel 0 px.
 fn narrows_past_the_columns(start: f32, steps: &[Step]) -> bool {
     let mut width = start;
     steps.iter().any(|step| match step {
@@ -944,6 +944,7 @@ impl Run {
                 })
                 .unwrap_or_else(|e| panic!("the window is gone: {e}"))
         });
+        self.film.look(&self.window.bounds, Phase::Update);
         let after = self.come_to_rest()?;
         Ok(after.first_full(|_| false) != picture.first_full(|_| false))
     }
@@ -1569,21 +1570,22 @@ fn the_page_stays_when_the_view_around_it_changes() {
     });
     // Per kind: drawn, judged. And wheels followed by a new width.
     let counts = RefCell::new((BTreeMap::<String, (usize, usize)>::new(), 0usize));
-    // Letters drawn, and those of them for a line that stands in two lists.
-    let letters = Cell::new((0usize, 0usize));
+    // Letters drawn, judged, and left to #2753. The page's two lists hold the
+    // same rows, so every letter for two lists is left to it.
+    let letters = Cell::new((0usize, 0usize, 0usize));
     let play = |c: Case| {
         let judged = run_case(&c).map_err(|e| {
             eprintln!("RED CASE: {e}\n{c:?}");
             TestCaseError::fail(e)
         })?;
-        let typed = c
-            .steps
-            .iter()
-            .filter(|s| matches!(s, Step::Type(_)))
-            .count();
-        let twice = typed * usize::from(c.page.cursor_line_stands_twice());
-        let (all, excepted) = letters.get();
-        letters.set((all + typed, excepted + twice));
+        let typed = || {
+            let steps = c.steps.iter().zip(&judged);
+            steps.filter(|(step, _)| matches!(step, Step::Type(_)))
+        };
+        let seen = typed().filter(|(_, pictures)| pictures.is_some()).count();
+        let twice = typed().count() * usize::from(c.page.cursor_line_stands_twice());
+        let (all, all_seen, all_twice) = letters.get();
+        letters.set((all + typed().count(), all_seen + seen, all_twice + twice));
         let (kinds, pairs) = &mut *counts.borrow_mut();
         let mut width = c.page.shape.size().0;
         for (k, (step, pictures)) in c.steps.iter().zip(&judged).enumerate() {
@@ -1598,22 +1600,28 @@ fn the_page_stays_when_the_view_around_it_changes() {
         }
         Ok(())
     };
-    // One letter in a single list comes first, so that chance alone never
-    // leaves every letter to the exception.
-    let (_, one_list) = fixed_cases()
-        .into_iter()
-        .find(|(name, _)| *name == "the sidebar opens over a line with the cursor")
-        .expect("the case types a letter");
-    let verdict = play(one_list).map_err(|e| e.to_string()).and_then(|()| {
-        runner
-            .run(&case_strategy(), &play)
-            .map_err(|e| e.to_string())
+    // The first case is drawn among those that type at once into a single
+    // list, so that the count of judged letters does not hang on chance.
+    let types_at_once = case_strategy().prop_filter("a letter at once in one list", |c| {
+        matches!(c.steps[0], Step::Type(_)) && !c.page.two_lists
     });
-    let (typed, twice) = letters.get();
+    let mut one = TestRunner::new(Config {
+        cases: 1,
+        ..runner.config().clone()
+    });
+    let verdict = one
+        .run(&types_at_once, play)
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            runner
+                .run(&case_strategy(), play)
+                .map_err(|e| e.to_string())
+        });
+    let (typed, seen, twice) = letters.get();
     let (kinds, pairs) = counts.into_inner();
     eprintln!(
         "[kinds] (drawn, judged) {kinds:?}; a wheel then a new width: {pairs}; letters \
-         {typed}, not judged until #2753: {twice}"
+         drawn {typed}, judged {seen}, not judged until #2753: {twice}"
     );
     if let Err(e) = verdict {
         panic!("{e}");
@@ -1628,8 +1636,8 @@ fn the_page_stays_when_the_view_around_it_changes() {
         "kinds drawn but never judged: {unjudged:?}"
     );
     assert!(
-        twice < typed,
-        "all {typed} letters fell under the exception of #2753"
+        seen > 0,
+        "none of the {typed} drawn letters was judged; {twice} were left to #2753"
     );
 }
 
