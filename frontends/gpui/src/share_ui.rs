@@ -275,7 +275,7 @@ impl LocalToastKind {
             Self::UndoStepDropped => (
                 ConditionSeverity::Error,
                 icons::BLOCKED,
-                "History step dropped — that edit can no longer be undone",
+                "History step dropped",
             ),
             Self::CommandFailed => (ConditionSeverity::Error, icons::BLOCKED, "Command failed"),
             Self::PreferenceSaveFailed => (

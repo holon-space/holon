@@ -238,7 +238,12 @@ pub enum UndoOutcome {
 /// "skipped" or "failed" invites the user to press again for a step that can
 /// never come back.
 pub fn undo_step_dropped_detail(label: &str, reason: &str) -> String {
-    format!("{label}: history step dropped — this edit can no longer be undone ({reason})")
+    let lost = match label {
+        "undo" => "undone",
+        "redo" => "redone",
+        _ => panic!("a press is an undo or a redo, not {label:?}"),
+    };
+    format!("{label}: history step dropped — this edit can no longer be {lost} ({reason})")
 }
 
 impl UndoOutcome {
