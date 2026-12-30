@@ -14,7 +14,40 @@
 //! to the test scope owning the emitting thread) loses what a bridge does
 //! unless [`capture`] carries the spawner's context across.
 
-use std::sync::OnceLock;
+use std::cell::Cell;
+use std::sync::RwLock;
+
+/// Places that still wait on a thread that must not wait; remove each one with
+/// its repair.
+const KNOWN_WAITS: [&str; 3] = [
+    "ReactiveEngine::list_templates",
+    "ReactiveEngine::resolve_block",
+    "BlockCellRegistry::arm_text_undo",
+];
+
+/// Tests only: the rigs judge a tree through this service on the thread that
+/// also draws their window. No window uses it.
+const WAITS_OF_TEST_RIGS: [&str; 1] = ["HeadlessBuilderServices::watch_query"];
+
+thread_local! {
+    static MUST_NOT_WAIT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The calling thread draws a window and takes its keys: from now on
+/// [`block_on_runtime`] on it is a programming error.
+pub fn forbid_waits_on_this_thread() {
+    MUST_NOT_WAIT.set(true);
+}
+
+fn check_may_wait(site: &str) {
+    if MUST_NOT_WAIT.get() && !KNOWN_WAITS.contains(&site) && !WAITS_OF_TEST_RIGS.contains(&site) {
+        let refusal = format!("{site}: the thread of the window must not wait for the runtime");
+        if cfg!(debug_assertions) {
+            panic!("{refusal}");
+        }
+        tracing::error!("{refusal}");
+    }
+}
 
 /// Wait for `fut` on `rt` from synchronous code. `site` names the caller in the
 /// panic of a bridge thread.
@@ -28,6 +61,7 @@ where
     F: std::future::Future + Send,
     F::Output: Send,
 {
+    check_may_wait(site);
     #[cfg(not(target_arch = "wasm32"))]
     if tokio::runtime::Handle::try_current()
         .is_ok_and(|current| current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
@@ -58,36 +92,42 @@ pub struct BridgeThreadHook {
     pub leave: fn(),
 }
 
-static HOOK: OnceLock<BridgeThreadHook> = OnceLock::new();
+static HOOKS: RwLock<Vec<BridgeThreadHook>> = RwLock::new(Vec::new());
 
-/// Install the process's bridge-thread hook. First call wins; later calls are
-/// ignored, so a harness may install unconditionally at subscriber setup.
+/// Add a bridge-thread hook to those of the process.
 pub fn install_bridge_thread_hook(hook: BridgeThreadHook) {
-    let _ = HOOK.set(hook);
+    HOOKS.write().unwrap().push(hook);
 }
 
 /// Capture the spawner's context. Call on the SPAWNING thread, then
 /// [`BridgeContext::run`] the bridge body inside the new thread.
 pub fn capture() -> BridgeContext {
     BridgeContext(
-        HOOK.get()
-            .and_then(|hook| (hook.current)().map(|c| (*hook, c))),
+        HOOKS
+            .read()
+            .unwrap()
+            .iter()
+            .filter_map(|hook| (hook.current)().map(|c| (*hook, c)))
+            .collect(),
     )
 }
 
-/// The spawner's context, ready to be entered on a bridge thread.
-pub struct BridgeContext(Option<(BridgeThreadHook, u64)>);
+/// The spawner's context of each hook, ready to be entered on a bridge thread.
+pub struct BridgeContext(Vec<(BridgeThreadHook, u64)>);
 
 impl BridgeContext {
     /// Run the bridge body with the spawner's context entered.
     pub fn run<T>(self, body: impl FnOnce() -> T) -> T {
-        let Some((hook, context)) = self.0 else {
-            return body();
-        };
-        (hook.enter)(context);
         // A panicking bridge body must still leave: the thread id it holds is
         // about to be recycled to an unrelated thread.
-        let _leave = LeaveOnDrop(hook);
+        let _leave: Vec<LeaveOnDrop> = self
+            .0
+            .into_iter()
+            .map(|(hook, context)| {
+                (hook.enter)(context);
+                LeaveOnDrop(hook)
+            })
+            .collect();
         body()
     }
 }

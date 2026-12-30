@@ -981,6 +981,94 @@ fn loro_doc_escapes_match_the_allow_list() {
     );
 }
 
+/// Where the crates of the window wait by themselves: before the window
+/// opens and when the app quits.
+const DIRECT_WAITS: &[(&str, usize)] = &[
+    // The pre-warm of the first layout.
+    ("frontends/gpui/src/lib.rs", 1),
+    ("frontends/gpui/src/main.rs", 3),
+    ("frontends/gpui/src/running_session.rs", 5),
+];
+
+const WAITS: [&str; 5] = [
+    "block_on",
+    "blocking_lock",
+    "blocking_read",
+    "blocking_recv",
+    "blocking_write",
+];
+
+/// The names of `WAITS` in `stream`, less those in a `#[cfg(test)] mod`.
+fn direct_waits(stream: TokenStream) -> usize {
+    let sequence: Vec<TokenTree> = stream.into_iter().collect();
+    let mut found = 0;
+    let mut at = 0;
+    while at < sequence.len() {
+        match &sequence[at..] {
+            [
+                hash,
+                TokenTree::Group(attribute),
+                module,
+                TokenTree::Ident(_),
+                TokenTree::Group(_),
+                ..,
+            ] if is_punct(hash, '#')
+                && is_ident(module, "mod")
+                && attribute.stream().to_string().replace(' ', "") == "cfg(test)" =>
+            {
+                at += 5;
+                continue;
+            }
+            [TokenTree::Group(group), ..] => found += direct_waits(group.stream()),
+            [token, ..] => found += usize::from(WAITS.iter().any(|name| is_ident(token, name))),
+            [] => unreachable!("the loop ends before the end of the sequence"),
+        }
+        at += 1;
+    }
+    found
+}
+
+/// `forbid_waits_on_this_thread` stops a wait of the window's thread that goes
+/// through `block_on_runtime`. A direct wait passes it unseen, so the
+/// crates of the window have none beside `DIRECT_WAITS`.
+///
+/// Not a property test: the input is this source tree.
+#[test]
+fn the_window_crates_wait_only_through_block_on_runtime() {
+    let count = |src: &str| direct_waits(tokens("fixed case", src));
+    assert_eq!(count("fn f() { a.map(|x| rt.block_on(x)); }"), 1);
+    assert_eq!(
+        count("#[cfg(test)] mod tests { fn f() { rt.block_on(x) } }"),
+        0
+    );
+    assert_eq!(count("fn f() { block_on_runtime(\"f\", x) }"), 0);
+
+    let root = repo_root();
+    let mut files = Vec::new();
+    rust_sources(&root.join("frontends/gpui/src"), &mut files);
+    rust_sources(&root.join("crates/holon-frontend/src"), &mut files);
+    let found: BTreeMap<String, usize> = files
+        .iter()
+        .map(|file| {
+            let name = file.strip_prefix(&root).expect("source under repo root");
+            let src = std::fs::read_to_string(file).expect("readable rust source");
+            let name = name.to_string_lossy().into_owned();
+            let count = direct_waits(tokens(&name, &src));
+            (name, count)
+        })
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    let expected: BTreeMap<String, usize> = DIRECT_WAITS
+        .iter()
+        .map(|(file, count)| ((*file).to_string(), *count))
+        .collect();
+    assert_eq!(
+        found, expected,
+        "a direct wait in a crate of the window: use `block_on_runtime`, which refuses to \
+         wait on the window's thread. DIRECT_WAITS may only become shorter"
+    );
+}
+
 /// Format crates whose capability profile must stay an INDEPENDENT statement
 /// about them. One entry per crate that ships a `profile.yaml`.
 // `holon` is here for the same reason a format crate is: it hosts the

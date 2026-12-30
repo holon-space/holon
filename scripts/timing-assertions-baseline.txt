@@ -147,6 +147,7 @@ crates/holon-frontend/tests/drawn_order_matches_store.rs	liveness	start.elapsed(
 crates/holon-frontend/tests/driver_settle_schedule.rs	liveness	Instant::now() < deadline,
 crates/holon-frontend/tests/row_notice.rs	liveness	start.elapsed() < DEADLINE,
 crates/holon-frontend/tests/row_notice.rs	liveness	assert!(start.elapsed() < DEADLINE, "no notice was raised");
+crates/holon-frontend/tests/sync_wait_frees_its_worker.rs	virtual-clock	prop_assert!(tokio::time::Instant::now() < ends, "{}", what);
 crates/holon-integration-tests/tests/boot_suite/a_copy_only_for_text_that_only_holon_has.rs	liveness	began.elapsed() < NEXT_TRY,
 crates/holon-integration-tests/tests/boot_suite/a_file_moved_outside_loses_no_text.rs	liveness	assert!(tokio::time::Instant::now() < late, "edit in Holon: {e:#}");
 crates/holon-integration-tests/tests/boot_suite/a_file_that_is_not_taken_in_keeps_no_layout_away.rs	liveness	assert!(std::time::Instant::now() < end, "NOT IN AFTER THE REFUSAL");
@@ -296,6 +297,7 @@ frontends/mcp/src/tools.rs	timing	holon_api::duration_budget::DurationBudget::sm
 frontends/blit/tests/blit_process/terminal.rs	liveness	Instant::now() < deadline,
 frontends/blit/tests/blit_process/terminal.rs	liveness	if Instant::now() >= deadline {
 frontends/blit/tests/blit_process/terminal.rs	liveness	Instant::now() < deadline,
+frontends/gpui/tests/letter_waits_for_database.rs	liveness	assert!(start.elapsed() < WAIT, "the hold of {what:?} begins");
 frontends/gpui/tests/mcp_write_repaints_windowed.rs	lower-bound	elapsed >= CLICK_BOUNDS_TIMEOUT,
 frontends/gpui/tests/mcp_write_repaints_windowed.rs	harness	elapsed < CLICK_BOUNDS_TIMEOUT * 2,
 frontends/gpui/tests/outside_edit_paints_windowed.rs	timing	holon_api::duration_budget::DurationBudget::small("paint p95", Duration::from_millis(200))
