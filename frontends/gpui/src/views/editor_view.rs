@@ -22,8 +22,6 @@ use holon_api::widget_spec::DataRow;
 use holon_frontend::cell::CursorBias;
 use holon_frontend::cell::TextOp;
 use holon_frontend::cell::compute_text_delta;
-use holon_frontend::echo::EchoDecision;
-use holon_frontend::echo::evaluate_data_sync_echo;
 use holon_frontend::editor_source::SurfaceSeed;
 use holon_frontend::editor_view_model::ConvergeDirective;
 use holon_frontend::editor_view_model::EditorAction;
@@ -36,6 +34,7 @@ use holon_frontend::input::WidgetInput;
 use holon_frontend::navigation::Boundary;
 use holon_frontend::navigation::CursorHint;
 use holon_frontend::navigation::NavDirection;
+use holon_frontend::own_writes::RowVerdict;
 use holon_frontend::popup_menu::PopupState;
 use holon_frontend::reactive::BuilderServices;
 
@@ -145,6 +144,9 @@ fn menu_item_label(
 
 /// The `source` of a converge onto the person's own undo or redo.
 pub(crate) const UNDO_RESEED: &str = "undo_reseed";
+
+/// The `source` of a converge onto the line read after the last answer.
+const OWN_WRITE_READ: &str = "own_write_read";
 
 impl EditorView {
     // Renders from many independently-owned pieces of view state; grouping them
@@ -475,12 +477,15 @@ impl EditorView {
                             services_clone.as_ref(),
                             &text,
                         ) {
-                            Ok(Some(key)) => {
+                            Ok(Some(sent)) => {
                                 // The span ends when the next frame starts,
                                 // before its draw.
-                                let echo =
-                                    tracing::info_span!(parent: &key, "editor.local_echo_frame");
+                                let echo = tracing::info_span!(
+                                    parent: &sent.key,
+                                    "editor.local_echo_frame"
+                                );
                                 window.on_next_frame(move |_, _| drop(echo));
+                                this.await_answer(sent.block, sent.answer, window, cx);
                             }
                             Ok(None) => {}
                             Err(e) => {
@@ -772,8 +777,7 @@ impl EditorView {
                 .set_pending_directive(directive);
             return;
         }
-        let seq = Some(directive.seq);
-        self.converge_to(source, &directive.target, seq, window, cx);
+        self.converge_to(source, &directive.target, window, cx);
     }
 
     /// The text of the input, once no IME composition is under way. A row that
@@ -826,8 +830,85 @@ impl EditorView {
         let Some(row) = self.row.as_ref().map(|row| row.get_cloned()) else {
             return;
         };
-        let (target, write_seq) = self.surface_of(&row);
-        self.converge_to(source, &target, write_seq, window, cx);
+        let (target, _) = self.surface_of(&row);
+        self.converge_to(source, &target, window, cx);
+    }
+
+    /// Wait for the answer of one sent write. After the last answer the line
+    /// is read once, and shown if nothing was typed since.
+    fn await_answer(
+        &mut self,
+        block: holon_api::EntityUri,
+        answer: tokio::task::JoinHandle<anyhow::Result<holon_core::Delivery>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer
+                .await
+                .expect("the write task of a key ran to its end");
+            // A closed editor has nothing to show.
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Err(e) = &answer {
+                    this.services.surface_op_failure("block", "set_field", e);
+                }
+                let ticket = this
+                    .controller
+                    .lock()
+                    .unwrap()
+                    .own_writes()
+                    .answered(answer.is_ok());
+                if let Some(ticket) = ticket {
+                    this.read_line(block, ticket, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn read_line(
+        &mut self,
+        block: holon_api::EntityUri,
+        ticket: holon_frontend::own_writes::ReadTicket,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self
+            .services
+            .query_engine()
+            .expect("an editor that writes its line has a query engine");
+        let read = self
+            .services
+            .runtime_handle()
+            .spawn(async move { query.block_editor_source_by_id(&block).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let read = read.await.expect("the read of a line ran to its end");
+            // A closed editor has nothing to show.
+            let _ = this.update_in(cx, |this, window, cx| {
+                let source = match read {
+                    Ok(Some(source)) => source,
+                    Ok(None) => return,
+                    Err(e) => {
+                        this.services.surface_op_failure("block", "read_line", &e);
+                        return;
+                    }
+                };
+                let seed = {
+                    let mut vm = this.controller.lock().unwrap();
+                    let seed = vm.project_authority(
+                        source.content.as_deref().unwrap_or_default(),
+                        &source.marks,
+                        source.task_state.as_deref(),
+                    );
+                    if !vm.own_writes().read(ticket, &seed.text) {
+                        return;
+                    }
+                    seed
+                };
+                this.converge_to(OWN_WRITE_READ, &seed, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Close an open menu when the caret has left the command typed for it.
@@ -899,31 +980,25 @@ impl EditorView {
     }
 
     /// Set `InputState` to an editor-surface `seed` that a caller has already
-    /// projected, from a row with `write_seq`. Every row reaches the editor
-    /// here, so here the echo rule keeps a row older than the typed letters
-    /// out; only undo, an order of the person, may put back an older text.
+    /// projected. Every row reaches the editor here, so here the editor's own
+    /// writes keep a row out while they are on their way; undo, an order of
+    /// the person, and the read after the last answer pass.
     pub(crate) fn converge_to(
         &mut self,
         source: &'static str,
         seed: &SurfaceSeed,
-        write_seq: Option<i64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if source != UNDO_RESEED {
-            let vm = self.controller.lock().unwrap();
-            let decision =
-                evaluate_data_sync_echo(vm.buffer(), &seed.text, write_seq, vm.last_local_seq());
-            let older = matches!(decision, EchoDecision::DropStale | EchoDecision::DropNoSeq);
-            // A Loro row keeps an old write number: the same source is no older
-            // text.
-            if older && seed.text[seed.keyword_prefix..] != *vm.shown_source() {
+        if source != UNDO_RESEED && source != OWN_WRITE_READ {
+            let verdict = self.controller.lock().unwrap().own_writes().row(&seed.text);
+            if verdict != RowVerdict::Show {
                 tracing::debug!(
                     target: "editor.converge_input",
                     source,
                     row_id = %self.row_id,
-                    ?decision,
-                    "row older than the typed text: not shown"
+                    ?verdict,
+                    "row while own writes are on their way: not shown"
                 );
                 return;
             }

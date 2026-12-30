@@ -258,6 +258,7 @@ pub struct EditorViewModel {
     /// superseded by any newer row the editor accepts, and replayed by the
     /// adapter when the composition ends via `take_pending_directive`.
     pending_directive: Option<ConvergeDirective>,
+    own_writes: crate::own_writes::OwnWrites,
     /// Handle to the reaper's registry, when this editor was mounted by a
     /// frontend that births blocks from creation affordances. `None` for
     /// headless/unit editors, which have no reaper to race.
@@ -316,6 +317,7 @@ impl EditorViewModel {
             },
             last_local_seq: holon_api::write_seq::WriteSeq::ZERO.get(),
             pending_directive: None,
+            own_writes: Default::default(),
             ephemeral_newborns: None,
             hidden_command: None,
             own_write: None,
@@ -552,12 +554,12 @@ impl EditorViewModel {
         surface_caret_to_content(surface, self.shown.keyword_prefix, surface_byte)
     }
 
-    /// What this editor's buffer means — see [`crate::editor_source::Surface`].
-    /// The block source the buffer shows, without the task keyword before it.
-    pub fn shown_source(&self) -> &str {
-        &self.shown.text[self.shown.keyword_prefix..]
+    /// The texts this editor sent and their answers.
+    pub fn own_writes(&mut self) -> &mut crate::own_writes::OwnWrites {
+        &mut self.own_writes
     }
 
+    /// What this editor's buffer means — see [`crate::editor_source::Surface`].
     pub fn surface(&self) -> crate::editor_source::Surface {
         self.shown.surface
     }
@@ -1379,23 +1381,41 @@ fn key_event_span(key: &str, block: Option<&str>) -> tracing::Span {
     tracing::info_span!(parent: None, "interaction.key", key, block)
 }
 
+/// A write of typed text on its way.
+pub struct SentText {
+    /// The root span of the key event, for the frame stage.
+    pub key: tracing::Span,
+    pub block: holon_api::EntityUri,
+    pub answer: tokio::task::JoinHandle<Result<holon_core::Delivery>>,
+}
+
 /// A key event that changed the editor text to `text`: the VM's write,
-/// dispatched under the event's root span. Returns that span for the frame
-/// stage when a write was dispatched.
+/// sent under the event's root span with an answer, and noted in
+/// [`EditorViewModel::own_writes`].
 pub fn dispatch_text_change(
     vm: &mut EditorViewModel,
     services: &dyn crate::reactive::BuilderServices,
     text: &str,
-) -> Result<Option<tracing::Span>> {
+) -> Result<Option<SentText>> {
     let block = vm.handler.context_id();
     let key = key_event_span("text", block.as_ref().map(|b| b.as_str()));
-    let dispatched = key.in_scope(|| -> Result<bool> {
-        let intent = vm.apply_local_edit(text)?;
-        Ok(intent
-            .map(|intent| services.dispatch_intent(intent))
-            .is_some())
+    let sent = key.in_scope(|| -> Result<Option<(holon_api::EntityUri, _)>> {
+        let Some(intent) = vm.apply_local_edit(text)? else {
+            return Ok(None);
+        };
+        let id = intent
+            .params
+            .get("id")
+            .and_then(|v| v.as_string())
+            .expect("a text write names its block");
+        let id = holon_api::EntityUri::parse(id)?;
+        let answer = services
+            .runtime_handle()
+            .spawn(services.dispatch_intent_awaitable(intent));
+        vm.own_writes.sent(text.to_string());
+        Ok(Some((id, answer)))
     })?;
-    Ok(dispatched.then_some(key))
+    Ok(sent.map(|(block, answer)| SentText { key, block, answer }))
 }
 
 /// A key event whose op is `structural`: the editor's pending text first, then
