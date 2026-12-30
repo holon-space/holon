@@ -1,6 +1,7 @@
 use gpui::AnyView;
 use gpui::StyleRefinement;
 use holon_frontend::ReactiveViewModel;
+use holon_frontend::reactive::WatchContext;
 use holon_frontend::render_interpreter::render_spec_block_uri;
 
 use super::prelude::*;
@@ -51,36 +52,6 @@ pub(crate) fn cached_shell(
     };
     ctx.local
         .get_typed::<ReactiveShell>(&crate::entity_view_registry::CacheKey::LiveQuery(key))
-}
-
-/// The `blocks_with_paths` path of `id` — what a context-dependent query
-/// matches its `$context_path_prefix` against. An unresolvable path is an
-/// `Err`, painted by the caller as a visible degraded banner: there is no
-/// silent-empty context (no `for_block` sentinel), because a
-/// fabricated-or-absent prefix is exactly the six-round chevron class (#27).
-///
-/// Blocking, through `block_on_runtime` because the synchronous render pass may
-/// run on a runtime worker. Only reached on an entity-cache MISS.
-fn resolve_block_path(
-    services: &std::sync::Arc<dyn holon_frontend::reactive::BuilderServices>,
-    id: &holon_api::EntityUri,
-) -> Result<String, String> {
-    // A services impl can watch queries without offering the path lookup
-    // (`query_engine()` defaults to `None`). That is a degraded mode for a
-    // context-dependent query, so it fails loud rather than binding an
-    // unfiltered/empty context that would silently return the wrong rows.
-    let Some(engine) = services.query_engine() else {
-        return Err(format!(
-            "live_query({id}): no query engine to resolve the context path prefix — `from \
-             descendants` under this block cannot be scoped"
-        ));
-    };
-    holon_api::bridge_thread::block_on_runtime(
-        "live_query::resolve_block_path",
-        &services.runtime_handle(),
-        engine.lookup_block_path(id),
-    )
-    .map_err(|e| format!("live_query({id}): context path prefix lookup failed: {e:#}"))
 }
 
 /// The shell for a node whose rows come from a registered named source.
@@ -193,8 +164,8 @@ fn render_placed(
             .parse()
             .expect("live_query node carries an invalid query_lang prop");
         if let Ok(re) = serde_json::from_str::<holon_api::render_types::RenderExpr>(&re_str) {
-            // A deserialized expression has not been through the parser's colour
-            // gate, so it is validated here rather than trusted.
+            // A deserialized expression has not been through the parser's
+            // colour gate, so it is validated here rather than trusted.
             if let Err(e) = holon_api::render_dsl::validate_render_expr(&re) {
                 return error_banner(&format!("live_query: render_expr is not valid: {e}"), ctx);
             }
@@ -206,57 +177,35 @@ fn render_placed(
             let bounds = ctx.bounds_registry.clone();
             let ancestors = ctx.live_block_ancestors.clone();
 
-            // Resolving the context's path prefix costs a blocking matview
-            // read, so it happens only on a cache MISS — and before the entry
-            // is created, so a failure can paint instead of having to produce
-            // an entity. `from descendants` matches on that prefix; if it cannot
-            // be resolved the builder paints a degraded banner rather than
-            // opening the embedded page onto silently-empty rows.
-            let cached = ctx.local.get_typed::<ReactiveShell>(&cache_key);
-            let query_context = match cached {
-                Some(_) => None,
-                None => {
-                    let resolved = query_context_id.as_ref().map(|id| {
-                        let uri = render_spec_block_uri("query_context_id", id)
-                            .map_err(|e| format!("live_query: {e}"))?;
-                        resolve_block_path(&services, &uri).map(|path| {
-                            holon_frontend::QueryContext::for_block_with_path(
-                                &uri,
-                                Some(uri.clone()),
-                                path,
-                            )
-                        })
-                    });
-                    match resolved.transpose() {
-                        Ok(ctxt) => ctxt,
-                        Err(msg) => return error_banner(&msg, ctx),
-                    }
-                }
+            let query_context = match &query_context_id {
+                None => None,
+                Some(id) => match render_spec_block_uri("query_context_id", id) {
+                    Ok(uri) => Some(WatchContext::Within(uri)),
+                    Err(e) => return error_banner(&format!("live_query: {e}"), ctx),
+                },
             };
 
-            let entity = cached.unwrap_or_else(|| {
-                ctx.local.get_or_create_typed(cache_key, || {
-                    let (watch_key, live_block) =
-                        services.watch_query_live(query, lang, re, query_context, services.clone());
-                    let render_ctx = holon_frontend::RenderContext::default();
-                    ctx.with_gpui(|_window, cx| {
-                        cx.new(|cx| {
-                            // The `LiveBlock` carries a `WatchGuard` for the
-                            // engine's query-watcher key; the shell holds it, so
-                            // dropping the shell releases the query watcher —
-                            // the same RAII lifecycle live blocks get.
-                            ReactiveShell::new_for_block(
-                                watch_key.to_string(),
-                                render_ctx,
-                                services,
-                                live_block,
-                                nav,
-                                bounds,
-                                ancestors,
-                                placement,
-                                cx,
-                            )
-                        })
+            let entity = ctx.local.get_or_create_typed(cache_key, || {
+                let (watch_key, live_block) =
+                    services.watch_query_live(query, lang, re, query_context, services.clone());
+                let render_ctx = holon_frontend::RenderContext::default();
+                ctx.with_gpui(|_window, cx| {
+                    cx.new(|cx| {
+                        // The `LiveBlock` carries a `WatchGuard` for the
+                        // engine's query-watcher key; the shell holds it, so
+                        // dropping the shell releases the query watcher —
+                        // the same RAII lifecycle live blocks get.
+                        ReactiveShell::new_for_block(
+                            watch_key.to_string(),
+                            render_ctx,
+                            services,
+                            live_block,
+                            nav,
+                            bounds,
+                            ancestors,
+                            placement,
+                            cx,
+                        )
                     })
                 })
             });
@@ -284,8 +233,8 @@ fn render_placed(
         }
     }
 
-    // Fallback: render the static content snapshot. // ALLOW(fallback): describes
-    // default-branch path, not error swallowing
+    // Fallback: render the static content snapshot. // ALLOW(fallback):
+    // describes default-branch path, not error swallowing
     let content = slot.content.lock_ref();
     super::render(&content, ctx)
 }

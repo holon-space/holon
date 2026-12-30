@@ -114,6 +114,7 @@ impl BuilderServices for HeadlessBuilderServices {
             tree,
             structural_changes: Box::pin(tokio_stream::pending()),
             watch_guard: None,
+            first_delivery: None,
         }
     }
 

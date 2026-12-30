@@ -238,7 +238,9 @@ async fn stream_check(env: &TestEnvironment, sql: &str) {
         sql.to_string(),
         QueryLanguage::HolonSql,
         table_expr(),
-        Some(context_for("cc-session:sess-1")),
+        Some(holon_frontend::reactive::WatchContext::Given(context_for(
+            "cc-session:sess-1",
+        ))),
         services.clone(),
     );
     let rows = reactive.ensure_watching(&key);

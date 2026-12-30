@@ -269,6 +269,8 @@ pub struct TestServices {
     /// shipped left sidebar has ONE integration row, and a section that is
     /// several viewports tall hides defects that only a short section exposes.
     live_query_rows: std::sync::Mutex<Option<usize>>,
+    /// Handed out by the next `watch_query_live`.
+    first_delivery: std::sync::Mutex<Option<FirstDelivery>>,
     /// Root viewport the production seam reads through `viewport_snapshot`.
     /// `None` reproduces the pre-first-frame state, where the shell has not
     /// pushed a viewport yet.
@@ -279,6 +281,8 @@ pub struct TestServices {
     /// silently empty collection.
     row_sources: Arc<holon_api::row_source::RowSourceRegistry>,
 }
+
+pub type FirstDelivery = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 impl TestServices {
     /// A fixture that can build collections over `registry`'s named sources.
@@ -304,6 +308,7 @@ impl TestServices {
             dispatched_intents: std::sync::Mutex::new(Vec::new()),
             editable_cell: None,
             live_query_rows: std::sync::Mutex::new(None),
+            first_delivery: std::sync::Mutex::new(None),
             viewport: std::sync::Mutex::new(None),
             row_sources: Arc::new(holon_api::row_source::RowSourceRegistry::new()),
         })
@@ -338,6 +343,7 @@ impl TestServices {
             dispatched_intents: std::sync::Mutex::new(Vec::new()),
             editable_cell: Some(cell),
             live_query_rows: std::sync::Mutex::new(None),
+            first_delivery: std::sync::Mutex::new(None),
             viewport: std::sync::Mutex::new(None),
             row_sources: Arc::new(holon_api::row_source::RowSourceRegistry::new()),
         })
@@ -369,6 +375,7 @@ impl TestServices {
             dispatched_intents: std::sync::Mutex::new(Vec::new()),
             editable_cell: None,
             live_query_rows: std::sync::Mutex::new(None),
+            first_delivery: std::sync::Mutex::new(None),
             viewport: std::sync::Mutex::new(None),
             row_sources: Arc::new(holon_api::row_source::RowSourceRegistry::new()),
         })
@@ -392,6 +399,7 @@ impl TestServices {
             dispatched_intents: std::sync::Mutex::new(Vec::new()),
             editable_cell: None,
             live_query_rows: std::sync::Mutex::new(None),
+            first_delivery: std::sync::Mutex::new(None),
             viewport: std::sync::Mutex::new(None),
             row_sources: Arc::new(holon_api::row_source::RowSourceRegistry::new()),
         })
@@ -404,6 +412,11 @@ impl TestServices {
     /// internally, which masks a short scroll extent in the panel above it.
     pub fn set_live_query_rows(&self, n: usize) {
         *self.live_query_rows.lock().unwrap() = Some(n);
+    }
+
+    /// The next live query is one whose rows come when `end` ends.
+    pub fn set_first_delivery(&self, end: FirstDelivery) {
+        *self.first_delivery.lock().unwrap() = Some(end);
     }
 
     /// Publish a root viewport of `width x height` logical px, as the platform
@@ -500,6 +513,7 @@ impl BuilderServices for TestServices {
             tree,
             structural_changes: Box::pin(futures::stream::pending()),
             watch_guard: None,
+            first_delivery: None,
         }
     }
 
@@ -693,7 +707,7 @@ impl BuilderServices for TestServices {
         query: String,
         _: QueryLanguage,
         _: RenderExpr,
-        _: Option<QueryContext>,
+        _: Option<holon_frontend::reactive::WatchContext>,
         _: Arc<dyn BuilderServices>,
     ) -> (EntityUri, holon_frontend::LiveBlock) {
         let (prefix, key) = if query.contains("backlinks") {
@@ -731,6 +745,7 @@ impl BuilderServices for TestServices {
             tree,
             structural_changes: Box::pin(futures::stream::pending()),
             watch_guard: None,
+            first_delivery: self.first_delivery.lock().unwrap().take(),
         };
         // ALLOW(entity_uri_from_raw): synthetic canned-watcher key, no upstream
         // URI
