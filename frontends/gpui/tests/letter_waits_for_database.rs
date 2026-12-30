@@ -94,6 +94,7 @@ fn watch_window_thread() {
     install_bridge_thread_hook(BridgeThreadHook {
         current: || {
             (WINDOW_THREAD.get() == Some(&std::thread::current().id())).then(|| {
+                let begin = Instant::now();
                 let site = if NAME_SITES.load(Ordering::Relaxed) {
                     callers()
                 } else {
@@ -102,7 +103,7 @@ fn watch_window_thread() {
                 let mut waits = WAITS.lock().unwrap();
                 waits.push(Wait {
                     site,
-                    begin: Instant::now(),
+                    begin,
                     end: None,
                 });
                 waits.len() as u64 - 1
@@ -132,7 +133,12 @@ fn callers() -> String {
     names[bridge + 1..]
         .iter()
         .filter(|name| name.contains("holon_"))
-        .take(14)
+        .filter(|name| {
+            !["core::", "panic", "interpret_uncaught", "dispatch<"]
+                .iter()
+                .any(|part| name.contains(part))
+        })
+        .take(40)
         .copied()
         .collect::<Vec<_>>()
         .join(" < ")
@@ -194,11 +200,11 @@ fn page_org(kind: &str, queries: usize) -> String {
     let list = "list(#{item_template: text(col(\"content\"))})";
     let mut blocks = String::new();
     for q in 0..queries {
-        // Each query shows the typed lines, so each letter changes its rows,
+        // Each query shows typed lines, so letters change its rows,
         // and its own headline, by which the test knows that it is drawn.
         let sql = format!(
             "SELECT id, parent_id, 'Q{q} ' || content AS content FROM block WHERE id IN \
-             ('block:w-one', 'block:w-two', 'block:w-three', 'block:query-{q}') ORDER BY id"
+             ('block:w-one', 'block:w-two', 'block:query-{q}') ORDER BY id"
         );
         let own = format!("SELECT id, parent_id, content FROM block WHERE id = 'block:query-{q}'");
         let live = |query: &str| format!("column(live_query(#{{{query}, item_template: {list}}}))");
@@ -327,6 +333,8 @@ impl Rig {
         self.app.advance_clock(now - self.pumped);
         self.pumped = now;
         self.app.run_until_parked();
+        // Else a drawn frame is readable only when the next one begins.
+        self.bounds.flush();
         std::thread::sleep(Duration::from_millis(1));
     }
 
@@ -555,6 +563,7 @@ impl Rig {
             self.pump();
         }
         want.push(self.type_letter());
+        let pressed = due.elapsed();
         let shown = self.pump_until(LETTER_WAIT, |rig| {
             rig.painted(line).as_deref() == Some(&*want)
         });
@@ -566,6 +575,7 @@ impl Rig {
             moment,
             time: shown.then(|| drawn - due),
             before_the_end: shown && drawn < began + hold,
+            pressed,
             waits: waits.len(),
             longest_wait: waits.iter().map(|w| w.1).max().unwrap_or_default(),
         };
@@ -585,6 +595,8 @@ struct Measured {
     /// From the moment the key is due to the frame that shows it.
     time: Option<Duration>,
     before_the_end: bool,
+    /// From that moment to the end of the key's own work in the window.
+    pressed: Duration,
     waits: usize,
     longest_wait: Duration,
 }
@@ -620,11 +632,17 @@ fn a_letter_is_drawn_while_the_database_or_the_workers_are_held() {
     };
     let name = format!("page={page} start={start}");
 
+    NAME_SITES.store(true, Ordering::Relaxed);
     let mut rig = Rig::boot(&root, &page_org(kind, queries));
     let ready = rig.pump_until(WAIT, |rig| {
         LINES.iter().all(|line| rig.painted(line).is_some())
             && (0..queries).all(|q| rig.query_drawn(kind, q))
     });
+    if !ready {
+        for (id, e) in rig.bounds.all_elements() {
+            println!("DRAWN {name} {id} {} {:?}", e.widget_type, e.displayed_text);
+        }
+    }
     assert!(
         ready,
         "{name}: each line and each query are drawn; lines {:?}, queries {:?}",
@@ -634,14 +652,10 @@ fn a_letter_is_drawn_while_the_database_or_the_workers_are_held() {
             .collect::<Vec<_>>()
     );
     rig.pump_for(Duration::from_secs(2));
-    println!(
-        "LOOK {name} waits of the window's thread until rest: {}",
-        mark()
-    );
+    report_count(&name, "-", "start until rest", 0);
 
     // The controls: the counter sees a wait, and a wait lasts as long as the
     // hold.
-    NAME_SITES.store(true, Ordering::Relaxed);
     for what in [Held::Database, Held::Workers] {
         let before = mark();
         let hold = HOLDS[1];
@@ -686,12 +700,13 @@ fn a_letter_is_drawn_while_the_database_or_the_workers_are_held() {
                 let m = rig.letter_under_hold(what, hold, moment);
                 println!(
                     "HOLD {name} held={:?} moment={:?} hold={} letter={} before_the_end={} \
-                     waits={} longest_wait={}",
+                     pressed={} waits={} longest_wait={}",
                     m.what,
                     m.moment,
                     m.hold.as_millis(),
                     m.time.map_or("never".into(), ms),
                     m.before_the_end,
+                    ms(m.pressed),
                     m.waits,
                     ms(m.longest_wait),
                 );
