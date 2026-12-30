@@ -287,6 +287,7 @@ impl EditorView {
                     &block_for_vocab,
                 )
                 .await;
+                #[cfg(feature = "pbt")]
                 crate::bridge_hold::wait_while_answers_held().await;
                 let vocabulary = match vocabulary {
                     Ok(Some(v)) => v,
