@@ -2345,6 +2345,7 @@ impl ViewChanges {
     /// Makes every view look at its reads again, as after a change: a read
     /// noted late can be outdated already.
     pub fn look_again(&self) {
+        let _one_writer = self.changed.lock().unwrap();
         self.clock.set(self.clock.get() + 1);
     }
 
@@ -6375,6 +6376,19 @@ mod tests {
     use holon_api::Value;
 
     use super::*;
+
+    /// A tick given twice hides the second change from a view that noted the
+    /// first. No generator: the input is the order of two threads.
+    #[test]
+    fn the_clock_of_the_view_changes_never_goes_back() {
+        const EACH: u64 = 100_000;
+        let changes = ViewChanges::default();
+        std::thread::scope(|threads| {
+            threads.spawn(|| (0..EACH).for_each(|_| changes.changed(ViewInput::WindowSize)));
+            threads.spawn(|| (0..EACH).for_each(|_| changes.look_again()));
+        });
+        assert_eq!(changes.now(), 2 * EACH);
+    }
 
     fn focus_intent(op: &str, id: &str) -> crate::operations::OperationIntent {
         let mut params = HashMap::new();
