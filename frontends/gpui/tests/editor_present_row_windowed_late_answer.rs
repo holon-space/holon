@@ -47,6 +47,7 @@ const HEIGHT: f32 = 4000.0;
 const CASES: u32 = 8;
 const TEXT: &str = "alphabeta";
 const PASTED: &str = "pq";
+const OUTSIDE: &str = "outside";
 
 const SITUATIONS: &[&str] = &[
     "Enter at the end",
@@ -62,6 +63,8 @@ const SITUATIONS: &[&str] = &[
     "the next key waits for the store",
     "the line closes before the store has the key",
     "the line opens again before the store has the key",
+    "an outside change at rest",
+    "an outside change while typing",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,6 +91,14 @@ enum Close {
     BeforeTheStoreThenOpen,
 }
 
+/// When another writer (a device, a program that saves the file, an agent)
+/// changes the open line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outside {
+    AtRest,
+    WhileTyping,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Press {
     key: Key,
@@ -102,6 +113,7 @@ struct Case {
     /// The answer comes after this many presses.
     answer: usize,
     close: Close,
+    outside: Option<Outside>,
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +130,7 @@ fn case(open: Open, keys: &[Key], answer: usize) -> Case {
         presses: keys.iter().copied().map(press).collect(),
         answer,
         close: Close::AtRest,
+        outside: None,
     }
 }
 
@@ -127,6 +140,10 @@ fn fixed_cases() -> Vec<Case> {
     stored_first.presses[0].stored = true;
     let closed = |mut case: Case, close| {
         case.close = close;
+        case
+    };
+    let outside = |mut case: Case, outside| {
+        case.outside = Some(outside);
         case
     };
     vec![
@@ -159,6 +176,19 @@ fn fixed_cases() -> Vec<Case> {
         case(Open::ClickTask, &[Letter('v'), Letter('w')], 1),
         case(Open::ClickTask, &[Letter('v')], 1),
         stored_first,
+        outside(
+            case(Open::EnterAtEnd, &[Letter('v'), Letter('w')], 0),
+            Outside::AtRest,
+        ),
+        outside(case(Open::ClickTask, &[Letter('v')], 1), Outside::AtRest),
+        outside(
+            case(Open::Click, &[Letter('v'), Letter('w')], 2),
+            Outside::WhileTyping,
+        ),
+        outside(
+            case(Open::ClickTask, &[Letter('v'), Letter('w')], 0),
+            Outside::WhileTyping,
+        ),
     ]
 }
 
@@ -181,17 +211,29 @@ fn arb_case() -> impl Strategy<Value = Case> {
         1 => Just(Close::BeforeTheStore),
         1 => Just(Close::BeforeTheStoreThenOpen),
     ];
+    let outside = prop_oneof![
+        2 => Just(None),
+        1 => Just(Some(Outside::AtRest)),
+        1 => Just(Some(Outside::WhileTyping)),
+    ];
     (
         open,
         proptest::collection::vec(press, 1..7),
         any::<prop::sample::Index>(),
         close,
+        outside,
     )
-        .prop_map(|(open, presses, at, close)| Case {
+        .prop_map(|(open, presses, at, close, outside)| Case {
             open,
             answer: at.index(presses.len() + 1),
             presses,
-            close,
+            // The write of another writer waits for a tokio worker.
+            close: if outside.is_some() {
+                Close::AtRest
+            } else {
+                close
+            },
+            outside,
         })
 }
 
@@ -301,6 +343,7 @@ impl Walk<'_> {
     }
 
     fn check(&self, case: &Case) -> Result<(), TestCaseError> {
+        eprintln!("[case start] {case:?}");
         let win = self.win;
         let n = self.next_id.get();
         self.next_id.set(n + 1);
@@ -360,6 +403,7 @@ impl Walk<'_> {
         let last = case.presses.len() - 1;
         let mut workers = None;
         let mut typed_in_line = false;
+        eprintln!("[first key]");
         for (i, press) in case.presses.iter().enumerate() {
             // Without tokio workers the write of the last key stays on its way.
             // The first key of a line waits for a tokio worker itself.
@@ -397,7 +441,16 @@ impl Walk<'_> {
         if let Some(workers) = workers {
             self.close_before_the_store(case, lines.last().expect("a line"), workers)?;
         }
+        if case.outside == Some(Outside::WhileTyping) {
+            self.outside_change(
+                lines.last().expect("a line"),
+                "an outside change while typing",
+            );
+        }
         win.settle();
+        if let Some(outside) = case.outside {
+            self.outside_shown(outside, lines.last_mut().expect("a line"))?;
+        }
         self.check_editor(lines.last().expect("a line"), true, "all is at rest")?;
         win.blur();
         for line in &lines {
@@ -409,15 +462,18 @@ impl Walk<'_> {
         // With Loro the stored row has no write number, so an editor that is
         // typed into before the answer shows the keyword only when it opens
         // again.
-        if let Some(task) = lines.iter().find(|line| !line.keyword.is_empty()) {
-            win.edit(task.id.id(), WIDTH);
-            prop_assert_eq!(
-                self.shown(&task.id),
-                Some(format!("{} {}", task.keyword, task.text)),
-                "the task line that is opened again"
-            );
-            win.blur();
-        }
+        let line = lines.last().expect("a line");
+        win.edit(line.id.id(), WIDTH);
+        let wanted = match line.keyword {
+            "" => line.text.clone(),
+            keyword => format!("{keyword} {}", line.text),
+        };
+        prop_assert_eq!(
+            self.shown(&line.id),
+            Some(wanted),
+            "the typed line that is opened again"
+        );
+        win.blur();
         self.typed.borrow_mut().extend(lines);
         Ok(())
     }
@@ -449,6 +505,38 @@ impl Walk<'_> {
             }
         }
         drop(workers);
+        Ok(())
+    }
+
+    fn outside_change(&self, line: &Line, situation: &'static str) {
+        let win = self.win;
+        set_block_field(win.runtime, win.env, line.id.id(), "content", OUTSIDE);
+        self.counts.hit(situation);
+    }
+
+    /// At rest the closed editor shows what the store holds.
+    fn outside_shown(&self, outside: Outside, line: &mut Line) -> Result<(), TestCaseError> {
+        let win = self.win;
+        if outside == Outside::AtRest {
+            self.outside_change(line, "an outside change at rest");
+            win.settle();
+        }
+        let (text, _) = stored(win.runtime, win.env, &line.id).expect("the line is stored");
+        prop_assert!(
+            outside == Outside::WhileTyping || text == OUTSIDE,
+            "the store holds {:?} after an outside change at rest",
+            text
+        );
+        win.blur();
+        let closed = self.shown(&line.id);
+        prop_assert!(
+            closed.as_deref() == Some(text.as_str()),
+            "an outside change {:?}: the store holds {:?}, the closed editor shows {:?}",
+            outside,
+            text,
+            closed
+        );
+        line.text = text;
         Ok(())
     }
 
