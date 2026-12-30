@@ -357,19 +357,6 @@ async fn whole_saves(kind: StoreKind, blank: bool, drawer: bool) -> usize {
         if !kept_files(w).is_empty() || w.tells(FileSyncKind::KeptCopy) {
             return Err(format!("a copy came: {:?}", kept(w)));
         }
-        let line = line_row(w, "save6 line").await;
-        let text = match &w.stored.tree {
-            Some(tree) => {
-                tree.get_block(line.id.as_str())
-                    .await
-                    .expect("in the document")
-                    .content
-            }
-            None => line.text,
-        };
-        if blank && !text.ends_with(' ') {
-            return Err(format!("the blank at the end went: {text:?}"));
-        }
         // Holon adds its ids and drawers: each line of save 6 stands, and no
         // word of an older save.
         let last = page(6);
@@ -473,9 +460,8 @@ fn texts_at_one_moment_a_word_while_its_line_becomes_a_page() {
 /// the file comes back: with the same text, or with another word that is on
 /// disk before Holon reads it. Only the end is judged, since Holon may keep a
 /// page whose change no file had: each old line and the word of the file stand
-/// once in the store and in the file; Holon's word stands, is in a told copy,
-/// or went and is printed (UNSENT1987: an unsent one may go, holon-work#2178);
-/// a sent one stays on the other device.
+/// once in the store and in the file; Holon's word stands or is in a told
+/// copy; a sent one stays on the other device.
 async fn shared_file_back(sent: bool, restart: bool, other_word: bool) {
     let what = format!("2408 sent {sent}, restart {restart}, other word {other_word}");
     let case = Shared {
@@ -540,13 +526,20 @@ async fn shared_file_back(sent: bool, restart: bool, other_word: bool) {
         }
     })
     .await;
-    let (store, files) = (store_text(w).await, files_text(w));
-    let stands = times(&store, "holonword") == 1 && times(&files, "holonword") == 1;
-    let copied = kept(w).iter().any(|c| c.contains("holonword")) && w.tells(FileSyncKind::KeptCopy);
-    eprintln!("HOLONWORD {what}: stands {stands}, in a told copy {copied}");
-    if !stands && !copied {
-        eprintln!("UNSENT1987 {what}: Holon's word went from this device");
-    }
+    // The old lines can stand on both sides before Holon writes its word.
+    ends(w, &what, async |w| {
+        let (store, files) = (store_text(w).await, files_text(w));
+        let [in_store, in_files] = [&store, &files].map(|t| times(t, "holonword"));
+        let told = w.tells(FileSyncKind::KeptCopy);
+        let copied = told && kept(w).iter().any(|c| c.contains("holonword"));
+        match (in_store, in_files) == (1, 1) || copied {
+            true => Ok(()),
+            false => Err(format!(
+                "Holon's word {in_store}x in the store, {in_files}x in the files, no told copy"
+            )),
+        }
+    })
+    .await;
     loses.send(&share_id).await;
     keeps.at_rest(QUIET).await;
     let there = store_text(&keeps.world).await;

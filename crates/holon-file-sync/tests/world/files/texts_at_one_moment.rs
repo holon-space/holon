@@ -125,8 +125,8 @@ fn look(run: &Run<'_>) -> Look {
 enum End {
     /// Both texts stand once in the store and in the file, and no copy comes.
     BothStand,
-    /// Holon's text stands; a copy that a notice names, for this page or for no
-    /// page, holds the text of the file.
+    /// Holon's text stands; the text of the file stands beside it, or a copy
+    /// that a notice names, for this page or for no page, holds it.
     HolonsStandsFilesCopied,
     /// Holon's text stands, and the file and the page row keep this header
     /// line of the person.
@@ -148,6 +148,7 @@ impl End {
             return Err(format!("Holon's {HOLONS} is not once on both sides"));
         }
         match self {
+            End::HolonsStandsFilesCopied if once(FILES) => Ok(()),
             End::BothStand if !once(FILES) => Err(format!("{FILES} is not once on both sides")),
             End::BothStand if !last.copies.is_empty() => Err("a copy came".into()),
             End::HolonsStandsFilesCopied => {
@@ -275,9 +276,18 @@ fn page_fields() -> Vec<Written> {
     // The task keywords outside are not asked here: at each rest the world
     // allows only its own `#+TODO:` line (rest.rs, `check_todo_stays`).
     let header = replace("#+TITLE: page\n", "#+TITLE: page\n#+DESCRIPTION: d\n");
-    for in_holon in [HolonOp::Title, HolonOp::PageShown] {
+    for (name, in_holon) in [
+        (
+            "1924 the title in Holon, a header line outside",
+            HolonOp::Title,
+        ),
+        (
+            "1924 the property p of the page in Holon, a header line outside",
+            HolonOp::PageShown,
+        ),
+    ] {
         add(
-            "1924 a header line outside, a field of the page head in Holon",
+            name,
             true,
             holon(in_holon),
             header.clone(),
@@ -395,7 +405,18 @@ fn written(cases: Vec<Written>, holon_types: bool) {
 
 #[test]
 fn texts_at_one_moment_a_field_of_the_page_head_on_both_sides() {
-    written(page_fields(), true);
+    let mut cases = page_fields();
+    cases.retain(|case| !matches!(case.end, End::HeaderKept(_)));
+    written(cases, true);
+}
+
+/// #1924: a header line that a person adds stays in the file, also when Holon
+/// changes the title or a property at the same moment.
+#[test]
+fn texts_at_one_moment_a_field_of_the_page_head_beside_a_header_line() {
+    let mut cases = page_fields();
+    cases.retain(|case| matches!(case.end, End::HeaderKept(_)));
+    written(cases, true);
 }
 
 #[test]

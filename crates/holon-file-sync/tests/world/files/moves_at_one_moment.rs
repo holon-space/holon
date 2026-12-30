@@ -144,10 +144,18 @@ fn whole(seen: &Seen, typed: &[&str]) -> Result<(), String> {
     let store = Vec::from_iter(seen.store.values().flatten());
     let mut wrong = Vec::new();
     for word in START.iter().chain(typed) {
-        let [in_store, in_files] = [
+        let mut both = [
             count(store.iter().copied(), word),
             count(files.iter().copied(), word),
         ];
+        if both == [0, 0] {
+            // A line that became a page has its text in the title.
+            both = [0, 1].map(|side| {
+                let titles = seen.titles.values().flat_map(|t| word_list(&t[side]));
+                titles.filter(|w| w == word).count()
+            });
+        }
+        let [in_store, in_files] = both;
         let kept = in_store == 0 && kept_and_told(seen, word);
         if !(in_store == 1 || kept) || in_store != in_files {
             wrong.push(format!(
