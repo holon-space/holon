@@ -31,6 +31,7 @@ MUTANTS = [
     ("note-line-lost", 'echo "[known-reds] PASS-WITH-NOTE:', 'echo "[known-reds] PASS:'),
     ("test-not-compared", "if (covers(i, inst, name))", "if (1)"),
     ("other-test-counts-green", '[ "$novel" -ne 0 ] || exit 1', '[ "$novel" -ne 0 ] || :'),
+    ("status-line-without-its-test", 'error_of[inst, vtry] : ""), inst)', 'error_of[inst, vtry] : ""))'),
     ("libtest-name-not-compared", '(i SUBSEP " " name) in path_of', "1"),
 ]
 

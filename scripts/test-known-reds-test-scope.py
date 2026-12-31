@@ -3,9 +3,11 @@
 those tests. A row names a test as a nextest unit `<binary id> <test name>`: in its `; tests` clause (Companions
 cell), as a whole code span of its Signature or Evidence cell, or in the `Test | Registry key` table. A row that
 names a module as such a unit covers the tests of it whose function names are code spans of the same two cells. A
-panic of a row that names no test is known in every test.
+panic of a row that names no test is known in every test. A row whose Signature pattern is a nextest status line of a
+workspace test (`^FAIL: <unit>`) covers what that pattern matches, unless it has a `; tests` clause.
 
-Each case draws rows and a failed run, and the classifier owes each panic one of three answers:
+Each case draws rows and a failed run, and the classifier owes each panic, returned error or bare status line one of
+three answers:
 - `known-red:<key>`: in a nextest unit the row names, or in a libtest section on the thread of a test whose test
   name one of the row's units has;
 - `known-text-other-test:<key>`: the row's wording and site, in any other test or where no test is proven (red);
@@ -32,15 +34,24 @@ PLACES = ("tests", "signature", "evidence", "table")
 # `s` is a module: a row that names it covers those of its tests whose function name it names too.
 UNITS = [f"{b} {t}" for b in ("holon-a::main", "holon-b::main", "holon-a") for t in ("s::t1", "s::t2", "u::t3", "s::t1_more", "outer::s::t1", "s")]
 FUNCTIONS = ("t1", "t2", "t3", "t1_more")
+LABELS = ("FAIL", "SIGSEGV")
+# Signature patterns that are the status line of a failed test: of one test, or of each test of a module.
+STATUS = [f"{anchor}{label}: {test}" for anchor in ("^", "") for label in LABELS for test in ("holon-a::main s::t1$", "holon-a::main s::")]
 TABLE_HEADER = "| Test | Registry key |\n| --- | --- |\n"
 
 
+def status_of(named):
+    return next((u for u, p in named.items() if p == "pattern"), None)
+
+
 def row_line(r, named):
-    """Registry row `r`; `named` maps each unit and each function it names to the place that names it."""
+    """Registry row `r`; `named` maps each unit and each function it names to the place that names it, and the
+    status line that is its pattern to `pattern`."""
     span = lambda place: " ".join(f"`{u}`" for u, p in named.items() if p == place)
     scope = [u for u, p in named.items() if p == "tests"]
     companions = f"—; tests `{', '.join(scope)}`" if scope else "—"
-    return (f"| `scoped-row-{r}` | known-red | `^scoped defect {r} [0-9]+$` | `^crates/x\\.rs:[0-9]+:[0-9]+$` "
+    pattern = status_of(named) or f"(^&#124;: Error: )scoped defect {r} [0-9]+$"
+    return (f"| `scoped-row-{r}` | known-red | `{pattern}` | `^(crates/x\\.rs:[0-9]+:[0-9]+&#124;nextest)$` "
             f"| sig {span('signature')} | evidence {span('evidence')} | #0 | #0 | {companions} |\n")
 
 
@@ -57,9 +68,10 @@ def message(panic, n):
 
 
 def render(tests):
-    """A log of `tests`, each (unit, form, panics): `form` is `nextest` (a captured block), `libtest` (a libtest
-    section, panics on the test's thread) or `worker` (a libtest section, panics on a worker thread); a panic is
-    a row index or None for a novel one. Returns the text and each message in order."""
+    """A log of `tests`, each (unit, form, panics): `form` is `captured` (a nextest block), `libtest` (a libtest
+    section, panics on the test's thread), `worker` (a libtest section, panics on a worker thread), `error` (a
+    captured block, the test returns one error instead of a panic) or a status label (that status line alone); a
+    panic is a row index or None for a novel one. Returns the text and each message in order."""
     msgs, nextest, libtest, n = [], [], [], 0
     for unit, form, panics in tests:
         path = unit.split()[-1]
@@ -67,9 +79,13 @@ def render(tests):
         body = []
         for p in panics:
             n += 1
-            msgs.append(message(p, n))
+            msgs.append(message(p, n) if form not in LABELS else f"{form}: {unit}")
             body.append(f"thread '{thread}' (1) panicked at {SITE}:\n{msgs[-1]}\n")
-        if form == "nextest":
+        if form == "error":
+            body = [f"Error: {msgs[-1]}\n\n"]
+        if form in LABELS:
+            nextest.append(f"{form:>12} [   1.000s] ({len(nextest) + 1}/{{total}}) {unit}\n")
+        elif form in ("captured", "error"):
             nextest.append(f"        FAIL [   1.000s] ({len(nextest) + 1}/{{total}}) {unit}\n  stderr ───\n\n"
                            + "".join("    " + b.replace("\n", "\n    ", 1) for b in body) + "\n")
         else:
@@ -85,23 +101,30 @@ def render(tests):
 def names(named, path):
     """The units of `named` that name the test `path`: as a whole, or its module beside its function."""
     module, _, function = path.rpartition("::")
-    units = [u.split() for u in named if " " in u]
+    units = [u.split() for u, p in named.items() if " " in u and p != "pattern"]
     return {b for b, p in units if p == path or (p == module and function in named)}
+
+
+def covers(named, unit, form):
+    """Whether the row `named` covers the test `unit` in a run of `form`."""
+    if (status_of(named) or "").startswith("^") and "tests" not in named.values():
+        return True
+    binary, path = unit.split()
+    return bool(not any(" " in u and p != "pattern" for u, p in named.items())
+                or (form not in ("libtest", "worker") and binary in names(named, path))
+                or (form == "libtest" and names(named, path)))
 
 
 def owed(rows, tests):
     """The answer owed to each panic, in order."""
     out = []
     for unit, form, panics in tests:
+        line = f"{form if form in LABELS else 'FAIL'}: {unit}" + (": Error: " if form == "error" else "")
         for p in panics:
-            if p is None:
-                out.append("novel")
-                continue
-            named = rows[p]
-            binary, path = unit.split()
-            known = (not any(" " in u for u in named) or (form == "nextest" and binary in names(named, path))
-                     or (form == "libtest" and names(named, path)))
-            out.append(f"{'known-red' if known else 'known-text-other-test'}:scoped-row-{p}")
+            worded = [r for r, n in enumerate(rows)
+                      if (re.search(status_of(n), line) and form in (*LABELS, "error") if status_of(n) else r == p and form not in LABELS)]
+            known = [r for r in worded if covers(rows[r], unit, form)]
+            out.append(f"known-red:scoped-row-{known[0]}" if known else f"known-text-other-test:scoped-row-{worded[0]}" if worded else "novel")
     return out
 
 
@@ -125,7 +148,7 @@ def check(work, rows, tests):
     text, msgs = render(tests)
     want = owed(rows, tests)
     code, out = classify(work, rows, text)
-    got = {msg: cls for cls, msg in ENTRY.findall(out)}
+    got = {re.sub(r"^FAIL: \S+ \S+: Error: ", "", msg): cls for cls, msg in ENTRY.findall(out)}
     failures = [f"panic {m!r}: answer {got.get(m)}, owed {w}" for m, w in zip(msgs, want) if got.get(m) != w]
     other = sum(w.startswith("known-text-other-test:") for w in want)
     red = other or "novel" in want
@@ -151,39 +174,53 @@ def draw(rng):
                     continue
                 table_free.remove(u)
             named[u] = place
+        if rng.random() < 0.3:
+            named[rng.choice(STATUS)] = "pattern"
         for f in rng.sample(FUNCTIONS, rng.choice([0, 1, 2])):
             named[f] = rng.choice(["signature", "evidence"])
         rows.append(named)
     tests = []
     for unit in rng.sample(UNITS, rng.randint(1, 4)):
-        panics = [rng.choice([*range(len(rows)), None]) for _ in range(rng.randint(1, 3))]
-        tests.append((unit, rng.choice(["nextest", "nextest", "libtest", "worker"]), panics))
+        form = rng.choice(["captured", "captured", "libtest", "worker", "error", *LABELS])
+        panics = [rng.choice([*range(len(rows)), None]) for _ in range(rng.randint(1, 3) if form in ("captured", "libtest", "worker") else 1)]
+        tests.append((unit, form, panics))
     return rows, tests
 
 
 NAMED, OTHER = "holon-a::main s::t1", "holon-a::main s::t2"
+TUI = "holon-tui::tui_ui_pbt tui_ui_pbt"
+TOUR = "holon-integration-tests::integration keystone_tour::keystone_tour"
+MESH = "holon-integration-tests pbt::frontend_slice::structural_pbt::teeth::shadow_mesh_predicts_concurrent_primary_peer_merge"
 EXAMPLES = [
-    ("named test, panic in it", [{NAMED: "tests"}], [(NAMED, "nextest", [0])]),
-    ("named test, panic in another", [{NAMED: "tests"}], [(OTHER, "nextest", [0])]),
-    ("named and another test, same panic", [{NAMED: "tests"}], [(NAMED, "nextest", [0]), (OTHER, "nextest", [0])]),
-    ("name that only starts with the named test", [{NAMED: "tests"}], [(NAMED + "_more", "nextest", [0])]),
-    ("name that only ends with the named test", [{NAMED: "tests"}], [("holon-a::main outer::s::t1", "nextest", [0])]),
-    ("named binary differs", [{NAMED: "tests"}], [("holon-b::main s::t1", "nextest", [0])]),
+    ("named test, panic in it", [{NAMED: "tests"}], [(NAMED, "captured", [0])]),
+    ("named test, panic in another", [{NAMED: "tests"}], [(OTHER, "captured", [0])]),
+    ("named and another test, same panic", [{NAMED: "tests"}], [(NAMED, "captured", [0]), (OTHER, "captured", [0])]),
+    ("name that only starts with the named test", [{NAMED: "tests"}], [(NAMED + "_more", "captured", [0])]),
+    ("name that only ends with the named test", [{NAMED: "tests"}], [("holon-a::main outer::s::t1", "captured", [0])]),
+    ("named binary differs", [{NAMED: "tests"}], [("holon-b::main s::t1", "captured", [0])]),
     ("libtest section, the named test's thread", [{NAMED: "tests"}], [(NAMED, "libtest", [0])]),
-    ("named module and function, panic in it", [{"holon-a::main s": "signature", "t1": "evidence"}], [(NAMED, "nextest", [0]), (NAMED, "libtest", [0])]),
-    ("named module and function, panic in another test of the module", [{"holon-a::main s": "signature", "t1": "signature"}], [(OTHER, "nextest", [0])]),
-    ("named module and function, panic in that function of another module", [{"holon-a::main s": "signature", "t3": "signature"}], [("holon-a::main u::t3", "nextest", [0])]),
-    ("named module without a function", [{"holon-a::main s": "signature"}], [(NAMED, "nextest", [0])]),
-    ("named function without a unit", [{"t1": "signature"}], [(OTHER, "nextest", [0])]),
+    ("named module and function, panic in it", [{"holon-a::main s": "signature", "t1": "evidence"}], [(NAMED, "captured", [0]), (NAMED, "libtest", [0])]),
+    ("named module and function, panic in another test of the module", [{"holon-a::main s": "signature", "t1": "signature"}], [(OTHER, "captured", [0])]),
+    ("named module and function, panic in that function of another module", [{"holon-a::main s": "signature", "t3": "signature"}], [("holon-a::main u::t3", "captured", [0])]),
+    ("named module without a function", [{"holon-a::main s": "signature"}], [(NAMED, "captured", [0])]),
+    ("named function without a unit", [{"t1": "signature"}], [(OTHER, "captured", [0])]),
     ("libtest section, another test's thread", [{NAMED: "tests"}], [(OTHER, "libtest", [0])]),
     ("libtest section, a worker thread", [{NAMED: "tests"}], [(NAMED, "worker", [0])]),
-    ("row without tests, panic in any test", [{}], [(OTHER, "nextest", [0])]),
+    ("named test returns the error", [{NAMED: "signature"}], [(NAMED, "error", [0])]),
+    ("named test, another returns the error", [{NAMED: "signature"}], [(OTHER, "error", [0])]),
+    ("status line of the test that pattern and signature name", [{NAMED: "signature", "^FAIL: holon-a::main s::t1$": "pattern"}], [(NAMED, "FAIL", [0])]),
+    ("status line of a module, a test that no cell names", [{NAMED: "signature", "^FAIL: holon-a::main s::": "pattern"}], [(OTHER, "FAIL", [0])]),
+    ("status line of a module beside a tests clause", [{NAMED: "tests", "^FAIL: holon-a::main s::": "pattern"}], [(OTHER, "FAIL", [0])]),
+    ("row without tests, panic in any test", [{}], [(OTHER, "captured", [0])]),
     ("row without tests, libtest worker thread", [{}], [(OTHER, "worker", [0])]),
+    ("signature names the test, panic in another", [{NAMED: "signature"}], [(OTHER, "captured", [0])]),
     # #1834: the row's signature names `holon-tui::tui_ui_pbt tui_ui_pbt`; its text in keystone_tour is new.
-    ("signature names the test, panic in another", [{NAMED: "signature"}], [(OTHER, "nextest", [0])]),
-    ("evidence names the test, panic in it", [{NAMED: "evidence"}], [(NAMED, "nextest", [0, 0])]),
+    ("signature names tui_ui_pbt, panic in keystone_tour", [{TUI: "signature"}], [(TOUR, "captured", [0])]),
+    ("signature names tui_ui_pbt, panic in shadow_mesh_predicts", [{TUI: "signature"}], [(MESH, "captured", [0])]),
+    ("signature names tui_ui_pbt, panic in it", [{TUI: "signature"}], [(TUI, "captured", [0])]),
+    ("evidence names the test, panic in it", [{NAMED: "evidence"}], [(NAMED, "captured", [0, 0])]),
     ("table names the test, panic in another", [{NAMED: "table"}], [(OTHER, "libtest", [0])]),
-    ("known in one test, other test and novel beside it", [{NAMED: "signature"}, {}], [(NAMED, "nextest", [0, None]), (OTHER, "nextest", [0, 1])]),
+    ("known in one test, other test and novel beside it", [{NAMED: "signature"}, {}], [(NAMED, "captured", [0, None]), (OTHER, "captured", [0, 1])]),
 ]
 
 

@@ -52,7 +52,9 @@
 #           Registry key` table) matched in a test it does not name, or where
 #           the log proves no test. A row that names a module covers the tests
 #           of it whose function names stand in the same two cells. A row that
-#           names no test covers every test.
+#           names no test covers every test. A row whose Signature pattern is
+#           a status line of a workspace test (`^TIMEOUT: <unit>`) names its
+#           tests there, unless it has a `; tests` clause.
 #           A libtest section does not name its crate, so there a row covers its
 #           test path in every binary; `cargo nextest list` shows shared paths.
 # Exit 2  — usage error, missing registry, or a command this script runs
@@ -637,8 +639,8 @@ for log in "$@"; do
             vtry = try_no(LABEL)
             if (FAIL_LABEL == "TIMEOUT") emit(FAIL_LABEL ": " UNIT, inst)
             else if (FAIL_LABEL ~ /^(SIGABRT|ABORT SIG 6)$/ && ((inst SUBSEP vtry SUBSEP substr(UNIT, index(UNIT, " ") + 1)) in watchdog_of)) emit("WATCHDOG: " UNIT, inst)
-            else if (FAIL_LABEL !~ /^(FAIL|FAIL \+ LEAK|FLKY-FL)$/) emit(FAIL_LABEL ": " UNIT)
-            else if (!has_real_panic(inst, vtry)) emit(FAIL_LABEL ": " UNIT (((inst SUBSEP vtry) in error_of) ? ": " error_of[inst, vtry] : ""))
+            else if (FAIL_LABEL !~ /^(FAIL|FAIL \+ LEAK|FLKY-FL)$/) emit(FAIL_LABEL ": " UNIT, inst)
+            else if (!has_real_panic(inst, vtry)) emit(FAIL_LABEL ": " UNIT (((inst SUBSEP vtry) in error_of) ? ": " error_of[inst, vtry] : ""), inst)
             next
         }
         { track_line($0); track_head($0); track_unit($0) }
@@ -988,9 +990,9 @@ for log in "$@"; do
                 }
             }
             # Carries its instance for the test scope of a row; one line per signature, as a novel TIMEOUT.
-            if (LOC == "nextest" && INST != "" && index(SIG, "WATCHDOG: ") == 1) {
-                if (SIG in watchdog_seen) next
-                watchdog_seen[SIG] = 1
+            if (LOC == "nextest" && INST != "" && index(SIG, "TIMEOUT: ") != 1) {
+                if (SIG in status_seen) next
+                status_seen[SIG] = 1
             }
             if (!timeout_of) line_no++
             replay_case = ""; declared_row = ""

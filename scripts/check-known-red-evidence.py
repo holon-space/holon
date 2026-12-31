@@ -14,7 +14,9 @@ with the workspace that held it.
                                                   companions, the test units joined by `,` (those of its
                                                   `; tests` clause, its Signature and Evidence cells and the
                                                   `Test | Registry key` table; also each of them joined with each
-                                                  function name of the two cells, for a unit that is a module),
+                                                  function name of the two cells, for a unit that is a module;
+                                                  none for a pattern that is a status line of a test, unless
+                                                  the row has a `; tests` clause),
                                                   then a payload and a site field
                                                   per collateral pair (separated by \x1f, so
                                                   an empty cell stays a field)
@@ -90,6 +92,8 @@ COMPANIONS_CELL = re.compile(r"(?P<ids>—|`[^`]+`)(?:; tests `(?P<tests>[^`]+)`
 TEST_ID = re.compile(r"[^\s,]+ [^\s,]+")
 # A nextest unit as prose names it: `<crate>[::<binary>] <test path>` of a workspace crate.
 NAMED_UNIT = re.compile(r"holon[a-z0-9-]*(::[a-z0-9_]+)? [A-Za-z_][A-Za-z0-9_]*(::[A-Za-z0-9_]+)*")
+# A Signature pattern that is a nextest status line of a workspace test: it names the tests itself.
+STATUS_LINE = re.compile(r"\^[A-Z][A-Z0-9 +-]*: holon")
 NAMED_FUNCTION = re.compile(r"[a-z_][a-z0-9_]*")
 COLLATERAL_PAIR = re.compile(r"; collateral `([^`]+)` at `([^`]+)`")
 TEST_TABLE_HEADER = ["Test", "Registry key"]
@@ -478,7 +482,7 @@ def print_rows(registry):
     named, functions = named_tests(registry)
     for _, key, status, pattern, site, companions, tests, collateral in rows:
         if status == "known-red":
-            units = set(tests) | named[key]
+            units = set(tests) if STATUS_LINE.match(pattern) and not tests else set(tests) | named[key]
             tests = sorted(units | {f"{u}::{f}" for u in units for f in functions[key]})
             print("\x1f".join([key, pattern, site, " ".join(companions), ",".join(tests), *(f for pair in collateral for f in pair)]))
     return 0
