@@ -165,9 +165,16 @@ pub(crate) fn statement(m: &Mutation) -> (String, Vec<turso::Value>) {
     let text = |text: &str| turso::Value::Text(text.to_string());
     let (sql, params) = match m {
         Mutation::SetBlock { id, state, gate } => (
-            "INSERT INTO block_raw (id, properties) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET \
-             properties = excluded.properties",
-            vec![text(&bid(*id)), text(&properties(*state, gate))],
+            "INSERT INTO block_raw (id, parent_id, sort_key, content, properties) VALUES (?, ?, ?, \
+             ?, ?) ON CONFLICT(id) DO UPDATE SET parent_id = excluded.parent_id, sort_key = \
+             excluded.sort_key, content = excluded.content, properties = excluded.properties",
+            vec![
+                text(&bid(*id)),
+                text(&format!("parent {id} {gate}")),
+                text(&format!("key {id} {gate}")),
+                text(&format!("text {id} {gate}")),
+                text(&properties(*state, gate)),
+            ],
         ),
         Mutation::DeleteBlock { id } => {
             ("DELETE FROM block_raw WHERE id = ?", vec![text(&bid(*id))])
