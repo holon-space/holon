@@ -18,6 +18,7 @@ use std::time::Duration;
 use holon_api::EntityUri;
 use holon_frontend::own_writes::last_answers;
 use holon_frontend::own_writes::reads_asked;
+use holon_frontend::own_writes::rows_held;
 use holon_frontend::reactive::BuilderServices;
 use holon_gpui::bridge_hold::AnswerHold;
 use holon_gpui::bridge_hold::hold_vocabulary_answers;
@@ -143,10 +144,19 @@ struct Case {
     answer: usize,
     close: Close,
     outside: Option<Outside>,
+    /// A foreign row comes while the last write waits at the store.
+    held: Option<Held>,
+    last_write: LastWrite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
     /// The Loro document is held while the line is read after the answer of
     /// the last key.
-    held_document: bool,
-    last_write: LastWrite,
+    Document,
+    /// The rows stay at the foreign row until the line was read after the
+    /// answer of the last key.
+    Row,
 }
 
 #[derive(Clone, Debug)]
@@ -164,7 +174,7 @@ fn case(open: Open, keys: &[Key], answer: usize) -> Case {
         answer,
         close: Close::AtRest,
         outside: None,
-        held_document: false,
+        held: None,
         last_write: LastWrite::Answered,
     }
 }
@@ -265,11 +275,15 @@ fn fixed_cases() -> Vec<Case> {
             answer: 0,
             close: Close::AtRest,
             outside: None,
-            held_document: false,
+            held: None,
             last_write: LastWrite::Answered,
         },
         Case {
-            held_document: true,
+            held: Some(Held::Document),
+            ..case(Open::EnterAtEnd, &[Letter('v'), Letter('w')], 0)
+        },
+        Case {
+            held: Some(Held::Row),
             ..case(Open::EnterAtEnd, &[Letter('v'), Letter('w')], 0)
         },
         // The store cuts the blank: the new line is empty, the old keeps
@@ -394,7 +408,7 @@ fn arb_case() -> impl Strategy<Value = Case> {
                 close
             },
             outside,
-            held_document: false,
+            held: None,
             last_write: LastWrite::Answered,
         })
 }
@@ -601,6 +615,7 @@ impl Walk<'_> {
             _ => None,
         };
         let dispatch_hold = win.env.engine().dispatch_hold().clone();
+        let mut late_rows = None;
         let mut later = String::new();
         eprintln!("[first key]");
         for (i, press) in case.presses.iter().enumerate() {
@@ -619,7 +634,8 @@ impl Walk<'_> {
             if held == Some(i) {
                 dispatch_hold.hold_next("block", "set_field");
             }
-            let loro_held = case.held_document && i == last && win.env.loro_doc_store().is_some();
+            let loro_held = case.held.is_some() && i == last && win.env.loro_doc_store().is_some();
+            let held_before = rows_held();
             if loro_held {
                 // A foreign row comes while the last write waits at the store.
                 set_block_field(
@@ -668,16 +684,29 @@ impl Walk<'_> {
                     stored(win.runtime, win.env, &line.id).is_some_and(|(text, _)| text == OUTSIDE)
                 })?;
                 self.pump();
+                if case.held == Some(Held::Row) {
+                    self.until("the window never held the foreign row", || {
+                        rows_held() > held_before
+                    })?;
+                    let projector = win.env.loro_sync_handle().expect("Loro has a projector");
+                    late_rows = Some(win.runtime.block_on(projector.hold_outbound()));
+                }
                 win.runtime
                     .block_on(dispatch_hold.release(1, Duration::from_secs(10)))
                     .map_err(|e| TestCaseError::fail(format!("release: {e:#}")))?;
                 // Without a paint, so that the window takes the answer only
-                // while the document is held. The store merges the letter into
-                // the foreign row.
+                // while the document or the rows are held. The store merges the
+                // letter into the foreign row.
                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                while stored(win.runtime, win.env, &line.id)
-                    .is_some_and(|(text, _)| text == OUTSIDE)
-                {
+                // With the rows held only the document has the letter.
+                let has_letter = || -> Result<bool, TestCaseError> {
+                    Ok(match case.held {
+                        Some(Held::Row) => self.authority(&line.id)?.as_deref() != Some(OUTSIDE),
+                        _ => stored(win.runtime, win.env, &line.id)
+                            .is_some_and(|(text, _)| text != OUTSIDE),
+                    })
+                };
+                while !has_letter()? {
                     prop_assert!(
                         std::time::Instant::now() < deadline,
                         "the held letter never came to the store: it holds {:?}, typed {:?}",
@@ -749,11 +778,14 @@ impl Walk<'_> {
             if !press.stored {
                 self.answer_at(i + 1, case, &mut hold, &lines)?;
             }
-            if case.held_document && i == last {
+            if case.held.is_some() && i == last {
                 let Key::Letter(c) = press.key else {
-                    panic!("the held-document case ends with a letter: {case:?}")
+                    panic!("the held case ends with a letter: {case:?}")
                 };
-                self.read_while_document_held(c, &mut lines, &mut caret)?;
+                match late_rows.take() {
+                    Some(rows) => self.read_while_rows_late(c, rows, &mut lines, &mut caret)?,
+                    None => self.read_while_document_held(c, &mut lines, &mut caret)?,
+                }
             }
             self.pump();
             let line = lines.last().expect("a line");
@@ -831,7 +863,7 @@ impl Walk<'_> {
         let reads = usize::try_from(reads_asked() - reads_before).expect("a count of reads");
         let answers =
             usize::try_from(last_answers() - answers_before).expect("a count of last answers");
-        let outside = usize::from(case.outside.is_some()) + usize::from(case.held_document);
+        let outside = usize::from(case.outside.is_some()) + usize::from(case.held.is_some());
         eprintln!(
             "[reads per last answer] {reads} reads, {answers} last answers, {outside} outside changes"
         );
@@ -971,6 +1003,107 @@ impl Walk<'_> {
             open,
             last_letter,
             once
+        );
+        line.text = text;
+        *caret = line.text.len();
+        Ok(())
+    }
+
+    /// The content of `id` in whoever accepts block writes.
+    fn authority(&self, id: &EntityUri) -> Result<Option<String>, TestCaseError> {
+        let win = self.win;
+        let query = win
+            .env
+            .reactive_engine
+            .get()
+            .expect("reactive engine")
+            .query_engine()
+            .expect("a session with SQL");
+        let read = win
+            .runtime
+            .block_on(query.block_editor_source_of_authority(id))
+            .map_err(|e| TestCaseError::fail(format!("read {id}: {e:#}")))?;
+        Ok(read.and_then(|r| r.content))
+    }
+
+    /// The last key's write is in the Loro document, but the rows of the line
+    /// still hold the foreign row when the window takes its answer: at each
+    /// paint the editor shows the typed text or the store's, and the read
+    /// brings the store's before any row does.
+    fn read_while_rows_late(
+        &self,
+        last_letter: char,
+        rows: tokio::sync::OwnedMutexGuard<()>,
+        lines: &mut [Line],
+        caret: &mut usize,
+    ) -> Result<(), TestCaseError> {
+        let win = self.win;
+        let line = lines.last().expect("a line").clone();
+        let document = self
+            .authority(&line.id)?
+            .expect("the line is in the document");
+        let row = stored(win.runtime, win.env, &line.id).map(|(text, _)| text);
+        eprintln!(
+            "[late row] the document holds {document:?}, the row {row:?}, typed {:?}",
+            line.text
+        );
+        prop_assert!(
+            document.contains(last_letter) && row.as_deref() == Some(OUTSIDE),
+            "the row is not late: the document holds {:?}, the row {:?}",
+            document,
+            row
+        );
+        let reads = reads_asked();
+        let start = std::time::Instant::now();
+        let mut paint = 0;
+        loop {
+            self.pump();
+            paint += 1;
+            let shown = self.shown_open(&line);
+            prop_assert!(
+                shown.as_deref() == Some(line.text.as_str())
+                    || shown.as_deref() == Some(document.as_str()),
+                "paint {} while the rows are late: the editor shows {:?}, typed was {:?}, the \
+                 document holds {:?}",
+                paint,
+                shown,
+                line.text,
+                document
+            );
+            if reads_asked() > reads && shown.as_deref() == Some(document.as_str()) {
+                break;
+            }
+            prop_assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the read did not bring {:?} within 5 s while the rows are late: {} reads, the \
+                 editor shows {:?}",
+                document,
+                reads_asked() - reads,
+                shown
+            );
+        }
+        prop_assert_eq!(
+            reads_asked() - reads,
+            1,
+            "reads asked while the rows are late"
+        );
+        eprintln!("[late row] paint {paint}: the read brought the document's text");
+        drop(rows);
+        win.settle();
+        let line = lines.last_mut().expect("a line");
+        let (text, _) = stored(win.runtime, win.env, &line.id).expect("the line is stored");
+        let open = self.shown_open(line);
+        eprintln!("[late row] at rest the store holds {text:?}, the editor shows {open:?}");
+        prop_assert!(
+            open.as_deref() == Some(text.as_str())
+                && text == document
+                && text.matches(last_letter).count() == 1,
+            "after the late rows the store holds {:?} (the document held {:?}), the editor shows \
+             {:?}; {:?}, typed after the foreign row, stands in it once",
+            text,
+            document,
+            open,
+            last_letter
         );
         line.text = text;
         *caret = line.text.len();
@@ -1233,6 +1366,29 @@ impl Walk<'_> {
         line.text = typed;
         *caret = line.text.len();
         self.check_editor(line, true, "the letter after an Enter on a blank line")?;
+        // The blank and the caret stay after any read and a pause: the next
+        // letter lands at the end of the typed text.
+        let reads = reads_asked();
+        win.settle();
+        std::thread::sleep(Duration::from_millis(300));
+        win.settle();
+        self.check_editor(line, true, "a pause after an Enter on a blank line")?;
+        let paused = reads_asked() - reads;
+        let typed = format!("{}q", line.text);
+        win.key("q");
+        self.until(
+            "the letter after the pause is not in the lower line",
+            || stored(win.runtime, win.env, &old).is_some_and(|(text, _)| text == kept(&typed)),
+        )?;
+        win.settle();
+        eprintln!(
+            "[blank enter] {} reads in the pause, then the editor shows {:?}",
+            paused,
+            self.shown(&old)
+        );
+        line.text = typed;
+        *caret = line.text.len();
+        self.check_editor(line, true, "the letter after the pause")?;
         let at = lines.len() - 1;
         lines.insert(
             at,

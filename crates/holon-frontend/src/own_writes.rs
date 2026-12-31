@@ -15,11 +15,19 @@ use std::sync::atomic::Ordering;
 static READS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "pbt")]
 static LAST_ANSWERS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "pbt")]
+static ROWS_HELD: AtomicU64 = AtomicU64::new(0);
 
 /// How many reads all editors of this process asked for.
 #[cfg(feature = "pbt")]
 pub fn reads_asked() -> u64 {
     READS.load(Ordering::Relaxed)
+}
+
+/// How many foreign rows all editors of this process held.
+#[cfg(feature = "pbt")]
+pub fn rows_held() -> u64 {
+    ROWS_HELD.load(Ordering::Relaxed)
 }
 
 /// How many answers of all editors of this process left no write open.
@@ -136,6 +144,8 @@ impl OwnWrites {
         }
         if self.open > 0 || self.reading || self.refused {
             self.held_foreign = true;
+            #[cfg(feature = "pbt")]
+            ROWS_HELD.fetch_add(1, Ordering::Relaxed);
             return RowVerdict::Hold;
         }
         self.forget();
