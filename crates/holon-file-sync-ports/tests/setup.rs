@@ -20,14 +20,17 @@ pub fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// Runs the cases of `config` on 4 threads, for a property whose cases wait
-/// for the disk. Gives the first failure of each thread that has one.
+/// For tests whose cases wait for the disk.
+pub const THREADS: u32 = 4;
+
+/// Runs the cases of `config` on [`THREADS`] threads, for a property whose
+/// cases wait for the disk. Gives the first failure of each thread that has
+/// one.
 pub fn run_side_by_side<S: Strategy>(
     config: Config,
     draw: impl Fn() -> S + Sync,
     test: impl Fn(S::Value) -> TestCaseResult + Sync,
 ) -> Result<(), String> {
-    const THREADS: u32 = 4;
     let config = Config {
         cases: config.cases.div_ceil(THREADS),
         ..config
