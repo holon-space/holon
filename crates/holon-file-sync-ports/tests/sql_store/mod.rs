@@ -78,6 +78,7 @@ use proptest::test_runner::TestRunner;
 use tokio::sync::broadcast;
 use tracing::Instrument;
 
+use crate::setup::THREADS;
 use crate::setup::copy_dir;
 use crate::setup::run_side_by_side;
 
@@ -3933,13 +3934,52 @@ async fn run(mut m: Model, minted_keys: bool, parts: Vec<Steps>) {
     db.handle.shutdown().await.expect("shutdown");
 }
 
-#[test]
-fn the_sql_store_keeps_what_was_typed() {
-    let cases = std::env::var("SQL_STORE_CASES").map_or(200, |v| v.parse().expect("a number"));
-    let rt = tokio::runtime::Builder::new_multi_thread()
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("runtime");
+        .expect("runtime")
+}
+
+#[test]
+fn the_sql_store_keeps_what_was_typed_in_the_fixed_cases() {
+    let rt = runtime();
+    trace_calls();
+    let cases = fixed_cases();
+    eprintln!("{} fixed cases", cases.len());
+    let cases = Mutex::new(cases.into_iter());
+    // Each of them runs, so that one red does not hide another.
+    let red = Mutex::new(Vec::new());
+    let work = || {
+        loop {
+            let next = cases.lock().expect("the cases").next();
+            let Some(case) = next else { break };
+            eprintln!("fixed case: {}", case.name);
+            let steps = vec![Steps::Fixed(case.steps)];
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rt.block_on(run(case.tree, case.minted_keys, steps))
+            }));
+            if ended.is_err() {
+                red.lock().expect("the red cases").push(case.name);
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..THREADS {
+            s.spawn(work);
+        }
+    });
+    let red = red.into_inner().expect("the red cases");
+    assert!(red.is_empty(), "red fixed cases: {red:#?}");
+    let zero = never_drawn();
+    assert!(zero.is_empty(), "no fixed case reaches: {zero:?}");
+}
+
+/// One of the parts of the property. Each draws its own cases, so that no part
+/// alone needs most of the time limit of a test.
+fn keeps_what_was_typed_in_drawn_cases() {
+    let cases = std::env::var("SQL_STORE_CASES").map_or(40, |v| v.parse().expect("a number"));
+    let rt = runtime();
     trace_calls();
     let config = Config {
         cases,
@@ -3948,22 +3988,9 @@ fn the_sql_store_keeps_what_was_typed() {
         max_shrink_time: 30_000,
         ..Config::default()
     };
-    // Each of them runs, so that one red does not hide another.
-    let mut red = Vec::new();
-    for case in fixed_cases() {
-        eprintln!("fixed case: {}", case.name);
-        let steps = vec![Steps::Fixed(case.steps)];
-        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rt.block_on(run(case.tree, case.minted_keys, steps))
-        }));
-        if ended.is_err() {
-            red.push(case.name);
-        }
-    }
-    assert!(red.is_empty(), "red fixed cases: {red:#?}");
-    let zero = never_drawn();
-    assert!(zero.is_empty(), "no fixed case reaches: {zero:?}");
+    let drawn = AtomicU64::new(0);
     let result = run_side_by_side(config, case, |case| {
+        drawn.fetch_add(1, Ordering::Relaxed);
         let parts = case
             .steps
             .iter()
@@ -3972,6 +3999,7 @@ fn the_sql_store_keeps_what_was_typed() {
         rt.block_on(run(first_tree(&case), case.minted_keys, parts));
         Ok(())
     });
+    eprintln!("{} drawn cases", drawn.into_inner());
     let zero = never_drawn();
     if let Err(e) = result {
         panic!("{e}");
@@ -3981,6 +4009,31 @@ fn the_sql_store_keeps_what_was_typed() {
         cases < 1000 || zero.is_empty(),
         "never drawn in {cases} cases: {zero:?}"
     );
+}
+
+#[test]
+fn the_sql_store_keeps_what_was_typed_part_1() {
+    keeps_what_was_typed_in_drawn_cases();
+}
+
+#[test]
+fn the_sql_store_keeps_what_was_typed_part_2() {
+    keeps_what_was_typed_in_drawn_cases();
+}
+
+#[test]
+fn the_sql_store_keeps_what_was_typed_part_3() {
+    keeps_what_was_typed_in_drawn_cases();
+}
+
+#[test]
+fn the_sql_store_keeps_what_was_typed_part_4() {
+    keeps_what_was_typed_in_drawn_cases();
+}
+
+#[test]
+fn the_sql_store_keeps_what_was_typed_part_5() {
+    keeps_what_was_typed_in_drawn_cases();
 }
 
 /// A row whose id is no URI cannot be named, so the row directly behind it has
