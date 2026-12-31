@@ -23,6 +23,9 @@ mod code_as_typed;
 mod integration_tests;
 
 #[cfg(test)]
+mod late_answer;
+
+#[cfg(test)]
 mod navigation_pbt;
 
 #[cfg(test)]
