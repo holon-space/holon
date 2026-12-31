@@ -233,7 +233,13 @@ fn a_word_is_told_elsewhere_only_in_another_copy_that_says_so() {
         (told("a.outline", None), false),
         (told("b.outline", None), true),
         (
-            told("b.outline", Some(PageOfCopy::HasHolonsLine(page()))),
+            told(
+                "b.outline",
+                Some(PageOfCopy::HasHolonsLine {
+                    page: page(),
+                    line: None,
+                }),
+            ),
             true,
         ),
         (told("b.outline", Some(PageOfCopy::HasBoth(page()))), false),
@@ -258,7 +264,7 @@ fn says_they_differ(notice: &Notice) -> Option<(&FileKey, &PageId)> {
     match &notice.what {
         What::KeptCopy {
             at,
-            page: Some(PageOfCopy::HasHolonsLine(page)),
+            page: Some(PageOfCopy::HasHolonsLine { page, .. }),
             ..
         } => Some((at, page)),
         _ => None,

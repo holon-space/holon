@@ -9,6 +9,7 @@ use holon_api::RenderLoss;
 
 use crate::listing::Known;
 use crate::types::FileKey;
+use crate::types::LineId;
 use crate::types::PageId;
 use crate::types::Reason;
 use crate::types::Shown;
@@ -200,15 +201,17 @@ pub struct KeptCopy {
     /// The values that the store has and `text` does not hold. None for the
     /// text of a file.
     pub lost: Vec<RenderLoss>,
-    pub why: Option<WhyKept>,
+    /// The page that the notice is about, which can be another one than `page`.
+    pub why: Option<(PageId, WhyKept)>,
 }
 
 /// What a notice can say about a copy with the text of a file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WhyKept {
     /// Both sides changed the same word of a line, and the page keeps the line
-    /// of Holon.
-    SameWord,
+    /// of Holon. It is the first such line; `None`: an older Holon kept the
+    /// copy.
+    SameWord(Option<LineId>),
     /// The page has the changes of both sides. The record can be too old to
     /// prove that a person saw what Holon changed.
     BothStand,

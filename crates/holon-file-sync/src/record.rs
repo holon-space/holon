@@ -551,10 +551,10 @@ impl KeptRow {
         // A copy with a text that went at one of the two times is no copy for
         // safety.
         if let Some(old) = old
-            && !matches!(self.why, Some((_, WhyKept::SameWord)))
+            && !matches!(self.why, Some((_, WhyKept::SameWord(_))))
             && self.why != old.why
         {
-            self.why = (old.why.clone()).filter(|(_, why)| *why == WhyKept::SameWord);
+            self.why = (old.why.clone()).filter(|(_, why)| matches!(why, WhyKept::SameWord(_)));
         }
         let old = old.map(|old| old.lost.clone()).unwrap_or_default();
         let mut lost = planted_faults::fault!(

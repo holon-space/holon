@@ -944,7 +944,7 @@ impl Vault {
             }))
         };
         let job = |seen, names, changes| job_and(seen, names, changes, None);
-        let end = match &effect.work {
+        let mut end = match &effect.work {
             Work::Scan { .. } => self.listing(effect.id),
             Work::Look(file) => {
                 let disk = if early {
@@ -1128,6 +1128,9 @@ impl Vault {
             Work::LookSlot { .. } => End::LookSlot(crate::file_port::SlotSeen::Empty),
             other => panic!("not in this vault: {other:?}"),
         };
+        if let End::Job(job) = &mut end {
+            self.tells_homes(job);
+        }
         if let End::Job(job) = &end {
             let others = job.after.iter().flat_map(|after| &after.seen);
             self.gone_in_job = others
@@ -1352,11 +1355,41 @@ impl Vault {
     /// the other file has it.
     fn wait_of(&self, page: &PageId) -> Vec<crate::record::Wait> {
         let other = page_of(1);
+        let is_gone = |(_, disk, _): &Look| matches!(disk, DiskSeen::Gone(_));
+        let gone = self.look_at_home(&other).as_ref().is_some_and(is_gone);
         let wait = || crate::record::Wait {
-            held: self.synced(&other).into(),
+            held: self.synced(&other).filter(|_| !gone).into(),
             row: crate::record::Row::Page(other.clone()),
         };
         (*page == page_of(0)).then(wait).into_iter().collect()
+    }
+
+    fn look_at_home(&self, page: &PageId) -> Option<Look> {
+        let file = file_key(&self.hand.sync.home_of(page.as_str())?);
+        let (disk, names) = self.read(&file, &self.disk);
+        Some((file, disk, names))
+    }
+
+    /// As the core: a job that waits for the file of another page has read it,
+    /// and says what it saw there.
+    fn tells_homes(&self, end: &mut JobEnd) {
+        let Some(after) = &mut end.after else {
+            return;
+        };
+        let records = after.changes.iter().filter_map(|change| match change {
+            RecordChange::Record(record) => Some(record),
+            _ => None,
+        });
+        let pages = (records.flat_map(|r| &r.waits)).filter_map(|wait| match &wait.row {
+            crate::record::Row::Page(page) => Some(page),
+            _ => None,
+        });
+        let looks = Vec::from_iter(pages.filter_map(|page| self.look_at_home(page)));
+        for (file, disk, names) in looks {
+            let text = crate::decide::shown(&disk).map(|s| TextHash::of(&s.text));
+            end.names.extend(text.zip(names));
+            after.seen.push((file, disk));
+        }
     }
 
     /// A new text of page 1 has a pasted line that waits; the next take-in of
@@ -1415,7 +1448,12 @@ impl Vault {
                     // A refused text gets no write.
                     crate::record::Row::Page(_) if record.refusal.is_some() => continue,
                     crate::record::Row::Page(page) => {
-                        self.synced(page).map(|hash| format!("t:{}", hex(&hash)))
+                        let seen = |home: String| sync.text_of(ON_DISK, &home, "seen");
+                        let gone = sync.home_of(page.as_str()).and_then(seen);
+                        (self
+                            .synced(page)
+                            .filter(|_| gone.as_deref() != Some("gone")))
+                        .map(|hash| format!("t:{}", hex(&hash)))
                     }
                     other => panic!("not in this vault: {other:?}"),
                 };

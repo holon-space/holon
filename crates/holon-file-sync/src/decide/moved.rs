@@ -3,6 +3,9 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use holon_api::EntityUri;
 
 use super::Asked;
 use super::Facts;
@@ -12,6 +15,7 @@ use super::base_ids;
 use super::known_text;
 use super::page_for;
 use super::parse_shown;
+use super::record_of_page;
 use super::take::new_text;
 use super::takes_in;
 use super::write::new_record;
@@ -239,6 +243,60 @@ pub(super) fn lacks_a_page(view: &StoreView, other_pages: &BTreeSet<PageId>) -> 
             other_pages.len() + 1 > view.pages.len(),
             false
         )
+}
+
+/// The block at the root above `line`, when it lost its page mark but still has
+/// its file: the line lives on it.
+fn lives_on(
+    line: &LineId,
+    view: &StoreView,
+    records: &BTreeMap<FileKey, Arc<FileRecord>>,
+) -> Option<PageId> {
+    let mut seen = BTreeSet::new();
+    let mut at = line;
+    while let Some(LineNow::NotReachable(block)) = view.lines.get(at) {
+        if !seen.insert(at) {
+            return None;
+        }
+        if block.place.parent == EntityUri::no_parent() {
+            return record_of_page(at, records).map(|r| r.page.clone());
+        }
+        at = &block.place.parent;
+    }
+    None
+}
+
+/// The one place that says on which page a line below a block without a page
+/// mark lives. A page that is not in the store keeps the view as it is.
+pub(super) fn with_unmarked_pages<'a>(
+    view: &'a StoreView,
+    records: &BTreeMap<FileKey, Arc<FileRecord>>,
+) -> Cow<'a, StoreView> {
+    let own = planted_faults::fault!(
+        "holon-file-sync::a-line-of-a-page-without-its-mark-stays-in-the-other-file",
+        view.pages.first().and_then(loaded),
+        None
+    );
+    let Some(own) = own else {
+        return Cow::Borrowed(view);
+    };
+    let homes: Vec<(LineId, PageId)> = (view.lines.keys())
+        .filter_map(|id| Some((id.clone(), lives_on(id, view, records)?)))
+        .filter(|(_, page)| *page != own[0].block.id)
+        .collect();
+    if homes.is_empty() {
+        return Cow::Borrowed(view);
+    }
+    let mut seen = view.clone();
+    for (id, page) in homes {
+        let line = seen.lines.get_mut(&id).expect("it is a key of the view");
+        let LineNow::NotReachable(block) = line else {
+            unreachable!("only such a line has a home here")
+        };
+        let block = block.clone();
+        *line = LineNow::Elsewhere { page, block };
+    }
+    Cow::Owned(seen)
 }
 
 /// The view as the rules of one page read it: a line on another page of the

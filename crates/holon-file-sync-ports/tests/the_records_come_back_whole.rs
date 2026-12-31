@@ -987,7 +987,10 @@ fn kept() -> impl Strategy<Value = KeptRow> {
         any::<bool>(),
         prop::option::of((
             (0usize..3).prop_map(page),
-            prop_oneof![Just(WhyKept::SameWord), Just(WhyKept::BothStand)],
+            prop_oneof![
+                prop::option::of((0usize..3).prop_map(line)).prop_map(WhyKept::SameWord),
+                Just(WhyKept::BothStand)
+            ],
         )),
     )
         .prop_map(|(i, lost, may_be_in, saved, dismissed, why)| KeptRow {
@@ -1010,10 +1013,11 @@ proptest! {
             prop_assert_eq!(row, old);
         } else {
             prop_assert_eq!((row.dismissed, row.saved), (new.dismissed, new.saved));
-            let is = |row: &KeptRow, is| row.why.as_ref().is_some_and(|(_, why)| *why == is);
-            let went = is(&new, WhyKept::SameWord) || is(&old, WhyKept::SameWord);
-            prop_assert_eq!(is(&row, WhyKept::SameWord), went);
-            prop_assert!(!is(&row, WhyKept::BothStand) || new.why == old.why);
+            let went = |row: &KeptRow| matches!(row.why, Some((_, WhyKept::SameWord(_))));
+            let stands = matches!(row.why, Some((_, WhyKept::BothStand)));
+            prop_assert_eq!(went(&row), went(&new) || went(&old));
+            prop_assert!(row.why.is_none() || row.why == new.why || row.why == old.why);
+            prop_assert!(!stands || new.why == old.why);
         }
     }
 }
@@ -4666,7 +4670,8 @@ fn a_load_gives_no_slot_name_outside_the_slots() {
 }
 
 /// A row of any table that lacks one of its keys is damaged: no key reads as an
-/// empty value.
+/// empty value. A row that is older than a key loads whole, and its value is
+/// not known.
 #[test]
 fn a_row_that_lacks_a_key_is_damaged() {
     const ROWS: [(&str, &str, &str); 5] = [
@@ -4683,7 +4688,7 @@ fn a_row_that_lacks_a_key_is_damaged() {
         ..Config::default()
     });
     let rows = (record(0), slot_row(), no_file(), hidden(), kept());
-    let result = runner.run(&rows, |(r, slot, no_file, hidden, kept)| {
+    let result = runner.run(&rows, |(r, slot, no_file, hidden, kept_row)| {
         rt.block_on(async {
             let mut rig = Rig::new().await;
             let whole = [
@@ -4691,7 +4696,7 @@ fn a_row_that_lacks_a_key_is_damaged() {
                 RecordChange::Slot(slot),
                 RecordChange::NoFile(no_file),
                 RecordChange::Hidden(hidden),
-                RecordChange::Kept(kept),
+                RecordChange::Kept(kept_row.clone()),
             ];
             for (table, col, root) in ROWS {
                 ended(rig.store().save(&whole).await)?;
@@ -4725,6 +4730,13 @@ fn a_row_that_lacks_a_key_is_damaged() {
                                 && !loaded.files[0].paired
                                 || lacks == "base_young" && loaded.files[0].base_young
                                 || lacks == "folder" && loaded.files[0].folder.is_none()
+                        }
+                        "file_kept" if lacks == "line" => {
+                            let mut older = kept_row.clone();
+                            if let Some((_, WhyKept::SameWord(line))) = &mut older.why {
+                                *line = None;
+                            }
+                            loaded.damaged.is_empty() && loaded.kept == [older]
                         }
                         _ => loaded.damaged.len() == 1,
                     };

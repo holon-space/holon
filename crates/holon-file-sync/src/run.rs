@@ -2126,7 +2126,7 @@ impl<'p> JobRun<'p> {
             self.go_on()?;
             let saved = self.given.now.wall;
             let row = KeptRow {
-                why: copy.why.map(|why| (copy.page.clone(), why)),
+                why: copy.why.clone(),
                 at: self.ports.files.keep(copy, saved).await?,
                 lost: planted_faults::fault!(
                     "holon-file-sync::a-kept-copy-does-not-name-the-values-that-it-lacks",

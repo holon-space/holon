@@ -41,6 +41,7 @@ mod still;
 mod together;
 mod two_documents;
 mod undo;
+mod unmarked;
 mod written;
 
 use std::collections::BTreeMap;
@@ -1804,13 +1805,21 @@ impl Files {
     fn told_as_changed_by_both(&mut self, notice: &Notice) -> Option<String> {
         let What::KeptCopy {
             at,
-            page: Some(PageOfCopy::HasHolonsLine(page)),
+            page: Some(PageOfCopy::HasHolonsLine { page, line }),
             ..
         } = &notice.what
         else {
             return None;
         };
         let copy = read_outline(self.disk.text(at.as_str())?).ok()?;
+        let has = |line: &EntityUri| {
+            copy.lines
+                .iter()
+                .any(|l| l.id.as_deref() == Some(line.id()))
+        };
+        if let Some(line) = line.as_ref().filter(|line| !has(line)) {
+            return Some(format!("{at:?} is told for {line}, which it does not have"));
+        }
         if self.ledger.older_records {
             *self.excused.entry(DIFFER_NOT_JUDGED).or_default() += 1;
             return None;

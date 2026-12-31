@@ -308,6 +308,7 @@ impl StoreState {
             pages.extend(below.into_iter().map(|b| b.page));
             at += 1;
         }
+        pages.retain(|page| self.blocks[page].is_page());
         pages
     }
 

@@ -823,6 +823,9 @@ pub struct KeptJ {
     may_be_in: Option<(EntityUri, UnreadPlaceJ)>,
     #[serde(deserialize_with = "there")]
     why: Option<(EntityUri, WhyKeptJ)>,
+    /// The line of `SameWord`. A row without the value: not known.
+    #[serde(default)]
+    line: Option<EntityUri>,
     saved: i64,
     dismissed: bool,
 }
@@ -878,10 +881,18 @@ impl KeptJ {
                     (why.as_ref()).map(|(page, why)| (
                         page.clone(),
                         match why {
-                            WhyKept::SameWord => WhyKeptJ::SameWord,
+                            WhyKept::SameWord(_) => WhyKeptJ::SameWord,
                             WhyKept::BothStand => WhyKeptJ::BothStand,
                         }
                     )),
+                    None
+                ),
+                line: planted_faults::fault!(
+                    "holon-file-sync-ports::rec-kept-line-not-saved",
+                    match why {
+                        Some((_, WhyKept::SameWord(line))) => line.clone(),
+                        Some((_, WhyKept::BothStand)) | None => None,
+                    },
                     None
                 ),
                 saved: saved.0,
@@ -899,6 +910,7 @@ impl KeptJ {
             lost,
             may_be_in,
             why,
+            line,
             saved,
             dismissed,
         } = self;
@@ -929,15 +941,14 @@ impl KeptJ {
             may_be_in: may_be_in
                 .map(|(page, at)| Ok::<_, Bad>((page, place(at)?)))
                 .transpose()?,
-            why: why.map(|(page, why)| {
-                (
-                    page,
-                    match why {
-                        WhyKeptJ::SameWord => WhyKept::SameWord,
-                        WhyKeptJ::BothStand => WhyKept::BothStand,
-                    },
-                )
-            }),
+            why: match (why, line) {
+                (Some((page, WhyKeptJ::SameWord)), line) => Some((page, WhyKept::SameWord(line))),
+                (Some((page, WhyKeptJ::BothStand)), None) => Some((page, WhyKept::BothStand)),
+                (None, None) => None,
+                (_, Some(line)) => {
+                    return Err(format!("the copy names the line {line} without a reason"));
+                }
+            },
             saved: WallTime(saved),
             dismissed,
         })

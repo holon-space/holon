@@ -514,6 +514,14 @@ fn waited_rows(row: &mut RowOf<'_>, file: &str, pages: bool) -> Vec<(String, Str
             SLOT => row(SLOT, &subject, "decided"),
             HOME => row(HOME, &subject, "file")
                 .filter(|home| !home.is_empty())
+                // Its next file can have the text of the last sync again.
+                .filter(|home| {
+                    planted_faults::fault!(
+                        "holon-file-sync::a-write-does-not-hear-that-the-file-of-the-other-page-is-back",
+                        row(ON_DISK, home, "seen").as_deref() != Some("gone"),
+                        true
+                    )
+                })
                 .and_then(|home| synced(row, &home)),
             NO_FILE => {
                 return (

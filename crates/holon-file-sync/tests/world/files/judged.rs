@@ -7869,7 +7869,13 @@ fn a_word_only_in_a_copy_is_lost_when_the_notice_says_that_the_page_has_it() {
     for by_person in [false, true] {
         for (says, promised) in [
             (PageOfCopy::HasBoth(page.clone()), true),
-            (PageOfCopy::HasHolonsLine(page.clone()), false),
+            (
+                PageOfCopy::HasHolonsLine {
+                    page: page.clone(),
+                    line: None,
+                },
+                false,
+            ),
         ] {
             let (mut seen, mut ledger) = sound();
             let at = path(".holon/kept/a.kept-1.outline");

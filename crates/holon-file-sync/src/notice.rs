@@ -40,8 +40,9 @@ pub enum PageOfCopy {
     /// The page is in Holon again. The copy stays.
     IsBack,
     /// Both sides changed the same word of a line of this page. It kept the
-    /// line of Holon, and the copy has the text of the file.
-    HasHolonsLine(PageId),
+    /// line of Holon, and the copy has the text of the file. `line` as in
+    /// [`crate::file_port::WhyKept::SameWord`].
+    HasHolonsLine { page: PageId, line: Option<LineId> },
     /// This page has the changes of both sides. The copy is only for safety.
     HasBoth(PageId),
 }

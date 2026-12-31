@@ -156,7 +156,10 @@ fn why_no_file() -> impl Strategy<Value = WhyNoFile> {
 fn page_of_copy() -> impl Strategy<Value = PageOfCopy> {
     prop_oneof![
         Just(PageOfCopy::IsBack),
-        (0..3u8).prop_map(|n| PageOfCopy::HasHolonsLine(id(n))),
+        (0..3u8, prop::option::of(3..6u8)).prop_map(|(n, line)| PageOfCopy::HasHolonsLine {
+            page: id(n),
+            line: line.map(id),
+        }),
         (0..3u8).prop_map(|n| PageOfCopy::HasBoth(id(n))),
         (0..3u8).prop_map(|n| PageOfCopy::MayBeIn(UnreadPlace::File(file(n)))),
         prop_oneof![Just(""), Just("notes")]
@@ -358,9 +361,19 @@ fn parts_of(what: &What) -> Vec<String> {
         What::Refused(Cause::SecondNameOfSlot { slot }) | What::TextWaitsInSlot(slot) => {
             vec![slot.0.clone()]
         }
-        What::KeptCopy { at, lost, .. } => {
+        What::KeptCopy { at, lost, page, .. } => {
+            let of_line = match page {
+                Some(PageOfCopy::HasHolonsLine { page, line }) => {
+                    let line = line.as_ref().map(|line| format!("the line {line} "));
+                    vec![
+                        name_of(&About::Page(page.clone())),
+                        line.unwrap_or("a line ".to_string()),
+                    ]
+                }
+                _ => vec![],
+            };
             let fields = lost.iter().map(shown);
-            fields.chain([path(at)]).collect()
+            fields.chain([path(at)]).chain(of_line).collect()
         }
         What::NotInFormat(lost) => lost.iter().map(shown).collect(),
         What::GoneAtStart { copies } => copies.iter().map(path).collect(),

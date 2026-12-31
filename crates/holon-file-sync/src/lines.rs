@@ -1524,9 +1524,9 @@ pub(crate) struct Meaning {
     pub expects: Vec<Expect>,
     /// A value of the file did not land: the file text goes to a kept copy.
     pub file_loses: bool,
-    /// Both sides changed the same word of a line, and the store keeps its
-    /// line.
-    pub same_word: bool,
+    /// The first line of which both sides changed the same word. The store
+    /// keeps its line.
+    pub same_word: Option<LineId>,
     /// A value of the store was replaced: the store text goes to a kept copy.
     pub store_loses: bool,
     pub notes: Vec<LineNote>,
@@ -3560,11 +3560,13 @@ fn values(
             }
             Some(bv) => {
                 let Some(text) = merged_text(group, bv, &fv, &sv, rules.merge) else {
-                    out.same_word |= planted_faults::fault!(
+                    if planted_faults::fault!(
                         "holon-file-sync::each-text-that-is-not-merged-is-told-as-the-same-word",
                         changed_one_word(group, bv, &fv, &sv),
                         true
-                    );
+                    ) {
+                        out.same_word.get_or_insert_with(|| id.clone());
+                    }
                     out.file_loses = planted_faults::fault!(
                         "holon-file-sync::a-value-that-both-sides-changed-goes-without-a-copy",
                         true,
@@ -7098,7 +7100,7 @@ pub(crate) mod tests {
                     let (f, s) = (changed(file), changed(store));
                     let same_word = f.start.max(s.start) < f.end.min(s.end);
                     assert!(
-                        !out.same_word || same_word && out.file_loses,
+                        out.same_word.is_none() || same_word && out.file_loses,
                         "{case}: {text:?}"
                     );
                     if out.file_loses {

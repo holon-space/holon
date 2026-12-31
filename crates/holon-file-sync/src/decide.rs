@@ -595,6 +595,16 @@ pub fn decide(job: &Job, facts: &Facts<'_>) -> Decision {
         return Decision::More(needs);
     }
     let is_take = takes_in(job);
+    let view = planted_faults::fault!(
+        "holon-file-sync::a-take-in-and-a-write-say-another-page-of-the-same-line",
+        true,
+        !is_take
+    )
+    .then(|| moved::with_unmarked_pages(facts.view, facts.records));
+    let facts = &Facts {
+        view: view.as_deref().unwrap_or(facts.view),
+        ..*facts
+    };
     let mut where_only = asked_where(job, facts);
     for line in needs.store.lines.iter().map(|l| &l.line) {
         where_only.remove(line);
@@ -1060,7 +1070,14 @@ fn page_id(view: &PageView) -> Option<&PageId> {
 
 /// The record of the file that has the page.
 fn file_of_page<'a>(page: &PageId, facts: &Facts<'a>) -> Option<&'a FileRecord> {
-    (facts.records.values())
+    record_of_page(page, facts.records)
+}
+
+fn record_of_page<'a>(
+    page: &PageId,
+    records: &'a BTreeMap<FileKey, Arc<FileRecord>>,
+) -> Option<&'a FileRecord> {
+    (records.values())
         .map(|r| &**r)
         .find(|r| r.page == *page && !r.only_refused())
 }
@@ -1283,7 +1300,11 @@ pub fn conclude(job: &Job, mut plan: Plan, end: ActEnd, facts: &Facts<'_>) -> Af
     }
     let place = place(job, facts)
         .unwrap_or_else(|file| panic!("the plan was made without a look at {}", file.as_str()));
-    let facts = &placed(facts, place.as_ref());
+    let view = moved::with_unmarked_pages(facts.view, facts.records);
+    let facts = &Facts {
+        view: &view,
+        ..placed(facts, place.as_ref())
+    };
     let as_page = line_as_page(job, facts);
     let facts = &with_line(facts, as_page.as_ref());
     let view = moved::seen_from_own_page(facts.view);
@@ -1974,7 +1995,8 @@ pub(crate) fn answer_ends_texts(
     let (Job::Answer(Asked::File(file), answer), Some(record)) = (job, facts.record) else {
         return false;
     };
-    let view = moved::seen_from_own_page(facts.view);
+    let view = moved::with_unmarked_pages(facts.view, facts.records);
+    let view = moved::seen_from_own_page(&view);
     let facts = &Facts {
         view: &view,
         ..*facts

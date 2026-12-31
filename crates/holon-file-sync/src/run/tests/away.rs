@@ -1099,7 +1099,10 @@ fn an_edit_in_the_other_file_of_a_line_below_a_page_without_its_mark_is_not_lost
             "EDIT2756 marked {marked}: writes {writes:?}\n  copies {copies:?} (kept rows {kept_rows:?})\n  notes {notes:?}\n  \
              base after take-in {:?}\n  q.org after the next write {after:?}\n  kept rows of the write, all copies {:?}",
             taken.base,
-            (written.kept.len(), pages.world.copies.lock().expect("no panic").clone())
+            (
+                written.kept.len(),
+                pages.world.copies.lock().expect("no panic").clone()
+            )
         );
         if !into_holon && !(copied && named) {
             wrong.push(format!(

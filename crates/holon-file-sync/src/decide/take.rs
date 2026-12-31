@@ -1084,7 +1084,8 @@ pub(super) fn take_plan(job: &Job, facts: &Facts<'_>) -> Plan {
                 page_shows(shown, facts),
                 false
             ) {
-                plan.copies[0].why = Some(WhyKept::BothStand);
+                let copy = &mut plan.copies[0];
+                copy.why = Some((copy.page.clone(), WhyKept::BothStand));
             }
             if let Some(note) = put_back_page(facts).filter(|note| !plan.notes.contains(note)) {
                 plan.notes.push(note);
@@ -2267,6 +2268,7 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
         });
     }
     let mut pages_that_lose = Vec::new();
+    let mut same_word = (meaning.same_word.take()).map(|line| (page.clone(), line));
     let old_files = moved::other_files(Some(&page), facts);
     for away in &input.away {
         let id = &away.line.block.id;
@@ -2306,8 +2308,14 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
             meaning.expects.push(expect);
             meaning.writes.push(write);
         }
-        meaning.writes.extend(values.writes);
-        meaning.expects.extend(values.expects);
+        if planted_faults::fault!(
+            "holon-file-sync::a-word-typed-in-the-file-of-another-page-is-not-taken-in",
+            true,
+            false
+        ) {
+            meaning.writes.extend(values.writes);
+            meaning.expects.extend(values.expects);
+        }
         meaning.notes.extend(values.notes);
         // The base is not given when the store is older.
         if planted_faults::fault!(
@@ -2318,6 +2326,11 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
             meaning.touched.extend(values.touched);
         }
         meaning.file_loses |= values.file_loses;
+        same_word = same_word.or(planted_faults::fault!(
+            "holon-file-sync::a-word-that-both-sides-changed-on-another-page-is-not-told",
+            values.same_word.map(|line| (page.clone(), line)),
+            None
+        ));
         let word_goes = away.moved_on && {
             planted_faults::fault!(
                 "holon-file-sync::an-older-text-that-takes-no-word-away-has-a-kept-copy",
@@ -2625,10 +2638,15 @@ fn taken(case: &TakeCase<'_>, job: &Job, facts: &Facts<'_>) -> Result<Plan, Caus
     // One copy beside the file is enough to keep its name.
     if meaning.file_loses || name_loses && !meaning.store_loses {
         copies.push(KeptCopy {
-            why: if meaning.same_word {
-                Some(WhyKept::SameWord)
-            } else {
-                (both_stand && nothing_else_went).then_some(WhyKept::BothStand)
+            why: match same_word {
+                // A title that both sides changed is no line.
+                Some((page, line)) => {
+                    let line = (line != page).then_some(line);
+                    Some((page, WhyKept::SameWord(line)))
+                }
+                None => {
+                    (both_stand && nothing_else_went).then(|| (page.clone(), WhyKept::BothStand))
+                }
             },
             beside: Some(file.clone()),
             page: page.clone(),

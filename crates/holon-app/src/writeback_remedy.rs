@@ -594,9 +594,11 @@ fn in_short(notice: &Notice, titles: &Titles) -> String {
                     unread(place)
                 ),
                 PageOfCopy::IsBack => "the page is in Holon again".to_string(),
-                PageOfCopy::HasHolonsLine(id) => format!(
-                    "both sides changed the same word of a line of {}: the page shows Holon's \
+                PageOfCopy::HasHolonsLine { page: id, line } => format!(
+                    "both sides changed the same word of {} of {}: the page shows Holon's \
                      line, and the text of the file is in this copy",
+                    line.as_ref()
+                        .map_or("a line".to_string(), |line| format!("the line {line}")),
                     page(id)
                 ),
                 PageOfCopy::HasBoth(id) => format!(

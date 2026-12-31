@@ -169,9 +169,16 @@ impl<'a> Away<'a> {
             true
         );
         if !leaves {
+            let home = file_of_page(page, facts).filter(|home| {
+                planted_faults::fault!(
+                    "holon-file-sync::a-write-waits-for-the-old-text-of-a-file-that-is-gone",
+                    !matches!(facts.others[&home.file].now, DiskSeen::Gone(_)),
+                    true
+                )
+            });
             self.waits.entry(page).or_insert_with(|| Wait {
                 row: Row::Page(page.clone()),
-                held: (file_of_page(page, facts).and_then(FileRecord::synced)).into(),
+                held: home.and_then(FileRecord::synced).into(),
             });
         }
         leaves
@@ -215,7 +222,13 @@ fn lines_in_file(page: &PageId, facts: &Facts<'_>) -> BTreeSet<LineId> {
     };
     let shows: BTreeSet<&LineId> = text.iter().map(|b| &b.block.id).collect();
     (base.iter().map(|b| &b.block.id))
-        .filter(|id| shows.contains(id))
+        .filter(|id| {
+            planted_faults::fault!(
+                "holon-file-sync::a-line-leaves-its-file-though-the-other-file-does-not-show-it",
+                shows.contains(id),
+                true
+            )
+        })
         .filter(|id| {
             !matches!(
                 record.lines.get(id),
@@ -238,7 +251,11 @@ pub(super) fn files_of_lines(facts: &Facts<'_>) -> BTreeSet<FileKey> {
 pub(super) fn homes_of_lines(facts: &Facts<'_>) -> BTreeSet<FileKey> {
     (facts.view.lines.values())
         .filter_map(|line| match line {
-            LineNow::Elsewhere { page, .. } => file_of_page(page, facts),
+            LineNow::Elsewhere { page, .. } => planted_faults::fault!(
+                "holon-file-sync::a-write-does-not-read-the-file-of-the-page-that-has-the-line",
+                file_of_page(page, facts),
+                None
+            ),
             _ => None,
         })
         .map(|r| r.file.clone())
@@ -1559,7 +1576,8 @@ pub(super) fn made_again(plan: &Plan, facts: &Facts<'_>) -> Option<LineNote> {
 /// The record that is saved before the first step on the disk. The row of
 /// [`slot_row`] goes into the same save (`OneSave`).
 pub(crate) fn opened(plan: &Plan, facts: &Facts<'_>, slot: SlotName) -> FileRecord {
-    let view = super::moved::seen_from_own_page(facts.view);
+    let view = super::moved::with_unmarked_pages(facts.view, facts.records);
+    let view = super::moved::seen_from_own_page(&view);
     let facts = &Facts {
         view: &view,
         ..*facts

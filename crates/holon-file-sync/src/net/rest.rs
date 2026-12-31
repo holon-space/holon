@@ -1151,11 +1151,11 @@ impl FileSync {
                 });
             let why = row.and_then(|row| row.why.clone());
             let page = page.or(why.map(|(page, why)| match why {
-                WhyKept::SameWord => PageOfCopy::HasHolonsLine(page),
+                WhyKept::SameWord(line) => PageOfCopy::HasHolonsLine { page, line },
                 WhyKept::BothStand => planted_faults::fault!(
                     "holon-file-sync::a-copy-of-what-the-page-has-is-told-as-a-changed-word",
                     PageOfCopy::HasBoth(page),
-                    PageOfCopy::HasHolonsLine(page)
+                    PageOfCopy::HasHolonsLine { page, line: None }
                 ),
             }));
             tell(
