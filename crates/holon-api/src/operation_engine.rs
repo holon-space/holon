@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::EntityName;
+use crate::EntityUri;
 use crate::OperationDescriptor;
 use crate::StorageEntity;
 use crate::Value;
@@ -185,6 +186,10 @@ pub trait OperationEngine: Send + Sync {
 
     /// Whether `op_name` is registered for `entity_name`.
     async fn has_operation(&self, entity_name: &str, op_name: &str) -> bool;
+
+    /// Whether the store that accepts block writes holds `id` now, however far
+    /// the projections lag behind it.
+    async fn block_exists(&self, id: &EntityUri) -> Result<bool>;
 
     /// Undo the last operation. See [`UndoOutcome`] — a stale entry is dropped
     /// loudly rather than silently skipped.

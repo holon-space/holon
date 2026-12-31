@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -2179,6 +2180,8 @@ struct CaretOrder {
     /// The place in `sent` of the newest operation whose answer moved the
     /// caret.
     answered: u64,
+    /// Blocks whose create is not answered: the store may not hold them yet.
+    unborn: HashSet<EntityUri>,
 }
 
 /// Taken when an operation is sent, for [`apply_structural_focus`] when its
@@ -2189,8 +2192,6 @@ struct FocusAtDispatch {
     order: Arc<Mutex<CaretOrder>>,
     person_moves: u64,
     sent: u64,
-    /// The line that a join takes away.
-    joined_away: Option<EntityUri>,
 }
 
 pub struct UiState {
@@ -2747,8 +2748,9 @@ impl UiState {
     }
 
     /// Goes up with each move by the person: a click, an arrow into another
-    /// line, a navigation of `main`. The answer to an operation leaves it as
-    /// it is, so an equal count means that the person stayed.
+    /// line, a new line in an empty row, a navigation of `main`. The answer to
+    /// an operation leaves it as it is, so an equal count means that the person
+    /// stayed.
     ///
     /// [`Self::user_caret_generation`] does not count navigations.
     pub fn person_moves(&self) -> u64 {
@@ -2759,7 +2761,7 @@ impl UiState {
         self.caret_order.lock().unwrap().person_moves += 1;
     }
 
-    fn focus_at_dispatch(&self, intent: &crate::operations::OperationIntent) -> FocusAtDispatch {
+    fn focus_at_dispatch(&self) -> FocusAtDispatch {
         let mut order = self.caret_order.lock().unwrap();
         order.sent += 1;
         FocusAtDispatch {
@@ -2768,9 +2770,6 @@ impl UiState {
             order: self.caret_order.clone(),
             person_moves: order.person_moves,
             sent: order.sent,
-            joined_away: (intent.op_name == "join_block")
-                .then(|| holon_api::row_id_of(&intent.params).entity())
-                .flatten(),
         }
     }
 
@@ -3612,6 +3611,7 @@ impl ReactiveEngine {
             self.write_tier.disclose(&refusal);
             return Ok(BirthOutcome::Refused(refusal));
         }
+        self.ui_state.person_moved();
         // Idempotent: a second focus on the same affordance re-enters the block
         // the first one brought into existence. Without this, every re-click,
         // focus restore and re-render that touches the affordance would mint
@@ -3717,10 +3717,21 @@ impl ReactiveEngine {
             transition_id: transition_id.to_string(),
         };
         let owed = self.owe_settle(format!("dispatch {}.{op_name}", entity.as_str()));
+        let order = self.ui_state.caret_order.clone();
+        let born = (op_name == "create").then(|| {
+            holon_api::row_id_of(&params)
+                .entity()
+                .expect("a create names its block")
+        });
+        order.lock().unwrap().unborn.extend(born.clone());
         let run = session.execute_operation_with_origin(&entity, op_name, params, origin);
         self.runtime_handle.spawn(async move {
             let _owed = owed;
-            match run.await {
+            let outcome = run.await;
+            if let Some(born) = born {
+                order.lock().unwrap().unborn.remove(&born);
+            }
+            match outcome {
                 Ok(_) => journal.settle(journal_seq, Ok(())),
                 Err(e) => {
                     journal.settle(journal_seq, Err(format!("{e:#}")));
@@ -4897,7 +4908,7 @@ impl BuilderServices for ReactiveEngine {
         // in-memory authority — no Turso `editor_cursor` round-trip. Focus
         // handles are cloned in because the spawned task can't borrow `self`.
         let session = self.session.clone();
-        let focus = self.ui_state.focus_at_dispatch(&intent);
+        let focus = self.ui_state.focus_at_dispatch();
         let entity_name = intent.entity_name.clone();
         let op_name = intent.op_name.clone();
         let keystroke = intent.keystroke();
@@ -4951,7 +4962,8 @@ impl BuilderServices for ReactiveEngine {
                             ms = t_dispatch.elapsed().as_millis() as u64,
                             "holon_latency",
                         );
-                        apply_structural_focus(&focus, &op_name, &response.response);
+                        apply_structural_focus(&session, &focus, &op_name, &response.response)
+                            .await;
                         // The delete succeeded: now it is safe to drop focus
                         // from the gone block (a refused delete never reaches
                         // this arm).
@@ -5063,7 +5075,7 @@ impl BuilderServices for ReactiveEngine {
         let clear_focus_target = focus_clear_on_delete_target(&self.ui_state, &intent);
 
         let session = self.session.clone();
-        let focus = self.ui_state.focus_at_dispatch(&intent);
+        let focus = self.ui_state.focus_at_dispatch();
         let keystroke = intent.keystroke();
         let crate::operations::OperationIntent {
             entity_name,
@@ -5140,7 +5152,7 @@ impl BuilderServices for ReactiveEngine {
             );
             // Same in-process structural-focus projection as
             // `dispatch_intent`.
-            apply_structural_focus(&focus, &op_name, &response.response);
+            apply_structural_focus(&session, &focus, &op_name, &response.response).await;
             if let Some(target) = &clear_focus_target {
                 clear_focus_after_delete(&focus.focused_block, target);
             }
@@ -5173,7 +5185,7 @@ impl BuilderServices for ReactiveEngine {
         // refused delete keeps focus).
         let clear_focus_target = focus_clear_on_delete_target(&self.ui_state, &intent);
         let session = self.session.clone();
-        let focus = self.ui_state.focus_at_dispatch(&intent);
+        let focus = self.ui_state.focus_at_dispatch();
         let entity_name = intent.entity_name.clone();
         let op_name = intent.op_name.clone();
         let keystroke = intent.keystroke();
@@ -5202,7 +5214,7 @@ impl BuilderServices for ReactiveEngine {
             let _owed = owed;
             match run.await {
                 Ok(response) => {
-                    apply_structural_focus(&focus, &op_name, &response.response);
+                    apply_structural_focus(&session, &focus, &op_name, &response.response).await;
                     if let Some(target) = &clear_focus_target {
                         clear_focus_after_delete(&focus.focused_block, target);
                     }
@@ -5257,7 +5269,7 @@ impl BuilderServices for ReactiveEngine {
             self.spawn_caret_seat(destination);
         }
         let session = self.session.clone();
-        let focus = self.ui_state.focus_at_dispatch(&intent);
+        let focus = self.ui_state.focus_at_dispatch();
         let entity_name = intent.entity_name.clone();
         let op_name = intent.op_name.clone();
         let keystroke = intent.keystroke();
@@ -5286,7 +5298,7 @@ impl BuilderServices for ReactiveEngine {
             let _owed = owed;
             match run.await {
                 Ok(outcome) => {
-                    apply_structural_focus(&focus, &op_name, &outcome.response);
+                    apply_structural_focus(&session, &focus, &op_name, &outcome.response).await;
                     if let Some(view) = &main_view_bump {
                         *view.lock_mut() += 1;
                     }
@@ -6372,41 +6384,70 @@ fn structural_focus_target(
 }
 
 /// Apply a structural op's focus result to the in-memory authority + caret
-/// seed, unless the person or the answer to a later operation has moved the
-/// caret since the op was sent. A person who went back to the line that a join
-/// takes away moves with its text.
-fn apply_structural_focus(
+/// seed, unless the person or the answer to an operation sent later has moved
+/// the caret since the op was sent. If the caret's line is gone meanwhile, the
+/// result applies all the same.
+async fn apply_structural_focus(
+    session: &FrontendSession,
     focus: &FocusAtDispatch,
     op_name: &str,
     response: &Option<holon_api::Value>,
 ) {
-    if let Some((block, offset)) = structural_focus_target(op_name, response) {
-        // Held over both writes: a move by the person counts itself first, so
-        // it comes either before the check or after the writes.
-        let mut order = focus.order.lock().unwrap();
-        let superseded = order.person_moves != focus.person_moves || order.answered > focus.sent;
-        let line_is_gone =
-            focus.joined_away.is_some() && focus.focused_block.get_cloned() == focus.joined_away;
-        if superseded && !line_is_gone {
-            tracing::info!(%block, op_name, "the caret has moved since: the answer leaves it there");
-            return;
+    let Some((block, offset)) = structural_focus_target(op_name, response) else {
+        return;
+    };
+    let mut gone: Option<EntityUri> = None;
+    loop {
+        let line = {
+            // Held over both writes: a move by the person counts itself first,
+            // so it comes either before the check or after the writes.
+            let mut order = focus.order.lock().unwrap();
+            let superseded =
+                order.person_moves != focus.person_moves || order.answered > focus.sent;
+            let line = focus.focused_block.get_cloned();
+            if !superseded || (gone.is_some() && gone == line) {
+                order.answered = order.answered.max(focus.sent);
+                seat_structural_focus(focus, block, offset);
+                return;
+            }
+            line.filter(|line| !order.unborn.contains(line))
+        };
+        // A creation slot and a row of another entity are no stored blocks.
+        let line = match crate::row_origin::Caret::from_focus(line.as_ref()) {
+            crate::row_origin::Caret::Block(line) if line.is_block() => line,
+            _ => break,
+        };
+        match session.block_exists(&line).await {
+            Ok(true) => break,
+            Ok(false) => gone = Some(line),
+            Err(e) => {
+                disclose_op_failure(
+                    session.error_tracker(),
+                    &format!("the answer to {op_name} leaves the caret: is {line} still there?"),
+                    &e,
+                );
+                return;
+            }
         }
-        order.answered = order.answered.max(focus.sent);
-        let _focus =
-            tracing::info_span!("interaction.focus_new_block", block = block.as_str()).entered();
-        focus.caret_seed.set(Some((block.clone(), offset)));
-        // Re-notify even when the target is ALREADY focused. A position-0
-        // split's focus response names the block the caret is in (the id
-        // follows the text), and the seed is applied on focus ARRIVAL — the
-        // GPUI editor re-seats from `grab_focus_and_seed_caret` in its focus
-        // subscription. Suppressing the duplicate notification swallowed the
-        // caret move, leaving the caret at end-of-text after Enter-at-start.
-        // Only `split_block` / `join_block` reach here
-        // (`structural_focus_target` returns `None` for every other op), so the
-        // extra notification is confined to the ops whose whole point is to
-        // move the caret.
-        focus.focused_block.set(Some(block));
     }
+    tracing::info!(%block, op_name, "the caret has moved since: the answer leaves it there");
+}
+
+fn seat_structural_focus(focus: &FocusAtDispatch, block: EntityUri, offset: usize) {
+    let _focus =
+        tracing::info_span!("interaction.focus_new_block", block = block.as_str()).entered();
+    focus.caret_seed.set(Some((block.clone(), offset)));
+    // Re-notify even when the target is ALREADY focused. A position-0
+    // split's focus response names the block the caret is in (the id
+    // follows the text), and the seed is applied on focus ARRIVAL — the
+    // GPUI editor re-seats from `grab_focus_and_seed_caret` in its focus
+    // subscription. Suppressing the duplicate notification swallowed the
+    // caret move, leaving the caret at end-of-text after Enter-at-start.
+    // Only `split_block` / `join_block` reach here
+    // (`structural_focus_target` returns `None` for every other op), so the
+    // extra notification is confined to the ops whose whole point is to
+    // move the caret.
+    focus.focused_block.set(Some(block));
 }
 
 /// The `UiState` mirrors a spawned navigation writes to.

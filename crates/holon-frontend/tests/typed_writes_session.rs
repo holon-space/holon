@@ -264,6 +264,10 @@ impl holon_api::OperationEngine for StoreEngine {
         false
     }
 
+    async fn block_exists(&self, _: &EntityUri) -> Result<bool> {
+        unreachable!("no answer moves the caret in this test")
+    }
+
     async fn undo(&self) -> Result<UndoOutcome> {
         let n = self.0.lock().unwrap().undos.remove(0);
         self.call(Call::Op(n, Op::Undo)).await?;

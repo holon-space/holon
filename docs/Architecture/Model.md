@@ -521,6 +521,7 @@ nothing. Readers that need the user's own intent take
 
 The answer to a split or a join moves the caret only if the person has not moved
 since the operation was sent, and no later operation was answered before it.
+If the line of the caret is gone from the store by then, the answer applies too.
 `UiState::person_moves` counts these moves, navigations of `main` included; the
 rule stands in `apply_structural_focus` (`crates/holon-frontend/src/reactive.rs`).
 

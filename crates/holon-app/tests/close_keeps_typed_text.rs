@@ -21,6 +21,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use holon_api::BEFORE_TEXT_PARAM;
 use holon_api::EntityName;
+use holon_api::EntityUri;
 use holon_api::OpOrigin;
 use holon_api::OpOutcome;
 use holon_api::OperationDescriptor;
@@ -207,6 +208,9 @@ impl OperationEngine for Store {
     }
     async fn has_operation(&self, _: &str, _: &str) -> bool {
         false
+    }
+    async fn block_exists(&self, _: &EntityUri) -> anyhow::Result<bool> {
+        unreachable!("no answer moves the caret in this test")
     }
     async fn undo(&self) -> anyhow::Result<UndoOutcome> {
         unreachable!("this test does not undo")

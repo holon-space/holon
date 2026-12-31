@@ -1,6 +1,6 @@
 //! A person goes on while the answer to an Enter or a join is late. The answer
-//! moves the caret only if the person stayed, and the next letters go into the
-//! line that the person chose.
+//! moves the caret only if the person stayed or their line is gone, and the
+//! next letters go into the line that has the caret.
 //!
 //! Each operation is committed at once and its answer is held, so the answers
 //! come in any order.
@@ -20,10 +20,12 @@ use holon_api::Value;
 use holon_core::WriteAuthorityReads;
 use holon_frontend::operations::OperationIntent;
 use holon_frontend::reactive::BuilderServices;
+use holon_frontend::row_origin::RowOrigin;
 use holon_pbt_core::BootFault;
 use holon_pbt_core::EditorLeg;
 use holon_pbt_core::capabilities::IntegrationConnectTiming;
 use holon_pbt_core::capabilities::SutEditorMirrorWrite;
+use holon_pbt_core::capabilities::SutSeamMutate;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
@@ -40,6 +42,13 @@ enum Door {
     Awaitable,
     AwaitingResult,
 }
+
+#[derive(Debug, Clone, Copy)]
+enum Pick {
+    PersonsLine,
+    Any(u8),
+}
+use Pick::*;
 
 /// Numbers pick among what is there, modulo its count.
 #[derive(Debug, Clone, Copy)]
@@ -58,10 +67,22 @@ enum Step {
     OtherPage,
     /// Click a link to a page that is not there yet.
     LinkToNewPage,
+    /// Click the empty row under the first page, which is no stored block yet.
+    ClickSlot,
+    /// Start a line in that empty row, and get the answers before it is stored.
+    /// Not drawn: the app deletes such a line when the caret leaves it empty.
+    LineFromSlot,
+    Delete(Door),
     AgentSplit {
         line: u8,
         at: u8,
     },
+    AgentDelete(Pick),
+    /// Another program deletes the person's line from the file. Not drawn: each
+    /// one waits until the file is written and read again.
+    FileDelete,
+    /// Move a line to the other page.
+    AgentMove(Pick),
     Answer(u8),
 }
 use Step::*;
@@ -76,7 +97,8 @@ struct Held {
     moves: usize,
     /// Where the answer puts the caret.
     target: Option<EntityUri>,
-    joined_away: Option<EntityUri>,
+    /// The line that loses the caret with the answer, because it is deleted.
+    clears: Option<EntityUri>,
 }
 
 struct Walk<'a> {
@@ -88,6 +110,14 @@ struct Walk<'a> {
     sent: usize,
     answered: usize,
     held: Vec<Held>,
+    /// The lines that a delete took away.
+    deleted: Vec<EntityUri>,
+    /// The person's line is on its way into the store.
+    unborn: bool,
+}
+
+fn is_slot(line: &EntityUri) -> bool {
+    RowOrigin::from_id(line.as_str()).is_creation_placeholder()
 }
 
 fn block_op(op: &str, id: &EntityUri, position: Option<usize>) -> OperationIntent {
@@ -189,21 +219,31 @@ impl Walk<'_> {
         let after = self.lines().await;
         let gone = before.iter().position(|id| !after.contains(id));
         let new = after.iter().find(|id| !before.contains(id));
-        let (target, joined_away) = match op.as_str() {
+        if op == "delete" {
+            assert_eq!(
+                gone.map(|gone| &before[gone]),
+                Some(&line),
+                "a delete takes its line"
+            );
+            self.deleted.push(line.clone());
+        }
+        let clears =
+            (op == "delete" && !matches!(door, Door::AwaitingResult)).then(|| line.clone());
+        let target = match op.as_str() {
             // The id goes with the text.
-            "split_block" if at_start => (Some(line), None),
-            "split_block" => (Some(new.expect("Enter makes a line").clone()), None),
+            "split_block" if at_start => Some(line),
+            "split_block" => Some(new.expect("Enter makes a line").clone()),
             "join_block" => match gone {
                 Some(gone) => {
                     assert_eq!(before[gone], line, "a join takes its own line away");
-                    (Some(before[gone - 1].clone()), Some(line))
+                    Some(before[gone - 1].clone())
                 }
                 None => {
                     assert!(first, "a join takes {line} away");
-                    (None, None)
+                    None
                 }
             },
-            _ => (None, None),
+            _ => None,
         };
         self.held.push(Held {
             answer,
@@ -211,7 +251,7 @@ impl Walk<'_> {
             sent: self.sent,
             moves: self.moves,
             target,
-            joined_away,
+            clears,
         });
     }
 
@@ -221,9 +261,15 @@ impl Walk<'_> {
         }
         let held = self.held.remove(n as usize % self.held.len());
         held.answer.await.expect("a committed operation succeeds");
+        if held.clears.is_some() && held.clears == self.place {
+            self.place = None;
+        }
         let Some(target) = held.target else { return };
         let stayed = self.moves == held.moves && self.answered < held.sent;
-        let line_is_gone = held.joined_away.is_some() && held.joined_away == self.place;
+        let line_is_gone = match &self.place {
+            Some(place) => !self.unborn && !is_slot(place) && self.block(place).await.is_none(),
+            None => false,
+        };
         eprintln!(
             "[late-answer]   the answer to {} {} is {target}, stayed {stayed}, gone {line_is_gone}",
             held.op, held.sent
@@ -279,13 +325,47 @@ impl Walk<'_> {
         Some(line)
     }
 
+    /// A line that can go: each page keeps its first line, so that a
+    /// navigation finds one.
+    async fn spare_line(&self, which: Pick) -> Option<EntityUri> {
+        let mut spare = Vec::new();
+        for page in &self.pages {
+            spare.extend(self.lines_of(page).await.into_iter().skip(1));
+        }
+        match which {
+            PersonsLine => self.place.clone().filter(|line| spare.contains(line)),
+            Any(n) => (!spare.is_empty()).then(|| pick(&spare, n)),
+        }
+    }
+
+    async fn by_agent(&self, intent: OperationIntent) {
+        let origin = OpOrigin::Agent {
+            session_id: "late-answer".into(),
+            tool_call_id: "edit".into(),
+        };
+        let params = intent.params.into_iter().map(|(k, v)| (k.into(), v));
+        self.app
+            .engine()
+            .execute_operation(
+                &intent.entity_name,
+                &intent.op_name,
+                params.collect(),
+                origin,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("an agent's {}: {e:#}", intent.op_name));
+    }
+
     async fn step(&mut self, step: Step) {
         let block = match &self.place {
             Some(place) => self.block(place).await,
             None => None,
         };
         let on_page_name = block.as_ref().is_some_and(|block| block.is_page());
-        let line = self.place.clone().filter(|_| !on_page_name);
+        let line = self
+            .place
+            .clone()
+            .filter(|line| !on_page_name && !is_slot(line));
         let text = block.map(|block| block.content).unwrap_or_default();
         match (step, line) {
             (Enter { door, at }, Some(line)) => {
@@ -305,16 +385,53 @@ impl Walk<'_> {
             (Indent(door), Some(line)) => {
                 self.send(door, block_op("indent", &line, None)).await;
             }
+            (Delete(door), Some(line)) => {
+                if self.spare_line(PersonsLine).await.is_some() {
+                    self.send(door, block_op("delete", &line, None)).await;
+                }
+            }
             (ClickAwayAndBack(n), Some(line)) => {
                 self.click(pick(&self.lines().await, n));
                 self.click(line);
             }
             // No line has the caret, so no line takes the key.
             (
-                Enter { .. } | EnterBehindTheEnd(_) | Join(_) | Indent(_) | ClickAwayAndBack(_),
+                Enter { .. }
+                | EnterBehindTheEnd(_)
+                | Join(_)
+                | Indent(_)
+                | Delete(_)
+                | ClickAwayAndBack(_),
                 None,
             ) => {}
             (Click(n), _) => self.click(pick(&self.lines().await, n)),
+            (ClickSlot, _) => {
+                let slot = RowOrigin::creation_placeholder_id(&self.pages[0]);
+                self.click(EntityUri::parse(&slot).expect("the id of a slot"));
+            }
+            (LineFromSlot, _) => {
+                let hold = self.app.engine().dispatch_hold().clone();
+                hold.hold_next("block", "create");
+                let slot = RowOrigin::creation_placeholder_id(&self.pages[0]);
+                let params = HashMap::from([
+                    ("region".to_string(), Value::String("main".into())),
+                    ("block_id".to_string(), Value::String(slot)),
+                ]);
+                let click =
+                    OperationIntent::new(EntityName::new("navigation"), "focus".into(), params);
+                self.app.reactive().dispatch_intent(click);
+                self.moves += 1;
+                let line = self.app.reactive().ui_state().focused_block();
+                assert!(self.block(line.as_ref().expect("a caret")).await.is_none());
+                self.place = line;
+                self.unborn = true;
+                while !self.held.is_empty() {
+                    self.answer(0).await;
+                }
+                hold.release(1, LIMIT).await.expect("the create is held");
+                self.unborn = false;
+                self.caret_after("dispatch block.create").await;
+            }
             (GoHome, _) => {
                 self.navigate("go_home", None).await;
                 self.place = None;
@@ -338,17 +455,59 @@ impl Walk<'_> {
             (AgentSplit { line, at }, _) => {
                 let line = pick(&self.lines().await, line);
                 let len = self.text(&line).await.expect("a line has text").len();
-                let intent = block_op("split_block", &line, Some(at as usize % (len + 1)));
-                let origin = OpOrigin::Agent {
-                    session_id: "late-answer".into(),
-                    tool_call_id: "split".into(),
+                self.by_agent(block_op(
+                    "split_block",
+                    &line,
+                    Some(at as usize % (len + 1)),
+                ))
+                .await;
+            }
+            (AgentDelete(which), _) => {
+                let Some(line) = self.spare_line(which).await else {
+                    return;
                 };
-                let params = intent.params.into_iter().map(|(k, v)| (k.into(), v));
-                self.app
-                    .engine()
-                    .execute_operation(&intent.entity_name, "split_block", params.collect(), origin)
-                    .await
-                    .expect("an agent splits a line");
+                let before = self.lines().await;
+                self.by_agent(block_op("delete_subtree", &line, None)).await;
+                let after = self.lines().await;
+                assert!(!after.contains(&line), "the delete takes {line} away");
+                self.deleted
+                    .extend(before.into_iter().filter(|id| !after.contains(id)));
+            }
+            (FileDelete, _) => {
+                let line = self.spare_line(PersonsLine).await.expect("a spare line");
+                let mut page = &self.pages[0];
+                if !self.lines_of(page).await.contains(&line) {
+                    page = &self.pages[1];
+                }
+                // `delete_line_from_file` waits for the answers that are held
+                // here.
+                let files = self.app.vault_file_contents().await;
+                let name = format!("{}.org", page.id());
+                let (_, text) = files
+                    .iter()
+                    .find(|(path, _)| path.ends_with(&name))
+                    .expect("the page has a file");
+                let (without, _) = holon_orgmode::subtree::cut_subtree(text, line.id())
+                    .expect("the file holds the line");
+                self.app.save_vault_file(&name, &without).await;
+                assert!(self.block(&line).await.is_none(), "the file takes {line}");
+                self.deleted.push(line);
+            }
+            (AgentMove(which), _) => {
+                let Some(line) = self.spare_line(which).await else {
+                    return;
+                };
+                let here = self.lines_of(&self.pages[0]).await.contains(&line);
+                let to = self.pages[usize::from(here)].clone();
+                let mut intent = block_op("move_block", &line, None);
+                intent
+                    .params
+                    .insert("parent_id".into(), Value::String(to.to_string()));
+                self.by_agent(intent).await;
+                assert!(
+                    self.lines_of(&to).await.contains(&line),
+                    "{line} is in {to}"
+                );
             }
             (Answer(n), _) => self.answer(n).await,
         }
@@ -370,6 +529,9 @@ impl Walk<'_> {
         let Some(line) = &self.place else {
             return Ok(());
         };
+        if is_slot(line) || self.deleted.contains(line) {
+            return Ok(());
+        }
         let block = self.block(line).await;
         let block = block.ok_or_else(|| format!("the caret is in {line}, which is gone"))?;
         if block.is_page() {
@@ -453,6 +615,8 @@ fn check(walks: &[Vec<Step>]) -> Result<(), String> {
                 sent: 0,
                 answered: 0,
                 held: Vec::new(),
+                deleted: Vec::new(),
+                unborn: false,
             };
             if let Err(e) = walk.run(steps).await {
                 wrong.push(format!("walk {n} {steps:?}: {e}"));
@@ -512,6 +676,38 @@ fn a_join_takes_a_person_who_came_back_to_its_line_along() {
 }
 
 #[test]
+fn a_person_whose_line_an_agent_deletes_goes_to_the_new_line() {
+    fixed(&[ENTER, Click(3), AgentDelete(PersonsLine), Answer(0)]);
+}
+
+#[test]
+fn a_person_whose_line_goes_from_the_file_goes_to_the_new_line() {
+    fixed(&[ENTER, Click(3), FileDelete, Answer(0)]);
+}
+
+/// The line is still there, only on another page.
+#[test]
+fn a_person_whose_line_an_agent_moves_stays_in_it() {
+    fixed(&[ENTER, Click(3), AgentMove(PersonsLine), Answer(0)]);
+}
+
+#[test]
+fn the_answer_to_a_delete_leaves_the_caret_that_a_split_took_along() {
+    let delete = Delete(Door::Awaitable);
+    fixed(&[ENTER, Click(3), delete, Answer(0), Answer(0)]);
+}
+
+#[test]
+fn a_person_in_the_empty_row_under_a_page_stays_there() {
+    fixed(&[ENTER, ClickSlot, Answer(0)]);
+}
+
+#[test]
+fn a_person_whose_new_line_is_not_stored_yet_stays_in_it() {
+    fixed(&[ENTER, LineFromSlot]);
+}
+
+#[test]
 fn a_split_by_an_agent_leaves_the_caret() {
     fixed(&[
         AgentSplit { line: 1, at: 4 },
@@ -522,8 +718,16 @@ fn a_split_by_an_agent_leaves_the_caret() {
     ]);
 }
 
+fn a_door() -> impl Strategy<Value = Door> {
+    prop::sample::select(DOORS.to_vec())
+}
+
+fn a_line() -> impl Strategy<Value = Pick> {
+    prop_oneof![Just(PersonsLine), any::<u8>().prop_map(Any)]
+}
+
 fn a_step() -> impl Strategy<Value = Step> {
-    let door = || prop::sample::select(DOORS.to_vec());
+    let door = a_door;
     prop_oneof![
         4 => (door(), any::<u8>()).prop_map(|(door, at)| Enter { door, at }),
         1 => door().prop_map(EnterBehindTheEnd),
@@ -535,9 +739,31 @@ fn a_step() -> impl Strategy<Value = Step> {
         1 => Just(GoBack),
         1 => Just(OtherPage),
         1 => Just(LinkToNewPage),
+        1 => Just(ClickSlot),
+        1 => door().prop_map(Delete),
         1 => any::<[u8; 2]>().prop_map(|[line, at]| AgentSplit { line, at }),
+        2 => a_line().prop_map(AgentDelete),
+        1 => a_line().prop_map(AgentMove),
         5 => any::<u8>().prop_map(Answer),
     ]
+}
+
+/// Single steps, and now and then a pair that single steps seldom make: a
+/// person back in the line that their join takes away, and two answers in
+/// reverse.
+fn some_steps() -> impl Strategy<Value = Vec<Step>> {
+    prop_oneof![
+        8 => a_step().prop_map(|step| vec![step]),
+        1 => a_door().prop_map(|door| {
+            let enter = Enter { door, at: 4 };
+            vec![enter, enter, Answer(1), Answer(0)]
+        }),
+        1 => (a_door(), any::<u8>()).prop_map(|(door, n)| vec![Join(door), ClickAwayAndBack(n)]),
+    ]
+}
+
+fn a_walk() -> impl Strategy<Value = Vec<Step>> {
+    prop::collection::vec(some_steps(), 1..=12).prop_map(|parts| parts.concat())
 }
 
 /// Each case boots an app, so few cases with several walks each.
@@ -546,11 +772,12 @@ fn drawn_moves_and_late_answers_leave_the_caret_where_the_person_is() {
     let config = ProptestConfig {
         cases: 12,
         max_shrink_iters: 60,
+        max_shrink_time: 30_000,
         failure_persistence: None,
         ..ProptestConfig::default()
     };
     proptest!(config, |(
-        walks in prop::collection::vec(prop::collection::vec(a_step(), 1..=12), 1..=6),
+        walks in prop::collection::vec(a_walk(), 1..=6),
     )| {
         check(&walks).map_err(TestCaseError::fail)?;
     });

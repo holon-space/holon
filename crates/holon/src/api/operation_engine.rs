@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering;
 
+use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use async_trait::async_trait;
@@ -96,6 +97,10 @@ impl OperationEngine for BackendEngine {
 
     async fn has_operation(&self, entity_name: &str, op_name: &str) -> bool {
         BackendEngine::has_operation(self, entity_name, op_name).await
+    }
+
+    async fn block_exists(&self, id: &EntityUri) -> Result<bool> {
+        BackendEngine::block_exists(self, id).await
     }
 
     async fn undo(&self) -> Result<UndoOutcome> {
@@ -5367,6 +5372,15 @@ impl OperationEngine for DispatchingOperationEngine {
             .operations()
             .into_iter()
             .any(|op| op.entity_name == entity && op.name == op_name)
+    }
+
+    async fn block_exists(&self, id: &EntityUri) -> Result<bool> {
+        self.write_authority
+            .as_ref()
+            .context("this engine has no block write authority to ask for a block")?
+            .block_exists(id)
+            .await
+            .map_err(|e| anyhow::anyhow!("asking the block write authority for {id}: {e}"))
     }
 
     async fn undo(&self) -> Result<UndoOutcome> {

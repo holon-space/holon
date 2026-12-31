@@ -2021,6 +2021,10 @@ impl BackendEngine {
         self.op_engine.has_operation(entity_name, op_name).await
     }
 
+    pub async fn block_exists(&self, id: &holon_api::EntityUri) -> Result<bool> {
+        self.op_engine.block_exists(id).await
+    }
+
     /// Every operation descriptor this engine can dispatch — the descriptor
     /// half of the ADR 0032 net's sources.
     ///

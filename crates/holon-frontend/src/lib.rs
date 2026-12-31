@@ -1159,6 +1159,14 @@ impl<T> FrontendSession<T> {
         }
     }
 
+    /// See [`holon_api::OperationEngine::block_exists`].
+    pub async fn block_exists(&self, id: &EntityUri) -> Result<bool> {
+        let engine = self
+            .operation_engine()
+            .context("this session has no operation engine to ask for a block")?;
+        engine.block_exists(id).await
+    }
+
     /// Undo the last operation. See [`holon_api::UndoOutcome`] — a stale entry
     /// is dropped with `StaleDropped` (surfaceable) rather than silently
     /// skipped.
