@@ -1079,3 +1079,121 @@ fn the_recorder_reads_each_step_once() {
         wrong
     );
 }
+
+/// Enter at the end of g-one once or twice, and perhaps a click on another
+/// block, all while the session answers nothing. Once it answers, the caret is
+/// where the person went, and typed text goes there.
+///
+/// Not drawn: these are all states of one window; `late_answer.rs` draws the
+/// moves without a window.
+#[test]
+fn a_late_answer_to_enter_leaves_the_caret_where_the_person_went() {
+    let mut wrong = Vec::new();
+    for enters in [1, 2] {
+        for click in [None, Some("block:g-two"), Some("block:g-three")] {
+            let shown = enter_before_the_answer(enters, click);
+            eprintln!("rig G: {enters} Enter, then click {click:?}: {shown:?}");
+            if let Err(e) = shown {
+                wrong.push(format!("{enters} Enter, then click {click:?}: {e}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+fn enter_before_the_answer(enters: usize, click: Option<&str>) -> Result<(), String> {
+    use holon_frontend::reactive::BuilderServices;
+    const WORD: &str = "zebra";
+    let slot = Box::leak(Box::new(SessionSlot::new(process_start().clone())));
+    let (_vault, running) = boot(slot);
+    let mut app = open(&running);
+    wait_for(&mut app, &running, "the blocks are on screen", || {
+        BLOCKS.iter().all(|b| block_center(&running, b).is_some())
+    });
+    let start = "block:g-one";
+    open_editor(&mut app, &running, start, &mut None, &mut Draws::default());
+    key(&mut app, &running, "end", &[]);
+    let before = ids(&store_order(&running));
+
+    let held = hold_tokio_workers_until_released(&running.rt_handle);
+    let send_and_wait = |app: &mut TestApp, event, done: &dyn Fn() -> bool| {
+        let (what, mut response) = send(&running, event);
+        let met = poll_until(HANG_DEADLINE.at_most(WAIT), || {
+            app.advance_clock(Duration::from_millis(200));
+            app.run_until_parked();
+            response.try_recv().is_ok()
+        });
+        assert!(met, "not within {WAIT:?}, with the session held: {what}");
+        let met = poll_until(HANG_DEADLINE.at_most(WAIT), || {
+            app.run_until_parked();
+            done()
+        });
+        assert!(met, "not within {WAIT:?}: the effect of {what}");
+    };
+    let journal = running.engine.ui_state().dispatch_journal();
+    for n in 1..=enters {
+        let enter = InteractionEvent::KeyDown {
+            keystroke: "enter".into(),
+            modifiers: vec![],
+        };
+        send_and_wait(&mut app, enter, &|| journal.pending().len() == n);
+    }
+    if let Some(block) = click {
+        let click = InteractionEvent::MouseClick {
+            position: block_center(&running, block).expect("the block is on screen"),
+            button: "left".into(),
+            modifiers: vec![],
+        };
+        let caret_is_there = || {
+            running
+                .engine
+                .focused_block()
+                .is_some_and(|b| b.as_str() == block)
+        };
+        send_and_wait(&mut app, click, &caret_is_there);
+    }
+    drop(held);
+
+    wait_for(&mut app, &running, "every Enter has its answer", || {
+        journal.pending().is_empty() && store_order(&running).len() == before.len() + enters
+    });
+    let after = ids(&store_order(&running));
+    let place = match click {
+        Some(block) => block.to_string(),
+        // Each Enter puts its new line directly below g-one.
+        None => after[after.iter().position(|id| id == start).expect("g-one") + 1].clone(),
+    };
+    let edits = poll_until(HANG_DEADLINE.at_most(Duration::from_secs(5)), || {
+        pump(&mut app, &running.rt_handle);
+        editing(&running, &place)
+    });
+    let caret = running.engine.focused_block();
+    let typed = mcp(
+        &mut app,
+        &running,
+        InteractionEvent::InsertText { text: WORD.into() },
+    );
+    wait_for(&mut app, &running, "the word is in the store", || {
+        store_order(&running)
+            .iter()
+            .any(|(_, text)| text.contains(WORD))
+    });
+    let holds: Vec<String> = store_order(&running)
+        .into_iter()
+        .filter(|(_, text)| text.contains(WORD))
+        .map(|(id, _)| id)
+        .collect();
+    end(app, EndAfter::Rest, &running);
+    if edits && typed.handled && holds == [place.clone()] {
+        return Ok(());
+    }
+    Err(format!(
+        "the person is in {place}, its editor is open: {edits}, the caret is in {caret:?}, the \
+         word stands in {holds:?}"
+    ))
+}
