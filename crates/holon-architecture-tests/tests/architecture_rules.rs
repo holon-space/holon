@@ -767,6 +767,9 @@ const DOC_ESCAPES: &[(&str, usize)] = &[
         "crates/holon-loro/tests/incremental_reader_agrees_pbt.rs",
         1,
     ),
+    // The raw doc handed to a text cell backing, which retains it as the
+    // editor's cell does.
+    ("crates/holon-loro/tests/text_write_keeps_deletes_pbt.rs", 1),
     // The raw doc handed to a shared-tree store and to a cell registry, the
     // two holders that take an `Arc<LoroDoc>` in production too.
     (

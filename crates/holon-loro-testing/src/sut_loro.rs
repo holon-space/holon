@@ -43,7 +43,7 @@ thread_local! {
 /// Run `case`, and wake the projection after each merge that brings changes
 /// but sends no event; the answer is how many such merges there were.
 ///
-/// holon-work #2781: nobody else wakes the projection then, so the sync never
+/// Nobody else wakes the projection then, so the sync never
 /// comes to rest. A merge that did send an event gets no wake here.
 pub fn waking_after_silent_merges(case: impl FnOnce()) -> usize {
     SILENT_MERGES.set(Some(0));

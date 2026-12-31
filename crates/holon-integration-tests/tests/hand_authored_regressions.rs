@@ -341,7 +341,7 @@ fn a_whole_text_write_beside_a_peer_letter_edit_merges_as_the_store_does() {
         })
         .unwrap_or_else(|e| panic!("{e}\n{runner}"));
     eprintln!(
-        "[#2781] {} of {} drawn cases needed a wake after a merge without an event",
+        "[silent merge] {} of {} drawn cases needed a wake after a merge without an event",
         woken.get(),
         drawn.get()
     );
