@@ -1380,7 +1380,8 @@ impl ReactiveRenderedRows {
 
     /// Ends with the first engine batch or the first error; `None` when one of
     /// them is there. A view that `joined` a running watcher shows the rows
-    /// that are there; without any it waits for the lookup of its place.
+    /// that are there; without any it waits for rows or for the lookup of its
+    /// place.
     fn first_delivery(
         &self,
         joined: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -1895,13 +1896,13 @@ impl ReactiveRegistry {
 
 // ── WatcherState ─────────────────────────────────────────────────────────
 
-/// A view that joined a running query watcher. Dropping it tells the view that
-/// the rows are those of the block's place, or that the lookup failed; until
-/// then a delivery is owed.
-type JoinedView = (
-    tokio::sync::oneshot::Sender<()>,
-    crate::render_epoch::UiCheck,
-);
+/// A view that joined a running query watcher. Dropped when the rows are those
+/// of the block's place, or when the lookup failed.
+struct JoinedView {
+    /// Its drop ends the "Loading…" of the view: rows that arrive end it too.
+    loads: Option<tokio::sync::oneshot::Sender<()>>,
+    _owed: crate::render_epoch::UiCheck,
+}
 
 struct WatcherState {
     task: tokio::task::JoinHandle<()>,
@@ -4254,7 +4255,10 @@ impl ReactiveEngine {
                     .ui_watermark
                     .register_check(format!("{key}: place of a new view"), || true);
                 // A refused query has no task that listens; its error shows.
-                let _ = joins.send((placed_tx, owed));
+                let _ = joins.send(JoinedView {
+                    loads: Some(placed_tx),
+                    _owed: owed,
+                });
                 placed
             });
             return (key, results, joined);
@@ -4334,6 +4338,14 @@ impl ReactiveEngine {
                                 if !snapshot && lookup.is_none() {
                                     waiting.clear();
                                 }
+                                // Rows show, also while the lookup for a new
+                                // view runs or fails.
+                                if !reactive.rows.is_empty() {
+                                    waiting.iter_mut().for_each(|view| view.loads = None);
+                                    if reactive.error().is_some() {
+                                        reactive.clear_error();
+                                    }
+                                }
                                 tokio::select! {
                                     batch = rx.recv() => {
                                         let Some(batch) = batch else { return };
@@ -4351,11 +4363,6 @@ impl ReactiveEngine {
                                             }
                                         }
                                         reactive.apply_batch(batch.inner.items, 1, snapshot);
-                                        // Rows that arrive show, also while
-                                        // the lookup for a new view fails.
-                                        if reactive.error().is_some() && !reactive.rows.is_empty() {
-                                            reactive.clear_error();
-                                        }
                                         snapshot = false;
                                         reactive.delivered(seq);
                                         subscription.applied(seq);

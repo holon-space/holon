@@ -981,9 +981,11 @@ fn a_list_opened_after_a_page_moved_shows_its_lines() {
         )
     };
     let page = format!(
-        "#+ID: wpage\n{}{}",
+        "#+ID: wpage\n{}{}{}{}",
         list(0, "block:other-0"),
-        list(1, "block:nothing")
+        list(1, "block:nothing"),
+        "* moves\n:PROPERTIES:\n:ID: moves\n:END:\n** row\n:PROPERTIES:\n:ID: moves-0\n:END:\n",
+        "* place\n:PROPERTIES:\n:ID: nothing-below\n:END:\n"
     );
     let mut rig = Rig::boot(&root, &page, 2);
     let lines_drawn = |rig: &Rig| rig.painted("block:other-0-0").is_some();
@@ -1014,5 +1016,101 @@ fn a_list_opened_after_a_page_moved_shows_its_lines() {
         rig.pump_until(WAIT, lines_drawn),
         "the list that was opened after the move shows the lines"
     );
+
+    // A view joins a running watcher and the database is held, so the watcher
+    // is still looking for the place of the block when the letter comes. The
+    // first list goes empty: `painted` knows one copy of a line.
+    execute(
+        &rig,
+        "set_field",
+        &[
+            ("id", "block:query-0::src::0"),
+            ("field", "content"),
+            ("value", &sql("block:nothing")),
+        ],
+    );
+    rig.pump_for(Duration::from_secs(4));
+    let before = rig.kept();
+    let view_of = |rig: &Rig, id: &str| {
+        let text = RenderExpr::FunctionCall {
+            name: "table".into(),
+            args: vec![],
+        };
+        rig.engine.watch_query_live(
+            // Not the bare `from descendants` of the page's own list: views of
+            // one query and context share one template.
+            "from descendants | filter content != \"joined\"".into(),
+            QueryLanguage::HolonPrql,
+            text,
+            Some(WatchContext::Within(
+                EntityUri::try_from_raw(id).expect("a block id"),
+            )),
+            rig.engine.clone(),
+        )
+    };
+    let line = "block:other-0-0";
+    rig.open_line(line);
+    rig.type_letter();
+    rig.settle(line);
+    // `true`: the block of the query moved, so the watcher starts anew.
+    for moved in [false, true] {
+        let block = if moved {
+            "block:moves"
+        } else {
+            "block:other-0"
+        };
+        let first = view_of(&rig, block);
+        rig.pump_for(Duration::from_secs(2));
+        let one_view = rig.kept();
+        if moved {
+            execute(
+                &rig,
+                "move_block",
+                &[("id", block), ("parent_id", "block:nothing-below")],
+            );
+            rig.pump_for(Duration::from_secs(2));
+        }
+        rig.settle(line);
+        let mut want = rig.painted(line).expect("the line is on screen");
+        let began = rig.begin_hold(Held::Database, HOLD);
+        let mark = mark();
+        let second = view_of(&rig, block);
+        assert_eq!(first.0, second.0, "two views of one watcher");
+        want.push(rig.type_letter());
+        let drawn = rig.pump_until(LETTER_WAIT, |rig| {
+            rig.painted(line).as_deref() == Some(&*want)
+        });
+        let in_time = drawn && Instant::now() < began + HOLD;
+        let looks = rig
+            .engine
+            .ui_watermark()
+            .owed()
+            .iter()
+            .any(|owed| owed.contains("place of a new view"));
+        let waits = waits_since(mark);
+        println!("JOIN moved={moved} in_time={in_time} looks={looks} waits={waits:?}");
+        assert!(in_time, "the letter is drawn while the watcher looks");
+        assert!(looks, "the watcher is still looking");
+        assert!(waits.is_empty(), "the window waited: {waits:?}");
+        while Instant::now() < began + HOLD {
+            rig.pump();
+        }
+        rig.settle(line);
+        let rows = |rig: &Rig, key| rig.engine.registry_row_ids(key).expect("a watched query");
+        let below = if moved { "block:moves-0" } else { line };
+        assert!(
+            rig.pump_until(WAIT, |rig| rows(rig, &first.0)
+                .iter()
+                .any(|id| id.as_str() == below)),
+            "the watcher shows the row below {block}"
+        );
+        assert_eq!(rig.kept(), one_view, "a second view adds no watcher");
+        drop((first, second));
+        assert!(
+            rig.pump_until(WAIT, |rig| rig.kept() == before),
+            "the views leave nothing: {before:?}, {:?}",
+            rig.kept()
+        );
+    }
     std::mem::forget(rig);
 }

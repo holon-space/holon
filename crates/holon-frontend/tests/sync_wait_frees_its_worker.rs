@@ -849,6 +849,8 @@ struct MovingBlock {
     parent: std::sync::atomic::AtomicUsize,
     lookup_takes: std::sync::atomic::AtomicU64,
     lookup_fails: std::sync::atomic::AtomicBool,
+    start_takes: std::sync::atomic::AtomicU64,
+    deleted: std::sync::atomic::AtomicBool,
     running: Arc<std::sync::Mutex<Vec<(String, RowSender)>>>,
 }
 
@@ -908,7 +910,7 @@ impl MovingBlock {
 impl holon_api::QueryEngine for MovingBlock {
     async fn lookup_block_path(&self, _: &EntityUri) -> Result<String> {
         let path = format!("/block:{}/block:{MOVING}/", self.parent());
-        let fails = self.lookup_fails.load(SeqCst);
+        let fails = self.lookup_fails.load(SeqCst) || self.deleted.load(SeqCst);
         tokio::time::sleep(Duration::from_millis(self.lookup_takes.load(SeqCst))).await;
         anyhow::ensure!(!fails, "the path is not there");
         Ok(path)
@@ -930,9 +932,13 @@ impl holon_api::QueryEngine for MovingBlock {
             .expect("a path below a parent")
             .0
             .to_string();
+        tokio::time::sleep(Duration::from_millis(self.start_takes.load(SeqCst))).await;
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        tx.try_send(batch_of(vec![created(&row_below(&from, 0))]))
-            .expect("room for a batch");
+        let rows = match self.deleted.load(SeqCst) {
+            true => vec![],
+            false => vec![created(&row_below(&from, 0))],
+        };
+        tx.try_send(batch_of(rows)).expect("room for a batch");
         self.running.lock().unwrap().push((from, tx.clone()));
         let running = self.running.clone();
         tokio::spawn(async move {
@@ -988,9 +994,17 @@ enum ViewStep {
     Move(usize, bool),
     /// The running watch sends one more row.
     RowArrives,
+    /// The block goes away with its rows.
+    Delete,
+    Restore,
     LookupTakes(u64),
+    /// The start of a watch takes so long.
+    StartTakes(u64),
     LookupFails(bool),
     Pass(u64),
+    /// Time for each retry; then the watch looks from where the last view
+    /// that opened after the last move found the block.
+    Rest,
 }
 
 fn view_step() -> impl Strategy<Value = ViewStep> {
@@ -1000,25 +1014,45 @@ fn view_step() -> impl Strategy<Value = ViewStep> {
         3 => (0usize..3, any::<bool>()).prop_map(|(to, clears)| ViewStep::Move(to, clears)),
         2 => Just(ViewStep::RowArrives),
         2 => (0u64..6).prop_map(ViewStep::LookupTakes),
+        2 => (0u64..6).prop_map(ViewStep::StartTakes),
         1 => any::<bool>().prop_map(ViewStep::LookupFails),
+        1 => Just(ViewStep::Delete),
+        1 => Just(ViewStep::Restore),
         3 => (0u64..8).prop_map(ViewStep::Pass),
     ]
 }
 
-fn ids_of(view: &holon_frontend::LiveBlock) -> std::collections::BTreeSet<EntityUri> {
-    let list = view.tree.collection.as_ref().expect("the view is a list");
-    list.children_snapshot()
-        .iter()
-        .map(|child| child.entity_id().expect("a row has an id"))
+/// `None`: the view shows its error, not a list.
+fn ids_of(view: &holon_frontend::LiveBlock) -> Option<std::collections::BTreeSet<EntityUri>> {
+    let list = view.tree.collection.as_ref()?;
+    let rows = list.children_snapshot();
+    Some(
+        rows.iter()
+            .map(|child| child.entity_id().expect("a row has an id"))
+            .collect(),
+    )
+}
+
+fn deleted(from: &str, rows_sent: usize) -> Vec<EnrichedChange> {
+    (0..=rows_sent)
+        .map(|n| holon_api::Change::Deleted {
+            id: row_below(from, n).to_string(),
+            origin: local(),
+        })
         .collect()
 }
+
+/// So many milliseconds after the store lost rows, a list may be empty.
+const SEEN_AFTER: u64 = 3;
 
 struct OpenView {
     view: holon_frontend::LiveBlock,
     /// While it runs, the view says "Loading…".
     loads: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
-    /// The block did not move since the view opened.
+    /// The block did not move or go away since the view opened.
     unmoved: bool,
+    /// Its list had rows at the last look.
+    shows: bool,
 }
 
 fn a_new_view_looks_from_the_place_of_its_block(
@@ -1044,9 +1078,12 @@ fn a_new_view_looks_from_the_place_of_its_block(
         let mut views = std::collections::VecDeque::<OpenView>::new();
         let mut key = None;
         let mut rows_sent = 0;
+        let mut may_empty = 0;
         // The end lets each lookup succeed, and a last view looks again.
         let end = [
             ViewStep::LookupFails(false),
+            ViewStep::Rest,
+            ViewStep::Restore,
             ViewStep::Open(1),
             ViewStep::Pass(6_000),
         ];
@@ -1080,6 +1117,7 @@ fn a_new_view_looks_from_the_place_of_its_block(
                             view,
                             loads,
                             unmoved: true,
+                            shows: false,
                         });
                     }
                 }
@@ -1087,18 +1125,33 @@ fn a_new_view_looks_from_the_place_of_its_block(
                 ViewStep::Move(to, clears) => {
                     queries.parent.store(*to, SeqCst);
                     let place = queries.parent();
+                    let there = !queries.deleted.load(SeqCst);
+                    if *clears {
+                        may_empty = SEEN_AFTER;
+                    }
                     queries.each_running_watch_sends(|from| match from == place {
-                        true => vec![created(&row_below(from, 0))],
-                        false if *clears => (0..=rows_sent)
-                            .map(|n| holon_api::Change::Deleted {
-                                id: row_below(from, n).to_string(),
-                                origin: local(),
-                            })
-                            .collect(),
+                        true if there => vec![created(&row_below(from, 0))],
+                        true => vec![],
+                        false if *clears => deleted(from, rows_sent),
                         false => vec![],
                     });
                     views.iter_mut().for_each(|view| view.unmoved = false);
                 }
+                ViewStep::Delete => {
+                    queries.deleted.store(true, SeqCst);
+                    queries.each_running_watch_sends(|from| deleted(from, rows_sent));
+                    views.iter_mut().for_each(|view| view.unmoved = false);
+                }
+                ViewStep::Restore => {
+                    queries.deleted.store(false, SeqCst);
+                    may_empty = SEEN_AFTER;
+                    let place = queries.parent();
+                    queries.each_running_watch_sends(|from| match from == place {
+                        true => vec![created(&row_below(from, 0))],
+                        false => vec![],
+                    });
+                }
+                ViewStep::RowArrives if queries.deleted.load(SeqCst) => {}
                 ViewStep::RowArrives => {
                     rows_sent += 1;
                     queries.each_running_watch_sends(|from| {
@@ -1106,8 +1159,10 @@ fn a_new_view_looks_from_the_place_of_its_block(
                     });
                 }
                 ViewStep::LookupTakes(ms) => queries.lookup_takes.store(*ms, SeqCst),
+                ViewStep::StartTakes(ms) => queries.start_takes.store(*ms, SeqCst),
                 ViewStep::LookupFails(fails) => queries.lookup_fails.store(*fails, SeqCst),
                 ViewStep::Pass(ms) => passes = *ms,
+                ViewStep::Rest => passes = 6_000,
             }
             for _ in 0..passes {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1132,7 +1187,17 @@ fn a_new_view_looks_from_the_place_of_its_block(
                     "an error hides the rows {:?}",
                     rows
                 );
+                may_empty = match queries.deleted.load(SeqCst) {
+                    true => SEEN_AFTER,
+                    false => may_empty.max(1) - 1,
+                };
                 for open in &mut views {
+                    let shows = ids_of(&open.view).is_some_and(|rows| !rows.is_empty());
+                    prop_assert!(
+                        shows || !open.shows || may_empty > 0,
+                        "a list is empty for a moment"
+                    );
+                    open.shows = shows;
                     let Some(loads) = open.loads.as_mut() else {
                         continue;
                     };
@@ -1143,7 +1208,18 @@ fn a_new_view_looks_from_the_place_of_its_block(
                             "a view stops loading with neither rows nor an error"
                         );
                     }
+                    prop_assert!(
+                        open.loads.is_none() || rows.is_empty(),
+                        "a view says that it loads over the rows {:?}",
+                        rows
+                    );
                 }
+            }
+            if matches!(step, ViewStep::Rest)
+                && !queries.deleted.load(SeqCst)
+                && views.back().is_some_and(|open| open.unmoved)
+            {
+                prop_assert_eq!(queries.looks_from(), vec![queries.parent()]);
             }
         }
         // As the window does: an error gives way to the list again.
@@ -1169,8 +1245,19 @@ fn a_new_view_looks_from_the_place_of_its_block(
         prop_assert_eq!(engine.ui_watermark().owed(), Vec::<String>::new());
         for (n, open) in views.iter().enumerate() {
             prop_assert!(open.loads.is_none(), "view {} still loads", n);
-            prop_assert_eq!(ids_of(&open.view), rows.clone(), "the list of view {}", n);
+            prop_assert_eq!(
+                ids_of(&open.view),
+                Some(rows.clone()),
+                "the list of view {}",
+                n
+            );
         }
+        prop_assert_eq!(engine.active_watcher_count(), 1);
+        drop(views);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        prop_assert_eq!(engine.active_watcher_count(), 0);
+        prop_assert_eq!(engine.watcher_registry_len(), 0);
+        prop_assert_eq!(queries.looks_from(), Vec::<String>::new());
         Ok(())
     })
 }
@@ -1181,7 +1268,7 @@ fn a_new_view_looks_from_the_place_of_its_block(
 #[test]
 fn each_view_of_a_moved_block_shows_the_rows_of_its_place() {
     use ViewStep::*;
-    let fixed: [&[ViewStep]; 6] = [
+    let fixed: [&[ViewStep]; 11] = [
         &[Open(1), Pass(3), Move(1, false), Open(1), Pass(3)],
         &[Open(1), Pass(3), Move(1, true), Pass(3), Open(1), Pass(3)],
         // The block moves during the lookup of the second view.
@@ -1208,6 +1295,67 @@ fn each_view_of_a_moved_block_shows_the_rows_of_its_place() {
             RowArrives,
             Pass(3),
             RowArrives,
+        ],
+        // A view closes, and the block moves again, while the watch starts
+        // anew.
+        &[
+            Open(2),
+            Pass(3),
+            Move(1, false),
+            StartTakes(5),
+            Open(1),
+            Pass(2),
+            CloseOldest,
+            Pass(1),
+            Move(2, false),
+            Pass(1),
+            Open(1),
+            Pass(9),
+        ],
+        // The block goes away while the watch starts anew.
+        &[
+            Open(1),
+            Pass(3),
+            Move(1, false),
+            StartTakes(5),
+            Open(1),
+            Pass(2),
+            Delete,
+            Pass(9),
+            Open(1),
+            Pass(3),
+        ],
+        // The move is undone while the watch starts anew, and after it.
+        &[
+            Open(1),
+            Pass(3),
+            Move(1, false),
+            StartTakes(5),
+            Open(1),
+            Pass(2),
+            Move(0, false),
+            Pass(9),
+            Open(1),
+            Pass(9),
+        ],
+        &[
+            Open(1),
+            Pass(3),
+            Move(1, true),
+            Move(0, true),
+            Open(1),
+            Pass(3),
+        ],
+        // Rows arrive for a view that waits for the lookup.
+        &[
+            Open(1),
+            Pass(3),
+            Move(1, true),
+            Pass(3),
+            LookupTakes(5),
+            Open(1),
+            RowArrives,
+            Pass(3),
         ],
         // The lookup fails for a view that has rows, and for one without.
         &[
