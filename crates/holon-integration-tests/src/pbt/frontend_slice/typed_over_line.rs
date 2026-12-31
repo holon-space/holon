@@ -43,7 +43,7 @@ const LIMIT: Duration = Duration::from_secs(30);
 const FIXED: [&str; 4] = ["__default__", "__init__", "**bold**", "plain words"];
 
 #[derive(Debug, Clone, Copy)]
-enum Way {
+pub(super) enum Way {
     /// The headless editor: Backspace for each letter, then the new letters.
     Backspaced,
     /// All text selected, so the first letter replaces it. The editor is
@@ -113,7 +113,7 @@ fn vault(place: Place, texts: &[String]) -> Vec<(String, String)> {
 }
 
 /// The row of `id` once it is `ready`.
-async fn row(
+pub(super) async fn row(
     reactive: &ReactiveEngine,
     id: &EntityUri,
     ready: impl Fn(&EditorSource) -> bool,
@@ -171,22 +171,21 @@ async fn stored(authority: &dyn WriteAuthorityReads, id: &EntityUri) -> Text {
     (block.content, block.marks.unwrap_or_default())
 }
 
-/// Undo until `id` holds `before`, then redo as often: it holds `after`.
+/// Undo until `read` gives `before`, then redo as often: it gives `after`.
 /// `keys` is the highest number of steps that the typing can have.
-async fn undo_and_redo(
+pub(super) async fn undo_and_redo<T: PartialEq + std::fmt::Debug>(
     app: &HeadlessFrontendComponent,
-    authority: &dyn WriteAuthorityReads,
-    id: &EntityUri,
-    before: &Text,
-    after: &Text,
+    read: impl AsyncFn() -> T,
+    before: &T,
+    after: &T,
     keys: usize,
 ) -> Result<(), String> {
     let mut steps = 0;
-    while stored(authority, id).await != *before {
+    while read().await != *before {
         let outcome = app.engine().undo().await.expect("undo");
         steps += 1;
         if outcome != UndoOutcome::Applied || steps > keys {
-            let left = stored(authority, id).await;
+            let left = read().await;
             return Err(format!("undo {steps} is {outcome:?} and leaves {left:?}"));
         }
     }
@@ -196,7 +195,7 @@ async fn undo_and_redo(
             return Err(format!("redo {step} of {steps} is {outcome:?}"));
         }
     }
-    let again = stored(authority, id).await;
+    let again = read().await;
     if again != *after {
         return Err(format!("{steps} undos and redos leave {again:?}"));
     }
@@ -270,7 +269,7 @@ async fn answered(reactive: &ReactiveEngine) {
 
 /// Type `typed` into `id`; returns the text the editor showed before and the
 /// one it shows after.
-async fn type_into(
+pub(super) async fn type_into(
     app: &HeadlessFrontendComponent,
     way: Way,
     id: &EntityUri,
@@ -418,7 +417,14 @@ fn check_typed(
                 _ => extract_block_marks(&text),
             };
             let keys = shown.chars().count() + typed.chars().count();
-            let history = undo_and_redo(&app, authority.as_ref(), id, &before, &after, keys).await;
+            let history = undo_and_redo(
+                &app,
+                async || stored(authority.as_ref(), id).await,
+                &before,
+                &after,
+                keys,
+            )
+            .await;
             let row = format!(
                 "{way:?} {place:?} {id}: stored {before:?}, shown {shown:?}, then shown \
                  {text:?}, stored {after:?}, wanted {wanted:?}, undo and redo {history:?}"
@@ -452,8 +458,14 @@ fn check_marks(place: Place, texts: &[String], spans: &[MarkSpan]) -> Result<(),
             assert_eq!(before, (text.clone(), vec![span.clone()]));
             type_into(&app, Way::Appended, id, " x").await;
             let after = stored(authority.as_ref(), id).await;
-            let history =
-                undo_and_redo(&app, authority.as_ref(), id, &before, &after, " x".len()).await;
+            let history = undo_and_redo(
+                &app,
+                async || stored(authority.as_ref(), id).await,
+                &before,
+                &after,
+                " x".len(),
+            )
+            .await;
             if after != (format!("{text} x"), before.1.clone()) || history.is_err() {
                 wrong.push(format!(
                     "{id}: stored {before:?}, then {after:?}, undo and redo {history:?}"
@@ -632,12 +644,12 @@ fn a_joined_line() -> impl Strategy<Value = [String; 2]> {
         .prop_map(|(sign, left, right)| [format!("{sign}{left}"), format!("{right}{sign}")])
 }
 
-fn a_way() -> impl Strategy<Value = Way> {
+pub(super) fn a_way() -> impl Strategy<Value = Way> {
     prop::sample::select(vec![Way::Backspaced, Way::Replaced, Way::Appended])
 }
 
 /// Each case boots an app, so few cases with several lines each.
-fn few_cases() -> ProptestConfig {
+pub(super) fn few_cases() -> ProptestConfig {
     ProptestConfig {
         cases: 6,
         max_shrink_iters: 30,

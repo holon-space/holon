@@ -17,6 +17,9 @@ mod live_query_rows;
 pub mod peer_image_data;
 
 #[cfg(test)]
+mod code_as_typed;
+
+#[cfg(test)]
 mod integration_tests;
 
 #[cfg(test)]

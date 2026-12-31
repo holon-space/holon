@@ -28,10 +28,9 @@ summary: >-
 - Model: the fault does not depend on the order of events.
 
 ## Remedy
-- The stored text and marks are the text before when three things hold:
+- The stored text and marks are the text before when two things hold:
   - the editor showed the stored text written with its stored marks;
-  - a parse of that text takes out signs that the store holds as plain letters, and reads each stored mark back at its place;
-  - the block is no code block, because the typed code is parsed too.
+  - a parse of that text takes out signs that the store holds as plain letters, and reads each stored mark back at its place.
 - Otherwise the text before is the parse of what the editor showed.
 - The name line of a page is plain text, so its signs stay as typed; the lines below it, and a name that holds a mark already, are parsed.
 - Property test with fixed cases for lines, page names, joined and split lines, with undo and redo: `crates/holon-integration-tests/src/pbt/frontend_slice/typed_over_line.rs`. Red without the repair for page names, joined and split lines.

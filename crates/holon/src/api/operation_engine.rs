@@ -70,6 +70,7 @@ use tokio::sync::RwLock;
 use crate::api::BackendEngine;
 use crate::api::operation_dispatcher::AuthoredInput;
 use crate::api::operation_dispatcher::OperationDispatcher;
+use crate::api::operation_dispatcher::text_has_markup;
 use crate::api::running_write::RunningWrite;
 
 #[async_trait]
@@ -2838,11 +2839,15 @@ impl DispatchingOperationEngine {
         id: &str,
         ring_of: &str,
         content: &str,
-        write_sets_task_state: bool,
+        params: &StorageEntity,
     ) -> Result<Option<holon_org_format::Promotion>> {
-        if write_sets_task_state
-            || !holon_org_format::could_converge(content)
-            || self.stored_task_keyword(id).await?.is_some()
+        if params.contains_key("task_state") || !holon_org_format::could_converge(content) {
+            return Ok(None);
+        }
+        let stored = self.stored_block(id).await?;
+        if stored.as_ref().and_then(task_keyword_of).is_some()
+            || !text_has_markup(content, params, stored.as_ref())
+                .map_err(|e| anyhow::anyhow!("{e}"))?
         {
             return Ok(None);
         }
@@ -2864,24 +2869,18 @@ impl DispatchingOperationEngine {
         ))
     }
 
-    /// The content value a block write would land, and whether that same write
-    /// supplies a task state. `None` for writes that set no content.
-    fn intended_content<'a>(op_name: &str, params: &'a StorageEntity) -> Option<(&'a str, bool)> {
+    /// The content value a block write would land. `None` for writes that set
+    /// no content.
+    fn intended_content<'a>(op_name: &str, params: &'a StorageEntity) -> Option<&'a str> {
         match op_name {
             "set_field" => (params.get("field").and_then(|v| v.as_string()) == Some("content"))
                 .then(|| {
-                    (
-                        params
-                            .get("value")
-                            .and_then(|v| v.as_string())
-                            .unwrap_or(""),
-                        false,
-                    )
+                    params
+                        .get("value")
+                        .and_then(|v| v.as_string())
+                        .unwrap_or("")
                 }),
-            "create" | "update" => params
-                .get("content")
-                .and_then(|v| v.as_string())
-                .map(|c| (c, params.contains_key("task_state"))),
+            "create" | "update" => params.get("content").and_then(|v| v.as_string()),
             _ => None,
         }
     }
@@ -3169,7 +3168,7 @@ impl DispatchingOperationEngine {
         else {
             return Ok((params, None));
         };
-        let Some((content, sets_task_state)) = Self::intended_content(op_name, &params) else {
+        let Some(content) = Self::intended_content(op_name, &params) else {
             return Ok((params, None));
         };
         let content = content.to_string();
@@ -3183,7 +3182,7 @@ impl DispatchingOperationEngine {
             _ => id.clone(),
         };
         let Some(promotion) = self
-            .keyword_convergence(&id, &ring_of, &content, sets_task_state)
+            .keyword_convergence(&id, &ring_of, &content, &params)
             .await?
         else {
             return Ok((params, None));
@@ -3227,7 +3226,12 @@ impl DispatchingOperationEngine {
             };
             let mut task_state = None;
             let writes = match self
-                .keyword_convergence(&delta.entity_id, &delta.entity_id, content, false)
+                .keyword_convergence(
+                    &delta.entity_id,
+                    &delta.entity_id,
+                    content,
+                    &StorageEntity::new(),
+                )
                 .await?
             {
                 Some(promotion) => {
@@ -3346,22 +3350,28 @@ impl DispatchingOperationEngine {
         let write_seq = params.get("write_seq").cloned();
 
         let vocabulary = self.document_vocabulary(SOURCE_TEXT_FIELD, &id).await?;
-        let parsed = converge_keyword_headed(&source, &vocabulary);
         let stored = self.stored_block(&id).await?;
         let prior_keyword = stored.as_ref().and_then(task_keyword_of);
+        // The editor shows a stored task state before the text, also on code.
+        let has_keyword = prior_keyword.is_some()
+            || text_has_markup(&source, params, stored.as_ref())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let keyword_of =
+            |text: &str| converge_keyword_headed(text, &vocabulary).filter(|_| has_keyword);
+        let parsed = keyword_of(&source);
         // A keyword that stands in the stored text itself is no task state
         // yet: the write turns it into one.
-        let keyword_in_text = prior_keyword.is_none()
-            && stored.is_some_and(|b| converge_keyword_headed(&b.content, &vocabulary).is_some());
+        let keyword_in_text =
+            prior_keyword.is_none() && stored.is_some_and(|b| keyword_of(&b.content).is_some());
         let before = params
             .get(holon_api::BEFORE_TEXT_PARAM)
             .and_then(|v| v.as_string())
-            .map(|before| {
-                match converge_keyword_headed(before, &vocabulary).filter(|_| !keyword_in_text) {
+            .map(
+                |before| match keyword_of(before).filter(|_| !keyword_in_text) {
                     Some(p) => (p.stripped, p.keyword.keyword),
                     None => (before.to_string(), String::new()),
-                }
-            });
+                },
+            );
         let (content, keyword) = match &parsed {
             Some(p) => (p.stripped.clone(), p.keyword.keyword.clone()),
             // Empty string is how `set_field("task_state")` clears the property

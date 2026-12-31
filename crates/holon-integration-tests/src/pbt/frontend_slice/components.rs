@@ -5718,7 +5718,7 @@ impl HeadlessFrontendComponent {
     /// Write, then wait until the file-sync controller has processed every
     /// change up to this write — the ingest ran to completion, write-back
     /// included.
-    async fn write_org_file_and_await_ingest(&self, path: &Path, org: &str, seam: &str) {
+    pub(super) async fn write_org_file_and_await_ingest(&self, path: &Path, org: &str, seam: &str) {
         self.write_org_file(path, org, seam).await;
         if self
             .next_event_lost

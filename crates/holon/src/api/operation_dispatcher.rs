@@ -17,6 +17,7 @@ use fluxdi::Injector;
 use fluxdi::Module;
 use fluxdi::Provider;
 use fluxdi::Shared;
+use holon_api::ContentType;
 use holon_api::EntityName;
 use holon_api::OpOrigin;
 use holon_api::Operation;
@@ -182,6 +183,32 @@ fn parse_takes_only_stored_signs(
                 .iter()
                 .any(|r| r.mark == m.mark && place(&read, r) == place(stored, m))
         })
+}
+
+/// Whether signs in the text that `params` write into the block have a meaning:
+/// marks, links and task keywords are read out of a line of text, never out of
+/// code or the path of a picture. The kind is the one the write names, else the
+/// one of the `stored` block.
+pub(crate) fn text_has_markup(
+    text: &str,
+    params: &StorageEntity,
+    stored: Option<&holon_api::Block>,
+) -> Result<bool> {
+    let kind = match params.get("content_type") {
+        Some(named) => named
+            .as_string()
+            .ok_or_else(|| format!("content_type is no text: {named:?}"))?
+            .parse()
+            .map_err(|e| format!("content_type: {e}"))?,
+        None => stored.map_or(ContentType::Text, |block| block.content_type),
+    };
+    Ok(match kind {
+        ContentType::Text => true,
+        ContentType::Source => false,
+        // shortcut: a path that org cannot hold keeps its whole page from being
+        // written, so it is read like a line until the page writer can hold it.
+        ContentType::Image => !holon_org_format::parser::holds_picture_path(text),
+    })
 }
 
 /// A page name is plain text, so its signs stay as typed; a name that holds a
@@ -1946,8 +1973,6 @@ impl OperationDispatcher {
                     .get(holon_api::BEFORE_TEXT_PARAM)
                     .and_then(|v| v.as_string())
                     .map(str::to_string);
-                // The stored block, once a key had to read it.
-                let mut block_read: Option<Option<holon_api::Block>> = None;
                 let content_edit: Option<(String, String, Vec<holon_api::MarkSpan>)> =
                     if resolved_entity_name == "block"
                         && op_name == "set_field"
@@ -1964,26 +1989,34 @@ impl OperationDispatcher {
                                     .and_then(|v| v.as_string())
                                     .ok_or("block set_field(content): missing 'id' parameter")?
                                     .to_string();
-                                if holon_org_format::extract_block_marks_with(
-                                    &raw,
-                                    &self.link_classifier,
-                                )
-                                .0 != raw
+                                let read = |text: &str| {
+                                    holon_org_format::extract_block_marks_with(
+                                        text,
+                                        &self.link_classifier,
+                                    )
+                                };
+                                let loses_signs = read(&raw).0 != raw;
+                                let has_markup = |text: &str| {
+                                    let (plain, marks) = read(text);
+                                    plain != text || !marks.is_empty()
+                                };
+                                let block = if has_markup(&raw)
+                                    || shown_before.as_deref().is_some_and(has_markup)
                                 {
-                                    block_read = Some(self.stored_block(&id).await?);
-                                }
-                                let plain_name = block_read
-                                    .as_ref()
-                                    .and_then(Option::as_ref)
-                                    .is_some_and(page_name_is_plain);
+                                    self.stored_block(&id).await?
+                                } else {
+                                    None
+                                };
+                                let as_written = !text_has_markup(&raw, &params, block.as_ref())?;
+                                let plain_name =
+                                    loses_signs && block.as_ref().is_some_and(page_name_is_plain);
                                 let parse = |text: &str| {
-                                    if plain_name {
+                                    if as_written {
+                                        (text.to_string(), Vec::new())
+                                    } else if plain_name {
                                         parse_below_first_line(text, &self.link_classifier)
                                     } else {
-                                        holon_org_format::extract_block_marks_with(
-                                            text,
-                                            &self.link_classifier,
-                                        )
+                                        read(text)
                                     }
                                 };
                                 let (label, marks) = parse(&raw);
@@ -2043,6 +2076,7 @@ impl OperationDispatcher {
                         .get("content")
                         .and_then(|v| v.as_string())
                         .map(str::to_string)
+                    && text_has_markup(&raw, &params, None)?
                 {
                     let (label, marks) =
                         holon_org_format::extract_block_marks_with(&raw, &self.link_classifier);
@@ -2212,8 +2246,6 @@ impl OperationDispatcher {
                                         }
                                         _ => Vec::new(),
                                     };
-                                // The typed code of a source block is parsed
-                                // above, so its text before must be as well.
                                 if let Some(shown) = &shown_before
                                     && parse_takes_only_stored_signs(
                                         shown,
@@ -2221,11 +2253,6 @@ impl OperationDispatcher {
                                         &stored_marks,
                                         &self.link_classifier,
                                     )
-                                    && match block_read.take() {
-                                        Some(block) => block,
-                                        None => self.stored_block(&id).await?,
-                                    }
-                                    .is_some_and(|block| !block.is_source_block())
                                 {
                                     params.insert(
                                         holon_api::BEFORE_TEXT_PARAM.into(),

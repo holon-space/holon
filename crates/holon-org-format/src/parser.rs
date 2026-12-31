@@ -2370,6 +2370,11 @@ const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "tiff", "tif",
 ];
 
+/// Whether a page file can hold `path` as a picture and give it back.
+pub fn holds_picture_path(path: &str) -> bool {
+    is_image_path(path) && !path.contains(['[', ']', '\n'])
+}
+
 fn is_image_path(path: &str) -> bool {
     let lower = path.to_lowercase();
     IMAGE_EXTENSIONS
