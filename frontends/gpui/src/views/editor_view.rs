@@ -472,6 +472,13 @@ impl EditorView {
                         // otherwise. The adapter does not need to know which —
                         // both are plain fire-and-forget `set_field`s, and the
                         // store's parse is the only thing that reads a keyword.
+                        if caret_probe() {
+                            eprintln!(
+                                "[probe typed] buffer {:?} -> input {:?}",
+                                ctrl.lock().unwrap().buffer(),
+                                text
+                            );
+                        }
                         match holon_frontend::editor_view_model::dispatch_text_change(
                             &mut ctrl.lock().unwrap(),
                             services_clone.as_ref(),
@@ -923,7 +930,15 @@ impl EditorView {
                         &source.marks,
                         source.task_state.as_deref(),
                     );
-                    if !vm.own_writes().read(ticket, &seed.text) {
+                    let shown = vm.own_writes().read(ticket, &seed.text);
+                    if caret_probe() {
+                        eprintln!(
+                            "[probe read] {:?}, shown {shown}, buffer {:?}",
+                            seed.text,
+                            vm.buffer()
+                        );
+                    }
+                    if !shown {
                         return;
                     }
                     seed
@@ -1072,6 +1087,13 @@ impl EditorView {
         // unchanged).
         {
             let mut vm = self.controller.lock().unwrap();
+            if caret_probe() {
+                eprintln!(
+                    "[probe converge] {source}: buffer {:?} -> {:?}",
+                    vm.buffer(),
+                    seed.text
+                );
+            }
             let seq = vm.last_local_seq();
             vm.set_buffer_from_authority(seed, seq);
         }
