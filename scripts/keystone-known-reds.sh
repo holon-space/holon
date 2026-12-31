@@ -47,6 +47,10 @@
 #           Also a CROSS-FAMILY match: a row's wording fired from a site the
 #           row does not list, which is a new failure wearing a known red's
 #           words until a log proves the same root cause is re-raised there.
+#           Also KNOWN TEXT IN ANOTHER TEST: a row that names tests (in its
+#           `; tests` clause, its Signature or Evidence cell, or the `Test |
+#           Registry key` table) matched in a test it does not name, or where
+#           the log proves no test. A row that names no test covers every test.
 # Exit 2  — usage error, missing registry, or a command this script runs
 #           failed: the log is not classified, and stderr names the command.
 # Exit 3  — at least one log admits no verdict: INDETERMINATE (empty, or
@@ -127,7 +131,7 @@ say_by_time() {
         echo "[known-reds] INCOMPLETE: the log starts $started test run(s) and ends $ended." >&2
         return 3
     fi
-    if [ "$novel" -gt 0 ] && [ "$novel" -eq "$stopped" ] && [ "$cross" -eq 0 ] && [ "$sample_bad" -eq 0 ]; then echo by-time >&3; else echo other >&3; fi
+    if [ "$novel" -gt 0 ] && [ "$novel" -eq "$stopped" ] && [ "$cross" -eq 0 ] && [ "$other" -eq 0 ] && [ "$sample_bad" -eq 0 ]; then echo by-time >&3; else echo other >&3; fi
 }
 if [ "$class" -eq 1 ] || [ "$stale_only" -eq 1 ] || [ "$by_time" -eq 1 ]; then
     exec 3>&1 >"$work/full-output"
@@ -258,6 +262,7 @@ novel=0
 stopped=0
 matched=0
 cross=0
+other=0
 collateral=0
 in_passing=0
 sample_bad=0
@@ -334,7 +339,9 @@ for log in "$@"; do
     #
     # The injected boot-fault panic is counted into `injected`, not printed. A
     # panic line starts with its test instance when the text proves the owner
-    # (empty otherwise) and \035: the scope of a row's collateral pairs.
+    # (otherwise \034 and the name of the libtest test whose thread panicked, when
+    # a head of that test ran in its libtest run, else empty) and \035: the scope
+    # of a row's collateral pairs and of a row's tests.
     sigs="$work/sigs"
     SRC_LOG="$log" awk_verdict -v pins_path="$tests" '
         # The thread name of panic head `line`, or "" when the text lost it,
@@ -526,7 +533,7 @@ for log in "$@"; do
             sub(/^ +/, "", msg)
             if (replay_case != "") { msg = msg "\037" replay_case "\037" declared[replay_case]; judged[replay_case] = 1 }
             if (loc == ENVIRON["INJECTED_SITE"] && msg == ENVIRON["INJECTED_PAYLOAD"]) injected++
-            else print (certain ? owner : "") "\035" loc "\t" msg
+            else print (certain ? owner : (name != "" && ((u SUBSEP name) in ran) ? "\034" name : "")) "\035" loc "\t" msg
         }
         # Location `head`, cut before its last colon, completed by the digits
         # and colons that end `line`; "" when they do not complete it.
@@ -825,32 +832,48 @@ for log in "$@"; do
             for (i = 1; i <= nrows; i++) if (key[i] == k) return i
             return 0
         }
-        # Whether row `i` covers the test instance `inst`: a row without tests covers
-        # every test, a row with tests only a proven owner whose unit it names. A
-        # hand-authored replay case names its row itself.
-        function covers(i, inst,    u) {
+        # Whether row `i` covers the test instance `inst`, or else the libtest test
+        # `name`: a row without tests covers every test, a row with tests only a
+        # proven owner whose unit it names, or a libtest test whose name is the test
+        # path of one of them. A named unit also covers the tests of the module it
+        # names. A hand-authored replay case names its row itself.
+        function covers(i, inst, name,    u) {
             if (ntests[i] == 0 || replay_case != "") return 1
+            if (inst == "") return name != "" && named_in(i, " " name, path_of)
             u = inst
             sub(/^[0-9]+\/(\[[0-9]+\/[0-9]+\] )?/, "", u)
-            return inst != "" && (i SUBSEP u) in test_of
+            return named_in(i, u, test_of)
         }
-        # Matches the violations of `norm` at `loc` in instance `inst` against the rows: sets HIT[1..nhits],
-        # cross_hit, and novel_pieces (the violations neither a row nor a companion knows).
-        function match_rows(norm, loc, inst,    n, i, j, h, g, ng, hit, wrong_site, nunmatched, invariant, at, cut, claimed, globs) {
+        # Whether `tests` holds row `i` with `u` (`<binary> <path>` or ` <path>`) or a module of its path.
+        function named_in(i, u, tests) {
+            while (!((i SUBSEP u) in tests)) {
+                if (!match(u, /::[A-Za-z0-9_]+$/) || !index(substr(u, 1, RSTART), " ")) return 0
+                u = substr(u, 1, RSTART - 1)
+            }
+            return 1
+        }
+        # Matches the violations of `norm` at `loc` in instance `inst` (libtest test `name`) against the rows:
+        # sets HIT[1..nhits], cross_hit, other_hit (a row whose wording and site match a violation in a test
+        # the row does not name) and novel_pieces (the violations neither a row nor a companion knows).
+        function match_rows(norm, loc, inst, name,    n, i, j, h, g, ng, hit, wrong_site, elsewhere, nunmatched, invariant, at, cut, claimed, globs) {
             n = split_violations(norm)
-            nhits = 0; cross_hit = 0; nunmatched = 0
+            nhits = 0; cross_hit = 0; other_hit = 0; nunmatched = 0
             split("", is_hit)
             for (j = 1; j <= n; j++) {
-                hit = 0; wrong_site = 0
+                hit = 0; wrong_site = 0; elsewhere = 0
                 for (i = 1; i <= nrows; i++) {
-                    if (!(PIECE[j] ~ pat[i]) || (replay_case == "" && (key[i] in bound)) || !covers(i, inst)) continue
-                    if (site[i] == "" || loc ~ site[i]) { hit = i; break }
-                    if (!wrong_site) wrong_site = i
+                    if (!(PIECE[j] ~ pat[i]) || (replay_case == "" && (key[i] in bound))) continue
+                    if (site[i] == "" || loc ~ site[i]) {
+                        if (covers(i, inst, name)) { hit = i; break }
+                        if (!elsewhere) elsewhere = i
+                    } else if (!wrong_site) wrong_site = i
                 }
                 if (hit) {
                     if (!(hit in is_hit)) { is_hit[hit] = 1; HIT[++nhits] = hit }
                 } else if (wrong_site) {
                     if (!cross_hit) cross_hit = wrong_site
+                } else if (elsewhere) {
+                    if (!other_hit) other_hit = elsewhere
                 } else UNMATCHED[++nunmatched] = PIECE[j]
             }
             novel_pieces = ""
@@ -891,10 +914,12 @@ for log in "$@"; do
             for (i = 1; i <= nrows; i++) if ((inst SUBSEP i) in inst_hit) return i
             return 0
         }
-        # Splits a signature line into INST, LOC and SIG.
+        # Splits a signature line into INST, NAME (the libtest test of a panic without INST), LOC and SIG.
         function read_sig(line,    d, tab) {
             d = index(line, "\035")
             INST = d ? substr(line, 1, d - 1) : ""
+            NAME = ""
+            if (substr(INST, 1, 1) == "\034") { NAME = substr(INST, 2); INST = "" }
             line = substr(line, d + 1)
             tab = index(line, "\t")
             LOC = tab ? substr(line, 1, tab - 1) : line
@@ -906,7 +931,7 @@ for log in "$@"; do
             if ($1 != "") {
                 key[++nrows] = $1; pat[nrows] = $2; site[nrows] = $3; comp[nrows] = $4
                 ntests[nrows] = $5 == "" ? 0 : split($5, scoped, ",")
-                for (t = 1; t <= ntests[nrows]; t++) test_of[nrows, scoped[t]] = 1
+                for (t = 1; t <= ntests[nrows]; t++) { test_of[nrows, scoped[t]] = 1; path_of[nrows, substr(scoped[t], index(scoped[t], " "))] = 1 }
                 for (f = 6; f < NF; f += 2) { npairs[nrows]++; pair_msg[nrows, npairs[nrows]] = $f; pair_site[nrows, npairs[nrows]] = $(f + 1) }
             }
             next
@@ -922,8 +947,8 @@ for log in "$@"; do
             if (index(SIG, "\037")) { unclean[INST] = 1; next }
             if (index(SIG, "Any { .. }") || LOC ~ /tracing-subscriber-.*sharded\.rs/) next
             if (fork_wrapper(normalize(SIG), LOC)) next
-            match_rows(normalize(SIG), LOC, INST)
-            if (cross_hit || novel_pieces != "") { unknown_of[INST] = unknown_of[INST] LOC "\t" normalize(SIG) "\n" }
+            match_rows(normalize(SIG), LOC, INST, NAME)
+            if (cross_hit || other_hit || novel_pieces != "") { unknown_of[INST] = unknown_of[INST] LOC "\t" normalize(SIG) "\n" }
             for (h = 1; h <= nhits; h++) {
                 if (!((INST, HIT[h]) in inst_hit)) inst_rows[INST]++
                 inst_hit[INST, HIT[h]] = 1; inst_known[INST] = 1
@@ -959,8 +984,8 @@ for log in "$@"; do
             if (LOC == "nextest" && INST != "" && index(SIG, "TIMEOUT: ") == 1) {
                 if ((timeout_of = timeout_row(INST))) {
                     replay_case = ""
-                    match_rows(normalize(sig), loc, INST)
-                    if (nhits || cross_hit) timeout_of = 0
+                    match_rows(normalize(sig), loc, INST, NAME)
+                    if (nhits || cross_hit || other_hit) timeout_of = 0
                 }
                 if (!timeout_of) {
                     if (SIG in timeout_novel) next
@@ -1000,7 +1025,7 @@ for log in "$@"; do
                 class = "collateral:fork-wrapper"
                 collateral++
             } else {
-                match_rows(norm, loc, INST)
+                match_rows(norm, loc, INST, NAME)
                 if (cross_hit) {
                     print "[known-reds] FAIL: cross-family match: " key[cross_hit] " at " loc
                     print "             The row" q "s wording matched, but it asserts from"
@@ -1019,6 +1044,15 @@ for log in "$@"; do
                     printf "%s", novel_pieces >>novel_out
                     novel++
                     if (loc == "nextest" && index(sig, "TIMEOUT: ") == 1 && !(INST in panicked)) stopped_tests++
+                } else if (other_hit) {
+                    owner_of = INST != "" ? INST : NAME != "" ? "libtest test " NAME : "no test the log proves"
+                    sub(/^[0-9]+\/(\[[0-9]+\/[0-9]+\] )?/, "", owner_of)
+                    print "[known-reds] FAIL: known text in another test: " key[other_hit] " in " owner_of
+                    print "             The row" q "s wording and site matched, but the row names other tests."
+                    print "             A known text in a test the row does not name is new until a"
+                    print "             person or main has judged it (bug-gap-triage)."
+                    class = "known-text-other-test:" key[other_hit]
+                    other++
                 } else if (replay_case != "" && !(nhits == 1 && HIT[1] == row_index(declared_row))) {
                     class = "novel"
                     matched_rows = ""
@@ -1046,9 +1080,10 @@ for log in "$@"; do
                 print "     different bug than the one that actually failed the run) --"
                 for (t = 1; t <= ntail; t++) print "  " tail[t]
             }
-            print novel + 0, matched + 0, cross + 0, collateral + 0, green_declared + 0, stopped_tests + 0 >counts_out
+            print novel + 0, matched + 0, cross + 0, collateral + 0, green_declared + 0, stopped_tests + 0, other + 0 >counts_out
         }' q="'" novel_out="$work/novel" hits_out="$work/hits" counts_out="$work/counts" rows_path="$rows" bound_path="$bound" "$bound" "$rows" "$sigs" "$sigs"
-    read -r log_novel log_matched log_cross log_collateral log_green_declared log_stopped <"$work/counts"
+    read -r log_novel log_matched log_cross log_collateral log_green_declared log_stopped log_other <"$work/counts"
+    other=$((other + log_other))
     novel=$((novel + log_novel))
     stopped=$((stopped + log_stopped))
     matched=$((matched + log_matched))
@@ -1101,6 +1136,10 @@ if [ "$cross" -ne 0 ]; then
     echo "             That is a new failure wearing a known red's words until a"
     echo "             log proves the same root cause is re-raised there."
     exit 1
+fi
+if [ "$other" -ne 0 ]; then
+    echo "[known-reds] FAIL: $other known-red text(s) in a test the row does not name — see above."
+    [ "$novel" -ne 0 ] || exit 1
 fi
 if [ "$novel" -ne 0 ]; then
     echo "[known-reds] FAIL: $novel novel panic(s), $matched known-red panic(s), $collateral collateral (ignored)."

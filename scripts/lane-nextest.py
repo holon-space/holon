@@ -52,7 +52,7 @@ NOT_RED = re.compile(f"^(?:{label_pattern(RETRY_PREFIX)})?(?:{'|'.join(map(label
 END_OF_RUN = at_column_start([SUMMARY_WORD, *CANCEL_WORDS])
 CANCELLED = at_column_start(CANCEL_WORDS)
 # The classifier's line of a signature that no known-reds row covers: the run's first signature, or a later one.
-NOVEL = re.compile(r"^(?:PRIMARY: |  )(\[(?:novel|cross-family:).*)")
+NOVEL = re.compile(r"^(?:PRIMARY: |  )(\[(?:novel|cross-family:|known-text-other-test:).*)")
 # nextest's exit code when some tests failed; a cancelled run exits with it too, so `run` also reads the cancel line.
 TEST_RUN_FAILED = 100
 

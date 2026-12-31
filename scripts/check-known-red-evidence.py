@@ -11,7 +11,9 @@ with the workspace that held it.
   check-known-red-evidence.py --self-check        prove each rule fails a bad citation
   check-known-red-evidence.py --rows REGISTRY.md  print the `known-red` rows the classifier
                                                   reads, one per line: key, pattern, site,
-                                                  companions, the test units joined by `,`, then a payload and a site field
+                                                  companions, the test units joined by `,` (those of its
+                                                  `; tests` clause, its Signature and Evidence cells and the
+                                                  `Test | Registry key` table), then a payload and a site field
                                                   per collateral pair (separated by \x1f, so
                                                   an empty cell stays a field)
   check-known-red-evidence.py --bound            print the row keys some hand-authored case names, one per line
@@ -84,6 +86,8 @@ QUOTES = re.compile(r"\s+quotes\s+$")
 COMPANION = re.compile(r"inv-[a-z0-9-]+(/([a-z0-9_]+|\*))?")
 COMPANIONS_CELL = re.compile(r"(?P<ids>—|`[^`]+`)(?:; tests `(?P<tests>[^`]+)`)?(?P<pairs>(?:; collateral `[^`]+` at `[^`]+`)*)")
 TEST_ID = re.compile(r"[^\s,]+ [^\s,]+")
+# A nextest unit as prose names it: `<crate>[::<binary>] <test path>` of a workspace crate.
+NAMED_UNIT = re.compile(r"holon[a-z0-9-]*(::[a-z0-9_]+)? [A-Za-z_][A-Za-z0-9_]*(::[A-Za-z0-9_]+)*")
 COLLATERAL_PAIR = re.compile(r"; collateral `([^`]+)` at `([^`]+)`")
 TEST_TABLE_HEADER = ["Test", "Registry key"]
 
@@ -468,10 +472,26 @@ def print_rows(registry):
         print(f"[known-red-evidence] {registry.name}:{lineno} [{key}] {error}", file=sys.stderr)
     if errors:
         return 1
+    named = named_tests(registry)
     for _, key, status, pattern, site, companions, tests, collateral in rows:
         if status == "known-red":
+            tests = sorted(set(tests) | named.get(key, set()))
             print("\x1f".join([key, pattern, site, " ".join(companions), ",".join(tests), *(f for pair in collateral for f in pair)]))
     return 0
+
+
+def named_tests(registry):
+    """The nextest units each row names: in its `Signature` or `Evidence` cell as a whole code span, and in the
+    `Test | Registry key` table."""
+    named = {}
+    for _, header, cells in known_reds_table.table_rows(registry.read_text()):
+        if header is None:
+            continue
+        row = known_reds_table.registry_row(header, cells)
+        named[row["Key"]] = {c for column in known_reds_table.PROSE for _, _, c in code_spans(row[column]) if NAMED_UNIT.fullmatch(c)}
+    for _, test, key in test_rows(registry):
+        named.setdefault(key, set()).add(test)
+    return named
 
 
 def print_bound():

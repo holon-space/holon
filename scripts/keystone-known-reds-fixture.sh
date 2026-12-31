@@ -334,6 +334,7 @@ thread 'quick_open_returns_focus_windowed::a_second_keystroke_into_a_fresh_slot_
 assertion `left == right` failed: the newborn must carry the characters in typed order — "ba" means the second keystroke was inserted at caret 0 instead of after the first; got [("block:c0543f46-5d29-4e27-adb9-3bb6aea0f7d7", "b")]
   left: "b"
  right: "ab"
+test quick_open_returns_focus_windowed::a_second_keystroke_into_a_fresh_slot_appends_rather_than_prepends ... FAILED
 EOF
 expect_outcome quick-open-fresh-slot-first-key-lost 0 '^PRIMARY: \[known-red:windowed-quick-open-fresh-slot-first-key-lost\] .* @ frontends/gpui/tests/quick_open_returns_focus_windowed\.rs:782:5: ' \
     "$work/quick-open-fresh-slot-first-key-lost.log"
@@ -711,12 +712,12 @@ expect_outcome cut-paste-dup/carried 0 '^PRIMARY: \[known-red:cut-paste-duplicat
 # reaches: a registered windowed red stays a pass-with-note, a headless run that
 # never disclosed its sample is a failure, and so is a disclosed breach.
 cat >"$work/windowed-known-red.log" <<'EOF'
-    FAIL [  31.004s] (1/19) holon-gpui::main gpui_composed_windowed_loop::general_e2e_composed_pbt_windowed
+        FAIL [  31.004s] (1/19) holon-gpui::main gpui_composed_windowed_loop::general_e2e_composed_pbt_windowed
   stderr ───
     thread 'gpui_composed_windowed_loop::general_e2e_composed_pbt_windowed' (2) panicked at crates/holon-gpui/tests/gpui_composed_windowed_loop.rs:120:9:
     [SplitBlock/keystroke] cannot place the caret on block:abc — editable surface not projected by this driver
      Summary [  31.004s] 19 tests run: 18 passed, 1 failed, 0 skipped
-    FAIL [  31.004s] (1/19) holon-gpui::main gpui_composed_windowed_loop::general_e2e_composed_pbt_windowed
+        FAIL [  31.004s] (1/19) holon-gpui::main gpui_composed_windowed_loop::general_e2e_composed_pbt_windowed
 EOF
 expect_outcome windowed-known-red-discloses-no-sample 0 '^\[known-reds\] PASS-WITH-NOTE: 1 known-red' \
     "$work/windowed-known-red.log"

@@ -54,11 +54,12 @@ def evidence_logs(repo, key):
 
 
 def attributed_location(classifier, work, key, text):
-    """The location the classifier prints for a hit on `key` in `text`, or None."""
+    """The location the classifier prints for a hit on `key` in `text`, or None. A hit in a test the row does not
+    name counts: an excerpt often lacks the lines that prove its test, and the anchor does not depend on the test."""
     log = work / "evidence.log"
     log.write_text(text)
     out = subprocess.run([str(classifier), str(log)], capture_output=True, text=True).stdout
-    found = re.search(rf"^(?:PRIMARY: )?\[known-red:{re.escape(key)}\] \S+ @ (\S+?:\d+:\d+): ", out, re.M)
+    found = re.search(rf"^(?:PRIMARY: )?\[(?:known-red|known-text-other-test):{re.escape(key)}\] \S+ @ (\S+?:\d+:\d+): ", out, re.M)
     return found.group(1) if found else None
 
 

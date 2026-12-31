@@ -29,6 +29,9 @@ MUTANTS = [
     ("site-anchor-inverted", 'if (site[i] == "" || loc ~ site[i])', 'if (site[i] == "" || loc !~ site[i])'),
     ("name-boundary-inverted", 'substr(t, p, 1) !~ /[A-Za-z0-9_:-]/ || substr(t, p, 5) == "test "', 'substr(t, p, 1) ~ /[A-Za-z0-9_:-]/ || substr(t, p, 5) == "test "'),
     ("note-line-lost", 'echo "[known-reds] PASS-WITH-NOTE:', 'echo "[known-reds] PASS:'),
+    ("test-not-compared", "if (covers(i, inst, name))", "if (1)"),
+    ("other-test-counts-green", '[ "$novel" -ne 0 ] || exit 1', '[ "$novel" -ne 0 ] || :'),
+    ("module-not-covered", "u = substr(u, 1, RSTART - 1)", "return 0"),
 ]
 
 

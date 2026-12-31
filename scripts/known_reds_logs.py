@@ -1464,8 +1464,9 @@ def timeout_examples():
         ("timeout-of-a-keystone-shrink-on-its-row", timeout_log(SHRINK_UNIT, [shrink] * 4) + SAMPLE_OK, 0, pass_note % 4),
         ("timeout-without-a-panic", timeout_log(STABLE_ID_UNIT, []), 1, r"^\[known-reds\] FAIL: 1 novel panic[(]s[)], 0 known-red"),
         ("timeout-beside-an-unmatched-panic", timeout_log(STABLE_ID_UNIT, [cycle, novel]), 1, r"^\[known-reds\] FAIL: 2 novel panic[(]s[)], 1 known-red"),
-        ("timeout-beside-panics-of-two-rows", timeout_log(STABLE_ID_UNIT, [cycle, shrink]), 1, r"^\[known-reds\] FAIL: 1 novel panic[(]s[)], 2 known-red"),
-        ("timeout-beside-another-tests-row-panic", timeout_log(STABLE_ID_UNIT, [], (SHRINK_UNIT, "FAIL", [shrink])), 1,
+        ("timeout-beside-panics-of-two-rows", timeout_log(STABLE_ID_UNIT, [cycle, known]), 1, r"^\[known-reds\] FAIL: 1 novel panic[(]s[)], 2 known-red"),
+        # One run has one binary: the shrink row names the keystone's unit, so the keystone comes first.
+        ("timeout-beside-another-tests-row-panic", render_captured((SHRINK_UNIT, "FAIL", [shrink]), (STABLE_ID_UNIT, "TIMEOUT", [])), 1,
          r"^\[known-reds\] FAIL: 1 novel panic[(]s[)], 1 known-red"),
         # A row of its own for the timeout line keeps its verdict; the panics beside it are matched as usual.
         ("timeout-with-a-row-of-its-own-beside-another-rows-panics",
