@@ -121,6 +121,31 @@ pub fn todo_keyword_set_strategy() -> impl Strategy<Value = TodoKeywordSet> {
     })
 }
 
+/// `content` with one ASCII lower-case letter changed to another one: a whole
+/// value that keeps the other letters of the word, so a write word by word and
+/// a write of only the changed letters merge in a different way.
+pub fn one_letter_rewritten(content: &str) -> BoxedStrategy<String> {
+    let letters: Vec<usize> = content
+        .char_indices()
+        .filter(|(_, c)| c.is_ascii_lowercase())
+        .map(|(at, _)| at)
+        .collect();
+    assert!(
+        !letters.is_empty(),
+        "one_letter_rewritten needs a lower-case letter in {content:?}"
+    );
+    let content = content.to_string();
+    (proptest::sample::select(letters), 1u8..26)
+        .prop_map(move |(at, shift)| {
+            let old = content.as_bytes()[at];
+            let new = char::from(b'a' + (old - b'a' + shift) % 26);
+            let mut written = content.clone();
+            written.replace_range(at..at + 1, new.encode_utf8(&mut [0; 4]));
+            written
+        })
+        .boxed()
+}
+
 /// Phase 3 extended-generation toggle (`HOLON_PBT_EXTENDED_GEN=1`).
 ///
 /// Default generators are deliberately ASCII-only and non-empty, which hides
