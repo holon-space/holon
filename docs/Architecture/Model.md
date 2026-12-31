@@ -519,6 +519,11 @@ for "the user moved the caret": clicking the row the seat already chose changes
 nothing. Readers that need the user's own intent take
 [`CaretPlacement::UserPlacement`] and its counter instead.
 
+The answer to a split or a join moves the caret only if the person has not moved
+since the operation was sent, and no later operation was answered before it.
+`UiState::person_moves` counts these moves, navigations of `main` included; the
+rule stands in `apply_structural_focus` (`crates/holon-frontend/src/reactive.rs`).
+
 ## Offline (future) — where it plugs in
 
 Command sourcing is *intentional early design*, not dead code. When offline
