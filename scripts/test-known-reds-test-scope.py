@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Property check of scripts/keystone-known-reds.sh: a known-red row that names tests covers its panic only in
 those tests. A row names a test as a nextest unit `<binary id> <test name>`: in its `; tests` clause (Companions
-cell), as a whole code span of its Signature or Evidence cell, or in the `Test | Registry key` table. A panic of a
-row that names no test is known in every test.
+cell), as a whole code span of its Signature or Evidence cell, or in the `Test | Registry key` table. A row that
+names a module as such a unit covers the tests of it whose function names are code spans of the same two cells. A
+panic of a row that names no test is known in every test.
 
 Each case draws rows and a failed run, and the classifier owes each panic one of three answers:
 - `known-red:<key>`: in a nextest unit the row names, or in a libtest section on the thread of a test whose test
@@ -28,13 +29,14 @@ CLASSIFIER = Path(os.environ.get("CLASSIFIER", Path(__file__).resolve().parent /
 REPO = CLASSIFIER.parent.parent
 SITE = "crates/x.rs:1:1"
 PLACES = ("tests", "signature", "evidence", "table")
-# `s` is a module: a row that names it covers its tests.
+# `s` is a module: a row that names it covers those of its tests whose function name it names too.
 UNITS = [f"{b} {t}" for b in ("holon-a::main", "holon-b::main", "holon-a") for t in ("s::t1", "s::t2", "u::t3", "s::t1_more", "outer::s::t1", "s")]
+FUNCTIONS = ("t1", "t2", "t3", "t1_more")
 TABLE_HEADER = "| Test | Registry key |\n| --- | --- |\n"
 
 
 def row_line(r, named):
-    """Registry row `r`; `named` maps each unit it names to the place that names it."""
+    """Registry row `r`; `named` maps each unit and each function it names to the place that names it."""
     span = lambda place: " ".join(f"`{u}`" for u, p in named.items() if p == place)
     scope = [u for u, p in named.items() if p == "tests"]
     companions = f"—; tests `{', '.join(scope)}`" if scope else "—"
@@ -80,10 +82,11 @@ def render(tests):
     return text, msgs
 
 
-def modules(path):
-    """`path` and each module it lies in."""
-    parts = path.split("::")
-    return {"::".join(parts[:i]) for i in range(1, len(parts) + 1)}
+def names(named, path):
+    """The units of `named` that name the test `path`: as a whole, or its module beside its function."""
+    module, _, function = path.rpartition("::")
+    units = [u.split() for u in named if " " in u]
+    return {b for b, p in units if p == path or (p == module and function in named)}
 
 
 def owed(rows, tests):
@@ -96,8 +99,8 @@ def owed(rows, tests):
                 continue
             named = rows[p]
             binary, path = unit.split()
-            known = (not named or (form == "nextest" and any(f"{binary} {m}" in named for m in modules(path)))
-                     or (form == "libtest" and modules(path) & {u.split()[-1] for u in named}))
+            known = (not any(" " in u for u in named) or (form == "nextest" and binary in names(named, path))
+                     or (form == "libtest" and names(named, path)))
             out.append(f"{'known-red' if known else 'known-text-other-test'}:scoped-row-{p}")
     return out
 
@@ -148,6 +151,8 @@ def draw(rng):
                     continue
                 table_free.remove(u)
             named[u] = place
+        for f in rng.sample(FUNCTIONS, rng.choice([0, 1, 2])):
+            named[f] = rng.choice(["signature", "evidence"])
         rows.append(named)
     tests = []
     for unit in rng.sample(UNITS, rng.randint(1, 4)):
@@ -165,8 +170,11 @@ EXAMPLES = [
     ("name that only ends with the named test", [{NAMED: "tests"}], [("holon-a::main outer::s::t1", "nextest", [0])]),
     ("named binary differs", [{NAMED: "tests"}], [("holon-b::main s::t1", "nextest", [0])]),
     ("libtest section, the named test's thread", [{NAMED: "tests"}], [(NAMED, "libtest", [0])]),
-    ("named module, panic in a test of it", [{"holon-a::main s": "signature"}], [(NAMED, "nextest", [0]), ("holon-a::main s::t1_more", "libtest", [0])]),
-    ("named module, panic in another module", [{"holon-a::main s": "signature"}], [("holon-a::main u::t3", "nextest", [0])]),
+    ("named module and function, panic in it", [{"holon-a::main s": "signature", "t1": "evidence"}], [(NAMED, "nextest", [0]), (NAMED, "libtest", [0])]),
+    ("named module and function, panic in another test of the module", [{"holon-a::main s": "signature", "t1": "signature"}], [(OTHER, "nextest", [0])]),
+    ("named module and function, panic in that function of another module", [{"holon-a::main s": "signature", "t3": "signature"}], [("holon-a::main u::t3", "nextest", [0])]),
+    ("named module without a function", [{"holon-a::main s": "signature"}], [(NAMED, "nextest", [0])]),
+    ("named function without a unit", [{"t1": "signature"}], [(OTHER, "nextest", [0])]),
     ("libtest section, another test's thread", [{NAMED: "tests"}], [(OTHER, "libtest", [0])]),
     ("libtest section, a worker thread", [{NAMED: "tests"}], [(NAMED, "worker", [0])]),
     ("row without tests, panic in any test", [{}], [(OTHER, "nextest", [0])]),

@@ -13,7 +13,9 @@ with the workspace that held it.
                                                   reads, one per line: key, pattern, site,
                                                   companions, the test units joined by `,` (those of its
                                                   `; tests` clause, its Signature and Evidence cells and the
-                                                  `Test | Registry key` table), then a payload and a site field
+                                                  `Test | Registry key` table; also each of them joined with each
+                                                  function name of the two cells, for a unit that is a module),
+                                                  then a payload and a site field
                                                   per collateral pair (separated by \x1f, so
                                                   an empty cell stays a field)
   check-known-red-evidence.py --bound            print the row keys some hand-authored case names, one per line
@@ -88,6 +90,7 @@ COMPANIONS_CELL = re.compile(r"(?P<ids>—|`[^`]+`)(?:; tests `(?P<tests>[^`]+)`
 TEST_ID = re.compile(r"[^\s,]+ [^\s,]+")
 # A nextest unit as prose names it: `<crate>[::<binary>] <test path>` of a workspace crate.
 NAMED_UNIT = re.compile(r"holon[a-z0-9-]*(::[a-z0-9_]+)? [A-Za-z_][A-Za-z0-9_]*(::[A-Za-z0-9_]+)*")
+NAMED_FUNCTION = re.compile(r"[a-z_][a-z0-9_]*")
 COLLATERAL_PAIR = re.compile(r"; collateral `([^`]+)` at `([^`]+)`")
 TEST_TABLE_HEADER = ["Test", "Registry key"]
 
@@ -472,26 +475,29 @@ def print_rows(registry):
         print(f"[known-red-evidence] {registry.name}:{lineno} [{key}] {error}", file=sys.stderr)
     if errors:
         return 1
-    named = named_tests(registry)
+    named, functions = named_tests(registry)
     for _, key, status, pattern, site, companions, tests, collateral in rows:
         if status == "known-red":
-            tests = sorted(set(tests) | named.get(key, set()))
+            units = set(tests) | named[key]
+            tests = sorted(units | {f"{u}::{f}" for u in units for f in functions[key]})
             print("\x1f".join([key, pattern, site, " ".join(companions), ",".join(tests), *(f for pair in collateral for f in pair)]))
     return 0
 
 
 def named_tests(registry):
-    """The nextest units each row names: in its `Signature` or `Evidence` cell as a whole code span, and in the
-    `Test | Registry key` table."""
-    named = {}
+    """Two maps by row key. The nextest units the row names: in its `Signature` or `Evidence` cell as a whole code
+    span, and in the `Test | Registry key` table. The code spans of the two cells that can be a function name."""
+    named, functions = {}, {}
     for _, header, cells in known_reds_table.table_rows(registry.read_text()):
         if header is None:
             continue
         row = known_reds_table.registry_row(header, cells)
-        named[row["Key"]] = {c for column in known_reds_table.PROSE for _, _, c in code_spans(row[column]) if NAMED_UNIT.fullmatch(c)}
+        spans = {c for column in known_reds_table.PROSE for _, _, c in code_spans(row[column])}
+        named[row["Key"]] = set(filter(NAMED_UNIT.fullmatch, spans))
+        functions[row["Key"]] = set(filter(NAMED_FUNCTION.fullmatch, spans))
     for _, test, key in test_rows(registry):
-        named.setdefault(key, set()).add(test)
-    return named
+        named[key].add(test)
+    return named, functions
 
 
 def print_bound():

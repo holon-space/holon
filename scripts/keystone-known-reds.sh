@@ -50,7 +50,11 @@
 #           Also KNOWN TEXT IN ANOTHER TEST: a row that names tests (in its
 #           `; tests` clause, its Signature or Evidence cell, or the `Test |
 #           Registry key` table) matched in a test it does not name, or where
-#           the log proves no test. A row that names no test covers every test.
+#           the log proves no test. A row that names a module covers the tests
+#           of it whose function names stand in the same two cells. A row that
+#           names no test covers every test.
+#           A libtest section does not name its crate, so there a row covers its
+#           test path in every binary; `cargo nextest list` shows shared paths.
 # Exit 2  — usage error, missing registry, or a command this script runs
 #           failed: the log is not classified, and stderr names the command.
 # Exit 3  — at least one log admits no verdict: INDETERMINATE (empty, or
@@ -835,22 +839,13 @@ for log in "$@"; do
         # Whether row `i` covers the test instance `inst`, or else the libtest test
         # `name`: a row without tests covers every test, a row with tests only a
         # proven owner whose unit it names, or a libtest test whose name is the test
-        # path of one of them. A named unit also covers the tests of the module it
-        # names. A hand-authored replay case names its row itself.
+        # path of one of them. A hand-authored replay case names its row itself.
         function covers(i, inst, name,    u) {
             if (ntests[i] == 0 || replay_case != "") return 1
-            if (inst == "") return name != "" && named_in(i, " " name, path_of)
+            if (inst == "") return name != "" && (i SUBSEP " " name) in path_of
             u = inst
             sub(/^[0-9]+\/(\[[0-9]+\/[0-9]+\] )?/, "", u)
-            return named_in(i, u, test_of)
-        }
-        # Whether `tests` holds row `i` with `u` (`<binary> <path>` or ` <path>`) or a module of its path.
-        function named_in(i, u, tests) {
-            while (!((i SUBSEP u) in tests)) {
-                if (!match(u, /::[A-Za-z0-9_]+$/) || !index(substr(u, 1, RSTART), " ")) return 0
-                u = substr(u, 1, RSTART - 1)
-            }
-            return 1
+            return (i SUBSEP u) in test_of
         }
         # Matches the violations of `norm` at `loc` in instance `inst` (libtest test `name`) against the rows:
         # sets HIT[1..nhits], cross_hit, other_hit (a row whose wording and site match a violation in a test
