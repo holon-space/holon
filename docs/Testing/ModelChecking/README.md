@@ -22,6 +22,7 @@ How model checking, the Petri-net executor and the tests fit together:
 | `FileParent.tla` | Lines with a parent, in two page files |
 | `FilePages.tla` | Whole files: which file has which page, lost events, and when a page may be deleted |
 | `FileOpenGone.tla` | An open write of a page whose file is not at its path any more |
+| `FileWaitBack.tla` | A write that waits for the file of another page, which goes and comes back with the same text |
 | `SettleWake.tla` | A windowed settle that waits on `UiWatermark::changed` |
 | `BlockCarriers.tla` | Devices that sync Loro batches and create one block id offline: the import path, the carrier merge step and delete; see [ModelVerification.md](ModelVerification.md#block-carriers-after-sync) |
 | `PeerHeal.tla` | A failed push to a peer and its later retry: today's forgotten push, the heal loop of [DeviceSyncReach.md](../../Architecture/DeviceSyncReach.md), and a planted bug |

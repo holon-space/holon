@@ -416,6 +416,9 @@ FILE_SYNC_REDS = {
     "FileSlot_takeNoW6": ("INVARIANT", "NoHalfLine", "W6 = FALSE"),
     "FileSlot_takeNoW7": ("INVARIANT", "NoLoss", "W7 = FALSE"),
     "FileSlot_takeNoW8": ("INVARIANT", "NoLoss", "W8 = FALSE"),
+    "FileWaitBack_m2s0noGoneCounts": ("INVARIANT", "OneCopy", "GoneCounts = FALSE"),
+    "FileWaitBack_m2s0noJobTells": ("INVARIANT", "FewWrites", "JobTells = FALSE"),
+    "FileWaitBack_m2s0noLookWins": ("INVARIANT", "SeesTheDisk", "LookWins = FALSE"),
 }
 # the same bounds with all rules on -> the properties that hold
 FILE_SYNC_HOLDS = {
@@ -467,6 +470,8 @@ FILE_SYNC_HOLDS = {
     "FileSlot_go220": {"INVARIANT": "NoLoss NothingWaits NoHalfLine NoNeedlessCopy", "PROPERTY": "NoComeBack"},
     "FileSlot_takeOn110": {"INVARIANT": "NoLoss NothingWaits NoHalfLine NoNeedlessCopy", "PROPERTY": "NoComeBack"},
     "FileSlot_takeOn111": {"INVARIANT": "NoLoss NothingWaits NoHalfLine NoNeedlessCopy", "PROPERTY": "NoComeBack"},
+    "FileWaitBack_m2s1": {"INVARIANT": "LinesShown OneCopy SeesTheDisk FewWrites", "PROPERTY": "Rests"},
+    "FileWaitBack_m4s2": {"INVARIANT": "LinesShown OneCopy SeesTheDisk FewWrites", "PROPERTY": "Rests"},
 }
 WORK_RUNTIME |= {config: {prop: (kind, True, f"violated with {rule}")} for config, (kind, prop, rule) in FILE_SYNC_REDS.items()}
 WORK_RUNTIME |= {config: {prop: (kind, False, "property") for kind, props in kinds.items() for prop in props.split()}
