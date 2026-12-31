@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -21,6 +22,7 @@ use futures_signals::signal::SignalExt;
 use futures_signals::signal_vec::VecDiff;
 use holon_api::EntityUri;
 use holon_frontend::ReactiveViewModel;
+use holon_frontend::reactive_view::ReactiveView;
 
 #[derive(Clone)]
 struct Gate {
@@ -354,6 +356,24 @@ pub(crate) fn note_panel_built() {
 /// drawing of the window's root.
 pub fn take_panels_built() -> usize {
     std::mem::take(&mut PANELS_BUILT.lock().unwrap())
+}
+
+static NESTED_VIEWS: LazyLock<Mutex<HashMap<String, Vec<Weak<ReactiveView>>>>> =
+    LazyLock::new(Default::default);
+
+pub(crate) fn note_nested_views(block: &str, views: &[Arc<ReactiveView>]) {
+    NESTED_VIEWS.lock().unwrap().insert(
+        block.to_string(),
+        views.iter().map(Arc::downgrade).collect(),
+    );
+}
+
+/// The collections that the shell of `block` draws itself.
+pub fn nested_views(block: &str) -> Vec<Arc<ReactiveView>> {
+    NESTED_VIEWS.lock().unwrap()[block]
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect()
 }
 
 static REFRESH_DRAWINGS: Mutex<usize> = Mutex::new(0);

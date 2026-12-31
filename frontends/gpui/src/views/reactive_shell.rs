@@ -704,6 +704,10 @@ impl ReactiveShell {
         };
         let mut views: Vec<Arc<ReactiveView>> = Vec::new();
         walk_for_collections(tree, &mut views);
+        #[cfg(feature = "pbt")]
+        if let Some(block) = &self.block_id {
+            crate::bridge_hold::note_nested_views(block, &views);
+        }
         for view in views {
             let mut stream = {
                 use futures_signals::signal_vec::SignalVecExt;
