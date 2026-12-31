@@ -121,6 +121,31 @@ fn change_tree(obs: &mut Obs, change: impl FnOnce(&mut Vec<serde_json::Value>)) 
     }
 }
 
+const TOP: &str = "parent=sentinel:no_parent order=Some(\"";
+
+fn top_pages(obs: &mut Obs) -> impl Iterator<Item = String> {
+    let mut rows = obs.items_mut("block_row").clone();
+    rows.retain(|_, row| row.starts_with(TOP));
+    rows.into_keys()
+}
+
+/// Gives a top page this place, in its row and in the tree. The page
+/// `__default__` is not in the tree.
+fn place_top_page(obs: &mut Obs, id: &str, place: &str) {
+    let row = obs.items_mut("block_row").get_mut(id).expect("the row");
+    let shown = row.strip_prefix(TOP).expect("a top page");
+    let (_, rest) = shown.split_once('"').expect("the end of the place");
+    *row = format!("{TOP}{place}\"{rest}");
+    change_tree(obs, |pages| {
+        let is_it = |page: &&mut serde_json::Value| {
+            page["meta"]["id"].as_str() == id.strip_prefix("block:")
+        };
+        if let Some(page) = pages.iter_mut().find(is_it) {
+            page["fractional_index"] = place.into();
+        }
+    });
+}
+
 fn lines_of(page: &mut serde_json::Value) -> &mut Vec<serde_json::Value> {
     page["children"].as_array_mut().expect("the lines")
 }
@@ -148,22 +173,8 @@ const PLANTED: [Planted; 9] = [
         change_row(obs, false, "order=Some(\"", "order=Some(\"changed");
     }),
     ("top_page_places[all]", false, |obs| {
-        let place = |row: &String| {
-            let place = row.strip_prefix("parent=sentinel:no_parent order=Some(\"")?;
-            Some(place.split_once('"')?.0.to_string())
-        };
-        let places: Vec<_> = obs
-            .items_mut("block_row")
-            .values()
-            .filter_map(place)
-            .collect();
-        change_row(obs, true, &places[0], &places[1]);
-        change_tree(obs, |pages| {
-            let page = pages
-                .iter_mut()
-                .find(|page| page["fractional_index"] == *places[0]);
-            page.expect("the page of the row")["fractional_index"] = places[1].clone().into();
-        });
+        let id = top_pages(obs).next().expect("a top page");
+        place_top_page(obs, &id, "changed");
     }),
     ("the row of block:", true, |obs| {
         change_tree(obs, |pages| pages[0]["fractional_index"] = "changed".into());
@@ -196,6 +207,14 @@ const PLANTED: [Planted; 9] = [
     }),
 ];
 
+/// Gives all top pages the place "80", as two of them have it in some starts.
+fn share_one_place(obs: &mut Obs) {
+    let ids: Vec<_> = top_pages(obs).collect();
+    for id in ids {
+        place_top_page(obs, &id, "80");
+    }
+}
+
 /// Not drawn: each change is one kind of thing that the free places must not
 /// hide, on a real start of each kind of store.
 #[test]
@@ -207,17 +226,22 @@ fn only_the_places_of_the_top_pages_are_free() {
         if !stores.insert(loro) {
             continue;
         }
-        for (words, _, change) in PLANTED
-            .iter()
-            .filter(|(_, in_a_tree, _)| loro || !in_a_tree)
-        {
-            let mut changed = real.clone();
-            change(&mut changed);
-            let refusal = panic_message(|| {
-                let changed = changed.with_free_places_of_top_pages();
-                assert_obs_eq(&real.with_free_places_of_top_pages(), &changed, "planted");
-            });
-            assert!(refusal.contains(words), "loro {loro}: {words}: {refusal}");
+        let mut shared = real.clone();
+        share_one_place(&mut shared);
+        for real in [&real, &shared] {
+            for (words, _, change) in PLANTED
+                .iter()
+                .filter(|(_, in_a_tree, _)| loro || !in_a_tree)
+            {
+                let mut changed = real.clone();
+                change(&mut changed);
+                assert_ne!(&changed, real, "loro {loro}: {words}: nothing is planted");
+                let refusal = panic_message(|| {
+                    let changed = changed.with_free_places_of_top_pages();
+                    assert_obs_eq(&real.with_free_places_of_top_pages(), &changed, "planted");
+                });
+                assert!(refusal.contains(words), "loro {loro}: {words}: {refusal}");
+            }
         }
         if stores.len() == 2 {
             return;
