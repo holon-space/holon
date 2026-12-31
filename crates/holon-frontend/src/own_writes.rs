@@ -2,7 +2,8 @@
 //! line may do to the editor while they are on their way.
 //!
 //! Rows of one line come in the order of the writes, but a row may be left
-//! out. While a write is open only the last sent text is shown; a foreign row
+//! out, and a row from before the first write may still come after it. While a
+//! write is open only the last sent text is shown; a foreign row
 //! that came meanwhile is held, and once the last write has its answer, one
 //! read of the line from the store says what the editor shows.
 
@@ -17,6 +18,8 @@ static READS: AtomicU64 = AtomicU64::new(0);
 static LAST_ANSWERS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "pbt")]
 static ROWS_HELD: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "pbt")]
+static OPEN: AtomicU64 = AtomicU64::new(0);
 
 /// How many reads all editors of this process asked for.
 #[cfg(feature = "pbt")]
@@ -28,6 +31,12 @@ pub fn reads_asked() -> u64 {
 #[cfg(feature = "pbt")]
 pub fn rows_held() -> u64 {
     ROWS_HELD.load(Ordering::Relaxed)
+}
+
+/// How many writes of all editors of this process wait for their answer.
+#[cfg(feature = "pbt")]
+pub fn writes_open() -> u64 {
+    OPEN.load(Ordering::Relaxed)
 }
 
 /// How many answers of all editors of this process left no write open.
@@ -53,7 +62,8 @@ pub struct ReadTicket(u64);
 
 #[derive(Debug, Default)]
 pub struct OwnWrites {
-    /// Oldest first. After a read, the text read is the last entry.
+    /// Oldest first; the first entry is the text shown before them. After a
+    /// read, the text read is the last entry.
     sent: Vec<String>,
     /// Index in `sent` of the text of the last read.
     read_at: Option<usize>,
@@ -69,8 +79,14 @@ pub struct OwnWrites {
 }
 
 impl OwnWrites {
-    pub fn sent(&mut self, text: String) {
+    /// `shown`: the text of the editor before this key.
+    pub fn sent(&mut self, shown: &str, text: String) {
+        if self.sent.is_empty() {
+            self.sent.push(shown.to_string());
+        }
         self.sent.push(text);
+        #[cfg(feature = "pbt")]
+        OPEN.fetch_add(1, Ordering::Relaxed);
         self.open += 1;
         self.typed += 1;
         self.refused = false;
@@ -86,6 +102,8 @@ impl OwnWrites {
             "an answer came with no write of this editor open"
         );
         self.open -= 1;
+        #[cfg(feature = "pbt")]
+        OPEN.fetch_sub(1, Ordering::Relaxed);
         self.refused |= !accepted;
         #[cfg(feature = "pbt")]
         {
@@ -179,7 +197,8 @@ mod tests {
     proptest! {
         /// No read while a write is open, at most one read per last answer.
         /// Rows of own texts, also with the end blanks cut, are never held and
-        /// ask no read; a row of an earlier text is dropped. A foreign row that
+        /// ask no read; a row of an earlier text, or of the text shown before
+        /// the first of them, is dropped. A foreign row that
         /// came while a write was open, a read was on its way or a write was
         /// refused asks exactly one read at the next last accepted answer; a
         /// read is shown only when no key came after its last answer.
@@ -202,15 +221,23 @@ mod tests {
             let mut reading = false;
             let mut foreign_held = false;
             let (mut reads, mut last_answers) = (0usize, 0usize);
-            // Sent texts whose rows may still come.
+            // The text shown before the first of them, then the sent texts,
+            // whose rows may still come.
             let mut coming: Vec<String> = Vec::new();
+            let mut shown = String::new();
+            // The text of the last shown read while it is in `coming`.
+            let mut read_text: Option<String> = None;
             for step in steps {
                 match step {
                     Step::Send(blank) => {
                         keys += 1;
                         let text = if blank { format!("t{keys} ") } else { format!("t{keys}") };
-                        own.sent(text.clone());
-                        coming.push(text);
+                        own.sent(&shown, text.clone());
+                        if coming.is_empty() {
+                            coming.push(shown.clone());
+                        }
+                        coming.push(text.clone());
+                        shown = text;
                         open += 1;
                         refused = false;
                         foreign_held |= reading;
@@ -227,6 +254,13 @@ mod tests {
                         prop_assert!(reads <= last_answers, "{} reads for {} last answers", reads, last_answers);
                         prop_assert_eq!(asked.is_some(), wanted, "a read iff a foreign row waits");
                         if wanted {
+                            // The read asked forgets what came up to the last read.
+                            if let Some(at) = read_text
+                                .take()
+                                .and_then(|r| coming.iter().position(|c| *c == r))
+                            {
+                                coming.drain(..=at);
+                            }
                             foreign_held = false;
                             reading = true;
                             ticket = asked;
@@ -235,11 +269,14 @@ mod tests {
                     Step::Answer(_) => {}
                     Step::Read(n) => {
                         if let Some(t) = ticket.take() {
-                            let shown = own.read(t, &format!("r{n}"));
-                            prop_assert_eq!(shown, reading, "a read is shown iff no key came since");
-                            if shown {
+                            let text = format!("r{n}");
+                            let read = own.read(t, &text);
+                            prop_assert_eq!(read, reading, "a read is shown iff no key came since");
+                            if read {
                                 reading = false;
-                                coming.clear();
+                                coming = vec![text.clone()];
+                                read_text = Some(text.clone());
+                                shown = text;
                             }
                         }
                     }
@@ -257,19 +294,36 @@ mod tests {
                         if at + 1 == coming.len() {
                             prop_assert_eq!(verdict, RowVerdict::Show, "the row of the last text {:?}", row);
                             coming.drain(..at);
+                            if read_text.as_ref() == coming.last() {
+                                read_text = None;
+                            }
+                            shown = row;
                         } else {
                             prop_assert_eq!(verdict, RowVerdict::Drop, "the row of an earlier text {:?}", row);
+                            if read_text
+                                .as_ref()
+                                .is_some_and(|r| coming[..=at].contains(r))
+                            {
+                                read_text = None;
+                            }
                             coming.drain(..=at);
                         }
                     }
                     Step::Foreign(n) => {
-                        let verdict = own.row(&format!("f{n}"));
+                        let text = format!("f{n}");
+                        // The text shown before the first key: a row of it.
+                        if coming.contains(&text) {
+                            continue;
+                        }
+                        let verdict = own.row(&text);
                         if open > 0 || reading || refused {
                             prop_assert_eq!(verdict, RowVerdict::Hold);
                             foreign_held = true;
                         } else {
                             prop_assert_eq!(verdict, RowVerdict::Show);
                             coming.clear();
+                            read_text = None;
+                            shown = text;
                         }
                     }
                 }

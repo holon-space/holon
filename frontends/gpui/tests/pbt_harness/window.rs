@@ -430,6 +430,8 @@ pub(crate) fn run_part<T: std::fmt::Debug>(
     check: impl Fn(&T) -> Result<(), TestCaseError>,
 ) {
     let mut reds = Vec::new();
+    // Drawn cases alone need not reach each situation.
+    let judged_each = !examples.is_empty();
     for (i, example) in examples.into_iter().enumerate() {
         match check(&example) {
             Ok(()) => eprintln!("[case ok] {part}: {i} {example:?}"),
@@ -458,7 +460,9 @@ pub(crate) fn run_part<T: std::fmt::Debug>(
         reds.len(),
         reds.join("\n")
     );
-    counts.assert_each(part);
+    if judged_each {
+        counts.assert_each(part);
+    }
 }
 
 /// How many cases judged each situation; a situation no case reached fails

@@ -1407,6 +1407,7 @@ pub fn dispatch_text_change(
     let block = vm.handler.context_id();
     let key = key_event_span("text", block.as_ref().map(|b| b.as_str()));
     let sent = key.in_scope(|| -> Result<Option<(holon_api::EntityUri, _)>> {
+        let shown = vm.buffer().to_string();
         let Some(intent) = vm.apply_local_edit(text)? else {
             return Ok(None);
         };
@@ -1419,7 +1420,7 @@ pub fn dispatch_text_change(
         let answer = services
             .runtime_handle()
             .spawn(services.dispatch_intent_awaitable(intent));
-        vm.own_writes.sent(text.to_string());
+        vm.own_writes.sent(&shown, text.to_string());
         Ok(Some((id, answer)))
     })?;
     Ok(sent.map(|(block, answer)| SentText { key, block, answer }))

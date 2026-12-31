@@ -1033,6 +1033,13 @@ impl EditorView {
         }
         if source != UNDO_RESEED && source != OWN_WRITE_READ {
             let verdict = self.controller.lock().unwrap().own_writes().row(&seed.text);
+            if caret_probe() {
+                eprintln!(
+                    "[probe row] {source}: row {:?} -> {verdict:?}, buffer {:?}",
+                    seed.text,
+                    self.controller.lock().unwrap().buffer()
+                );
+            }
             if verdict != RowVerdict::Show {
                 tracing::debug!(
                     target: "editor.converge_input",

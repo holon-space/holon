@@ -19,6 +19,7 @@ use holon_api::EntityUri;
 use holon_frontend::own_writes::last_answers;
 use holon_frontend::own_writes::reads_asked;
 use holon_frontend::own_writes::rows_held;
+use holon_frontend::own_writes::writes_open;
 use holon_frontend::reactive::BuilderServices;
 use holon_gpui::bridge_hold::AnswerHold;
 use holon_gpui::bridge_hold::hold_vocabulary_answers;
@@ -142,6 +143,9 @@ struct Case {
     presses: Vec<Press>,
     /// The answer comes after this many presses.
     answer: usize,
+    /// The writes of the line have their answers before that answer, and
+    /// with Loro the rows stay at the text before the first key until then.
+    written_first: bool,
     close: Close,
     outside: Option<Outside>,
     /// A foreign row comes while the last write waits at the store.
@@ -172,6 +176,7 @@ fn case(open: Open, keys: &[Key], answer: usize) -> Case {
         open,
         presses: keys.iter().copied().map(press).collect(),
         answer,
+        written_first: false,
         close: Close::AtRest,
         outside: None,
         held: None,
@@ -273,6 +278,7 @@ fn fixed_cases() -> Vec<Case> {
                 },
             ],
             answer: 0,
+            written_first: false,
             close: Close::AtRest,
             outside: None,
             held: None,
@@ -336,6 +342,22 @@ fn fixed_cases() -> Vec<Case> {
             ],
             0,
         ),
+        // The row from before "z" is shown again after the answer of "z".
+        Case {
+            written_first: true,
+            ..case(Open::EnterInside, &[Letter('z')], 1)
+        },
+        Case {
+            written_first: true,
+            ..outside(
+                case(
+                    Open::EnterInside,
+                    &[Letter('z'), Letter('s'), Letter('s'), Letter('r')],
+                    1,
+                ),
+                Outside::BetweenLetters(1),
+            )
+        },
         // Last, so that a hang here hides no other case.
         outside(
             case(
@@ -380,36 +402,50 @@ fn arb_case() -> impl Strategy<Value = Case> {
         any::<prop::sample::Index>(),
         close,
         outside,
+        any::<bool>(),
     )
-        .prop_map(|(open, mut presses, at, close, mut outside)| {
-            if let Some(Outside::BetweenLetters(after)) = &mut outside {
-                // At least one letter on each side of the outside change.
-                if presses.len() < 2 {
-                    presses.push(presses[0]);
-                }
-                *after %= presses.len() - 1;
-                for (i, press) in presses.iter_mut().enumerate() {
-                    press.stored = false;
-                    if !matches!(press.key, Key::Letter(_)) {
-                        press.key = Key::Letter(char::from(b'r' + i as u8));
+        .prop_map(
+            |(open, mut presses, at, close, mut outside, written_first)| {
+                if let Some(Outside::BetweenLetters(after)) = &mut outside {
+                    // At least one letter on each side of the outside change.
+                    if presses.len() < 2 {
+                        presses.push(presses[0]);
+                    }
+                    *after %= presses.len() - 1;
+                    for (i, press) in presses.iter_mut().enumerate() {
+                        press.stored = false;
+                        if !matches!(press.key, Key::Letter(_)) {
+                            press.key = Key::Letter(char::from(b'r' + i as u8));
+                        }
                     }
                 }
-            }
-            (open, presses, at, close, outside)
-        })
-        .prop_map(|(open, presses, at, close, outside)| Case {
-            open,
-            answer: at.index(presses.len() + 1),
-            presses,
+                (open, presses, at, close, outside, written_first)
+            },
+        )
+        .prop_map(|(open, presses, at, close, outside, written_first)| {
             // The write of another writer waits for a tokio worker.
-            close: if outside.is_some() {
+            let close = if outside.is_some() {
                 Close::AtRest
             } else {
                 close
-            },
-            outside,
-            held: None,
-            last_write: LastWrite::Answered,
+            };
+            let answer = at.index(presses.len() + 1);
+            Case {
+                open,
+                answer,
+                // Only letters before the answer: the other keys and a stored
+                // key wait for a row, and a close holds the last write back.
+                written_first: written_first
+                    && close == Close::AtRest
+                    && presses[..answer]
+                        .iter()
+                        .all(|p| !p.stored && matches!(p.key, Key::Letter(_))),
+                presses,
+                close,
+                outside,
+                held: None,
+                last_write: LastWrite::Answered,
+            }
         })
 }
 
@@ -465,6 +501,8 @@ struct Walk<'a> {
     /// Held-document cases whose read came before the hold.
     held_skipped: Cell<usize>,
     too_many_reads: RefCell<Vec<String>>,
+    /// Holds the Loro projection until the answer of a `written_first` case.
+    late_rows: RefCell<Option<tokio::sync::OwnedMutexGuard<()>>>,
 }
 
 impl Walk<'_> {
@@ -545,6 +583,8 @@ impl Walk<'_> {
 
     fn check(&self, case: &Case) -> Result<(), TestCaseError> {
         eprintln!("[case start] {case:?}");
+        // A case that failed before its answer left the projection held.
+        self.late_rows.borrow_mut().take();
         let reads_before = reads_asked();
         let answers_before = last_answers();
         let win = self.win;
@@ -603,6 +643,12 @@ impl Walk<'_> {
         // still has the text from before the key, unless the key waited for the
         // store.
         self.answer_at(0, case, &mut hold, &lines)?;
+        if case.written_first && case.answer > 0 {
+            if let Some(projector) = win.env.loro_sync_handle() {
+                *self.late_rows.borrow_mut() =
+                    Some(win.runtime.block_on(projector.hold_outbound()));
+            }
+        }
         let last = case.presses.len() - 1;
         let mut workers = None;
         let mut lettered_line = false;
@@ -1265,6 +1311,11 @@ impl Walk<'_> {
         if keys != case.answer {
             return Ok(());
         }
+        if case.written_first && keys > 0 {
+            self.until("the writes of the line never had their answers", || {
+                writes_open() == 0
+            })?;
+        }
         hold.take().expect("one answer").open();
         self.pump();
         self.counts.hit(match keys {
@@ -1273,12 +1324,15 @@ impl Walk<'_> {
             _ => "the answer between two keys",
         });
         // After an outside change the typed text is no longer the line.
-        if matches!(case.outside, Some(Outside::BetweenLetters(after) | Outside::HeldLetter(after)) if keys > after)
+        let checked = if matches!(case.outside, Some(Outside::BetweenLetters(after) | Outside::HeldLetter(after)) if keys > after)
         {
-            return Ok(());
-        }
-        let line = lines.last().expect("a line");
-        self.check_editor(line, true, &format!("the answer after {keys} keys"))
+            Ok(())
+        } else {
+            let line = lines.last().expect("a line");
+            self.check_editor(line, true, &format!("the answer after {keys} keys"))
+        };
+        self.late_rows.borrow_mut().take();
+        checked
     }
 
     /// Enter cuts the last line at the caret; the caret goes to the new line.
@@ -1577,13 +1631,20 @@ fn run(title: &'static str, loro: bool) {
             held_reads: Cell::new(0),
             held_skipped: Cell::new(0),
             too_many_reads: RefCell::new(Vec::new()),
+            late_rows: RefCell::new(None),
         };
         // A job may run the fixed cases alone first.
         let cases = std::env::var("LATE_ANSWER_CASES").map_or(CASES, |n| {
             n.parse()
                 .expect("LATE_ANSWER_CASES is a number of drawn cases")
         });
-        run_part(part, fixed_cases(), arb_case(), cases, &walk.counts, |c| {
+        // A long draw runs in parts, the fixed cases in one of them.
+        let fixed = match std::env::var("LATE_ANSWER_FIXED").as_deref() {
+            Ok("0") => Vec::new(),
+            _ => fixed_cases(),
+        };
+        let with_fixed = !fixed.is_empty();
+        run_part(part, fixed, arb_case(), cases, &walk.counts, |c| {
             walk.check(c)
         });
         eprintln!(
@@ -1592,7 +1653,7 @@ fn run(title: &'static str, loro: bool) {
             walk.held_skipped.get()
         );
         assert!(
-            !loro || walk.held_reads.get() > 0,
+            !loro || !with_fixed || walk.held_reads.get() > 0,
             "vacuity: no read was asked while the Loro document was held"
         );
         let too_many = walk.too_many_reads.into_inner();
