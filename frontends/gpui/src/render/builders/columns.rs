@@ -167,7 +167,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
             if is_first_shrink || is_last_shrink {
                 let is_open = ctx.services.drawer_open(&block_id, DrawerMode::Shrink);
 
-                let rendered = child.map(|c| super::render(c, ctx));
+                let rendered = child.map(|c| super::drawer::render_panel(c, ctx));
                 let mut inner = div()
                     .id(hashed_id(&block_id))
                     .h_full()
@@ -180,6 +180,11 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> Div {
                     .text_sm();
                 if let Some(r) = rendered {
                     inner = inner.child(r);
+                }
+                #[cfg(feature = "pbt")]
+                {
+                    inner =
+                        inner.child(ctx.with_gpui(|_, cx| crate::bridge_hold::refresh_witness(cx)));
                 }
                 inner = if is_first_shrink {
                     inner.border_r_1().border_color(tc(ctx, |t| t.border))

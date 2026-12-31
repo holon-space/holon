@@ -35,6 +35,11 @@ pub const BUDGETS: &[(&str, &str, u64)] = &[
     ),
     // Each step waits for a write, and a much-edited page gets one a second.
     ("holon-gpui::main", "editor_present_row_windowed", 400),
+    (
+        "holon-gpui::main",
+        "sidebar_draws_what_changed_windowed::",
+        270,
+    ),
     ("*", "*", DEFAULT_BUDGET),
 ];
 

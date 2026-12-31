@@ -38,6 +38,12 @@ slow-timeout = { period = "60s", terminate-after = 8 }  # 8 min hard cap
 filter = "binary_id(holon-gpui::main) & test(/^page_stays_when_the_view_changes_windowed::/)"
 slow-timeout = { period = "60s", terminate-after = 10 }  # 10 min hard cap
 
+# Each case stores up to some hundred pages and judges a window after each
+# step: about 100 s each on a quiet host.
+[[profile.default.overrides]]
+filter = "binary_id(holon-gpui::main) & test(/^sidebar_draws_what_changed_windowed::/)"
+slow-timeout = { period = "60s", terminate-after = 5 }  # 5 min hard cap
+
 # The blit twin of that loop: one composed SUT per case behind a blit window,
 # 45 s in a loaded sweep and ~30 s per step at load ~58.
 [[profile.default.overrides]]

@@ -143,6 +143,9 @@ pub struct ReactiveShell {
     /// is already on the chain (cycle prevention across GPUI's async
     /// render boundary).
     live_block_ancestors: LiveBlockAncestors,
+    /// How often this shell was drawn. A drawing that gpui shows again does
+    /// not count.
+    drawings: u64,
     /// RAII pin on the engine watcher this shell consumes (block mode /
     /// live-query mode; `None` in collection mode). Dropping the shell drops
     /// the guard, which releases the watcher when this was the last
@@ -331,6 +334,7 @@ impl ReactiveShell {
             collection_subs: Vec::new(),
             render_probe_last: std::cell::Cell::new(usize::MAX),
             live_block_ancestors,
+            drawings: 0,
             _watch_guard: watch_guard,
             awaits_first_delivery,
         };
@@ -399,6 +403,7 @@ impl ReactiveShell {
             collection_subs: Vec::new(),
             render_probe_last: std::cell::Cell::new(usize::MAX),
             live_block_ancestors,
+            drawings: 0,
             _watch_guard: None,
             awaits_first_delivery: false,
         }
@@ -483,6 +488,10 @@ impl ReactiveShell {
         self.reactive_view = Some(reactive_view);
         self.ctx = ctx;
         self.live_block_ancestors = live_block_ancestors;
+    }
+
+    pub(crate) fn drawings(&self) -> u64 {
+        self.drawings
     }
 
     pub fn block_id(&self) -> Option<&str> {
@@ -971,6 +980,7 @@ impl Render for ReactiveShell {
         fields(component = "shell", block_id = ?self.block_id)
     )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawings += 1;
         // The chain visible to anything rendered by this shell extends the
         // chain captured at our creation time with our own block_id (when
         // we have one — collection shells don't add an id).

@@ -96,6 +96,8 @@ struct BoundsState {
     committed_gen: u64,
     /// The engine seq the pass that writes `staged` shows.
     staged_reflects: EngineSeq,
+    /// One log per open [`BoundsRegistry::capture`], outermost first.
+    captures: Vec<Vec<(String, ElementInfo)>>,
     /// The stamp of the frame in `committed`.
     epoch: RenderEpoch,
 }
@@ -116,6 +118,7 @@ impl BoundsRegistry {
                 cold: true,
                 committed_gen: 0,
                 staged_reflects: EngineSeq::default(),
+                captures: Vec::new(),
                 epoch: RenderEpoch::default(),
             })),
             commit_notify: Arc::new(tokio::sync::Notify::new()),
@@ -134,11 +137,55 @@ impl BoundsRegistry {
     /// records hit only staged (standard double-buffering).
     pub fn record(&self, id: String, info: ElementInfo) {
         let mut state = self.inner.write().unwrap();
+        for capture in &mut state.captures {
+            capture.push((id.clone(), info.clone()));
+        }
         state.staged.insert(id.clone(), info.clone());
         if state.cold {
             state.committed.insert(id, info);
             drop(state);
             self.commit_notify.notify_waiters();
+        }
+    }
+
+    /// Run `draw` and return what it recorded, for [`Self::record_again`].
+    pub(crate) fn capture(&self, draw: impl FnOnce()) -> Vec<(String, ElementInfo)> {
+        self.inner.write().unwrap().captures.push(Vec::new());
+        draw();
+        let mut state = self.inner.write().unwrap();
+        state.captures.pop().expect("this capture is still open")
+    }
+
+    /// Record in this pass what an earlier pass captured from a view that gpui
+    /// now shows again without drawing it. A `name#seq` id is unique only
+    /// within its pass, so it gets a new number.
+    pub(crate) fn record_again(&self, captured: &[(String, ElementInfo)]) {
+        let ids: HashMap<&str, Arc<str>> = captured
+            .iter()
+            .map(|(id, info)| {
+                let numbered = id
+                    .strip_prefix(&*info.widget_type)
+                    .is_some_and(|rest| rest.starts_with('#'));
+                let now = if numbered {
+                    Arc::from(format!("{}#{}", info.widget_type, self.next_seq()))
+                } else {
+                    Arc::from(id.as_str())
+                };
+                (id.as_str(), now)
+            })
+            .collect();
+        for (id, info) in captured {
+            let parent_id = match &info.parent_id {
+                Some(parent) => ids.get(&**parent).cloned().or_else(current_parent),
+                None => current_parent(),
+            };
+            self.record(
+                ids[id.as_str()].to_string(),
+                ElementInfo {
+                    parent_id,
+                    ..info.clone()
+                },
+            );
         }
     }
 

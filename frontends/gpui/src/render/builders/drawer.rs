@@ -193,6 +193,21 @@ pub(super) fn drawer_toggle_widget(
     )
 }
 
+/// What a drawer holds. A block is drawn again only when it changed.
+pub(super) fn render_panel(child: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
+    #[cfg(feature = "pbt")]
+    crate::bridge_hold::note_panel_built();
+    if child.widget_name().as_deref() != Some("live_block") {
+        return super::render(child, ctx);
+    }
+    super::tag_node(
+        ctx,
+        "live_block",
+        child,
+        super::live_block::render_cached(child, ctx),
+    )
+}
+
 pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
     let block_id = node.prop_str("block_id").unwrap_or_default();
     let mode = DrawerMode::from_str(
@@ -206,7 +221,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
 
     let is_open = ctx.services.drawer_open(&block_id, mode);
 
-    let rendered = super::render(child, ctx);
+    let rendered = render_panel(child, ctx);
     let inner = div()
         .id(hashed_id(&block_id))
         .h_full()
@@ -220,6 +235,8 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
         .border_r_1()
         .border_color(tc(ctx, |t| t.border))
         .child(rendered);
+    #[cfg(feature = "pbt")]
+    let inner = inner.child(ctx.with_gpui(|_, cx| crate::bridge_hold::refresh_witness(cx)));
 
     let tracked_toggle = drawer_toggle_widget(&block_id, "drawer", mode, ResizeAnchor::Left, ctx);
 

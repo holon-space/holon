@@ -331,3 +331,72 @@ pub fn line_comparisons(list: u64) -> usize {
         .copied()
         .unwrap_or(0)
 }
+
+static ROWS_BUILT: Mutex<Vec<EntityUri>> = Mutex::new(Vec::new());
+static PANELS_BUILT: Mutex<usize> = Mutex::new(0);
+
+pub(crate) fn note_row_built(row: &ReactiveViewModel) {
+    ROWS_BUILT.lock().unwrap().extend(row.entity_id());
+}
+
+/// The rows of the content-height collections built since the last call, one
+/// entry per build.
+pub fn take_rows_built() -> Vec<EntityUri> {
+    std::mem::take(&mut ROWS_BUILT.lock().unwrap())
+}
+
+pub(crate) fn note_panel_built() {
+    *PANELS_BUILT.lock().unwrap() += 1;
+}
+
+/// How often a drawer built its panel since the last call: once for each
+/// drawing of the window's root.
+pub fn take_panels_built() -> usize {
+    std::mem::take(&mut PANELS_BUILT.lock().unwrap())
+}
+
+static REFRESH_DRAWINGS: Mutex<usize> = Mutex::new(0);
+
+struct RefreshWitness;
+
+impl gpui::Render for RefreshWitness {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        *REFRESH_DRAWINGS.lock().unwrap() += 1;
+        gpui::Empty
+    }
+}
+
+/// One witness per app: a test may run several apps one after another.
+#[derive(Default)]
+struct Witness(Option<gpui::Entity<RefreshWitness>>);
+
+impl gpui::Global for Witness {}
+
+/// A cached view that nothing notifies: only a refresh of the whole window
+/// draws it again. Absolute and of size 0, so it moves no other element.
+pub(crate) fn refresh_witness(cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::prelude::*;
+    let witness = match cx.default_global::<Witness>().0.clone() {
+        Some(witness) => witness,
+        None => {
+            let witness = cx.new(|_| RefreshWitness);
+            cx.global_mut::<Witness>().0 = Some(witness.clone());
+            witness
+        }
+    };
+    gpui::div()
+        .absolute()
+        .size_0()
+        .child(gpui::AnyView::from(witness).cached(gpui::StyleRefinement::default().size_0()))
+        .into_any_element()
+}
+
+/// How often a refresh of the whole window drew the witness since the last
+/// call (the first drawing of the witness counts too).
+pub fn take_refreshes() -> usize {
+    std::mem::take(&mut REFRESH_DRAWINGS.lock().unwrap())
+}

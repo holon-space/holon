@@ -1,9 +1,22 @@
 use std::sync::Arc;
 
+use gpui::AnyView;
+use gpui::App;
+use gpui::Bounds;
+use gpui::Element;
+use gpui::ElementId;
+use gpui::Entity;
+use gpui::GlobalElementId;
+use gpui::InspectorElementId;
+use gpui::LayoutId;
+use gpui::Pixels;
+use gpui::Window;
 use holon_api::EntityUri;
+use holon_frontend::geometry::ElementInfo;
 use holon_frontend::reactive_view_model::ReactiveViewModel;
 
 use super::prelude::*;
+use crate::geometry::BoundsRegistry;
 use crate::views::ReactiveShell;
 
 /// Render a live_block by looking up or lazily creating a ReactiveShell entity.
@@ -14,6 +27,29 @@ use crate::views::ReactiveShell;
 /// parent-scoped and won't deduplicate across the cycle. The cycle check
 /// fires before the cache lookup so the cycle case never enters the cache.
 pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
+    render_as(node, ctx, |shell| shell.into_any_element())
+}
+
+/// [`render`] for a parent with a definite size: the block fills it, and gpui
+/// shows its last drawing again until the block's shell is notified.
+pub(super) fn render_cached(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
+    render_as(node, ctx, |shell| {
+        CachedShell {
+            child: AnyView::from(shell.clone())
+                .cached(gpui::StyleRefinement::default().size_full())
+                .into_any_element(),
+            shell,
+            registry: ctx.bounds_registry.clone(),
+        }
+        .into_any_element()
+    })
+}
+
+fn render_as(
+    node: &ReactiveViewModel,
+    ctx: &GpuiRenderContext,
+    element: impl FnOnce(Entity<ReactiveShell>) -> AnyElement,
+) -> AnyElement {
     let block_id_str = node.prop_str("block_id").unwrap_or_default();
     // `row_id_of_str` is THE classifier (D142.a); a bare id normalizes to
     // `block:`, and anything that names no entity is painted rather than
@@ -34,7 +70,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
         return div().into_any_element();
     }
 
-    let entity = get_or_create_live_block(&block_id, ctx);
+    let entity = element(get_or_create_live_block(&block_id, ctx));
 
     // For PANEL containers (`block:default-*` — the LeftSidebar / Main /
     // RightSidebar wrappers), we wrap in a layout-transparent tracker
@@ -49,7 +85,87 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
     if bid.starts_with("block:default-") {
         super::tag_with_entity_id(ctx, "live_block", Some(&bid), entity)
     } else {
-        entity.into_any_element()
+        entity
+    }
+}
+
+/// A cached shell whose elements stay in the `BoundsRegistry` in the frames
+/// that show its last drawing again: such a frame prepaints no element.
+struct CachedShell {
+    shell: Entity<ReactiveShell>,
+    registry: BoundsRegistry,
+    child: AnyElement,
+}
+
+impl IntoElement for CachedShell {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for CachedShell {
+    /// The shell's count of drawings before this frame.
+    type RequestLayoutState = u64;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(ElementId::from((
+            "cached-shell",
+            self.shell.entity_id().as_u64(),
+        )))
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, u64) {
+        let drawings = self.shell.read(cx).drawings();
+        (self.child.request_layout(window, cx), drawings)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        drawings: &mut u64,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let captured = self.registry.capture(|| {
+            self.child.prepaint(window, cx);
+        });
+        let drawn = self.shell.read(cx).drawings() != *drawings;
+        let id = id.expect("this element has an id");
+        window.with_element_state::<Vec<(String, ElementInfo)>, _>(id, |last, _| {
+            if drawn {
+                return ((), captured);
+            }
+            let last = last.expect("only a view drawn before is shown again");
+            self.registry.record_again(&last);
+            ((), last)
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut u64,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
     }
 }
 

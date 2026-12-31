@@ -1364,6 +1364,8 @@ impl Render for HolonApp {
             .unwrap_or_else(|| "holonLight".to_string());
         if desired_theme != self.applied_theme {
             apply_holon_theme(&self.session, cx);
+            // A cached view does not see that the colours changed.
+            window.defer(cx, |window, _| window.refresh());
             #[cfg(target_os = "android")]
             {
                 let background = load_theme_def(&self.session).colors.background;

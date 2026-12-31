@@ -142,6 +142,8 @@ pub(crate) fn eager_collection_div(view: &ReactiveView, ctx: &GpuiRenderContext)
                 skip_below = Some(depth);
             }
         }
+        #[cfg(feature = "pbt")]
+        crate::bridge_hold::note_row_built(&item);
         list_div = list_div.child(super::render(item.as_ref(), ctx));
     }
     match view.notice.get_cloned() {
