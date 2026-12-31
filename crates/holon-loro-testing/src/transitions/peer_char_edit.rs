@@ -30,7 +30,7 @@ pub struct PeerCharEdit {
 
 impl PeerCharEdit {
     /// The edits that fit a block text of `len` chars.
-    fn strategy(peer_idx: usize, block_id: String, len: usize) -> BoxedStrategy<Self> {
+    pub fn strategy(peer_idx: usize, block_id: String, len: usize) -> BoxedStrategy<Self> {
         let insert = (0..=len, "[a-z ]{1,3}").prop_map(|(pos_codepoint, text)| TextOp::Insert {
             pos_codepoint,
             text,

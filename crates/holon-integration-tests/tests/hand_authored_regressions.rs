@@ -189,6 +189,100 @@ fn replay_case(case: HandAuthoredCase, checkpoints: &Checkpoints, locks: &Locks,
     );
 }
 
+/// After `AddPeer` the peer edits letters of a block and the primary writes the
+/// block's whole text with one letter changed; then the merge. The keystone's
+/// shadow must write that text word by word as the store does: a shadow that
+/// writes only the changed letter merges the peer's delete in another way.
+/// The sidecar case
+/// `peer-letter-delete-beside-a-primary-write-of-the-same-block` runs first,
+/// then drawn cases.
+#[test]
+fn a_whole_text_write_beside_a_peer_letter_edit_merges_as_the_store_does() {
+    use holon_api::EntityUri;
+    use holon_api::Value;
+    use holon_integration_tests::pbt::generators::one_letter_rewritten;
+    use holon_integration_tests::pbt::transitions::AddPeer;
+    use holon_integration_tests::pbt::transitions::ApplyMutation;
+    use holon_integration_tests::pbt::transitions::CreateBlockUnderFocus;
+    use holon_integration_tests::pbt::transitions::MergeFromPeer;
+    use holon_integration_tests::pbt::transitions::PeerCharEdit;
+    use holon_pbt_core::types::Mutation;
+    use holon_pbt_core::types::MutationEvent;
+    use holon_pbt_core::types::MutationSource;
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
+
+    const FIXED: &str = "peer-letter-delete-beside-a-primary-write-of-the-same-block";
+    const LOCKS: [&str; 1] = ["inv-blocks-match-ref/block_raw"];
+    let run = |name: &str, transitions: &[E2ETransition]| {
+        let line = serde_json::json!({ "name": name, "locks": LOCKS, "transitions": transitions })
+            .to_string();
+        let case = parse_replay_case(std::path::Path::new("<drawn>"), 1, &line);
+        replay_case(case.case, &case.checkpoints, &case.locks, case.boot);
+    };
+
+    let sidecar = sidecar_path();
+    let raw = std::fs::read_to_string(&sidecar)
+        .unwrap_or_else(|e| panic!("read the sidecar {sidecar:?}: {e}"));
+    let (lineno, line) = raw
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains(&format!("\"name\": \"{FIXED}\"")))
+        .unwrap_or_else(|| panic!("the sidecar {sidecar:?} lacks the case {FIXED:?}"));
+    let fixed = parse_replay_case(&sidecar, lineno + 1, line);
+    replay_case(fixed.case, &fixed.checkpoints, &fixed.locks, fixed.boot);
+
+    let block = "race0";
+    let race = proptest::collection::vec("[a-z]{2,6}", 2..=4)
+        .prop_map(|words| words.join(" "))
+        .prop_flat_map(move |content| {
+            let len = content.chars().count();
+            (
+                PeerCharEdit::strategy(0, block.to_string(), len),
+                one_letter_rewritten(&content),
+                Just(content),
+            )
+        })
+        .prop_map(move |(edit, written, content)| {
+            let id = EntityUri::block(block);
+            vec![
+                E2ETransition::CreateBlockUnderFocus(CreateBlockUnderFocus {
+                    content,
+                    id: Some(id.clone()),
+                }),
+                E2ETransition::AddPeer(AddPeer),
+                E2ETransition::PeerCharEdit(edit),
+                E2ETransition::ApplyMutation(ApplyMutation {
+                    event: MutationEvent {
+                        source: MutationSource::External,
+                        mutation: Mutation::Update {
+                            id,
+                            fields: [("content".to_string(), Value::String(written))]
+                                .into_iter()
+                                .collect(),
+                        },
+                    },
+                }),
+                E2ETransition::MergeFromPeer(MergeFromPeer { peer_idx: 0 }),
+            ]
+        });
+    let mut runner = TestRunner::new(Config {
+        cases: 16,
+        max_shrink_iters: 0,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    runner
+        .run(&race, |transitions| {
+            run(
+                "drawn-whole-text-write-beside-a-peer-letter-edit",
+                &transitions,
+            );
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}\n{runner}"));
+}
+
 /// A template instance has a child line with bold and italic words; an external
 /// editor pastes the instance into a second file. Example-based: the line on
 /// disk is spelled here as literal text, which no writer has a hand in.

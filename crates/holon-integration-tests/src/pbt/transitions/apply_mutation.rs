@@ -230,16 +230,27 @@ impl<
             // merge); the SUT runs the production merge — divergence here
             // means the shadow mis-mirrors production op ids.
             {
-                let conflict_ids: Vec<EntityUri> = conflict_text_block_ids
+                let conflicts: Vec<(EntityUri, String)> = conflict_text_block_ids
                     .iter()
                     .filter(|id| !no_content_update.contains(id))
-                    .cloned()
+                    .filter_map(|id| {
+                        let content = state.block_content(id)?;
+                        content
+                            .contains(|c: char| c.is_ascii_lowercase())
+                            .then(|| (id.clone(), content.to_string()))
+                    })
                     .collect();
-                if !composed
+                if seam_present
                     && crate::pbt::generators::extended_gen_enabled()
-                    && !conflict_ids.is_empty()
+                    && !conflicts.is_empty()
                 {
-                    let conflict = (proptest::sample::select(conflict_ids), "[a-z]{4,8}")
+                    let conflict = proptest::sample::select(conflicts)
+                        .prop_flat_map(|(id, content)| {
+                            (
+                                Just(id),
+                                crate::pbt::generators::one_letter_rewritten(&content),
+                            )
+                        })
                         .prop_map(|(id, content)| {
                             eprintln!(
                                 "[axis3] conflict arm: primary External content edit on \
