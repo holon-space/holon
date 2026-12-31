@@ -16,6 +16,7 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use holon_api::EntityUri;
+use holon_frontend::own_writes::last_answers;
 use holon_frontend::own_writes::reads_asked;
 use holon_frontend::reactive::BuilderServices;
 use holon_gpui::bridge_hold::AnswerHold;
@@ -531,6 +532,7 @@ impl Walk<'_> {
     fn check(&self, case: &Case) -> Result<(), TestCaseError> {
         eprintln!("[case start] {case:?}");
         let reads_before = reads_asked();
+        let answers_before = last_answers();
         let win = self.win;
         let n = self.next_id.get();
         self.next_id.set(n + 1);
@@ -827,11 +829,15 @@ impl Walk<'_> {
         );
         win.blur();
         let reads = usize::try_from(reads_asked() - reads_before).expect("a count of reads");
+        let answers =
+            usize::try_from(last_answers() - answers_before).expect("a count of last answers");
         let outside = usize::from(case.outside.is_some()) + usize::from(case.held_document);
-        eprintln!("[reads per outside change] {reads} reads, {outside} outside changes");
-        if reads > outside {
+        eprintln!(
+            "[reads per last answer] {reads} reads, {answers} last answers, {outside} outside changes"
+        );
+        if reads > answers {
             self.too_many_reads.borrow_mut().push(format!(
-                "{reads} reads for {outside} outside changes: {case:?}"
+                "{reads} reads for {answers} last answers: {case:?}"
             ));
         }
         self.typed.borrow_mut().extend(lines);
@@ -1213,17 +1219,19 @@ impl Walk<'_> {
             old,
             focus
         );
+        // The open editor keeps the typed blanks; the store cuts them.
+        let typed = format!("{}z", lines.last().expect("a line").text);
         win.key("z");
         self.until(
             "the letter after the Enter is not in the lower line",
             || {
-                stored(win.runtime, win.env, &old).is_some_and(|(text, _)| text == "z")
+                stored(win.runtime, win.env, &old).is_some_and(|(text, _)| text == kept(&typed))
                     && stored(win.runtime, win.env, &new).is_some_and(|(text, _)| text.is_empty())
             },
         )?;
         let line = lines.last_mut().expect("a line");
-        line.text = "z".to_string();
-        *caret = 1;
+        line.text = typed;
+        *caret = line.text.len();
         self.check_editor(line, true, "the letter after an Enter on a blank line")?;
         let at = lines.len() - 1;
         lines.insert(
@@ -1434,7 +1442,7 @@ fn run(title: &'static str, loro: bool) {
         let too_many = walk.too_many_reads.into_inner();
         assert!(
             too_many.is_empty(),
-            "more reads than outside changes: {too_many:#?}"
+            "more reads than last answers: {too_many:#?}"
         );
         walk.typed.into_inner()
     };

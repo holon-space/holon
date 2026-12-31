@@ -13,11 +13,19 @@ use std::sync::atomic::Ordering;
 
 #[cfg(feature = "pbt")]
 static READS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "pbt")]
+static LAST_ANSWERS: AtomicU64 = AtomicU64::new(0);
 
 /// How many reads all editors of this process asked for.
 #[cfg(feature = "pbt")]
 pub fn reads_asked() -> u64 {
     READS.load(Ordering::Relaxed)
+}
+
+/// How many answers of all editors of this process left no write open.
+#[cfg(feature = "pbt")]
+pub fn last_answers() -> u64 {
+    LAST_ANSWERS.load(Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +79,12 @@ impl OwnWrites {
         );
         self.open -= 1;
         self.refused |= !accepted;
+        #[cfg(feature = "pbt")]
+        {
+            if self.open == 0 {
+                LAST_ANSWERS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if self.open > 0 || self.refused || !self.held_foreign {
             return None;
         }
@@ -153,6 +167,7 @@ mod tests {
     }
 
     proptest! {
+        /// No read while a write is open, at most one read per last answer.
         /// Rows of own texts, also with the end blanks cut, are never held and
         /// ask no read; a row of an earlier text is dropped. A foreign row that
         /// came while a write was open, a read was on its way or a write was
@@ -176,6 +191,7 @@ mod tests {
             let mut refused = false;
             let mut reading = false;
             let mut foreign_held = false;
+            let (mut reads, mut last_answers) = (0usize, 0usize);
             // Sent texts whose rows may still come.
             let mut coming: Vec<String> = Vec::new();
             for step in steps {
@@ -195,6 +211,10 @@ mod tests {
                         refused |= !ok;
                         let wanted = open == 0 && !refused && foreign_held;
                         let asked = own.answered(ok);
+                        prop_assert!(asked.is_none() || open == 0, "a read while a write is open");
+                        last_answers += usize::from(open == 0);
+                        reads += usize::from(asked.is_some());
+                        prop_assert!(reads <= last_answers, "{} reads for {} last answers", reads, last_answers);
                         prop_assert_eq!(asked.is_some(), wanted, "a read iff a foreign row waits");
                         if wanted {
                             foreign_held = false;
