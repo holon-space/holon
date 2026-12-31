@@ -295,19 +295,23 @@ impl StorePort for MeteredPort<dyn StorePort> {
     }
 }
 
-/// The wall time of the system. The awake time also moves by
-/// [`TestClock::jump`], and each question for it is counted: in an app at rest
-/// only the loop of the file sync asks.
+/// The wall time of the system, which the product compares with the times of
+/// real files, in a zone in which it is noon now: no day ends during a test.
+/// The awake time also moves by [`TestClock::jump`], and each question for it
+/// is counted: in an app at rest only the loop of the file sync asks.
 #[derive(Debug)]
 pub struct JumpClock {
+    /// Its wall time is how far this clock is ahead of the system.
     pub awake: TestClock,
     asked: AtomicUsize,
 }
 
 impl Default for JumpClock {
     fn default() -> Self {
+        let second_of_day = SystemClock.now_millis() / 1000 % 86_400;
+        let to_noon = 43_200 - i32::try_from(second_of_day).expect("a second of a day");
         Self {
-            awake: TestClock::new(0),
+            awake: TestClock::with_utc_offset(0, to_noon),
             asked: AtomicUsize::new(0),
         }
     }
@@ -322,7 +326,7 @@ impl JumpClock {
 
 impl Clock for JumpClock {
     fn now_millis(&self) -> i64 {
-        SystemClock.now_millis()
+        SystemClock.now_millis() + self.awake.now_millis()
     }
     fn now(&self) -> Mono {
         self.asked.fetch_add(1, Ordering::SeqCst);
@@ -335,6 +339,6 @@ impl Clock for JumpClock {
         self.awake.sleep_blocking(d)
     }
     fn utc_offset_seconds_at(&self, millis: i64) -> i32 {
-        SystemClock.utc_offset_seconds_at(millis)
+        self.awake.utc_offset_seconds_at(millis)
     }
 }

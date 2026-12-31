@@ -289,8 +289,7 @@ fn check_rest(loro: bool, packed: Option<&[u8]>, act: Option<Act>, permitted: Pe
             Some(packed) => Vault::unpack(&rt, loro, packed)?,
             None => Vault::open(&rt, loro, 12).await?,
         };
-        let clock = Arc::new(JumpClock::default());
-        vault.app.boot_clock = clock.clone();
+        let clock = vault.clock.clone();
         vault.app.start_app(true).await?;
         let files = vault.rest("the first start").await?;
         if let Some(act) = act {

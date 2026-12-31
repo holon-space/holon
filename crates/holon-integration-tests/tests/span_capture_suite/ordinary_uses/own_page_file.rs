@@ -1168,19 +1168,11 @@ async fn while_time_goes<T>(clock: &JumpClock, work: impl Future<Output = T>) ->
 
 impl Vault {
     pub(super) fn awake(&self) -> Duration {
-        let clock = self
-            .clock
-            .as_ref()
-            .expect("a case with this act has the clock");
-        clock.awake.now().since_origin()
+        self.clock.awake.now().since_origin()
     }
 
     pub(super) fn time_goes_by(&self, wait: Duration) {
-        let clock = self
-            .clock
-            .as_ref()
-            .expect("a case with this act has the clock");
-        clock.awake.jump(wait);
+        self.clock.awake.jump(wait);
     }
 
     /// Prints the vault if this moment is wrong. The story goes on, so that
@@ -1450,7 +1442,7 @@ impl Vault {
                 if first == FileOf::TheOldPage {
                     self.save(&new, &texts.new_page())?;
                 }
-                let clock = self.clock.clone().expect("a case with this act has it");
+                let clock = self.clock.clone();
                 while_time_goes(&clock, self.app.start_app(true)).await?;
                 if texts.only_in_old.is_some() && !texts.lines.is_empty() {
                     self.of_lines.push(OfALine {
@@ -1740,7 +1732,7 @@ impl Vault {
         let at = self.pages.len() - 2;
         self.pages.remove(at);
         self.pages[at].words.extend(lines.clone());
-        let clock = self.clock.clone().expect("a case with this act has it");
+        let clock = self.clock.clone();
         let moment = "the page's old file went";
         let files = while_time_goes(&clock, self.right(moment)).await?;
         self.once_in_holon(&lines, moment).await?;

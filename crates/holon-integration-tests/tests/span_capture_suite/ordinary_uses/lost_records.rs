@@ -566,7 +566,8 @@ impl Vault {
                 copy(&dir.join(COPY).join(LORO), self.app.org_root())?;
             }
             Loss::VaultCopied => {
-                let app = TestEnvironment::new_on_disk(self.app.runtime.clone())?;
+                let mut app = TestEnvironment::new_on_disk(self.app.runtime.clone())?;
+                app.boot_clock = self.clock.clone();
                 app.set_enable_loro(self.app.loro_enabled());
                 copy(self.app.org_root(), app.temp_path())?;
                 self.app = app;

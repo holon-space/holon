@@ -21,6 +21,8 @@ use std::time::SystemTime;
 
 use anyhow::Context as _;
 use anyhow::Result;
+use holon::sync::clock_scheduler::reconcile_clock;
+use holon_api::CalendarDate;
 use holon_api::ContentType;
 use holon_api::EntityUri;
 use holon_api::Value;
@@ -139,6 +141,8 @@ enum Act {
     BothSides(both_sides::Both),
     /// Nobody does anything for a longer time.
     Nothing,
+    /// Midnight passes while Holon runs, whatever the side of the step.
+    DayEnds,
     /// A copy of Holon's records, for a later [`Act::Lose`].
     KeepCopy,
     /// The files meet other records than the ones Holon had at its quit.
@@ -737,8 +741,8 @@ struct Vault {
     /// Words of an old section that its page does not have. A copy of them is
     /// not owed.
     old_words: Vec<String>,
-    /// The clock of Holon, in a case that jumps over a wait.
-    clock: Option<Arc<JumpClock>>,
+    /// The clock of Holon.
+    clock: Arc<JumpClock>,
 }
 
 impl Vault {
@@ -781,7 +785,9 @@ impl Vault {
         Ok(self)
     }
 
-    fn of(app: TestEnvironment) -> Self {
+    fn of(mut app: TestEnvironment) -> Self {
+        let clock = Arc::new(JumpClock::default());
+        app.boot_clock = clock.clone();
         Self {
             app,
             pages: Vec::new(),
@@ -810,7 +816,7 @@ impl Vault {
             asks: None,
             of_lines: Vec::new(),
             old_words: Vec::new(),
-            clock: None,
+            clock,
         }
     }
 
@@ -1799,6 +1805,7 @@ impl Vault {
             | Act::PageToLine(_)
             | Act::BothSides(_)
             | Act::Nothing
+            | Act::DayEnds
             | Act::KeepCopy
             | Act::Lose { .. } => {
                 unreachable!("these are no single act")
@@ -1942,6 +1949,29 @@ impl Vault {
         }
         let files = self.files()?;
         self.same_files(&before, &files, "a long rest");
+        Ok(files)
+    }
+
+    /// Holon makes the journal file of the new day, and writes no other one.
+    async fn day_ends(&mut self, before: &Files) -> Result<Files> {
+        let half_a_day = Duration::from_secs(12 * 60 * 60);
+        let half_a_day = i64::try_from(half_a_day.as_millis())?;
+        self.clock.awake.advance(half_a_day);
+        let engine = self.app.engine();
+        reconcile_clock(engine.db_handle(), self.clock.as_ref()).await?;
+        let day = CalendarDate::from_clock(self.clock.as_ref()).ymd();
+        let journal = format!("Journals/{day}.org");
+        let start = tokio::time::Instant::now();
+        while !self.files()?.contains_key(&journal) && start.elapsed() < LATE {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let files = self.rest("the end of the day").await?;
+        let mut others = files.clone();
+        if others.remove(&journal).is_none() {
+            self.broken
+                .push(format!("NO FILE {journal:?} after the end of the day"));
+        }
+        self.same_files(before, &others, "the end of the day");
         Ok(files)
     }
 
@@ -2270,6 +2300,7 @@ impl Vault {
             Act::PageToLine(story) => self.page_to_line(story).await?,
             Act::BothSides(both) => return self.both_sides(both, step.side).await,
             Act::Nothing => self.nothing(before).await?,
+            Act::DayEnds => self.day_ends(&before).await?,
             Act::KeepCopy => self.keep_copy(before).await?,
             Act::Lose {
                 loss,
@@ -2384,17 +2415,6 @@ async fn run(rt: &Arc<tokio::runtime::Runtime>, loro: bool, case: &Case) -> Vec<
     let held = |step: &Step| matches!((step.act, step.side), (Act::BothSides(_), Side::Outside));
     if case.steps.iter().any(held) {
         vault.app.watch_gate = Some(Arc::default());
-    }
-    let jumps = |step: &Step| {
-        matches!(
-            step.act,
-            Act::OwnPageFile(_) | Act::PageToLine(_) | Act::WritesInSteps(_)
-        )
-    };
-    if case.steps.iter().any(jumps) {
-        let clock = Arc::new(JumpClock::default());
-        vault.app.boot_clock = clock.clone();
-        vault.clock = Some(clock);
     }
     let steps = async {
         if let Start::Locked = case.vault {
@@ -3167,6 +3187,12 @@ rows! {
     row_10_nothing: vec![Case {
         vault: Start::New(300),
         steps: vec![Step { act: Act::Nothing, side: Side::Holon, then_restart: false }],
+    }];
+    row_10_midnight_passes: vec![Case {
+        vault: Start::New(12),
+        steps: [Act::DayEnds, Act::Type(1, 1)]
+            .map(|act| Step { act, side: Side::Holon, then_restart: true })
+            .to_vec(),
     }];
     drawn_1: drawn(1, step());
     drawn_2: drawn(2, step());
