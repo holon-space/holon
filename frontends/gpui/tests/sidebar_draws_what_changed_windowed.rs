@@ -387,13 +387,36 @@ impl Sidebar<'_> {
         if step == "letter" && take_panels_built() > 0 {
             self.counts.hit("letter drawn");
         }
-        let built = take_rows_built();
+        let built: usize = take_rows_built().iter().map(Vec::len).sum();
         prop_assert!(
-            built.is_empty(),
-            "a {step} built {} sidebar rows, {} pages are visible",
-            built.len(),
+            built == 0,
+            "a {step} built {built} sidebar rows, {} pages are visible",
             self.visible().len()
         );
+        Ok(())
+    }
+
+    /// Judges the drawings of the sidebar since the last call: each builds
+    /// only the rows that fit in sight, and a row cut at each edge.
+    fn check_work(&self, after: &str) -> Result<(), TestCaseError> {
+        let drawings = take_rows_built();
+        let shown = self.shown();
+        let Some(row) = shown.iter().map(|r| r.place.height).min_by(f32::total_cmp) else {
+            return Ok(());
+        };
+        let fit = (self.band().height / row).ceil() as usize + 2;
+        for rows in drawings
+            .iter()
+            .filter(|rows| rows.iter().any(|r| r.id().starts_with("side-")))
+        {
+            prop_assert!(
+                rows.len() <= fit,
+                "after {}: one drawing of the sidebar built {} rows, {} fit in sight",
+                after,
+                rows.len(),
+                fit
+            );
+        }
         Ok(())
     }
 
@@ -578,7 +601,8 @@ impl Sidebar<'_> {
                 self.counts.hit("height");
             }
         }
-        self.check_content(&format!("{step:?}"))
+        self.check_content(&format!("{step:?}"))?;
+        self.check_work(&format!("{step:?}"))
     }
 
     fn check(&self, case: &Case) -> Result<(), TestCaseError> {
@@ -600,6 +624,7 @@ impl Sidebar<'_> {
             self.add((n % 3 == 2).then_some(n / 2), (n * 37 % 256) as u8);
         }
         self.check_content("the pages were stored")?;
+        self.check_work("the pages were stored")?;
         for step in &case.steps {
             self.step(step)?;
         }

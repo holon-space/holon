@@ -279,6 +279,26 @@ impl GpuiRenderContext {
         self.layout_style.signal_cloned()
     }
 
+    /// A copy of this context for an element that builds later in the same
+    /// pass.
+    pub(crate) fn same_pass(&self) -> Self {
+        Self {
+            placement: self.placement,
+            ..self.nested()
+        }
+    }
+
+    /// This context for building in a later phase of the pass (prepaint).
+    pub(crate) fn in_pass(&self, window: &mut gpui::Window, cx: &mut gpui::App) -> Self {
+        Self {
+            gpui: GpuiHandle {
+                window: window as *mut _,
+                cx: cx as *mut _,
+            },
+            ..self.same_pass()
+        }
+    }
+
     pub fn with_gpui<R>(&self, f: impl FnOnce(&mut gpui::Window, &mut gpui::App) -> R) -> R {
         unsafe { f(&mut *self.gpui.window, &mut *self.gpui.cx) }
     }

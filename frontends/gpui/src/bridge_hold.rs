@@ -332,16 +332,17 @@ pub fn line_comparisons(list: u64) -> usize {
         .unwrap_or(0)
 }
 
-static ROWS_BUILT: Mutex<Vec<EntityUri>> = Mutex::new(Vec::new());
+static ROWS_BUILT: Mutex<Vec<Vec<EntityUri>>> = Mutex::new(Vec::new());
 static PANELS_BUILT: Mutex<usize> = Mutex::new(0);
 
-pub(crate) fn note_row_built(row: &ReactiveViewModel) {
-    ROWS_BUILT.lock().unwrap().extend(row.entity_id());
+/// The rows that one drawing of a content-height collection built.
+pub(crate) fn note_rows_built(rows: Vec<EntityUri>) {
+    ROWS_BUILT.lock().unwrap().push(rows);
 }
 
 /// The rows of the content-height collections built since the last call, one
-/// entry per build.
-pub fn take_rows_built() -> Vec<EntityUri> {
+/// list per drawing of a collection.
+pub fn take_rows_built() -> Vec<Vec<EntityUri>> {
     std::mem::take(&mut ROWS_BUILT.lock().unwrap())
 }
 

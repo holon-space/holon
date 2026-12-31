@@ -76,7 +76,7 @@ pub(crate) fn is_main_panel_flow_column(node: &ReactiveViewModel) -> bool {
             .any(|c| is_pinned_to_end(c) || holds_collection(c))
 }
 
-/// Render a scrollable collection at CONTENT height (eager, non-virtualized).
+/// Render a scrollable collection at CONTENT height.
 ///
 /// A `tree`/`list`/`live_query` stacked inside a `column` among fixed siblings
 /// must render at CONTENT height, not through the `scrollable_list_wrapper`'s
@@ -88,16 +88,11 @@ pub(crate) fn is_main_panel_flow_column(node: &ReactiveViewModel) -> bool {
 /// (BugFunnel rows 230 + 232) and the main-panel `collection_view()` 0-height
 /// bug (BugFunnel 2026-07-22).
 ///
-/// Rows are built eagerly from the collection snapshot every frame.
-/// Reactivity is preserved: the enclosing block-mode `ReactiveShell`
-/// subscribes to every nested collection's `MutableVec`
-/// (`walk_for_collections`/`collection_subs`), so a data change re-renders the
-/// parent and this loop re-reads a fresh snapshot.
-///
-/// TRADEOFF (accepted): this eager path is NON-virtualized — every row is built
-/// each frame. Fine for the sidebar's handful of pages / the focused page's
-/// outline. Follow-up if a large collection ever gets column-wrapped: a
-/// content-height *virtualized* mode in `ReactiveShell` (Infer sizing).
+/// A stacked collection lays out at the height of all its rows, but builds
+/// only the rows inside the visible area ([`StackedRows`]). The enclosing
+/// block-mode `ReactiveShell` subscribes to every nested collection's
+/// `MutableVec`, so a data change draws the shell and this reads a fresh
+/// snapshot.
 ///
 /// Collapse filtering is applied here (the virtualized list did it via
 /// `ReactiveShell::compute_visible_indices`): descendants of a collapsed
@@ -130,6 +125,7 @@ pub(crate) fn eager_collection_div(view: &ReactiveView, ctx: &GpuiRenderContext)
             .min_w(px(0.0)),
     };
     let mut skip_below: Option<usize> = None;
+    let mut rows = Vec::new();
     for item in view.children_snapshot() {
         if let Some((depth, collapsed)) = super::tree_item_collapse_state(item.as_ref(), ctx) {
             if let Some(threshold) = skip_below {
@@ -142,9 +138,22 @@ pub(crate) fn eager_collection_div(view: &ReactiveView, ctx: &GpuiRenderContext)
                 skip_below = Some(depth);
             }
         }
+        rows.push(item);
+    }
+    if layout.as_ref().map(|l| l.flow).unwrap_or_default() == ItemFlow::Stacked {
+        list_div = list_div.child(StackedRows {
+            id: ElementId::from(("stacked-rows", view as *const ReactiveView as usize)),
+            rows,
+            gap,
+            ctx: ctx.same_pass(),
+            built: Vec::new(),
+        });
+    } else {
         #[cfg(feature = "pbt")]
-        crate::bridge_hold::note_row_built(&item);
-        list_div = list_div.child(super::render(item.as_ref(), ctx));
+        crate::bridge_hold::note_rows_built(rows.iter().filter_map(|r| r.entity_id()).collect());
+        for item in rows {
+            list_div = list_div.child(super::render(&item, ctx));
+        }
     }
     match view.notice.get_cloned() {
         None => list_div,
@@ -154,6 +163,176 @@ pub(crate) fn eager_collection_div(view: &ReactiveView, ctx: &GpuiRenderContext)
             false,
             ctx,
         )),
+    }
+}
+
+/// Rows stacked at full width, as tall as all of them; prepaint builds only
+/// the rows that meet the content mask. A row's height is known from its last
+/// build; an unknown one is assumed to be the mean of the known ones.
+struct StackedRows {
+    id: ElementId,
+    rows: Vec<std::sync::Arc<ReactiveViewModel>>,
+    gap: gpui::Pixels,
+    ctx: GpuiRenderContext,
+    /// The rows that prepaint built, with their offsets, for paint.
+    built: Vec<AnyElement>,
+}
+
+/// The height of each row by its key, kept across frames.
+#[derive(Default)]
+struct RowHeights(std::collections::HashMap<String, gpui::Pixels>);
+
+impl RowHeights {
+    fn key(index: usize, row: &ReactiveViewModel) -> String {
+        match row.entity_id() {
+            Some(uri) => uri.to_string(),
+            None => format!("#{index}"),
+        }
+    }
+
+    fn guess(&self) -> Option<gpui::Pixels> {
+        let n = self.0.len();
+        (n > 0).then(|| self.0.values().copied().sum::<gpui::Pixels>() / n as f32)
+    }
+}
+
+impl IntoElement for StackedRows {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl gpui::Element for StackedRows {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        let id = id.expect("stacked rows have an id");
+        let height = window.with_element_state::<RowHeights, _>(id, |heights, window| {
+            let mut heights = heights.unwrap_or_default();
+            if heights.guess().is_none() {
+                if let Some(first) = self.rows.first() {
+                    let ctx = self.ctx.in_pass(window, cx);
+                    #[cfg(feature = "pbt")]
+                    crate::bridge_hold::note_rows_built(first.entity_id().into_iter().collect());
+                    let size = super::render(first, &ctx).layout_as_root(
+                        gpui::size(
+                            gpui::AvailableSpace::MaxContent,
+                            gpui::AvailableSpace::MinContent,
+                        ),
+                        window,
+                        cx,
+                    );
+                    heights.0.insert(RowHeights::key(0, first), size.height);
+                }
+            }
+            let guess = heights.guess().unwrap_or_default();
+            let rows: gpui::Pixels = self
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    heights
+                        .0
+                        .get(&RowHeights::key(i, row))
+                        .copied()
+                        .unwrap_or(guess)
+                })
+                .sum();
+            let gaps = self.gap * self.rows.len().saturating_sub(1) as f32;
+            (rows + gaps, heights)
+        });
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = height.into();
+        style.flex_shrink = 0.0;
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) {
+        let id = id.expect("stacked rows have an id");
+        let sight = window.content_mask().bounds;
+        let ctx = self.ctx.in_pass(window, cx);
+        let rows = std::mem::take(&mut self.rows);
+        let changed = window.with_element_state::<RowHeights, _>(id, |heights, window| {
+            let mut heights = heights.unwrap_or_default();
+            let guess = heights.guess().unwrap_or_default();
+            let mut changed = false;
+            #[cfg(feature = "pbt")]
+            let mut built = Vec::new();
+            let mut top = bounds.top();
+            for (i, row) in rows.iter().enumerate() {
+                let key = RowHeights::key(i, row);
+                let known = heights.0.get(&key).copied();
+                let height = known.unwrap_or(guess);
+                if top < sight.bottom() && top + height > sight.top() {
+                    #[cfg(feature = "pbt")]
+                    built.extend(row.entity_id());
+                    let mut element = super::render(row, &ctx);
+                    let size = element.layout_as_root(
+                        gpui::size(
+                            gpui::AvailableSpace::Definite(bounds.size.width),
+                            gpui::AvailableSpace::MinContent,
+                        ),
+                        window,
+                        cx,
+                    );
+                    element.prepaint_at(gpui::point(bounds.left(), top), window, cx);
+                    self.built.push(element);
+                    changed |= size.height != height;
+                    heights.0.insert(key, size.height);
+                    top += size.height;
+                } else {
+                    top += height;
+                }
+                top += self.gap;
+            }
+            #[cfg(feature = "pbt")]
+            crate::bridge_hold::note_rows_built(built);
+            (changed, heights)
+        });
+        self.rows = rows;
+        if changed {
+            cx.notify(window.current_view());
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) {
+        for element in &mut self.built {
+            element.paint(window, cx);
+        }
     }
 }
 
