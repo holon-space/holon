@@ -29,4 +29,36 @@ pub fn requires_done_having_sql() -> String {
 /// target does not exist, `target_state` when it is no task. One query, so that
 /// a watch shows a task and its targets at the same commit; no column `id`,
 /// because a watch takes rows with the same `id` as one row.
-pub const TASKS_WITH_TARGETS_SQL: &str = "SELECT b.id AS task_id, b.parent_id, b.sort_key, b.content, json_extract(b.properties, '$.task_state') AS task_state, json_extract(b.properties, '$.task_state_category') AS task_state_category, br.required_id, t.id AS target_id, json_extract(t.properties, '$.task_state') AS target_state FROM block b LEFT JOIN block_requires br ON br.block_id = b.id LEFT JOIN block t ON t.id = br.required_id WHERE json_extract(b.properties, '$.task_state') IS NOT NULL";
+///
+/// `looks` finds the task of each requirement in round 0 and its target in
+/// round 1. It is recursive because only a recursive arm seeks `block` by id
+/// when the view is made; other joins compare each task with each block. Its
+/// filter is a CASE because from an OR the engine derives a filter on `round`,
+/// and then each later change reads all of `looks`.
+pub const TASKS_WITH_TARGETS_SQL: &str = "\
+WITH RECURSIVE looks AS (
+    SELECT br.block_id AS look_id, br.required_id, 0 AS round,
+        NULL AS task_id, NULL AS parent_id, NULL AS sort_key, NULL AS content,
+        NULL AS task_state, NULL AS task_state_category,
+        NULL AS target_id, NULL AS target_state
+    FROM block_requires br
+    UNION ALL
+    SELECT l.required_id, l.required_id, l.round + 1,
+        CASE WHEN l.round = 0 THEN b.id ELSE l.task_id END,
+        CASE WHEN l.round = 0 THEN b.parent_id ELSE l.parent_id END,
+        CASE WHEN l.round = 0 THEN b.sort_key ELSE l.sort_key END,
+        CASE WHEN l.round = 0 THEN b.content ELSE l.content END,
+        CASE WHEN l.round = 0 THEN json_extract(b.properties, '$.task_state') ELSE l.task_state END,
+        CASE WHEN l.round = 0 THEN json_extract(b.properties, '$.task_state_category') ELSE l.task_state_category END,
+        CASE WHEN l.round = 1 THEN b.id END,
+        CASE WHEN l.round = 1 THEN json_extract(b.properties, '$.task_state') END
+    FROM looks l LEFT JOIN block b ON b.id = l.look_id
+    WHERE CASE WHEN l.round = 0 THEN json_extract(b.properties, '$.task_state') IS NOT NULL ELSE l.round = 1 END
+)
+SELECT task_id, parent_id, sort_key, content, task_state, task_state_category, required_id, target_id, target_state
+FROM looks WHERE round = 2
+UNION ALL
+SELECT b.id, b.parent_id, b.sort_key, b.content, json_extract(b.properties, '$.task_state'),
+    json_extract(b.properties, '$.task_state_category'), NULL, NULL, NULL
+FROM block b
+WHERE json_extract(b.properties, '$.task_state') IS NOT NULL AND b.requires = '[]'";
