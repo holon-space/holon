@@ -32,6 +32,7 @@ use holon_loro::CONTENT_RAW;
 use holon_loro::LoroDocument;
 use holon_loro::TREE_NAME;
 use holon_loro::WriteOrigin;
+use holon_loro::block_text_write::write_block_text;
 use holon_loro::mergeable_child::ensure_text;
 use holon_loro::snapshot_blocks_from_doc;
 use loro::ExportMode;
@@ -94,9 +95,7 @@ fn set_text(doc: &LoroDocument, id: &str, text: &str) {
         .unwrap_or_else(|| panic!("the document holds {id}"));
     doc.with_write(WriteOrigin::BlockOps, |txn| {
         let meta = txn.doc().get_tree(TREE_NAME).get_meta(node)?;
-        ensure_text(&meta, CONTENT_RAW)?
-            .update(text, Default::default())
-            .map_err(|e| anyhow::anyhow!("text difference of {id}: {e:?}"))
+        write_block_text(&ensure_text(&meta, CONTENT_RAW)?, text)
     })
     .unwrap();
 }
