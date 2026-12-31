@@ -414,9 +414,7 @@ impl Expected<'_> {
     }
 }
 
-#[test]
-fn a_join_loses_no_row_that_only_the_table_has() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+fn check_the_fixed_types(dies: bool) {
     let of = |differs, in_document, in_table, owners_id, left_before| OwnType {
         differs,
         in_document,
@@ -436,23 +434,23 @@ fn a_join_loses_no_row_that_only_the_table_has() {
         },
         of(true, 0, 0, false, false),
     ];
-    let fixed = [false, CAN_DIE].map(|dies| Case {
-        types: types.clone(),
-        dies,
-    });
-    let mut red = Vec::new();
-    for case in &fixed {
-        for difference in runtime.block_on(differences(case)) {
-            red.push(format!("{case:?}\n  {difference}"));
-        }
-    }
-    assert!(red.is_empty(), "{}", red.join("\n"));
+    let case = Case { types, dies };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let red = runtime.block_on(differences(&case));
+    println!("1 fixed case");
+    assert!(red.is_empty(), "{case:?}\n  {}", red.join("\n  "));
+}
+
+/// One case takes seconds, so each is a test of its own.
+fn check_a_drawn_case() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
     let config = proptest::test_runner::Config {
         failure_persistence: None,
         max_shrink_iters: 8,
-        ..proptest::test_runner::Config::with_cases(4)
+        ..proptest::test_runner::Config::with_cases(1)
     };
     let result = proptest::test_runner::TestRunner::new(config).run(&case(), |case| {
+        println!("a drawn case: {case:?}");
         let red = runtime.block_on(differences(&case));
         prop_assert!(red.is_empty(), "{}", red.join("\n"));
         Ok(())
@@ -460,4 +458,34 @@ fn a_join_loses_no_row_that_only_the_table_has() {
     if let Err(red) = result {
         panic!("{red}");
     }
+}
+
+#[test]
+fn a_join_loses_no_row_that_only_the_table_has_in_the_fixed_case() {
+    check_the_fixed_types(false);
+}
+
+#[test]
+fn a_join_loses_no_row_that_only_the_table_has_when_its_start_dies() {
+    check_the_fixed_types(CAN_DIE);
+}
+
+#[test]
+fn a_join_loses_no_row_that_only_the_table_has_part_1() {
+    check_a_drawn_case();
+}
+
+#[test]
+fn a_join_loses_no_row_that_only_the_table_has_part_2() {
+    check_a_drawn_case();
+}
+
+#[test]
+fn a_join_loses_no_row_that_only_the_table_has_part_3() {
+    check_a_drawn_case();
+}
+
+#[test]
+fn a_join_loses_no_row_that_only_the_table_has_part_4() {
+    check_a_drawn_case();
 }
