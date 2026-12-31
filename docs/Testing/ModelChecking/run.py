@@ -616,6 +616,28 @@ NET_EXECUTOR = {
         "NoWakeWithoutCause": ("INVARIANT", False, "property"),
         "DueServed": ("PROPERTY", True, "teeth: next_due is silent on the firings a failed call left"),
     },
+    "CaretAnswer_repair": {
+        **{p: ("INVARIANT", False, "property") for p in ("NoJump", "NoStepBack", "NoDeadCaret")},
+        "NeverLeftAlone": ("INVARIANT", True, "witness of NoJump"),
+        "NeverOlderDropped": ("INVARIANT", True, "witness of NoStepBack"),
+        "NeverTookAlong": ("INVARIANT", True, "witness of NoDeadCaret"),
+    },
+    "CaretAnswer_always": {
+        "NoJump": ("INVARIANT", True, "replay: the answer always moves the caret"),
+        "NoStepBack": ("INVARIANT", True, "replay: the answer always moves the caret"),
+    },
+    "CaretAnswer_nogone": {
+        "NoJump": ("INVARIANT", False, "property"),
+        "NoDeadCaret": ("INVARIANT", True, "teeth: a gone line is not looked at"),
+    },
+    "CaretAnswer_joinonly": {
+        "NoJump": ("INVARIANT", False, "property"),
+        "NoDeadCaret": ("INVARIANT", True, "teeth: only the answer to a join looks at a gone line"),
+    },
+    "CaretAnswer_noorder": {
+        "NoJump": ("INVARIANT", False, "property"),
+        "NoStepBack": ("INVARIANT", True, "teeth: an older answer goes back"),
+    },
 }
 KEYSTROKE = {
     "Keystroke_main": keystroke_rows(witnesses=[

@@ -30,6 +30,7 @@ How model checking, the Petri-net executor and the tests fit together:
 | `AdviceRuleWatch.tla` | The hand-over of one advice rule from its reconciler to the weaver, with the lock around the DROP and build of its view. A CREATE that waits for a table other than the rule's view is not in the model |
 | `OccurrenceRetention.tla` | When the net executor may drop its entry of a firing: attempts that answer late, a parked firing that a person resolves, a second fire of an id |
 | `DueWake.tla` | The wait of the owner of a net shell for the next due time, against calls on other threads that queue an effect or make an earlier time due |
+| `CaretAnswer.tla` | Where the caret stands when the answer to an Enter or a join comes late: moves by the person, answers in any order, and a line that is gone |
 | `*.cfg` | One design of a spec each: constants only |
 | `run.py` | Checks the configs a change reaches, with one TLC run per config for the properties that must hold, and compares each property with its expected outcome |
 | `tlc.py` | The only place that starts TLC: the result cache and the java check |
