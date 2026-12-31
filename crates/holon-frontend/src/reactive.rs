@@ -1379,9 +1379,25 @@ impl ReactiveRenderedRows {
     }
 
     /// Ends with the first engine batch or the first error; `None` when one of
-    /// them is there.
-    fn first_delivery(&self) -> Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {
-        if self.delivery.delivered_so_far().batches > 0 || self.error().is_some() {
+    /// them is there. A view that `joined` a running watcher shows the rows
+    /// that are there; without any it waits for the lookup of its place.
+    fn first_delivery(
+        &self,
+        joined: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {
+        if self.error().is_some() {
+            return None;
+        }
+        if let Some(placed) = joined {
+            if !self.rows.is_empty() {
+                return None;
+            }
+            return Some(Box::pin(async move {
+                // The watcher sends nothing: it drops its end.
+                let _ = placed.await;
+            }));
+        }
+        if self.delivery.delivered_so_far().batches > 0 {
             return None;
         }
         let shown = map_ref! {
@@ -1583,46 +1599,60 @@ impl ReactiveRenderedRows {
                     .data_generation
                     .swap(generation, std::sync::atomic::Ordering::AcqRel)
                     != generation;
-                let mut snapshot_keys: Vec<EntityUri> = Vec::new();
-                self.begin_batch();
-                for change in batch.inner.items {
-                    // UiEvent::Data carries Change<DataRow> (MapChange) for FFI
-                    // compat, but the data was enriched by forward_data_stream
-                    // → enrich_batch before being packed into the UiEvent.
-                    //
-                    // Re-wrap via from_raw with no-op computed fields since
-                    // enrichment already happened. This is the ONE remaining
-                    // seam — eliminating it requires changing UiEvent::Data to
-                    // carry EnrichedChange directly.
-                    let enriched = change.map(|data| {
+                // UiEvent::Data carries Change<DataRow> (MapChange) for FFI
+                // compat, but the data was enriched by forward_data_stream
+                // → enrich_batch before being packed into the UiEvent.
+                //
+                // Re-wrap via from_raw with no-op computed fields since
+                // enrichment already happened. This is the ONE remaining
+                // seam — eliminating it requires changing UiEvent::Data to
+                // carry EnrichedChange directly.
+                let enriched = batch.inner.items.into_iter().map(|change| {
+                    change.map(|data| {
                         EnrichedRow::from_raw(data, |_| std::collections::HashMap::new())
-                    });
-                    if is_first_batch_of_generation {
-                        if let holon_api::Change::Created { data, .. } = &enriched {
-                            // Retain BOTH entity- and value-shaped rows: the
-                            // snapshot key is the row's `RowIdentity` store key
-                            // (content hash for id-less value rows), so an
-                            // aggregate / rule-trigger row is not dropped by
-                            // the post-snapshot `retain_keys`.
-                            snapshot_keys.push(holon_api::RowIdentity::of_row(data).to_store_key());
-                        }
-                    }
-                    self.rows.apply_change(enriched, generation);
-                }
-                if is_first_batch_of_generation {
-                    row_lifecycle::note(format!(
-                        "generation {generation} snapshot for {}: {} rows {:?}",
-                        self.rows.label,
-                        snapshot_keys.len(),
-                        snapshot_keys.iter().map(|k| k.as_str()).collect::<Vec<_>>()
-                    ));
-                    self.rows.retain_keys(&snapshot_keys);
-                }
+                    })
+                });
+                self.apply_batch(enriched, generation, is_first_batch_of_generation);
                 self.first_data_seen
                     .store(true, std::sync::atomic::Ordering::Release);
                 self.data_ready.notify_waiters();
                 true
             }
+        }
+    }
+
+    /// Apply the changes of one batch. The first batch of a stream is a
+    /// `snapshot`: rows it does not hold are dropped, after its own rows are
+    /// in, so the set is never empty in between.
+    fn apply_batch(
+        &self,
+        changes: impl IntoIterator<Item = holon_api::Change<EnrichedRow>>,
+        generation: u64,
+        snapshot: bool,
+    ) {
+        let mut snapshot_keys: Vec<EntityUri> = Vec::new();
+        self.begin_batch();
+        for change in changes {
+            if snapshot {
+                if let holon_api::Change::Created { data, .. } = &change {
+                    // Retain BOTH entity- and value-shaped rows: the
+                    // snapshot key is the row's `RowIdentity` store key
+                    // (content hash for id-less value rows), so an
+                    // aggregate / rule-trigger row is not dropped by
+                    // the post-snapshot `retain_keys`.
+                    snapshot_keys.push(holon_api::RowIdentity::of_row(data).to_store_key());
+                }
+            }
+            self.rows.apply_change(change, generation);
+        }
+        if snapshot {
+            row_lifecycle::note(format!(
+                "generation {generation} snapshot for {}: {} rows {:?}",
+                self.rows.label,
+                snapshot_keys.len(),
+                snapshot_keys.iter().map(|k| k.as_str()).collect::<Vec<_>>()
+            ));
+            self.rows.retain_keys(&snapshot_keys);
         }
     }
 
@@ -1865,9 +1895,20 @@ impl ReactiveRegistry {
 
 // ── WatcherState ─────────────────────────────────────────────────────────
 
+/// A view that joined a running query watcher. Dropping it tells the view that
+/// the rows are those of the block's place, or that the lookup failed; until
+/// then a delivery is owed.
+type JoinedView = (
+    tokio::sync::oneshot::Sender<()>,
+    crate::render_epoch::UiCheck,
+);
+
 struct WatcherState {
     task: tokio::task::JoinHandle<()>,
     command_tx: tokio::sync::mpsc::Sender<holon_api::WatcherCommand>,
+    /// Set on the watcher of a query that looks from [`WatchContext::Within`]
+    /// a block: a new view makes it look up the place of the block again.
+    joins: Option<tokio::sync::mpsc::UnboundedSender<JoinedView>>,
     /// Number of live [`WatchGuard`]s pinning this watcher. Read-only paths
     /// ([`ReactiveEngine::ensure_watching`]) never touch this — a watcher
     /// started by a read alone sits at 0 (warm cache) and is only reclaimed
@@ -4052,6 +4093,7 @@ impl ReactiveEngine {
         WatcherState {
             task,
             command_tx: proxy_cmd_tx,
+            joins: None,
             refcount,
         }
     }
@@ -4120,7 +4162,8 @@ impl ReactiveEngine {
         let context_entity = query_context
             .as_ref()
             .and_then(|c| c.entity().map(|u| u.to_string()));
-        let (key, results) = self.ensure_query_watching(query, lang, render_expr, query_context);
+        let (key, results, joined) =
+            self.ensure_query_watching(query, lang, render_expr, query_context);
         // `ensure_query_watching` counted +1 for this call; the guard owns
         // that count and releases it on drop.
         let watch_guard = WatchGuard::new(key.clone(), services.clone());
@@ -4167,22 +4210,27 @@ impl ReactiveEngine {
                 tree,
                 structural_changes: structural_stream,
                 watch_guard: Some(watch_guard),
-                first_delivery: results.first_delivery(),
+                first_delivery: results.first_delivery(joined),
             },
         )
     }
 
     /// Ensure a query watcher is running and return its watcher key plus
-    /// ReactiveRenderedRows. Every call counts +1 on the watcher refcount;
-    /// [`Self::watch_query_live`] (the only caller) wraps that count in a
-    /// [`WatchGuard`] whose drop releases it.
+    /// ReactiveRenderedRows, and for a view that joined a running watcher the
+    /// end of the lookup of its place. Every call counts +1 on the watcher
+    /// refcount; [`Self::watch_query_live`] (the only caller) wraps that count
+    /// in a [`WatchGuard`] whose drop releases it.
     fn ensure_query_watching(
         &self,
         query: String,
         lang: QueryLanguage,
         render_expr: RenderExpr,
         query_context: Option<WatchContext>,
-    ) -> (EntityUri, Arc<ReactiveRenderedRows>) {
+    ) -> (
+        EntityUri,
+        Arc<ReactiveRenderedRows>,
+        Option<tokio::sync::oneshot::Receiver<()>>,
+    ) {
         // ALLOW(entity_uri_from_raw): synthetic 'query:<hash>' registry cache
         // key (no upstream EntityUri)
         let key = EntityUri::from_raw(&format!(
@@ -4200,7 +4248,16 @@ impl ReactiveEngine {
         let mut watchers = self.watchers.lock().unwrap();
         if let Some(state) = watchers.get_mut(&key) {
             state.refcount += 1;
-            return (key, results);
+            let joined = state.joins.as_ref().map(|joins| {
+                let (placed_tx, placed) = tokio::sync::oneshot::channel();
+                let owed = self
+                    .ui_watermark
+                    .register_check(format!("{key}: place of a new view"), || true);
+                // A refused query has no task that listens; its error shows.
+                let _ = joins.send((placed_tx, owed));
+                placed
+            });
+            return (key, results, joined);
         }
         // Derived only when this key gets its watcher, never on a refcount
         // bump: it costs a full query compile, and `key` hashes (query, lang,
@@ -4225,6 +4282,8 @@ impl ReactiveEngine {
             "spawning query watcher"
         );
         {
+            let (joins_tx, mut joins) = tokio::sync::mpsc::unbounded_channel::<JoinedView>();
+            let looks_within = matches!(query_context, Some(WatchContext::Within(_)));
             let session = self.session.clone();
             let reactive = results.clone();
             let watermark = self.ui_watermark.clone();
@@ -4237,43 +4296,118 @@ impl ReactiveEngine {
                 // unless the engine refused the query itself, which no retry
                 // changes. `unwatch` aborts this task at either await.
                 let mut backoff = Duration::from_millis(250);
+                let mut waiting: Vec<JoinedView> = Vec::new();
+                // The place that a lookup for a joined view found.
+                let mut moved_to: Option<crate::QueryContext> = None;
                 loop {
                     let watched = async {
-                        let context = match &query_context {
-                            Some(context) => Some(context.resolve(&session).await?),
-                            None => None,
+                        let context = match (moved_to.take(), &query_context) {
+                            (Some(context), _) => Some(context),
+                            (None, Some(context)) => {
+                                waiting.extend(std::iter::from_fn(|| joins.try_recv().ok())); // ALLOW(ok): empty ends the drain
+                                Some(context.resolve(&session).await?)
+                            }
+                            (None, None) => None,
                         };
-                        session
-                            .watch_query(&query, lang, HashMap::new(), context, renderer.clone())
-                            .await
+                        let stream = session
+                            .watch_query(
+                                &query,
+                                lang,
+                                HashMap::new(),
+                                context.clone(),
+                                renderer.clone(),
+                            )
+                            .await?;
+                        anyhow::Ok((context, stream))
                     };
                     match holon_api::live_data::reporting_to(subscription.cursor().clone(), watched)
                         .await
                     {
-                        Ok(stream) => {
+                        Ok((context, stream)) => {
                             if reactive.error().is_some() {
                                 reactive.clear_error();
                             }
                             let mut rx = stream.into_inner();
-                            while let Some(batch) = rx.recv().await {
-                                let seq = batch.metadata.seq;
-                                // Lift a backend degraded-mode disclosure
-                                // (eager re-execution) onto the reactive state
-                                // so the render surfaces it. Idempotent: the
-                                // backend stamps it on every eager batch.
-                                if let Some(note) = &batch.metadata.degraded {
-                                    if reactive.degraded().as_deref() != Some(note.as_str()) {
-                                        reactive.set_degraded(note.clone());
+                            let mut snapshot = true;
+                            let mut lookup: Option<futures::future::BoxFuture<'_, _>> = None;
+                            loop {
+                                if !snapshot && lookup.is_none() {
+                                    waiting.clear();
+                                }
+                                tokio::select! {
+                                    batch = rx.recv() => {
+                                        let Some(batch) = batch else { return };
+                                        let seq = batch.metadata.seq;
+                                        // Lift a backend degraded-mode
+                                        // disclosure (eager re-execution) onto
+                                        // the reactive state so the render
+                                        // surfaces it. Idempotent: the backend
+                                        // stamps it on every eager batch.
+                                        if let Some(note) = &batch.metadata.degraded {
+                                            if reactive.degraded().as_deref()
+                                                != Some(note.as_str())
+                                            {
+                                                reactive.set_degraded(note.clone());
+                                            }
+                                        }
+                                        reactive.apply_batch(batch.inner.items, 1, snapshot);
+                                        // Rows that arrive show, also while
+                                        // the lookup for a new view fails.
+                                        if reactive.error().is_some() && !reactive.rows.is_empty() {
+                                            reactive.clear_error();
+                                        }
+                                        snapshot = false;
+                                        reactive.delivered(seq);
+                                        subscription.applied(seq);
+                                    }
+                                    Some(view) = joins.recv() => {
+                                        waiting.push(view);
+                                        // Replaces a running lookup, which can
+                                        // hold a place from before this view.
+                                        lookup = Some(Box::pin(look_up(
+                                            &query_context,
+                                            &session,
+                                            Duration::ZERO,
+                                        )));
+                                    }
+                                    found = async { lookup.as_mut().expect("guarded").await },
+                                        if lookup.is_some() =>
+                                    {
+                                        lookup = None;
+                                        match found {
+                                            Ok(place) if Some(&place) == context.as_ref() => {
+                                                if reactive.error().is_some() {
+                                                    reactive.clear_error();
+                                                }
+                                            }
+                                            Ok(place) => {
+                                                moved_to = Some(place);
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    "the place of a new view is unknown, looking \
+                                                     again in {backoff:?}: {e:#}"
+                                                );
+                                                if reactive.rows.is_empty() {
+                                                    reactive
+                                                        .set_error(format!("query failed: {e:#}"));
+                                                }
+                                                waiting.clear();
+                                                lookup = Some(Box::pin(look_up(
+                                                    &query_context,
+                                                    &session,
+                                                    backoff,
+                                                )));
+                                                backoff = (backoff * 2).min(Duration::from_secs(5));
+                                            }
+                                        }
                                     }
                                 }
-                                reactive.begin_batch();
-                                for enriched_change in batch.inner.items {
-                                    reactive.apply_change(enriched_change, 1);
-                                }
-                                reactive.delivered(seq);
-                                subscription.applied(seq);
                             }
-                            return;
+                            // The new subscription owes from its own start;
+                            // what the old one still held is void.
+                            subscription = watermark.register(watcher_key.as_str());
                         }
                         Err(e) if e.downcast_ref::<holon_api::QueryRefused>().is_some() => {
                             tracing::warn!("watch_query refused: {e:#}");
@@ -4289,8 +4423,9 @@ impl ReactiveEngine {
                             reactive.set_error(format!("query failed: {e:#}"));
                             // Until the next try the error is the answer, and
                             // no delivery is owed.
+                            waiting.clear();
                             drop(subscription);
-                            tokio::time::sleep(backoff).await;
+                            pause_before_next_try(backoff).await;
                             subscription = watermark.register(watcher_key.as_str());
                             backoff = (backoff * 2).min(Duration::from_secs(5));
                         }
@@ -4304,12 +4439,13 @@ impl ReactiveEngine {
                 WatcherState {
                     task,
                     command_tx: dummy_tx,
+                    joins: looks_within.then_some(joins_tx),
                     refcount: 1,
                 },
             );
         }
 
-        (key, results)
+        (key, results, None)
     }
 
     /// The row order this query declares, for the collection rendering it to
@@ -5847,6 +5983,22 @@ impl WatchContext {
             }
         }
     }
+}
+
+async fn pause_before_next_try(backoff: Duration) {
+    tokio::time::sleep(backoff).await;
+}
+
+async fn look_up(
+    context: &Option<WatchContext>,
+    session: &FrontendSession,
+    after: Duration,
+) -> Result<crate::QueryContext> {
+    pause_before_next_try(after).await;
+    let context = context
+        .as_ref()
+        .expect("only a query within a block is joined");
+    context.resolve(session).await
 }
 
 /// Stable watcher-registry key for a live query: source query + language +

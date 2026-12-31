@@ -16,6 +16,7 @@ use gpui::AssetSource;
 use gpui::PlatformTextSystem;
 use gpui::TestApp;
 use holon_frontend::geometry::GeometryProvider;
+use holon_frontend::reactive::BuilderServices;
 use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::launch_holon_window_rebindable;
 use holon_gpui::navigation_state::NavigationState;
@@ -180,7 +181,15 @@ fn rebind_reset_smoke() {
 
     // Rebind the SAME window onto SUT#2 — the crux: `rebind` has no in-tree
     // caller, so this is the first proof it re-points a live window's render.
+    assert!(
+        !sut2.engine.watches_live_queries(),
+        "no window shows SUT#2 yet"
+    );
     app.update(|cx| rebind.rebind(sut2.session.clone(), sut2.engine.clone(), cx));
+    assert!(
+        sut2.engine.watches_live_queries(),
+        "the window starts the live watchers of the engine that it is bound to"
+    );
     settle_to_fixed_point(&mut app, &bounds, &runtime);
     let texts2 = displayed_texts(&bounds);
     eprintln!("SUT#2 sidebar texts: {texts2:?}");

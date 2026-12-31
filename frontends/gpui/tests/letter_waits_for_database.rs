@@ -941,3 +941,78 @@ fn count_within_a_line(rig: &mut Rig, name: &str, file: &std::path::Path) {
         rig.settle(line);
     }
 }
+
+fn execute(rig: &Rig, name: &str, params: &[(&str, &str)]) {
+    let params: holon_api::StorageEntity = params
+        .iter()
+        .map(|(k, v)| (Arc::from(*k), holon_api::Value::String((*v).to_string())))
+        .collect();
+    let engine = rig.session.operation_engine().expect("operations");
+    rig.rt
+        .block_on(engine.execute_operation(
+            &holon_api::EntityName::new("block"),
+            name,
+            params,
+            holon_api::OpOrigin::User,
+        ))
+        .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+}
+
+/// Two lists of one page show another page with its lines. That page moves
+/// while the first list is open; the second list shows it only afterwards.
+///
+/// One case: the orders of opening and moving are drawn over the watcher
+/// itself, in `sync_wait_frees_its_worker.rs` of holon-frontend. This adds the
+/// shipped view of an embedded page and the real store.
+#[test]
+fn a_list_opened_after_a_page_moved_shows_its_lines() {
+    arm_hang_watchdog();
+    watch_window_thread();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(temp.path()).expect("the vault's folder");
+    let sql = |id: &str| format!("SELECT *, 1 AS expand_default FROM block WHERE id = '{id}'");
+    let list = |n: usize, id: &str| {
+        format!(
+            "* query {n}\n:PROPERTIES:\n:ID: query-{n}\n:END:\n\
+             #+BEGIN_SRC holon_sql :id query-{n}::src::0\n{}\n#+END_SRC\n\
+             #+BEGIN_SRC render :id query-{n}::render::0\n\
+             list(#{{item_template: render_entity()}})\n#+END_SRC\n",
+            sql(id)
+        )
+    };
+    let page = format!(
+        "#+ID: wpage\n{}{}",
+        list(0, "block:other-0"),
+        list(1, "block:nothing")
+    );
+    let mut rig = Rig::boot(&root, &page, 2);
+    let lines_drawn = |rig: &Rig| rig.painted("block:other-0-0").is_some();
+    assert!(
+        rig.pump_until(WAIT, lines_drawn),
+        "the first list shows the page with its lines"
+    );
+    execute(
+        &rig,
+        "move_block",
+        &[("id", "block:other-0"), ("parent_id", "block:other-1")],
+    );
+    rig.pump_for(Duration::from_secs(6));
+    println!(
+        "MOVED first list still shows the lines: {}",
+        lines_drawn(&rig)
+    );
+    execute(
+        &rig,
+        "set_field",
+        &[
+            ("id", "block:query-1::src::0"),
+            ("field", "content"),
+            ("value", &sql("block:other-0")),
+        ],
+    );
+    assert!(
+        rig.pump_until(WAIT, lines_drawn),
+        "the list that was opened after the move shows the lines"
+    );
+    std::mem::forget(rig);
+}

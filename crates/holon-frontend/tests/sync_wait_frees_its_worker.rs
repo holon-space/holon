@@ -7,21 +7,25 @@
 //!
 //! The watcher of a live query over the same engine parts: while a query that
 //! failed waits for its next try, its error is the answer and the window owes
-//! no delivery.
+//! no delivery. A view that joins a running watcher after the block of its
+//! query moved shows the rows of the new place.
 
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Result;
+use futures::StreamExt;
 use holon_api::EntityUri;
 use holon_api::QueryLanguage;
 use holon_api::Value;
 use holon_api::block::Block;
+use holon_api::streaming::EnrichedChange;
 use holon_core::storage::BlockQuerySource;
 use holon_core::storage::BlockSnapshot;
 use holon_core::storage::FocusRoot;
@@ -155,31 +159,40 @@ impl holon_api::UiWatcher for NoUi {
     }
 }
 
-struct NoProfiles;
+/// Every row has the same profile without operations.
+struct PlainProfile;
 
-impl holon_api::entity_profile::ProfileResolving for NoProfiles {
+impl holon_api::entity_profile::ProfileResolving for PlainProfile {
     fn resolve(
         &self,
         _: &std::collections::HashMap<String, Value>,
     ) -> Arc<holon_api::RenderProfile> {
-        unreachable!("the synchronous services resolve no profile")
+        Arc::new(holon_api::RenderProfile {
+            name: "plain".into(),
+            render: holon_api::render_types::RenderExpr::FunctionCall {
+                name: "row".into(),
+                args: vec![],
+            },
+            operations: vec![],
+            variants: vec![],
+        })
     }
 
     fn resolve_with_computed(
         &self,
-        _: &std::collections::HashMap<String, Value>,
+        row: &std::collections::HashMap<String, Value>,
     ) -> (
         Arc<holon_api::RenderProfile>,
         std::collections::HashMap<String, Value>,
     ) {
-        unreachable!("the synchronous services resolve no profile")
+        (self.resolve(row), Default::default())
     }
 
     fn resolve_batch(
         &self,
-        _: &[std::collections::HashMap<String, Value>],
+        rows: &[std::collections::HashMap<String, Value>],
     ) -> Vec<Arc<holon_api::RenderProfile>> {
-        unreachable!("the synchronous services resolve no profile")
+        rows.iter().map(|row| self.resolve(row)).collect()
     }
 }
 
@@ -216,7 +229,7 @@ fn engine_over(
         Arc::new(snapshots),
         None,
         Arc::new(NoUi),
-        Arc::new(NoProfiles),
+        Arc::new(PlainProfile),
         holon_api::link_parser::LinkTargetClassifier::default(),
         disclosure.finish(),
     );
@@ -827,4 +840,393 @@ proptest! {
             Ok(())
         })?;
     }
+}
+
+/// One block whose path changes when it moves. A watch delivers one row named
+/// by the path that it looks from.
+#[derive(Default)]
+struct MovingBlock {
+    parent: std::sync::atomic::AtomicUsize,
+    lookup_takes: std::sync::atomic::AtomicU64,
+    lookup_fails: std::sync::atomic::AtomicBool,
+    running: Arc<std::sync::Mutex<Vec<(String, RowSender)>>>,
+}
+
+type RowSender = tokio::sync::mpsc::Sender<holon_api::BatchWithMetadata<EnrichedChange>>;
+
+const MOVING: &str = "moving";
+
+/// The rows of a watch that looks from below `parent`: `n` tells them apart.
+fn row_below(parent: &str, n: usize) -> EntityUri {
+    EntityUri::block(&format!("{parent}-row-{n}"))
+}
+
+fn batch_of(items: Vec<EnrichedChange>) -> holon_api::BatchWithMetadata<EnrichedChange> {
+    holon_api::BatchWithMetadata {
+        inner: holon_api::Batch { items },
+        metadata: Default::default(),
+    }
+}
+
+fn created(id: &EntityUri) -> EnrichedChange {
+    let row = [("id".into(), Value::String(id.to_string()))]
+        .into_iter()
+        .collect();
+    holon_api::Change::Created {
+        data: holon_api::widget_spec::EnrichedRow::from_raw(row, |_| Default::default()),
+        origin: local(),
+    }
+}
+
+fn local() -> holon_api::ChangeOrigin {
+    holon_api::ChangeOrigin::Local {
+        operation_id: None,
+        trace_id: None,
+    }
+}
+
+impl MovingBlock {
+    fn parent(&self) -> String {
+        format!("parent-{}", self.parent.load(SeqCst))
+    }
+
+    /// The parents that the running watches look from.
+    fn looks_from(&self) -> Vec<String> {
+        let running = self.running.lock().unwrap();
+        running.iter().map(|(from, _)| from.clone()).collect()
+    }
+
+    fn each_running_watch_sends(&self, items: impl Fn(&str) -> Vec<EnrichedChange>) {
+        for (from, rows) in self.running.lock().unwrap().iter() {
+            rows.try_send(batch_of(items(from)))
+                .expect("room for a batch");
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl holon_api::QueryEngine for MovingBlock {
+    async fn lookup_block_path(&self, _: &EntityUri) -> Result<String> {
+        let path = format!("/block:{}/block:{MOVING}/", self.parent());
+        let fails = self.lookup_fails.load(SeqCst);
+        tokio::time::sleep(Duration::from_millis(self.lookup_takes.load(SeqCst))).await;
+        anyhow::ensure!(!fails, "the path is not there");
+        Ok(path)
+    }
+
+    async fn watch_query(
+        &self,
+        _: &str,
+        _: QueryLanguage,
+        _: std::collections::HashMap<String, Value>,
+        context: Option<holon_api::QueryContext>,
+        _: holon_api::render_requirements::RenderRequirements,
+    ) -> Result<holon_api::EnrichedChangeStream> {
+        holon_api::live_data::reporting_cursor().expect("the watcher reports to a cursor");
+        let path = format!("{:?}", context.expect("a context").path_context);
+        let from = path
+            .split_once("/block:")
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .expect("a path below a parent")
+            .0
+            .to_string();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tx.try_send(batch_of(vec![created(&row_below(&from, 0))]))
+            .expect("room for a batch");
+        self.running.lock().unwrap().push((from, tx.clone()));
+        let running = self.running.clone();
+        tokio::spawn(async move {
+            tx.closed().await;
+            running
+                .lock()
+                .unwrap()
+                .retain(|(_, other)| !other.same_channel(&tx));
+        });
+        Ok(tokio_stream::wrappers::ReceiverStream::new(rx))
+    }
+
+    async fn delivery_owed(&self) -> Result<Vec<holon_api::delivery_ledger::Owed>> {
+        Ok(vec![])
+    }
+
+    fn routed_through(&self) -> Result<u64> {
+        Ok(0)
+    }
+
+    fn emitted_through(&self) -> Result<u64> {
+        Ok(0)
+    }
+
+    fn operations_in_flight(&self) -> usize {
+        0
+    }
+
+    fn progress(&self) -> holon_api::query_engine::EngineProgress {
+        Default::default()
+    }
+
+    async fn search_link_candidates(&self, _: &str) -> Result<Vec<holon_api::LinkCandidate>> {
+        anyhow::bail!("MovingBlock has no blocks")
+    }
+
+    async fn block_content_by_id(&self, _: &EntityUri) -> Result<Option<String>> {
+        anyhow::bail!("MovingBlock has no blocks")
+    }
+
+    async fn block_task_state_by_id(&self, _: &EntityUri) -> Result<Option<String>> {
+        anyhow::bail!("MovingBlock has no blocks")
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ViewStep {
+    /// So many views open at the same moment.
+    Open(usize),
+    CloseOldest,
+    /// The block moves. A running watch that looks from there gets its row;
+    /// `true`: one that looks from another place loses its rows.
+    Move(usize, bool),
+    /// The running watch sends one more row.
+    RowArrives,
+    LookupTakes(u64),
+    LookupFails(bool),
+    Pass(u64),
+}
+
+fn view_step() -> impl Strategy<Value = ViewStep> {
+    prop_oneof![
+        4 => (1usize..3).prop_map(ViewStep::Open),
+        1 => Just(ViewStep::CloseOldest),
+        3 => (0usize..3, any::<bool>()).prop_map(|(to, clears)| ViewStep::Move(to, clears)),
+        2 => Just(ViewStep::RowArrives),
+        2 => (0u64..6).prop_map(ViewStep::LookupTakes),
+        1 => any::<bool>().prop_map(ViewStep::LookupFails),
+        3 => (0u64..8).prop_map(ViewStep::Pass),
+    ]
+}
+
+fn ids_of(view: &holon_frontend::LiveBlock) -> std::collections::BTreeSet<EntityUri> {
+    let list = view.tree.collection.as_ref().expect("the view is a list");
+    list.children_snapshot()
+        .iter()
+        .map(|child| child.entity_id().expect("a row has an id"))
+        .collect()
+}
+
+struct OpenView {
+    view: holon_frontend::LiveBlock,
+    /// While it runs, the view says "Loading…".
+    loads: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    /// The block did not move since the view opened.
+    unmoved: bool,
+}
+
+fn a_new_view_looks_from_the_place_of_its_block(
+    steps: &[ViewStep],
+) -> std::result::Result<(), TestCaseError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .expect("a current-thread runtime builds");
+    let queries = Arc::new(MovingBlock::default());
+    let engine = engine_over(
+        rt.handle(),
+        queries.clone(),
+        GatedSnapshots {
+            gate: Gate::new(0),
+            outcome: Ok(vec![]),
+        },
+    );
+    let list = holon_api::render_dsl::parse_render_dsl("list(#{item_template: text(col(\"id\"))})")
+        .expect("the list parses");
+    rt.block_on(async {
+        let mut views = std::collections::VecDeque::<OpenView>::new();
+        let mut key = None;
+        let mut rows_sent = 0;
+        // The end lets each lookup succeed, and a last view looks again.
+        let end = [
+            ViewStep::LookupFails(false),
+            ViewStep::Open(1),
+            ViewStep::Pass(6_000),
+        ];
+        for step in steps.iter().chain(&end) {
+            let mut passes = 0;
+            match step {
+                ViewStep::Open(count) => {
+                    for _ in 0..*count {
+                        let shown = views
+                            .front()
+                            .and(key.as_ref())
+                            .map(|key| engine.registry_row_ids(key).expect("a watched query"));
+                        let (opened, mut view) = engine.watch_query_live(
+                            "from descendants".into(),
+                            QueryLanguage::HolonPrql,
+                            list.clone(),
+                            Some(holon_frontend::reactive::WatchContext::Within(
+                                EntityUri::block(MOVING),
+                            )),
+                            engine.clone(),
+                        );
+                        let failed = engine.ensure_watching(&opened).error().is_some();
+                        key = Some(opened);
+                        let loads = view.first_delivery.take();
+                        prop_assert_eq!(
+                            loads.is_some(),
+                            !failed && shown.is_none_or(|shown| shown.is_empty()),
+                            "a view loads while it has neither rows nor an error"
+                        );
+                        views.push_back(OpenView {
+                            view,
+                            loads,
+                            unmoved: true,
+                        });
+                    }
+                }
+                ViewStep::CloseOldest => drop(views.pop_front()),
+                ViewStep::Move(to, clears) => {
+                    queries.parent.store(*to, SeqCst);
+                    let place = queries.parent();
+                    queries.each_running_watch_sends(|from| match from == place {
+                        true => vec![created(&row_below(from, 0))],
+                        false if *clears => (0..=rows_sent)
+                            .map(|n| holon_api::Change::Deleted {
+                                id: row_below(from, n).to_string(),
+                                origin: local(),
+                            })
+                            .collect(),
+                        false => vec![],
+                    });
+                    views.iter_mut().for_each(|view| view.unmoved = false);
+                }
+                ViewStep::RowArrives => {
+                    rows_sent += 1;
+                    queries.each_running_watch_sends(|from| {
+                        vec![created(&row_below(from, rows_sent))]
+                    });
+                }
+                ViewStep::LookupTakes(ms) => queries.lookup_takes.store(*ms, SeqCst),
+                ViewStep::LookupFails(fails) => queries.lookup_fails.store(*fails, SeqCst),
+                ViewStep::Pass(ms) => passes = *ms,
+            }
+            for _ in 0..passes {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let Some(key) = key.as_ref().filter(|_| !views.is_empty()) else {
+                    continue;
+                };
+                let rows = engine.registry_row_ids(key).expect("a watched query");
+                let error = engine.ensure_watching(key).error();
+                let from: std::collections::BTreeSet<_> = rows
+                    .iter()
+                    .map(|id| {
+                        id.as_str()
+                            .split_once("-row-")
+                            .expect("a row")
+                            .0
+                            .to_string()
+                    })
+                    .collect();
+                prop_assert!(from.len() <= 1, "rows of two places: {:?}", rows);
+                prop_assert!(
+                    error.is_none() || rows.is_empty(),
+                    "an error hides the rows {:?}",
+                    rows
+                );
+                for open in &mut views {
+                    let Some(loads) = open.loads.as_mut() else {
+                        continue;
+                    };
+                    if futures::poll!(loads.as_mut()).is_ready() {
+                        open.loads = None;
+                        prop_assert!(
+                            !rows.is_empty() || error.is_some() || !open.unmoved,
+                            "a view stops loading with neither rows nor an error"
+                        );
+                    }
+                }
+            }
+        }
+        // As the window does: an error gives way to the list again.
+        for open in &mut views {
+            let changes = &mut open.view.structural_changes;
+            while let std::task::Poll::Ready(tree) = futures::poll!(changes.next()) {
+                open.view.tree = tree.expect("the watcher runs");
+            }
+            let services: Arc<dyn BuilderServices> = engine.clone();
+            holon_frontend::reactive_view::start_reactive_views(
+                &open.view.tree,
+                &services,
+                engine.runtime_handle(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let parent = queries.parent();
+        prop_assert_eq!(queries.looks_from(), vec![parent.clone()]);
+        let key = key.expect("the end opens a view");
+        prop_assert_eq!(engine.ensure_watching(&key).error(), None);
+        let rows = engine.registry_row_ids(&key).expect("a watched query");
+        prop_assert!(rows.iter().all(|id| id.as_str().contains(&parent)));
+        prop_assert_eq!(engine.ui_watermark().owed(), Vec::<String>::new());
+        for (n, open) in views.iter().enumerate() {
+            prop_assert!(open.loads.is_none(), "view {} still loads", n);
+            prop_assert_eq!(ids_of(&open.view), rows.clone(), "the list of view {}", n);
+        }
+        Ok(())
+    })
+}
+
+/// Assures that a view opened after its block moved looks from the new place,
+/// also while an older view of the same query is open, and that the older
+/// view follows it.
+#[test]
+fn each_view_of_a_moved_block_shows_the_rows_of_its_place() {
+    use ViewStep::*;
+    let fixed: [&[ViewStep]; 6] = [
+        &[Open(1), Pass(3), Move(1, false), Open(1), Pass(3)],
+        &[Open(1), Pass(3), Move(1, true), Pass(3), Open(1), Pass(3)],
+        // The block moves during the lookup of the second view.
+        &[
+            Open(1),
+            Pass(3),
+            Move(1, false),
+            LookupTakes(4),
+            Open(1),
+            Pass(2),
+            Move(2, false),
+            Open(1),
+        ],
+        // Two views join before the first rows are there.
+        &[LookupTakes(4), Open(1), Pass(1), Move(1, false), Open(2)],
+        // Rows arrive while the new place is looked up, and right after.
+        &[
+            Open(1),
+            Pass(3),
+            Move(1, false),
+            LookupTakes(4),
+            Open(1),
+            Pass(2),
+            RowArrives,
+            Pass(3),
+            RowArrives,
+        ],
+        // The lookup fails for a view that has rows, and for one without.
+        &[
+            Open(1),
+            Pass(3),
+            LookupFails(true),
+            Open(1),
+            Pass(3),
+            Move(1, true),
+            Pass(3),
+            Open(1),
+            Pass(3),
+        ],
+    ];
+    for steps in fixed {
+        a_new_view_looks_from_the_place_of_its_block(steps)
+            .unwrap_or_else(|e| panic!("{e}\n{steps:?}"));
+    }
+    proptest!(|(steps in prop::collection::vec(view_step(), 1..14))| {
+        a_new_view_looks_from_the_place_of_its_block(&steps)?;
+    });
 }
