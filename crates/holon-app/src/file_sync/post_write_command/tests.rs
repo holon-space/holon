@@ -283,13 +283,10 @@ fn jj() -> String {
         .to_string()
 }
 
-/// Not a property test: the fault is in the order of the steps inside
-/// concurrent jj processes, which no generator draws.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jj_new_after_each_write_never_puts_older_bytes_back() {
-    const BURSTS: usize = 50;
+/// `jj new` after each write in a vault of its own: the runs, those that
+/// failed, and the reads that show older bytes.
+async fn jj_new_after_each_write(jj: String, bursts: usize) -> (usize, usize, Vec<String>) {
     const PAGES: usize = 4;
-    let jj = jj();
     let dir = tempfile::tempdir().expect("a temp folder");
     let root = dir.path().join("vault");
     std::fs::create_dir(&root).expect("make the vault");
@@ -338,7 +335,7 @@ async fn jj_new_after_each_write_never_puts_older_bytes_back() {
         }
     };
     let mut lines = Vec::new();
-    for burst in 1..=BURSTS {
+    for burst in 1..=bursts {
         for n in 0..PAGES {
             newest[n] = burst;
             let staged = dir.path().join("staged");
@@ -350,15 +347,28 @@ async fn jj_new_after_each_write_never_puts_older_bytes_back() {
         lines = at_rest(&command, &log).await;
         look(format!("at rest after burst {burst}"), &newest);
     }
-    let failed = lines
-        .iter()
-        .filter(|l| l.starts_with("end") && *l != "end 0");
-    println!(
-        "{} runs, {} failed, {} older reads",
-        lines.len() / 2,
-        failed.count(),
-        older.len()
-    );
+    let runs = lines.len() / 2;
+    let failed = |l: &&String| l.starts_with("end") && *l != "end 0";
+    (runs, lines.iter().filter(failed).count(), older)
+}
+
+/// Not a property test: the fault is in the order of the steps inside
+/// concurrent jj processes, which no generator draws. A run mostly waits for
+/// the disk, so the vaults go side by side.
+#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+async fn jj_new_after_each_write_never_puts_older_bytes_back() {
+    const VAULTS: usize = 5;
+    const BURSTS: usize = 10;
+    let jj = jj();
+    let vaults = (0..VAULTS).map(|_| jj_new_after_each_write(jj.clone(), BURSTS));
+    let vaults = futures::future::join_all(vaults).await;
+    let (mut runs, mut failed, mut older) = (0, 0, Vec::new());
+    for (n, vault) in vaults.into_iter().enumerate() {
+        runs += vault.0;
+        failed += vault.1;
+        older.extend(vault.2.into_iter().map(|read| format!("vault {n}, {read}")));
+    }
+    println!("{runs} runs, {failed} failed, {} older reads", older.len());
     assert!(
         older.is_empty(),
         "older bytes came back:\n{}",
