@@ -400,6 +400,10 @@ Three generic knobs cover common JSON-API needs (each optional, opt-in):
           next_token_path: nextPageToken
           token_param: pageToken     # sent as ?pageToken=<token> on the next call
           max_pages: 50              # exceeding it (token still present) is a loud error
+          # optional: the proof of "nothing". A page without `items_path` is
+          # empty only when this field holds this value and no token follows;
+          # without it, a page without the list is a loud error.
+          empty_when: { field: resultSizeEstimate, equals: 0 }
   ```
 
 - **Field projection** under an entity's `sync:` lifts nested JSON scalars into

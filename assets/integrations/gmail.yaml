@@ -214,6 +214,8 @@ holon:
         next_token_path: nextPageToken
         token_param: pageToken
         max_pages: 20
+        # Gmail answers `{"resultSizeEstimate": 0}` with no list when nothing matches.
+        empty_when: { field: resultSizeEstimate, equals: 0 }
     list-unread-messages:
       query:
         q: "in:inbox is:unread"
@@ -223,6 +225,8 @@ holon:
         next_token_path: nextPageToken
         token_param: pageToken
         max_pages: 20
+        # Gmail answers `{"resultSizeEstimate": 0}` with no list when nothing matches.
+        empty_when: { field: resultSizeEstimate, equals: 0 }
 
 entity_prefix: "gmail_"
 

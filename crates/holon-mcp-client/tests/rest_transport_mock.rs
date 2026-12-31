@@ -1266,3 +1266,454 @@ async fn rest_poll_runner_syncs_reuses_mirror_and_survives_failure() {
     );
     assert_eq!(cache.title_of(&id1).as_deref(), Some("first-RECOVERED"));
 }
+
+// ---------------------------------------------------------------------------
+// An empty answer empties the rows only when the service says "nothing"
+// ---------------------------------------------------------------------------
+
+/// One way an answer of the drawn mail service is broken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Broken {
+    /// `{"error":{"code":500}}` with status 200.
+    ErrorObject,
+    /// `{"resultSizeEstimate":0,"nextPageToken":"x"}`.
+    ProofWithToken,
+    /// `{"resultSizeEstimate":3}`: no list, and the estimate says there is
+    /// mail.
+    NonZeroEstimate,
+    /// The proof field with a value of another type.
+    ProofOfOtherType,
+    /// `{"threads":null}`.
+    NullList,
+    /// The list key holds a string.
+    ListOfOtherType,
+}
+
+/// One read of the mail service: the unread mails it holds, how it pages
+/// them, and whether one of its pages is broken.
+#[derive(Debug, Clone)]
+struct Round {
+    mails: std::collections::BTreeSet<u8>,
+    page_size: usize,
+    /// "Nothing" answered as `{"threads":[]}` instead of without the list.
+    empty_as_list: bool,
+    /// A page full to its size is followed by one more page that holds only
+    /// the proof of "nothing".
+    trailing_proof_page: bool,
+    /// The broken form and the page it replaces (taken modulo the page count).
+    broken: Option<(Broken, usize)>,
+}
+
+#[derive(Debug, Clone)]
+struct InboxCase {
+    /// The calls keep the shipped `empty_when`; without it, no proof counts.
+    declared: bool,
+    rounds: Vec<Round>,
+}
+
+impl Round {
+    /// The pages of a good answer, for the list under `key`.
+    fn good_pages(
+        &self,
+        key: &str,
+        record: &dyn Fn(u8) -> serde_json::Value,
+    ) -> Vec<serde_json::Value> {
+        let mails: Vec<u8> = self.mails.iter().copied().collect();
+        let nothing = || {
+            if self.empty_as_list {
+                serde_json::json!({ key: [], "resultSizeEstimate": 0 })
+            } else {
+                serde_json::json!({ "resultSizeEstimate": 0 })
+            }
+        };
+        if mails.is_empty() {
+            return vec![nothing()];
+        }
+        let chunks: Vec<&[u8]> = mails.chunks(self.page_size).collect();
+        let full_last = chunks.last().is_some_and(|c| c.len() == self.page_size);
+        let mut pages: Vec<serde_json::Value> = chunks
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    key: c.iter().map(|m| record(*m)).collect::<Vec<_>>(),
+                    "resultSizeEstimate": mails.len(),
+                })
+            })
+            .collect();
+        if self.trailing_proof_page && full_last {
+            pages.push(serde_json::json!({ "resultSizeEstimate": 0 }));
+        }
+        let n = pages.len();
+        for (i, page) in pages.iter_mut().enumerate() {
+            if i + 1 < n {
+                page["nextPageToken"] = serde_json::json!((i + 1).to_string());
+            }
+        }
+        pages
+    }
+
+    fn pages(&self, key: &str, record: &dyn Fn(u8) -> serde_json::Value) -> Vec<serde_json::Value> {
+        let mut pages = self.good_pages(key, record);
+        if let Some((form, at)) = self.broken {
+            let at = at % pages.len();
+            let next = pages[at].get("nextPageToken").cloned();
+            let mut bad = match form {
+                Broken::ErrorObject => serde_json::json!({ "error": { "code": 500 } }),
+                Broken::ProofWithToken => {
+                    serde_json::json!({ "resultSizeEstimate": 0, "nextPageToken": "x" })
+                }
+                Broken::NonZeroEstimate => serde_json::json!({ "resultSizeEstimate": 3 }),
+                Broken::ProofOfOtherType => serde_json::json!({ "resultSizeEstimate": "0" }),
+                Broken::NullList => serde_json::json!({ key: null, "resultSizeEstimate": 0 }),
+                Broken::ListOfOtherType => {
+                    serde_json::json!({ key: "x", "resultSizeEstimate": 0 })
+                }
+            };
+            if let (Some(next), None) = (next, bad.get("nextPageToken")) {
+                bad["nextPageToken"] = next;
+            }
+            if form == Broken::ProofWithToken {
+                // The token leads to a real page, so a client that follows it
+                // instead of refusing this one reads to the end without error.
+                bad["nextPageToken"] = serde_json::json!((at + 1).to_string());
+                if at + 1 == pages.len() {
+                    pages.push(serde_json::json!({ key: [], "resultSizeEstimate": 0 }));
+                }
+            }
+            pages[at] = bad;
+        }
+        pages
+    }
+
+    /// The read succeeds exactly when every page is understood.
+    fn understood(&self, declared: bool) -> bool {
+        let pages = self.good_pages("k", &|m| serde_json::json!(m));
+        let proof_only = pages.iter().any(|p| p.get("k").is_none());
+        self.broken.is_none() && (declared || !proof_only)
+    }
+}
+
+/// The served pages of the current round, per path.
+type InboxPages = Arc<Mutex<HashMap<String, Vec<serde_json::Value>>>>;
+
+/// A local mail service: answers `GET <path>?…&pageToken=<i>` with page `i`
+/// of the pages set for `<path>`.
+async fn start_inbox_mock(pages: InboxPages) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("mock addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let pages = pages.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut tmp).await.expect("read request");
+                    assert!(n > 0, "request ended before its head");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let target = head.split_whitespace().nth(1).expect("request target");
+                let url = url::Url::parse(&format!("http://mock{target}")).expect("target url");
+                let page: usize = url
+                    .query_pairs()
+                    .find(|(k, _)| k == "pageToken")
+                    .map_or(0, |(_, v)| v.parse().expect("a page token this mock gave"));
+                let body = pages.lock().unwrap()[url.path()][page].to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.expect("write");
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// The shipped Gmail file, pointed at `base`, without its login. `declared`
+/// false strips `empty_when` from both calls.
+fn shipped_gmail_against(base: &str, declared: bool) -> String {
+    let yaml = holon_mcp_client::bundled_sidecar("gmail")
+        .expect("gmail is shipped")
+        .yaml
+        .replace("https://gmail.googleapis.com", base);
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("gmail.yaml parses");
+    let holon = doc["holon"].as_mapping_mut().expect("holon block");
+    holon.remove("auth").expect("gmail.yaml declares its login");
+    for call in ["list-unread-threads", "list-unread-messages"] {
+        let pg = holon["tools"][call]["pagination"]
+            .as_mapping_mut()
+            .expect("paged call");
+        assert!(pg.contains_key("empty_when"), "{call} declares empty_when");
+        if !declared {
+            pg.remove("empty_when");
+        }
+    }
+    serde_yaml::to_string(&doc).expect("yaml")
+}
+
+const THREADS_PATH: &str = "/gmail/v1/users/me/threads";
+const MESSAGES_PATH: &str = "/gmail/v1/users/me/messages";
+
+#[derive(Default)]
+struct InboxCounts {
+    some_to_none: usize,
+    none_to_some: usize,
+    none_twice: usize,
+    proof_on_later_page: usize,
+    broken: HashMap<Broken, usize>,
+}
+
+impl InboxCounts {
+    fn tally(&mut self, case: &InboxCase) {
+        let mut before: Option<bool> = None;
+        for r in &case.rounds {
+            let none = r.mails.is_empty();
+            match before {
+                Some(false) if none => self.some_to_none += 1,
+                Some(true) if none => self.none_twice += 1,
+                Some(true) => self.none_to_some += 1,
+                _ => {}
+            }
+            if r.trailing_proof_page && !none && r.mails.len() % r.page_size == 0 {
+                self.proof_on_later_page += 1;
+            }
+            if let Some((form, _)) = r.broken {
+                *self.broken.entry(form).or_default() += 1;
+            }
+            if r.understood(case.declared) {
+                before = Some(none);
+            }
+        }
+    }
+
+    fn assert_none_zero(&self) {
+        let all = [
+            ("some to none", self.some_to_none),
+            ("none to some", self.none_to_some),
+            ("none twice", self.none_twice),
+            ("proof on a later page", self.proof_on_later_page),
+        ];
+        for (name, n) in all {
+            println!("count {name}: {n}");
+            assert!(n > 0, "no round drew: {name}");
+        }
+        for form in [
+            Broken::ErrorObject,
+            Broken::ProofWithToken,
+            Broken::NonZeroEstimate,
+            Broken::ProofOfOtherType,
+            Broken::NullList,
+            Broken::ListOfOtherType,
+        ] {
+            let n = self.broken.get(&form).copied().unwrap_or(0);
+            println!("count broken {form:?}: {n}");
+            assert!(n > 0, "no round drew the broken form {form:?}");
+        }
+    }
+}
+
+/// After an understood answer the rows equal the service's mails; after any
+/// other answer the read is an error and the rows stay as they were.
+fn run_inbox_case(case: &InboxCase) -> Result<(), proptest::test_runner::TestCaseError> {
+    use proptest::prop_assert;
+    use proptest::prop_assert_eq;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let pages: InboxPages = Arc::new(Mutex::new(HashMap::new()));
+        let base = start_inbox_mock(pages.clone()).await;
+        let yaml = shipped_gmail_against(&base, case.declared);
+        let cfg = IntegrationFileConfig::from_yaml(&yaml).expect("parse gmail");
+        let sidecar = cfg.sidecar().clone();
+        let manual = match cfg
+            .into_mcp_config_with("gmail".into(), &|_| None, &test_credential_root())
+            .expect("into_mcp_config")
+            .transport
+        {
+            McpTransport::Rest { manual, .. } => manual,
+            other => panic!("expected rest transport, got {other:?}"),
+        };
+        let entities = [("thread", THREADS_PATH), ("message", MESSAGES_PATH)];
+        let mut caches: HashMap<String, Arc<dyn EntityCache<DynamicEntity>>> = HashMap::new();
+        let mut strategies: HashMap<String, Box<dyn holon_mcp_client::SyncStrategy>> =
+            HashMap::new();
+        let mut counting = HashMap::new();
+        for (entity, _) in entities {
+            let cache = Arc::new(CountingCache::new("id"));
+            caches.insert(entity.into(), cache.clone());
+            counting.insert(entity, cache);
+            strategies.insert(
+                entity.into(),
+                sidecar.entities[entity]
+                    .sync
+                    .as_ref()
+                    .expect("sync")
+                    .into_strategy()
+                    .expect("strategy"),
+            );
+        }
+        let engine = McpSyncEngine::new(
+            Arc::new(RestCallSurface::new(manual)),
+            None,
+            strategies,
+            caches,
+            Arc::new(NoopTokenStore),
+            "gmail".into(),
+            sidecar.clone(),
+            Vec::new(),
+            None,
+        );
+        let ids_of = |entity: &str| -> std::collections::BTreeSet<String> {
+            counting[entity].rows.lock().unwrap().keys().cloned().collect()
+        };
+        let want_of = |entity: &str, mails: &std::collections::BTreeSet<u8>| {
+            let scheme = sidecar.prefixed_name(entity).as_str().to_string();
+            mails
+                .iter()
+                .map(|m| CountingCache::key_from_raw(&format!("{scheme}:m{m}")))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+
+        for (i, round) in case.rounds.iter().enumerate() {
+            {
+                let mut served = pages.lock().unwrap();
+                served.insert(
+                    THREADS_PATH.into(),
+                    round.pages("threads", &|m| {
+                        serde_json::json!({ "id": format!("m{m}"), "snippet": "s", "historyId": "1" })
+                    }),
+                );
+                served.insert(
+                    MESSAGES_PATH.into(),
+                    round.pages("messages", &|m| {
+                        serde_json::json!({ "id": format!("m{m}"), "threadId": format!("m{m}") })
+                    }),
+                );
+            }
+            for (entity, _) in entities {
+                let before = ids_of(entity);
+                let outcome = engine.sync_entity_by_name(entity).await;
+                if round.understood(case.declared) {
+                    prop_assert!(outcome.is_ok(), "round {i} {entity}: {outcome:?}");
+                    prop_assert_eq!(ids_of(entity), want_of(entity, &round.mails), "round {} {}", i, entity);
+                } else {
+                    prop_assert!(outcome.is_err(), "round {i} {entity}: a broken answer was taken");
+                    prop_assert_eq!(ids_of(entity), before, "round {} {}: rows changed", i, entity);
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn inbox_round() -> impl proptest::strategy::Strategy<Value = Round> {
+    use proptest::prelude::*;
+    let broken = prop_oneof![
+        Just(Broken::ErrorObject),
+        Just(Broken::ProofWithToken),
+        Just(Broken::NonZeroEstimate),
+        Just(Broken::ProofOfOtherType),
+        Just(Broken::NullList),
+        Just(Broken::ListOfOtherType),
+    ];
+    (
+        prop_oneof![
+            1 => proptest::collection::btree_set(0u8..8, 1..6),
+            1 => Just(std::collections::BTreeSet::new()),
+        ],
+        1usize..4,
+        any::<bool>(),
+        any::<bool>(),
+        proptest::option::weighted(0.3, (broken, 0usize..3)),
+    )
+        .prop_map(
+            |(mails, page_size, empty_as_list, trailing_proof_page, broken)| Round {
+                mails,
+                page_size,
+                empty_as_list,
+                trailing_proof_page,
+                broken,
+            },
+        )
+}
+
+#[test]
+fn an_empty_answer_empties_the_rows_only_when_the_service_says_nothing() {
+    use proptest::prelude::*;
+    let one = |m: u8| Round {
+        mails: [m].into(),
+        page_size: 2,
+        empty_as_list: false,
+        trailing_proof_page: false,
+        broken: None,
+    };
+    let none = Round {
+        mails: Default::default(),
+        ..one(0)
+    };
+    let broken = |form| Round {
+        broken: Some((form, 0)),
+        ..one(1)
+    };
+    let fixed = [
+        // One thread and one message, then `{"resultSizeEstimate":0}`.
+        InboxCase {
+            declared: true,
+            rounds: vec![one(1), none.clone()],
+        },
+        // The broken forms, each after one mail.
+        InboxCase {
+            declared: true,
+            rounds: vec![
+                one(1),
+                broken(Broken::ErrorObject),
+                broken(Broken::ProofWithToken),
+                broken(Broken::NonZeroEstimate),
+                broken(Broken::NullList),
+            ],
+        },
+        // A last page without a list after a full page.
+        InboxCase {
+            declared: true,
+            rounds: vec![Round {
+                mails: [1, 2].into(),
+                trailing_proof_page: true,
+                ..one(0)
+            }],
+        },
+        // Without the declaration "nothing" is not understood.
+        InboxCase {
+            declared: false,
+            rounds: vec![one(1), none],
+        },
+    ];
+    let mut counts = InboxCounts::default();
+    for case in &fixed {
+        counts.tally(case);
+        if let Err(e) = run_inbox_case(case) {
+            panic!("fixed case {case:?}: {e}");
+        }
+    }
+    let strategy = (
+        proptest::prop_oneof![4 => Just(true), 1 => Just(false)],
+        proptest::collection::vec(inbox_round(), 1..6),
+    )
+        .prop_map(|(declared, rounds)| InboxCase { declared, rounds });
+    let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+        cases: 48,
+        ..proptest::test_runner::Config::default()
+    });
+    let counts = std::cell::RefCell::new(counts);
+    runner
+        .run(&strategy, |case| {
+            counts.borrow_mut().tally(&case);
+            run_inbox_case(&case)
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    counts.borrow().assert_none_zero();
+}

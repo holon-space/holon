@@ -192,6 +192,20 @@ pub struct Pagination {
     /// Hard upper bound on pages fetched. Exceeding it with a token still
     /// present is a loud error.
     pub max_pages: u32,
+    /// How the service says "nothing": a page without `items_path` counts as
+    /// empty only when it carries this proof. Without one, it is an error.
+    #[serde(default)]
+    pub empty_when: Option<EmptyProof>,
+}
+
+/// A field and the value it holds when the service has no items (Gmail:
+/// `resultSizeEstimate` = 0). An error object answered with status 200 holds
+/// no such field, so it never empties the rows.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmptyProof {
+    pub field: String,
+    pub equals: serde_json::Value,
 }
 
 /// How a [`RestCall`] authenticates. Static header and OAuth2 are orthogonal
@@ -631,22 +645,39 @@ impl RestCallSurface {
                     pg.items_path
                 )
             })?;
-            let page_items = obj
-                .get(&pg.items_path)
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "rest transport: call '{name}' paginated response missing '{}' array",
-                        pg.items_path
-                    )
-                })?;
-            items.extend(page_items.iter().cloned());
-
             let next = obj
                 .get(&pg.next_token_path)
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
+
+            match obj.get(&pg.items_path) {
+                Some(serde_json::Value::Array(page_items)) => {
+                    items.extend(page_items.iter().cloned());
+                }
+                Some(other) => anyhow::bail!(
+                    "rest transport: call '{name}' paginated response holds '{}' but it is not \
+                     an array: {other}",
+                    pg.items_path
+                ),
+                None => {
+                    let proven = pg
+                        .empty_when
+                        .as_ref()
+                        .is_some_and(|p| obj.get(&p.field) == Some(&p.equals));
+                    if !proven || next.is_some() {
+                        let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+                        anyhow::bail!(
+                            "rest transport: call '{name}' paginated response missing '{}' array \
+                             and it is not a declared empty answer (empty_when: {:?}, next page \
+                             token: {}, keys: {keys:?})",
+                            pg.items_path,
+                            pg.empty_when,
+                            next.is_some()
+                        );
+                    }
+                }
+            }
 
             if next.is_none() {
                 // Last page: return this page's object with the accumulated
