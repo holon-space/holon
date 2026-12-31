@@ -159,11 +159,21 @@ fn hand_authored_keystone_regressions() {
 }
 
 fn replay_case(case: HandAuthoredCase, checkpoints: &Checkpoints, locks: &Locks, boot: Boot) {
+    let initial_state = case_reference_state(&case);
+    replay_case_from(case, initial_state, checkpoints, locks, boot);
+}
+
+fn replay_case_from(
+    case: HandAuthoredCase,
+    initial_state: ReferenceState,
+    checkpoints: &Checkpoints,
+    locks: &Locks,
+    boot: Boot,
+) {
     // A pinned `initial_state` rebuilds the failing draw's oracle exactly;
     // without one the base is `HOLON_PBT_FORCE_FULL=1`'s `full_headless`
     // wiring, so `init_test` boots the full Turso + frontend SUT.
     let provenance = format!("hand-authored regression case {:?}", case.name);
-    let initial_state = case_reference_state(&case);
     // `wide_e2e_ref_for` is NOT pure: `HOLON_FOLDER_COMPANION_SEED` makes it
     // seed extra blocks, so a byte-identical `initial_state` still yields
     // another starting state with the flag set. `environment` is where a
@@ -195,7 +205,7 @@ fn replay_case(case: HandAuthoredCase, checkpoints: &Checkpoints, locks: &Locks,
 /// writes only the changed letter merges the peer's delete in another way.
 /// The sidecar case
 /// `peer-letter-delete-beside-a-primary-write-of-the-same-block` runs first,
-/// then drawn cases.
+/// then a merge that changes no text, then drawn cases.
 #[test]
 fn a_whole_text_write_beside_a_peer_letter_edit_merges_as_the_store_does() {
     use holon_api::EntityUri;
@@ -206,6 +216,8 @@ fn a_whole_text_write_beside_a_peer_letter_edit_merges_as_the_store_does() {
     use holon_integration_tests::pbt::transitions::CreateBlockUnderFocus;
     use holon_integration_tests::pbt::transitions::MergeFromPeer;
     use holon_integration_tests::pbt::transitions::PeerCharEdit;
+    use holon_loro_testing::sut_loro::waking_after_silent_merges;
+    use holon_pbt_core::capabilities::TextOp;
     use holon_pbt_core::types::Mutation;
     use holon_pbt_core::types::MutationEvent;
     use holon_pbt_core::types::MutationSource;
@@ -214,11 +226,17 @@ fn a_whole_text_write_beside_a_peer_letter_edit_merges_as_the_store_does() {
 
     const FIXED: &str = "peer-letter-delete-beside-a-primary-write-of-the-same-block";
     const LOCKS: [&str; 1] = ["inv-blocks-match-ref/block_raw"];
-    let run = |name: &str, transitions: &[E2ETransition]| {
+    let silent_merges = |name: &str, transitions: &[E2ETransition]| {
         let line = serde_json::json!({ "name": name, "locks": LOCKS, "transitions": transitions })
             .to_string();
         let case = parse_replay_case(std::path::Path::new("<drawn>"), 1, &line);
-        replay_case(case.case, &case.checkpoints, &case.locks, case.boot);
+        let mut state = case_reference_state(&case.case);
+        // Loro sorts two inserts at one spot by peer id. The store's own id is
+        // random and the reference's is 1; only a peer above both sorts alike.
+        state.loro.peer_ids = vec![u64::MAX - 3, u64::MAX - 2, u64::MAX - 1];
+        waking_after_silent_merges(|| {
+            replay_case_from(case.case, state, &case.checkpoints, &case.locks, case.boot)
+        })
     };
 
     let sidecar = sidecar_path();
@@ -233,6 +251,66 @@ fn a_whole_text_write_beside_a_peer_letter_edit_merges_as_the_store_does() {
     replay_case(fixed.case, &fixed.checkpoints, &fixed.locks, fixed.boot);
 
     let block = "race0";
+    let race_of = move |content: String, edit: PeerCharEdit, written: String| {
+        let id = EntityUri::block(block);
+        vec![
+            E2ETransition::CreateBlockUnderFocus(CreateBlockUnderFocus {
+                content,
+                id: Some(id.clone()),
+            }),
+            E2ETransition::AddPeer(AddPeer),
+            E2ETransition::PeerCharEdit(edit),
+            E2ETransition::ApplyMutation(ApplyMutation {
+                event: MutationEvent {
+                    source: MutationSource::External,
+                    mutation: Mutation::Update {
+                        id,
+                        fields: [("content".to_string(), Value::String(written))]
+                            .into_iter()
+                            .collect(),
+                    },
+                },
+            }),
+            E2ETransition::MergeFromPeer(MergeFromPeer { peer_idx: 0 }),
+        ]
+    };
+
+    let silent = silent_merges(
+        "a-merge-that-changes-no-text",
+        &race_of(
+            "luufb rhsiov".to_string(),
+            PeerCharEdit {
+                peer_idx: 0,
+                block_id: block.to_string(),
+                op: TextOp::Delete {
+                    pos_codepoint: 6,
+                    len_codepoint: 6,
+                },
+            },
+            "luufb rhsigv".to_string(),
+        ),
+    );
+    assert_eq!(
+        silent, 1,
+        "the merge brings a delete of letters that are gone already, so it sends no event"
+    );
+
+    silent_merges(
+        "a-peer-types-where-the-new-word-starts",
+        &race_of(
+            "rrriok dxk drti".to_string(),
+            PeerCharEdit {
+                peer_idx: 0,
+                block_id: block.to_string(),
+                op: TextOp::Insert {
+                    pos_codepoint: 8,
+                    text: "  ".to_string(),
+                },
+            },
+            "rrriok dvk drti".to_string(),
+        ),
+    );
+
     let race = proptest::collection::vec("[a-z]{2,6}", 2..=4)
         .prop_map(|words| words.join(" "))
         .prop_flat_map(move |content| {
@@ -243,29 +321,8 @@ fn a_whole_text_write_beside_a_peer_letter_edit_merges_as_the_store_does() {
                 Just(content),
             )
         })
-        .prop_map(move |(edit, written, content)| {
-            let id = EntityUri::block(block);
-            vec![
-                E2ETransition::CreateBlockUnderFocus(CreateBlockUnderFocus {
-                    content,
-                    id: Some(id.clone()),
-                }),
-                E2ETransition::AddPeer(AddPeer),
-                E2ETransition::PeerCharEdit(edit),
-                E2ETransition::ApplyMutation(ApplyMutation {
-                    event: MutationEvent {
-                        source: MutationSource::External,
-                        mutation: Mutation::Update {
-                            id,
-                            fields: [("content".to_string(), Value::String(written))]
-                                .into_iter()
-                                .collect(),
-                        },
-                    },
-                }),
-                E2ETransition::MergeFromPeer(MergeFromPeer { peer_idx: 0 }),
-            ]
-        });
+        .prop_map(move |(edit, written, content)| race_of(content, edit, written));
+    let (drawn, woken) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
     let mut runner = TestRunner::new(Config {
         cases: 16,
         max_shrink_iters: 0,
@@ -274,13 +331,20 @@ fn a_whole_text_write_beside_a_peer_letter_edit_merges_as_the_store_does() {
     });
     runner
         .run(&race, |transitions| {
-            run(
+            let silent = silent_merges(
                 "drawn-whole-text-write-beside-a-peer-letter-edit",
                 &transitions,
             );
+            drawn.set(drawn.get() + 1);
+            woken.set(woken.get() + silent);
             Ok(())
         })
         .unwrap_or_else(|e| panic!("{e}\n{runner}"));
+    eprintln!(
+        "[#2781] {} of {} drawn cases needed a wake after a merge without an event",
+        woken.get(),
+        drawn.get()
+    );
 }
 
 /// A template instance has a child line with bold and italic words; an external

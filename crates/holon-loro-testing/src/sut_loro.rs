@@ -11,6 +11,8 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use holon::api::CoreOperations;
@@ -31,6 +33,23 @@ use holon_pbt_core::types::DocUriMap;
 use tokio::sync::RwLock;
 
 use crate::quiescence::wait_for_loro_quiescence_on;
+
+thread_local! {
+    /// The merges [`waking_after_silent_merges`] woke the projection for;
+    /// `None` outside of it.
+    static SILENT_MERGES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `case`, and wake the projection after each merge that brings changes
+/// but sends no event; the answer is how many such merges there were.
+///
+/// holon-work #2781: nobody else wakes the projection then, so the sync never
+/// comes to rest. A merge that did send an event gets no wake here.
+pub fn waking_after_silent_merges(case: impl FnOnce()) -> usize {
+    SILENT_MERGES.set(Some(0));
+    case();
+    SILENT_MERGES.take().expect("set at the start of the case")
+}
 
 /// Encapsulates Loro-specific PBT validation **and** ownership of the
 /// multi-peer sync surface. With stable IDs, blocks from the LoroTree already
@@ -160,6 +179,44 @@ impl LoroSut {
         wait_for_loro_quiescence_on(handle, timeout)
             .await
             .expect("LoroSut::wait_for_quiescence: peer sync did not quiesce before the deadline");
+    }
+
+    /// Import `peer`'s changes the primary lacks the way peer sync does:
+    /// through the primary's guarded import, under the sync origin.
+    fn import_peer_delta(&self, primary: &holon_loro::LoroDocument, peer: &loro::LoroDoc) {
+        let events = Arc::new(AtomicUsize::new(0));
+        let (primary_vv, _counting) = primary
+            .with_read(|doc| {
+                let events = Arc::clone(&events);
+                let counting = doc.subscribe_root(Arc::new(move |_| {
+                    events.fetch_add(1, Ordering::SeqCst);
+                }));
+                Ok((doc.oplog_vv(), counting))
+            })
+            .expect("Failed to read the primary's version");
+        let delta = peer
+            .export(loro::ExportMode::updates(&primary_vv))
+            .expect("Failed to export peer delta");
+        if delta.is_empty() {
+            return;
+        }
+        primary
+            .apply_update_with_origin(holon_loro::WriteOrigin::SyncImport, &delta)
+            .expect("Failed to import peer delta");
+        let merged_vv = primary
+            .with_read(|doc| Ok(doc.oplog_vv()))
+            .expect("Failed to read the primary's merged version");
+        if let Some(silent) = SILENT_MERGES.get()
+            && merged_vv != primary_vv
+            && events.load(Ordering::SeqCst) == 0
+        {
+            eprintln!("[#2781] a merge brought changes and sent no event: waking the projection");
+            SILENT_MERGES.set(Some(silent + 1));
+            self.sync_handle
+                .as_ref()
+                .expect("a woken projection has a sync controller")
+                .wake();
+        }
     }
 
     /// Read all blocks from the LoroTree.
@@ -479,7 +536,7 @@ impl SutLoro for LoroSut {
                     .import(&to_peer)
                     .expect("Failed to import primary delta");
             }
-            import_peer_delta(&global_doc, &peer.doc);
+            self.import_peer_delta(&global_doc, &peer.doc);
         }
         // Give the controller's spawned task time to process the
         // peer import via subscribe_root → on_loro_changed → SQL.
@@ -495,7 +552,7 @@ impl SutLoro for LoroSut {
                 .await
                 .expect("Failed to get global doc for MergeFromPeer");
             let peers = self.peers.borrow();
-            import_peer_delta(&global_doc, &peers[peer_idx].doc);
+            self.import_peer_delta(&global_doc, &peers[peer_idx].doc);
         }
         self.wait_for_quiescence(Duration::from_secs(10)).await;
     }
@@ -557,22 +614,6 @@ fn alive_stable_ids(doc: &loro::LoroDoc) -> std::collections::BTreeSet<String> {
             }
         })
         .collect()
-}
-
-/// Import `peer`'s changes the primary lacks the way peer sync does: through
-/// the primary's guarded import, under the sync origin.
-fn import_peer_delta(primary: &holon_loro::LoroDocument, peer: &loro::LoroDoc) {
-    let primary_vv = primary
-        .with_read(|doc| Ok(doc.oplog_vv()))
-        .expect("Failed to read the primary's version");
-    let delta = peer
-        .export(loro::ExportMode::updates(&primary_vv))
-        .expect("Failed to export peer delta");
-    if !delta.is_empty() {
-        primary
-            .apply_update_with_origin(holon_loro::WriteOrigin::SyncImport, &delta)
-            .expect("Failed to import peer delta");
-    }
 }
 
 /// Build a diagnostic string showing exactly what differs between Loro and
