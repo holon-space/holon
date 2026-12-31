@@ -25,6 +25,7 @@ use crate::mcp_provider::EntityFieldReader;
 use crate::mcp_provider::McpOperationProvider;
 use crate::mcp_provider::McpRunningService;
 use crate::mcp_provider::connect_mcp_child_with_handler;
+use crate::mcp_provider::connect_mcp_io_with_handler;
 use crate::mcp_provider::connect_mcp_oauth_with_handler;
 use crate::mcp_provider::connect_mcp_with_handler;
 use crate::mcp_resource_discovery::ResourceEntityMeta;
@@ -43,11 +44,34 @@ use crate::rest_transport::RestManual;
 use crate::secure_client::MAX_PENDING_SYNC_URIS;
 use crate::sync_freshness::ProbedResourceCapabilities;
 
-/// Default poll cadence for a `rest` integration whose sync entities declare
-/// no per-entity `sync.interval` and whose `holon.poll_interval` is
-/// unset. REST has no subscription freshness, so an unset interval must not
-/// mean "never refresh" — five minutes bounds staleness without hammering.
-const DEFAULT_REST_POLL_INTERVAL: Duration = Duration::from_secs(300);
+/// Read time of a synced list that declares no `sync.interval` and gets no
+/// change notices. Five minutes bounds staleness without hammering the peer.
+const DEFAULT_READ_INTERVAL: Duration = Duration::from_secs(300);
+
+/// The read time of each synced entity of `sidecar`, for both transports.
+///
+/// An entity's own `sync.interval` wins. Without one, an entity is read on a
+/// timer unless the server sends it change notices: it names a
+/// `list_resource` and the server can subscribe. Each entity is judged alone.
+pub(crate) fn read_times(
+    sidecar: &McpSidecar,
+    can_subscribe: bool,
+    default: Duration,
+) -> Vec<(String, Duration)> {
+    sidecar
+        .entities
+        .iter()
+        .filter_map(|(name, config)| {
+            let sync = config.sync.as_ref()?;
+            let every = match sync.interval {
+                Some(own) => own.duration(),
+                None if can_subscribe && sync.list_resource.is_some() => return None,
+                None => default,
+            };
+            Some((name.clone(), every))
+        })
+        .collect()
+}
 
 /// Transport configuration for connecting to a data source.
 ///
@@ -68,7 +92,7 @@ pub enum McpTransport {
     Rest {
         manual: RestManual,
         /// Default poll cadence for sync entities that declare no per-entity
-        /// `sync.interval`. `None` falls to [`DEFAULT_REST_POLL_INTERVAL`].
+        /// `sync.interval`. `None` falls to [`DEFAULT_READ_INTERVAL`].
         poll_interval: Option<SyncInterval>,
     },
 }
@@ -528,6 +552,37 @@ pub async fn build_mcp_integration(
     }
 }
 
+/// Build an MCP integration over an already-open byte stream to its server,
+/// such as one served in-process.
+pub async fn build_mcp_integration_over_io<T>(
+    io: T,
+    sidecar: McpSidecar,
+    provider_name: String,
+    db_handle: DbHandle,
+    cache_factory: Arc<dyn CacheFactory>,
+    token_store: Arc<dyn SyncTokenStore>,
+    sync_gate: SyncGate,
+) -> anyhow::Result<McpIntegration>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
+    let budget = crate::peer_budget::PeerBudget::new();
+    let (handler, receiver) = budget.notifying_handler();
+    let (peer, service) = connect_mcp_io_with_handler(io, handler, budget).await?;
+    finish_integration(
+        peer,
+        service,
+        sidecar,
+        db_handle,
+        cache_factory,
+        token_store,
+        provider_name,
+        receiver,
+        sync_gate,
+    )
+    .await
+}
+
 /// Attempt OAuth connection: use stored tokens if available, otherwise return
 /// NeedsAuth.
 #[allow(clippy::too_many_arguments)] // each arg is a distinct subsystem
@@ -972,15 +1027,11 @@ async fn finish_integration(
             .and_then(|i| i.capabilities.resources.as_ref()),
     );
 
-    // Entities that explicitly opted into polling via `sync.interval`.
-    let poll_entities: Vec<(String, std::time::Duration)> = sidecar
-        .entities
-        .iter()
-        .filter_map(|(name, config)| {
-            let interval = config.sync.as_ref()?.interval?;
-            Some((name.clone(), interval.duration()))
-        })
-        .collect();
+    let poll_entities = read_times(
+        &sidecar,
+        resource_capabilities.subscribe,
+        DEFAULT_READ_INTERVAL,
+    );
 
     let sync_engine = Arc::new(McpSyncEngine::new(
         Arc::new(peer.clone()),
@@ -997,30 +1048,47 @@ async fn finish_integration(
     // Probe-gated subscribe: only attempt `resources/subscribe` against
     // servers that advertise the capability. Against a capable server, an
     // individual subscribe failure is a real error — fail loud.
-    if sync_engine.has_subscriptions() {
-        if resource_capabilities.subscribe {
+    if resource_capabilities.subscribe {
+        if sync_engine.has_subscriptions() {
             sync_engine.subscribe_all().await.with_context(|| {
                 format!(
                     "provider '{provider_name}': server advertises resources.subscribe but \
                      subscribing failed"
                 )
             })?;
-        } else if poll_entities.is_empty() {
+        }
+    } else {
+        // A vtable list has no timed read: without notices nothing refreshes
+        // it.
+        let mut unrefreshed: Vec<&str> = sidecar
+            .entities
+            .iter()
+            .filter(|(_, config)| {
+                config
+                    .vtable
+                    .as_ref()
+                    .is_some_and(|vt| vt.list_resource.is_some())
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !unrefreshed.is_empty() {
+            unrefreshed.sort_unstable();
             warn!(
-                "provider {provider_name}: no resources.subscribe capability and no sync.interval \
-                 configured — caches will be STALE after the initial sync (add `sync: {{ \
-                 interval: 60s }}` to entities in the sidecar YAML to poll)"
-            );
-        } else {
-            let cadences: Vec<String> = poll_entities
-                .iter()
-                .map(|(name, d)| format!("{name}@{}s", d.as_secs()))
-                .collect();
-            warn!(
-                "provider {provider_name}: no resources.subscribe — falling back to polling at {}",
-                cadences.join(", ")
+                "provider {provider_name}: no resources.subscribe capability — the vtable \
+                 entit(ies) {} are STALE after their first read",
+                unrefreshed.join(", ")
             );
         }
+    }
+    if !poll_entities.is_empty() {
+        let cadences: Vec<String> = poll_entities
+            .iter()
+            .map(|(name, d)| format!("{name}@{}s", d.as_secs()))
+            .collect();
+        info!(
+            "provider {provider_name}: timed reads at {}",
+            cadences.join(", ")
+        );
     }
 
     Ok(spawn_runner(
@@ -1396,27 +1464,11 @@ async fn finish_rest_integration(
     // REST has no MCP peer and cannot subscribe.
     let resource_capabilities = ProbedResourceCapabilities::from_server(None);
 
-    // Poll cadence per REST sync entity: per-entity `sync.interval` wins, then
-    // the transport-wide `poll_interval`, then the built-in default. REST has
-    // no subscription freshness, so every sync entity MUST poll — unbounded
-    // staleness must never be silent.
-    let default_interval = poll_interval
-        .map(|i| i.duration())
-        .unwrap_or(DEFAULT_REST_POLL_INTERVAL);
-    let poll_entities: Vec<(String, Duration)> = sidecar
-        .entities
-        .iter()
-        .filter(|(_, config)| config.sync.is_some())
-        .map(|(name, config)| {
-            let every = config
-                .sync
-                .as_ref()
-                .and_then(|s| s.interval)
-                .map(|i| i.duration())
-                .unwrap_or(default_interval);
-            (name.clone(), every)
-        })
-        .collect();
+    let poll_entities = read_times(
+        &sidecar,
+        false,
+        poll_interval.map_or(DEFAULT_READ_INTERVAL, |i| i.duration()),
+    );
 
     let sync_engine = Arc::new(McpSyncEngine::new(
         surface,
@@ -2727,5 +2779,128 @@ mod discovered_schema_id_column_tests {
             "the accepted entity must actually land in the sidecar, else the refusal test above \
              proves nothing about the accept path"
         );
+    }
+}
+
+#[cfg(test)]
+mod read_times_tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        ToolList,
+        ResourceList,
+        VtableOnly,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Drawn {
+        kind: Kind,
+        own_secs: Option<u64>,
+    }
+
+    /// The rule as a plain table, one arm per row.
+    fn table(d: &Drawn, can_subscribe: bool, default: Duration) -> Option<Duration> {
+        let own = d.own_secs.map(Duration::from_secs);
+        match (d.kind, own, can_subscribe) {
+            (Kind::ToolList, Some(own), _) => Some(own),
+            (Kind::ToolList, None, _) => Some(default),
+            (Kind::ResourceList, Some(own), _) => Some(own),
+            (Kind::ResourceList, None, true) => None,
+            (Kind::ResourceList, None, false) => Some(default),
+            (Kind::VtableOnly, _, _) => None,
+        }
+    }
+
+    fn sidecar_of(entities: &[Drawn]) -> McpSidecar {
+        let mut yaml = String::from("entities:\n");
+        for (i, d) in entities.iter().enumerate() {
+            yaml.push_str(&format!(
+                "  e{i}:\n    id_column: id\n    schema:\n      - {{ name: id, sql_type: TEXT, \
+                 primary_key: true }}\n"
+            ));
+            let interval = d
+                .own_secs
+                .map(|s| format!(", interval: {s}"))
+                .unwrap_or_default();
+            match d.kind {
+                Kind::ToolList => yaml.push_str(&format!(
+                    "    sync: {{ list_tool: t{i}, extract_path: items{interval} }}\n"
+                )),
+                Kind::ResourceList => yaml.push_str(&format!(
+                    "    sync: {{ list_resource: \"mock://e{i}\"{interval} }}\n"
+                )),
+                Kind::VtableOnly => yaml.push_str(&format!(
+                    "    vtable: {{ list_resource: \"mock://e{i}\" }}\n"
+                )),
+            }
+        }
+        McpSidecar::from_yaml(&yaml).expect("drawn sidecar parses")
+    }
+
+    fn check(entities: &[Drawn], can_subscribe: bool, default_secs: u64) {
+        let default = Duration::from_secs(default_secs);
+        let got: HashMap<String, Duration> =
+            read_times(&sidecar_of(entities), can_subscribe, default)
+                .into_iter()
+                .collect();
+        let want: HashMap<String, Duration> = entities
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| Some((format!("e{i}"), table(d, can_subscribe, default)?)))
+            .collect();
+        assert_eq!(
+            got, want,
+            "entities {entities:?}, can_subscribe {can_subscribe}"
+        );
+    }
+
+    fn drawn() -> impl Strategy<Value = Drawn> {
+        (
+            prop_oneof![
+                Just(Kind::ToolList),
+                Just(Kind::ResourceList),
+                Just(Kind::VtableOnly)
+            ],
+            proptest::option::of(1u64..3600),
+        )
+            .prop_map(|(kind, own_secs)| Drawn { kind, own_secs })
+    }
+
+    #[test]
+    fn every_row_of_the_table_as_a_fixed_case() {
+        for kind in [Kind::ToolList, Kind::ResourceList, Kind::VtableOnly] {
+            for own_secs in [None, Some(42)] {
+                for can_subscribe in [false, true] {
+                    check(&[Drawn { kind, own_secs }], can_subscribe, 300);
+                }
+            }
+        }
+        // A list with notices beside one without: the one without keeps its
+        // timer.
+        let mix = [
+            Drawn {
+                kind: Kind::ResourceList,
+                own_secs: None,
+            },
+            Drawn {
+                kind: Kind::ToolList,
+                own_secs: None,
+            },
+        ];
+        check(&mix, true, 300);
+    }
+
+    proptest! {
+        #[test]
+        fn read_times_follow_the_table_for_each_entity(
+            entities in proptest::collection::vec(drawn(), 0..6),
+            can_subscribe in any::<bool>(),
+            default_secs in 1u64..3600,
+        ) {
+            check(&entities, can_subscribe, default_secs);
+        }
     }
 }

@@ -159,6 +159,21 @@ pub async fn connect_mcp_child_with_handler<H: ClientHandler>(
     Ok((peer, McpRunningService(Box::new(service))))
 }
 
+/// Connect to an MCP server over an already-open byte stream, such as a
+/// server served in-process.
+pub async fn connect_mcp_io_with_handler<H: ClientHandler, T>(
+    io: T,
+    handler: H,
+    budget: Arc<PeerBudget>,
+) -> anyhow::Result<(BudgetedPeer, McpRunningService)>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
+    let service = budget.handshake(handler.serve(io)).await?;
+    let peer = BudgetedPeer::new(service.peer().clone(), budget);
+    Ok((peer, McpRunningService(Box::new(service))))
+}
+
 fn default_client_info() -> rmcp::model::ClientInfo {
     rmcp::model::ClientInfo {
         protocol_version: Default::default(),

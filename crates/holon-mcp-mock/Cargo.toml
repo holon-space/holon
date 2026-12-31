@@ -40,6 +40,9 @@ turso_core.workspace = true
 async-trait.workspace = true
 serde_yaml.workspace = true
 tempfile.workspace = true
+proptest.workspace = true
+# The read-again test drives the connection on a paused clock.
+tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]
 name = "main"
