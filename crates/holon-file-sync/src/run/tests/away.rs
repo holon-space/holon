@@ -170,19 +170,25 @@ impl Pages {
         (file, page): (FileKey, PageId),
         other: Option<&Other>,
     ) -> JobEnd {
-        let other = other.map(|other| {
-            let marks = other.waits.map(|id| (EntityUri::block(id), waiting()));
-            let record = FileRecord {
-                file: file.clone(),
-                page,
-                lines: marks.into_iter().collect(),
-                ..synced(other.base, None)
-            };
-            let mut named = MarkedLines.ids_in(other.base);
-            named.extend((shown_text(&other.now).iter()).flat_map(|s| MarkedLines.ids_in(&s.text)));
-            (file, &other.now, Some(record), named)
-        });
+        let other = other.map(|other| Self::other_beside((file, page), other));
         self.run_with(job, record, other)
+    }
+
+    /// The file of `page` as [`Pages::run_in`] takes it.
+    fn other_beside(
+        (file, page): (FileKey, PageId),
+        other: &Other,
+    ) -> (FileKey, &DiskSeen, Option<FileRecord>, BTreeSet<LineId>) {
+        let marks = other.waits.map(|id| (EntityUri::block(id), waiting()));
+        let record = FileRecord {
+            file: file.clone(),
+            page,
+            lines: marks.into_iter().collect(),
+            ..synced(other.base, None)
+        };
+        let mut named = MarkedLines.ids_in(other.base);
+        named.extend((shown_text(&other.now).iter()).flat_map(|s| MarkedLines.ids_in(&s.text)));
+        (file, &other.now, Some(record), named)
     }
 
     /// The other file with its record and the lines that the two name.
@@ -979,6 +985,129 @@ fn a_line_that_is_a_page_again_leaves_the_other_file_when_its_own_file_has_it() 
         let waits = waits.iter().any(|w| w.row == Row::Page(p1()));
         assert_eq!(waits, left.len() > 2, "{case}");
     }
+}
+
+/// [`Pages`] in a store where p1 lost its page mark and stands at the root: the
+/// stores still show p1 as the page of its file, and its lines as below no
+/// page.
+struct NoMark<'a>(&'a Pages);
+
+#[async_trait]
+impl StorePort for NoMark<'_> {
+    async fn view(&self, wants: &Wants) -> Result<StoreView, EndNotKnown> {
+        let mut view = self.0.view(wants).await?;
+        for now in view.lines.values_mut() {
+            if let LineNow::Elsewhere { page, block } = now
+                && *page == p1()
+            {
+                let mut block = block.clone();
+                if block.block.id == p1() {
+                    block.place.parent = EntityUri::no_parent();
+                }
+                *now = LineNow::NotReachable(block);
+            }
+        }
+        Ok(view)
+    }
+
+    async fn apply(&self, change: StoreChange) -> Result<Applied, EndNotKnown> {
+        self.0.apply(change).await
+    }
+
+    async fn apply_decided(
+        &self,
+        _: &Wants,
+        _: DecideUnderLock,
+    ) -> Result<Option<Applied>, EndNotKnown> {
+        unimplemented!()
+    }
+
+    async fn save(&self, doc: &StoreDoc) -> Result<ChangeNo, Reason> {
+        StorePort::save(self.0, doc).await
+    }
+
+    async fn old_lines(&self, _: &[MovedFrom]) -> Result<Vec<OldLine>, EndNotKnown> {
+        unimplemented!()
+    }
+}
+
+/// #2756: p1 lost its mark, went below q, and came straight back to the root.
+/// Holon wrote its lines into the file of q, and the own file of p1 shows them:
+/// they leave the file of q, as for a page with its mark.
+#[test]
+fn a_line_of_a_page_without_its_mark_that_is_back_at_the_root_leaves_the_other_file() {
+    let store = [BASE, "page block:q\nother {z}"];
+    let pages = Pages::new(text(LINE), &store);
+    let record = FileRecord {
+        file: q_file(),
+        page: q(),
+        ..synced(LINE, None)
+    };
+    let own = Other {
+        base: BASE,
+        now: text(BASE),
+        waits: None,
+    };
+    let own = Pages::other_beside((file(), p1()), &own);
+    let end = pages.run_in(&NoMark(&pages), Job::WriteOut(q()), &record, Some(own));
+    let after = pages.text().expect("a file");
+    eprintln!(
+        "NOMARK file of q: {after:?}\nNOMARK record: {:#?}",
+        new_record(&end)
+    );
+    assert_eq!(ids(&after), ids("page block:q\nother {z}"), "{after:?}");
+}
+
+/// #2756: as above, and a person changes the words of l in the file of q. The
+/// new words come into Holon, or a kept copy holds them and a note names l;
+/// a later write does not put the old text over them in silence.
+#[test]
+fn an_edit_in_the_other_file_of_a_line_below_a_page_without_its_mark_is_not_lost() {
+    const EDITED: &str = "page block:q\nother {z}\na {p1}\n>mine {l}\n>>below {n}\n>two {m}";
+    let store = [BASE, "page block:q\nother {z}"];
+    let own = Other {
+        base: BASE,
+        now: text(BASE),
+        waits: None,
+    };
+    let record = FileRecord {
+        file: q_file(),
+        page: q(),
+        ..synced(LINE, None)
+    };
+    let mut wrong = Vec::new();
+    for marked in [true, false] {
+        let pages = Pages::new(text(EDITED), &store);
+        let no_mark = NoMark(&pages);
+        let asked: &dyn StorePort = if marked { &pages } else { &no_mark };
+        let beside = || Some(Pages::other_beside((file(), p1()), &own));
+        let end = pages.run_in(asked, Job::TakeIn(q_file()), &record, beside());
+        let writes = writes_of(&pages);
+        let into_holon = writes.iter().any(|w| {
+            matches!(w, BlockWrite::SetField { block, value: Some(holon_api::Value::String(v)), .. }
+                if *block == EntityUri::block("l") && v.contains("mine"))
+        });
+        let copies = pages.world.copies.lock().expect("no panic").clone();
+        let copied = copies.iter().any(|t| t.contains("mine"));
+        let notes = told(&end);
+        let kept_rows = end.kept.clone();
+        let named = format!("{notes:?}").contains("block:l");
+        let taken = new_record(&end);
+        let written = pages.run_in(asked, Job::WriteOut(q()), &taken, beside());
+        let after = pages.text().expect("a file");
+        eprintln!(
+            "EDIT2756 marked {marked}: writes {writes:?}\n  copies {copies:?} (kept rows {kept_rows:?})\n  notes {notes:?}\n  \
+             base after take-in {:?}\n  q.org after the next write {after:?}\n  kept rows of the write, all copies {:?}",
+            taken.base,
+            (written.kept.len(), pages.world.copies.lock().expect("no panic").clone())
+        );
+        if !into_holon && !(copied && named) {
+            wrong.push(format!(
+                "marked {marked}: the words \"mine\" are in no store write, copy and note"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A person renamed the file of p1, another file took its old path, and Holon
