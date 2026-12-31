@@ -121,7 +121,7 @@ fn spawn_status_from_sync_health(
             };
             let cause = match status {
                 crate::integration_projection::IntegrationStatus::SyncFailing => {
-                    "connected, but sync batches keep failing — see the log for the batch error"
+                    "connected, but at least one list keeps failing — see the log for its error"
                 }
                 _ => "",
             };
@@ -1855,7 +1855,7 @@ for line in sys.stdin:
         const PROVIDER: &str = "early-batch";
         let db = mirror_with(PROVIDER, IntegrationStatus::Syncing).await;
         let health = holon_mcp_client::SyncHealthSignal::default();
-        health.record(true);
+        health.record("items", true);
         let shutdown = SessionShutdown::new();
 
         spawn_status_from_sync_health(
@@ -1892,15 +1892,48 @@ for line in sys.stdin:
             &shutdown,
         );
 
-        health.record(false);
+        health.record("items", false);
         if let Err(seen) = status_reaches(&db, PROVIDER, IntegrationStatus::SyncFailing).await {
             panic!(
                 "a failed batch with no success before it must read `Sync failing` — got {seen:?}"
             );
         }
-        health.record(true);
+        health.record("items", true);
         if let Err(seen) = status_reaches(&db, PROVIDER, IntegrationStatus::Connected).await {
             panic!("a successful batch must recover the row to `Connected` — got {seen:?}");
+        }
+    }
+
+    /// The row of a connection whose threads are refused says so, although its
+    /// labels are read each time, and it recovers with the threads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_list_keeps_the_row_at_sync_failing_while_another_is_read() {
+        const PROVIDER: &str = "half-refused";
+        let db = mirror_with(PROVIDER, IntegrationStatus::Syncing).await;
+        let health = holon_mcp_client::SyncHealthSignal::default();
+        let shutdown = SessionShutdown::new();
+        spawn_status_from_sync_health(
+            db.clone(),
+            IntegrationAttribution::new(),
+            PROVIDER.to_string(),
+            health.subscribe(),
+            &shutdown,
+        );
+
+        health.record_full_sync(&[("label", true), ("thread", false)]);
+        health.record("label", true);
+        assert_eq!(
+            status_for_sync_health(health.get()),
+            Some(IntegrationStatus::SyncFailing),
+            "a good read of the labels says nothing about the threads"
+        );
+        if let Err(seen) = status_reaches(&db, PROVIDER, IntegrationStatus::SyncFailing).await {
+            panic!("the threads were never read, so the row must say so — got {seen:?}");
+        }
+
+        health.record("thread", true);
+        if let Err(seen) = status_reaches(&db, PROVIDER, IntegrationStatus::Connected).await {
+            panic!("every list is read again, so the row must read `Connected` — got {seen:?}");
         }
     }
 

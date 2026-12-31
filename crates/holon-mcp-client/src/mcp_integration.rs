@@ -1511,14 +1511,15 @@ async fn finish_rest_integration(
 /// allowed to claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncHealth {
-    /// No sync batch has finished yet, either way.
+    /// No list has been read yet, either way.
     Untried,
-    /// The latest sync batch completed, or the failures since the last success
-    /// have not yet persisted for [`SYNC_FAILURE_PERSISTS`] — so a briefly
-    /// unreachable peer does not flap the row.
+    /// A list has been read, and no list is failing for good. A list whose
+    /// failures have not yet persisted for [`SYNC_FAILURE_PERSISTS`] does not
+    /// count, so a briefly unreachable peer does not flap the row.
     Healthy,
-    /// Every batch has failed since boot, or the failures since the last
-    /// success have persisted for [`SYNC_FAILURE_PERSISTS`].
+    /// At least one list is failing for good: its failures since its last
+    /// success have persisted for [`SYNC_FAILURE_PERSISTS`], or it failed
+    /// before anything of this connection was ever read.
     Failing,
 }
 
@@ -1527,15 +1528,59 @@ pub enum SyncHealth {
 #[derive(Debug)]
 pub struct SyncHealthSignal {
     health: tokio::sync::watch::Sender<SyncHealth>,
-    /// When the current run of failed batches began; `None` after a success.
-    failing_since: std::sync::Mutex<Option<tokio::time::Instant>>,
+    lists: std::sync::Mutex<ListHealth>,
+}
+
+#[derive(Debug, Default)]
+struct ListHealth {
+    /// Whether any read of this connection has succeeded.
+    any_read: bool,
+    /// The lists whose latest read failed.
+    failing: HashMap<String, FailingRun>,
+}
+
+#[derive(Debug)]
+struct FailingRun {
+    since: tokio::time::Instant,
+    for_good: bool,
+}
+
+impl ListHealth {
+    fn fold(&mut self, outcomes: &[(&str, bool)]) {
+        let had_read = self.any_read;
+        for &(list, succeeded) in outcomes {
+            if succeeded {
+                self.any_read = true;
+                self.failing.remove(list);
+                continue;
+            }
+            let run = self
+                .failing
+                .entry(list.to_string())
+                .or_insert_with(|| FailingRun {
+                    // ALLOW(physical_time): the clock of the sync loop that
+                    // records here, which tests pause
+                    since: tokio::time::Instant::now(),
+                    for_good: !had_read,
+                });
+            run.for_good |= run.since.elapsed() >= SYNC_FAILURE_PERSISTS;
+        }
+    }
+
+    fn verdict(&self) -> SyncHealth {
+        if self.failing.values().any(|run| run.for_good) {
+            SyncHealth::Failing
+        } else {
+            SyncHealth::Healthy
+        }
+    }
 }
 
 impl Default for SyncHealthSignal {
     fn default() -> Self {
         Self {
             health: tokio::sync::watch::channel(SyncHealth::Untried).0,
-            failing_since: std::sync::Mutex::new(None),
+            lists: std::sync::Mutex::default(),
         }
     }
 }
@@ -1549,24 +1594,28 @@ impl SyncHealthSignal {
         *self.health.borrow()
     }
 
-    /// Fold one sync batch's outcome into the published health.
-    pub fn record(&self, succeeded: bool) {
-        let mut failing_since = self
-            .failing_since
-            .lock()
-            .expect("sync failure clock poisoned");
-        let next = if succeeded {
-            *failing_since = None;
-            SyncHealth::Healthy
-        } else {
-            let since = *failing_since.get_or_insert_with(tokio::time::Instant::now);
-            match self.get() {
-                SyncHealth::Healthy if since.elapsed() < SYNC_FAILURE_PERSISTS => {
-                    SyncHealth::Healthy
-                }
-                _ => SyncHealth::Failing,
+    /// Fold the outcome of one read of `list` into the published health. A
+    /// success clears that list only: it says nothing about the others.
+    pub fn record(&self, list: &str, succeeded: bool) {
+        self.update(|lists| lists.fold(&[(list, succeeded)]));
+    }
+
+    /// Fold one full sync, with the outcome of each list it covered. One in
+    /// which every list succeeded clears all, a list it no longer covers too.
+    pub fn record_full_sync(&self, outcomes: &[(&str, bool)]) {
+        self.update(|lists| {
+            lists.fold(outcomes);
+            if outcomes.iter().all(|(_, succeeded)| *succeeded) {
+                lists.any_read = true;
+                lists.failing.clear();
             }
-        };
+        });
+    }
+
+    fn update(&self, fold: impl FnOnce(&mut ListHealth)) {
+        let mut lists = self.lists.lock().expect("sync health lock poisoned");
+        fold(&mut lists);
+        let next = lists.verdict();
         self.health.send_if_modified(|cur| {
             let changed = *cur != next;
             *cur = next;
@@ -1580,11 +1629,16 @@ impl SyncHealthSignal {
 /// counting fake with no live MCP peer.
 #[async_trait::async_trait]
 pub trait ResyncSink: Send + Sync {
-    async fn sync_all(&self) -> anyhow::Result<()>;
+    /// Read every list and log each failure; each list has its own outcome.
+    async fn sync_all(&self) -> Vec<(String, anyhow::Result<()>)>;
     async fn resync_by_uri(&self, uri: &str) -> anyhow::Result<()>;
     async fn sync_entity_by_name(&self, entity: &str) -> anyhow::Result<()>;
 
-    /// Where this sink publishes what became of each batch. The loop records
+    /// The list that [`Self::resync_by_uri`] reads for `uri`, under the name
+    /// that the other two reads give it.
+    fn list_of_uri(&self, uri: &str) -> String;
+
+    /// Where this sink publishes what became of each read. The loop records
     /// every outcome here, so "connected but nothing ever landed" is a fact
     /// someone outside the loop can read.
     fn health(&self) -> &SyncHealthSignal;
@@ -1592,14 +1646,17 @@ pub trait ResyncSink: Send + Sync {
 
 #[async_trait::async_trait]
 impl ResyncSink for McpSyncEngine {
-    async fn sync_all(&self) -> anyhow::Result<()> {
-        McpSyncEngine::sync_all(self).await
+    async fn sync_all(&self) -> Vec<(String, anyhow::Result<()>)> {
+        self.sync_each().await
     }
     async fn resync_by_uri(&self, uri: &str) -> anyhow::Result<()> {
         McpSyncEngine::resync_by_uri(self, uri).await
     }
     async fn sync_entity_by_name(&self, entity: &str) -> anyhow::Result<()> {
         McpSyncEngine::sync_entity_by_name(self, entity).await
+    }
+    fn list_of_uri(&self, uri: &str) -> String {
+        McpSyncEngine::list_of_uri(self, uri)
     }
     fn health(&self) -> &SyncHealthSignal {
         McpSyncEngine::health(self)
@@ -1703,11 +1760,12 @@ impl PendingSyncWork {
         if self.sync_all {
             let span = tracing::info_span!("initial_sync");
             async {
-                let outcome = sync_engine.sync_all().await;
-                if let Err(ref e) = outcome {
-                    warn!(error = %e, "initial sync failed");
-                }
-                sync_engine.health().record(outcome.is_ok());
+                let outcomes = sync_engine.sync_all().await;
+                let outcomes: Vec<(&str, bool)> = outcomes
+                    .iter()
+                    .map(|(list, outcome)| (list.as_str(), outcome.is_ok()))
+                    .collect();
+                sync_engine.health().record_full_sync(&outcomes);
             }
             .instrument(span)
             .await;
@@ -1721,7 +1779,9 @@ impl PendingSyncWork {
                 if let Err(ref e) = outcome {
                     warn!(error = %e, "failed to resync");
                 }
-                sync_engine.health().record(outcome.is_ok());
+                sync_engine
+                    .health()
+                    .record(&sync_engine.list_of_uri(&uri), outcome.is_ok());
             }
             .instrument(span)
             .await;
@@ -1733,7 +1793,7 @@ impl PendingSyncWork {
                 if let Err(ref e) = outcome {
                     warn!(error = %e, "poll resync failed");
                 }
-                sync_engine.health().record(outcome.is_ok());
+                sync_engine.health().record(&entity, outcome.is_ok());
             }
             .instrument(span)
             .await;
@@ -2293,9 +2353,9 @@ mod sync_loop_gate_debounce_tests {
 
     #[async_trait::async_trait]
     impl ResyncSink for CountingSink {
-        async fn sync_all(&self) -> anyhow::Result<()> {
+        async fn sync_all(&self) -> Vec<(String, anyhow::Result<()>)> {
             self.sync_all.fetch_add(1, SeqCst);
-            self.outcome()
+            vec![("items".to_string(), self.outcome())]
         }
         async fn resync_by_uri(&self, uri: &str) -> anyhow::Result<()> {
             self.resyncs.lock().unwrap().push(uri.to_string());
@@ -2304,6 +2364,9 @@ mod sync_loop_gate_debounce_tests {
         async fn sync_entity_by_name(&self, entity: &str) -> anyhow::Result<()> {
             self.polls.lock().unwrap().push(entity.to_string());
             self.outcome()
+        }
+        fn list_of_uri(&self, uri: &str) -> String {
+            uri.to_string()
         }
         fn health(&self) -> &SyncHealthSignal {
             &self.health
@@ -2380,23 +2443,23 @@ mod sync_loop_gate_debounce_tests {
     #[tokio::test(start_paused = true)]
     async fn failures_persisting_past_the_coalescing_window_after_a_success_read_failing() {
         let health = SyncHealthSignal::default();
-        health.record(true);
-        health.record(false);
+        health.record("items", true);
+        health.record("items", false);
         tokio::time::advance(SYNC_FAILURE_PERSISTS - Duration::from_millis(1)).await;
-        health.record(false);
+        health.record("items", false);
         assert_eq!(
             health.get(),
             SyncHealth::Healthy,
             "failures within one coalescing window are still transient"
         );
         tokio::time::advance(Duration::from_millis(1)).await;
-        health.record(false);
+        health.record("items", false);
         assert_eq!(
             health.get(),
             SyncHealth::Failing,
             "failures that persisted for {SYNC_FAILURE_PERSISTS:?} after a success must read Failing"
         );
-        health.record(true);
+        health.record("items", true);
         assert_eq!(
             health.get(),
             SyncHealth::Healthy,
@@ -2562,6 +2625,353 @@ mod sync_loop_gate_debounce_tests {
                  the sync engine in it",
             )
             .expect("the loop must not panic");
+    }
+}
+
+#[cfg(test)]
+mod list_health_tests {
+    //! The health of a connection with several lists, each read at its own
+    //! times: a list that fails for good shows, whatever the others do.
+
+    use std::cell::RefCell;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use proptest::prelude::*;
+    use proptest::test_runner::Config;
+    use proptest::test_runner::TestRunner;
+    use tokio::time::Instant;
+
+    use super::*;
+
+    #[derive(Debug, Clone, Copy)]
+    enum Event {
+        /// Reads of this list fail from now on, or succeed again.
+        Flip(usize),
+        /// A change notice for this list.
+        Notice(usize),
+        FullSync,
+        /// The list is no longer read, by any way.
+        Gone(usize),
+    }
+
+    #[derive(Debug, Clone)]
+    struct Case {
+        /// Per list: its read time in seconds, and whether reads succeed at
+        /// first.
+        lists: Vec<(u64, bool)>,
+        /// Each event with the seconds that pass after it.
+        events: Vec<(Event, u64)>,
+    }
+
+    /// One call of the loop into the sink.
+    #[derive(Debug, Clone)]
+    struct Read {
+        at: Instant,
+        full: bool,
+        outcomes: Vec<(usize, bool)>,
+        /// What the connection claimed just before this read.
+        claimed: SyncHealth,
+    }
+
+    struct List {
+        present: bool,
+        ok: bool,
+    }
+
+    struct ListsSink {
+        lists: Mutex<Vec<List>>,
+        reads: Mutex<Vec<Read>>,
+        health: SyncHealthSignal,
+    }
+
+    impl ListsSink {
+        fn read(&self, full: bool, which: Vec<usize>) -> Vec<(String, anyhow::Result<()>)> {
+            let lists = self.lists.lock().unwrap();
+            let outcomes: Vec<(usize, bool)> = which.iter().map(|&l| (l, lists[l].ok)).collect();
+            self.reads.lock().unwrap().push(Read {
+                at: Instant::now(),
+                full,
+                outcomes: outcomes.clone(),
+                claimed: self.health.get(),
+            });
+            outcomes
+                .into_iter()
+                .map(|(l, ok)| {
+                    let outcome = if ok {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("list {l} is not understood"))
+                    };
+                    (l.to_string(), outcome)
+                })
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ResyncSink for ListsSink {
+        async fn sync_all(&self) -> Vec<(String, anyhow::Result<()>)> {
+            let present = {
+                let lists = self.lists.lock().unwrap();
+                (0..lists.len()).filter(|&l| lists[l].present).collect()
+            };
+            self.read(true, present)
+        }
+        async fn resync_by_uri(&self, uri: &str) -> anyhow::Result<()> {
+            self.sync_entity_by_name(&self.list_of_uri(uri)).await
+        }
+        async fn sync_entity_by_name(&self, entity: &str) -> anyhow::Result<()> {
+            self.read(false, vec![entity.parse().unwrap()]).remove(0).1
+        }
+        fn list_of_uri(&self, uri: &str) -> String {
+            uri.strip_prefix("mock://").unwrap().to_string()
+        }
+        fn health(&self) -> &SyncHealthSignal {
+            &self.health
+        }
+    }
+
+    fn all_ok(read: &Read) -> bool {
+        read.outcomes.iter().all(|(_, ok)| *ok)
+    }
+
+    /// The failed reads of `list` since it was last read, or since the last
+    /// full sync in which every list was read.
+    fn failing_run(reads: &[Read], list: usize) -> Vec<usize> {
+        let cleared = reads
+            .iter()
+            .rposition(|r| r.outcomes.contains(&(list, true)) || (r.full && all_ok(r)))
+            .map_or(0, |i| i + 1);
+        (cleared..reads.len())
+            .filter(|&i| reads[i].outcomes.contains(&(list, false)))
+            .collect()
+    }
+
+    /// The claim that `reads` justify, from the whole history.
+    fn expected(reads: &[Read], lists: usize) -> SyncHealth {
+        if reads.is_empty() {
+            return SyncHealth::Untried;
+        }
+        let for_good = (0..lists).any(|list| {
+            let run = failing_run(reads, list);
+            let (Some(&first), Some(&last)) = (run.first(), run.last()) else {
+                return false;
+            };
+            let never_read_anything = !reads[..first]
+                .iter()
+                .any(|r| r.outcomes.iter().any(|(_, ok)| *ok) || (r.full && all_ok(r)));
+            never_read_anything || reads[last].at - reads[first].at >= SYNC_FAILURE_PERSISTS
+        });
+        if for_good {
+            SyncHealth::Failing
+        } else {
+            SyncHealth::Healthy
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Counts {
+        failing_after_a_good_read_of_another: usize,
+        transient_failure: usize,
+        recovery: usize,
+        part_of_a_full_sync_failed: usize,
+        gone_while_failing: usize,
+        cleared_after_gone: usize,
+    }
+
+    impl Counts {
+        fn tally(&mut self, reads: &[Read], lists: usize, gone_failing: bool) {
+            for i in 1..=reads.len() {
+                let (last, now) = (&reads[i - 1], expected(&reads[..i], lists));
+                let some_ok = last.outcomes.iter().any(|(_, ok)| *ok);
+                let some_failed = !all_ok(last);
+                self.failing_after_a_good_read_of_another +=
+                    usize::from(!last.full && some_ok && now == SyncHealth::Failing);
+                self.transient_failure += usize::from(some_failed && now == SyncHealth::Healthy);
+                self.recovery +=
+                    usize::from(last.claimed == SyncHealth::Failing && now == SyncHealth::Healthy);
+                self.part_of_a_full_sync_failed += usize::from(last.full && some_ok && some_failed);
+            }
+            self.gone_while_failing += usize::from(gone_failing);
+        }
+
+        fn assert_none_zero(&self) {
+            println!("counts: {self:?}");
+            for (name, n) in [
+                (
+                    "failing after a good read of another list",
+                    self.failing_after_a_good_read_of_another,
+                ),
+                ("transient failure", self.transient_failure),
+                ("recovery", self.recovery),
+                (
+                    "part of a full sync failed",
+                    self.part_of_a_full_sync_failed,
+                ),
+                ("a list went away while failing", self.gone_while_failing),
+                (
+                    "a full sync cleared a list that went away",
+                    self.cleared_after_gone,
+                ),
+            ] {
+                assert!(n > 0, "no run drew: {name}");
+            }
+        }
+    }
+
+    /// Run the real sync loop over the drawn lists. Before each read, and at
+    /// the end, the connection claims what the reads so far justify.
+    fn run_case(case: &Case, counts: &mut Counts) -> Result<(), TestCaseError> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let n = case.lists.len();
+            let sink = Arc::new(ListsSink {
+                lists: Mutex::new(
+                    case.lists
+                        .iter()
+                        .map(|&(_, ok)| List { present: true, ok })
+                        .collect(),
+                ),
+                reads: Mutex::default(),
+                health: SyncHealthSignal::default(),
+            });
+            let (tx, rx) = mpsc::unbounded_channel();
+            let _loop = spawn_sync_event_loop(
+                rx,
+                None,
+                sink.clone(),
+                SyncGate::opened(),
+                SyncLoopTuning::default(),
+            );
+            let timers: Vec<JoinHandle<()>> = case
+                .lists
+                .iter()
+                .enumerate()
+                .map(|(l, &(every, _))| {
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(every)).await;
+                            tx.send(SyncEvent::PollTick(l.to_string())).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            tx.send(SyncEvent::SyncAll).unwrap();
+            let settle = SYNC_FAILURE_PERSISTS + Duration::from_secs(1);
+            tokio::time::sleep(settle).await;
+
+            let mut gone_failing = false;
+            for &(event, wait_secs) in &case.events {
+                match event {
+                    Event::Flip(l) => {
+                        let mut lists = sink.lists.lock().unwrap();
+                        lists[l].ok = !lists[l].ok;
+                    }
+                    Event::Notice(l) => {
+                        if sink.lists.lock().unwrap()[l].present {
+                            tx.send(SyncEvent::NotificationUri(format!("mock://{l}")))
+                                .unwrap();
+                        }
+                    }
+                    Event::FullSync => tx.send(SyncEvent::SyncAll).unwrap(),
+                    Event::Gone(l) => {
+                        timers[l].abort();
+                        // A read that is already due must not meet a list
+                        // that is gone.
+                        tokio::time::sleep(settle).await;
+                        sink.lists.lock().unwrap()[l].present = false;
+                        gone_failing |= !failing_run(&sink.reads.lock().unwrap(), l).is_empty();
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+            }
+            tokio::time::sleep(settle).await;
+
+            {
+                let reads = sink.reads.lock().unwrap();
+                for (i, read) in reads.iter().enumerate() {
+                    prop_assert_eq!(
+                        read.claimed,
+                        expected(&reads[..i], n),
+                        "after {:?}",
+                        &reads[..i]
+                    );
+                }
+                prop_assert_eq!(
+                    sink.health.get(),
+                    expected(&reads, n),
+                    "after {:?}",
+                    &*reads
+                );
+                counts.tally(&reads, n, gone_failing);
+            }
+
+            for list in sink.lists.lock().unwrap().iter_mut() {
+                list.ok = true;
+            }
+            let before = sink.health.get();
+            tx.send(SyncEvent::SyncAll).unwrap();
+            tokio::time::sleep(settle).await;
+            prop_assert_eq!(
+                sink.health.get(),
+                SyncHealth::Healthy,
+                "a full sync in which every list was read clears all"
+            );
+            counts.cleared_after_gone += usize::from(gone_failing && before == SyncHealth::Failing);
+            Ok(())
+        })
+    }
+
+    fn case_strategy() -> impl Strategy<Value = Case> {
+        let list = (15u64..400, prop::bool::weighted(0.7));
+        prop::collection::vec(list, 1..4).prop_flat_map(|lists| {
+            let n = lists.len();
+            let event = prop_oneof![
+                4 => (0..n).prop_map(Event::Flip),
+                3 => (0..n).prop_map(Event::Notice),
+                1 => Just(Event::FullSync),
+                1 => (0..n).prop_map(Event::Gone),
+            ];
+            let wait = prop_oneof![0u64..12, 0u64..700];
+            prop::collection::vec((event, wait), 0..10).prop_map(move |events| Case {
+                lists: lists.clone(),
+                events,
+            })
+        })
+    }
+
+    #[test]
+    fn a_connection_reads_failing_while_any_of_its_lists_fails_for_good() {
+        let fixed = [
+            // Gmail: the labels are read, the threads are refused for good.
+            Case {
+                lists: vec![(300, true), (300, true)],
+                events: vec![(Event::Flip(1), 1200)],
+            },
+            // A list that fails for good goes away.
+            Case {
+                lists: vec![(20, true), (20, true)],
+                events: vec![(Event::Flip(1), 60), (Event::Gone(1), 60)],
+            },
+        ];
+        let counts = RefCell::new(Counts::default());
+        for case in &fixed {
+            if let Err(e) = run_case(case, &mut counts.borrow_mut()) {
+                panic!("fixed case {case:?}: {e}");
+            }
+        }
+        TestRunner::new(Config::default())
+            .run(&case_strategy(), |case| {
+                run_case(&case, &mut counts.borrow_mut())
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        counts.borrow().assert_none_zero();
     }
 }
 

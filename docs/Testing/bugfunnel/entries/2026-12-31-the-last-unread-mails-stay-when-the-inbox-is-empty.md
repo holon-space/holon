@@ -39,6 +39,12 @@ shape the service sends it.
 - The property test `an_empty_answer_empties_the_rows_only_when_the_service_says_nothing`
   in `crates/holon-mcp-client/tests/rest_transport_mock.rs` draws mail sets,
   page sizes and broken answers against the shipped `gmail.yaml`.
+- A list that is never understood now shows on the row of the connection. The
+  health was one for the whole connection, so each good read of the labels
+  cleared the failure of the threads, and the row said `Connected`. It is now
+  kept per list. The property test
+  `a_connection_reads_failing_while_any_of_its_lists_fails_for_good` draws
+  several lists with their own read times.
 - Not known: whether Gmail gives the proof on a later page when the number of
   mails is a multiple of the page size. If not, that read is a loud error and
   the rows stay old. One real read with an empty inbox is still open.

@@ -624,6 +624,18 @@ impl McpSyncEngine {
         Ok(())
     }
 
+    /// The list that [`Self::resync_by_uri`] reads for `uri`: the entity, or
+    /// the FDW table of a vtable. A URI that no list handles names itself.
+    pub fn list_of_uri(&self, uri: &str) -> String {
+        if let Some(entity_name) = self.uri_to_entity.get(uri) {
+            return entity_name.clone();
+        }
+        self.vtable_subscriptions
+            .iter()
+            .find(|sub| match_uri_template(&sub.uri_template, uri).is_some())
+            .map_or_else(|| uri.to_string(), |sub| sub.fdw_table.clone())
+    }
+
     /// Re-sync a single entity identified by its subscription URI.
     /// Tries the sync path first (exact URI match), then the vtable path
     /// (template match).
@@ -737,6 +749,52 @@ impl McpSyncEngine {
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
+    /// Sync every entity that syncs, each with its own outcome.
+    pub async fn sync_each(&self) -> Vec<(String, anyhow::Result<()>)> {
+        let span = info_span!("mcp_full_sync", provider = %self.provider_name);
+        async {
+            info!("mcp_full_sync: starting");
+
+            // Full sweep is the engine's full-resync entry point: it runs at
+            // the initial boot sync and when the `full_sync` operation clears
+            // every cache table + sync token before re-syncing. In the latter
+            // case the tables were just emptied, so the mirrors must be reset
+            // here (they re-seed from the now-empty cache on the first
+            // per-entity diff) — this is how the engine is "informed" of the
+            // external clear without a cross-crate wire from the operation
+            // dispatcher. Routine notification/poll syncs never come here, so
+            // their mirrors persist and keep serving diffs with zero
+            // DatabaseActor reads.
+            self.reset_all_mirrors();
+
+            // Entities are independent replicas. Aborting the sweep on the
+            // first failure is how one bad page left every entity queued
+            // behind it unfetched, so each is attempted.
+            let mut outcomes = Vec::new();
+            for (entity_name, strategy) in &self.strategies {
+                let cache = match self.caches.get(entity_name) {
+                    Some(c) => c,
+                    None => {
+                        warn!(entity = %entity_name, "mcp_full_sync: no cache, skipping");
+                        continue;
+                    }
+                };
+
+                let outcome = self
+                    .sync_entity(entity_name, strategy.as_ref(), cache.as_ref())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"));
+                if let Err(ref e) = outcome {
+                    warn!(entity = %entity_name, error = %e, "mcp_full_sync: entity failed");
+                }
+                outcomes.push((entity_name.clone(), outcome));
+            }
+            outcomes
+        }
+        .instrument(span)
+        .await
+    }
+
     /// Check if any entities have subscription URIs (sync or vtable).
     pub fn has_subscriptions(&self) -> bool {
         !self.uri_to_entity.is_empty() || !self.vtable_subscriptions.is_empty()
@@ -840,62 +898,106 @@ impl SyncableProvider for McpSyncEngine {
     // ALLOW(unused_param): _position required by trait shape — full sync
     // ignores stream position
     async fn sync(&self, _position: StreamPosition) -> Result<StreamPosition> {
-        let span = info_span!("mcp_full_sync", provider = %self.provider_name);
-        async {
-            info!("mcp_full_sync: starting");
+        let mut failures: Vec<String> = self
+            .sync_each()
+            .await
+            .into_iter()
+            .filter_map(|(entity_name, outcome)| {
+                outcome.err().map(|e| format!("{entity_name}: {e}"))
+            })
+            .collect();
 
-            // Full sweep is the engine's full-resync entry point: it runs at
-            // the initial boot sync and when the `full_sync` operation clears
-            // every cache table + sync token before re-syncing. In the latter
-            // case the tables were just emptied, so the mirrors must be reset
-            // here (they re-seed from the now-empty cache on the first
-            // per-entity diff) — this is how the engine is "informed" of the
-            // external clear without a cross-crate wire from the operation
-            // dispatcher. Routine notification/poll syncs never call `sync`, so
-            // their mirrors persist and keep serving diffs with zero
-            // DatabaseActor reads.
-            self.reset_all_mirrors();
-
-            // Entities are independent replicas. Aborting the sweep on the
-            // first failure is how one bad page left every entity queued
-            // behind it unfetched, so each is attempted and the failures are
-            // reported together.
-            let mut failures: Vec<String> = Vec::new();
-            for (entity_name, strategy) in &self.strategies {
-                let cache = match self.caches.get(entity_name) {
-                    Some(c) => c,
-                    None => {
-                        warn!(entity = %entity_name, "mcp_full_sync: no cache, skipping");
-                        continue;
-                    }
-                };
-
-                if let Err(e) = self
-                    .sync_entity(entity_name, strategy.as_ref(), cache.as_ref())
-                    .await
-                {
-                    warn!(entity = %entity_name, error = %e, "mcp_full_sync: entity failed");
-                    failures.push(format!("{entity_name}: {e}"));
-                }
-            }
-
-            if !failures.is_empty() {
-                failures.sort();
-                return Err(format!(
-                    "mcp_full_sync for provider '{}': {} of {} entities failed — {}",
-                    self.provider_name,
-                    failures.len(),
-                    self.strategies.len(),
-                    failures.join("; ")
-                )
-                .into());
-            }
-
-            info!("mcp_full_sync: complete");
-            Ok(StreamPosition::Beginning)
+        if !failures.is_empty() {
+            failures.sort();
+            return Err(format!(
+                "mcp_full_sync for provider '{}': {} of {} entities failed — {}",
+                self.provider_name,
+                failures.len(),
+                self.strategies.len(),
+                failures.join("; ")
+            )
+            .into());
         }
-        .instrument(span)
-        .await
+
+        info!("mcp_full_sync: complete");
+        Ok(StreamPosition::Beginning)
+    }
+}
+
+#[cfg(test)]
+mod list_of_uri_tests {
+    use proptest::prelude::*;
+    use rmcp::ServiceError;
+    use rmcp::model::CallToolRequestParam;
+    use rmcp::model::CallToolResult;
+    use rmcp::model::ReadResourceRequestParam;
+    use rmcp::model::ReadResourceResult;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct NoCalls;
+
+    #[async_trait]
+    impl McpCallSurface for NoCalls {
+        async fn call_tool(
+            &self,
+            _: CallToolRequestParam,
+        ) -> std::result::Result<CallToolResult, ServiceError> {
+            unreachable!("naming a list calls nothing")
+        }
+        async fn read_resource(
+            &self,
+            _: ReadResourceRequestParam,
+        ) -> std::result::Result<ReadResourceResult, ServiceError> {
+            unreachable!("naming a list calls nothing")
+        }
+    }
+
+    struct NoTokens;
+
+    #[async_trait]
+    impl SyncTokenStore for NoTokens {
+        async fn load_token(&self, _: &str) -> Result<Option<StreamPosition>> {
+            unreachable!("naming a list reads no token")
+        }
+        async fn save_token(&self, _: &str, _: StreamPosition) -> Result<()> {
+            unreachable!("naming a list saves no token")
+        }
+        async fn clear_all_tokens(&self) -> Result<()> {
+            unreachable!("naming a list clears no token")
+        }
+    }
+
+    proptest! {
+        /// Every URI of one vtable names one list, whatever its parameters, so
+        /// a later good refresh clears a failure at a URI that never returns.
+        #[test]
+        fn every_uri_of_a_vtable_names_its_table(
+            session in "[a-z0-9]{1,8}",
+            other in "[a-z0-9]{1,8}",
+        ) {
+            let sub = |entity: &str| VtableSubscription {
+                uri_template: format!("mock://{entity}/{{session_id}}/rows"),
+                fdw_table: format!("{entity}_fdw"),
+                param_columns: vec!["session_id".into()],
+            };
+            let engine = McpSyncEngine::new(
+                Arc::new(NoCalls),
+                None,
+                HashMap::new(),
+                HashMap::new(),
+                Arc::new(NoTokens),
+                "mock".into(),
+                McpSidecar::from_yaml("entities: {}\ntools: {}\n").expect("sidecar parses"),
+                vec![sub("message"), sub("task")],
+                None,
+            );
+            for id in [&session, &other] {
+                prop_assert_eq!(engine.list_of_uri(&format!("mock://message/{id}/rows")), "message_fdw");
+                prop_assert_eq!(engine.list_of_uri(&format!("mock://task/{id}/rows")), "task_fdw");
+            }
+        }
     }
 }
 

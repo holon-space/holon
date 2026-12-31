@@ -41,8 +41,8 @@ pub enum IntegrationStatus {
     /// Enabled but not running: connect failed, or a `${VAR}` it needs is set
     /// neither in the environment nor in settings.
     Unavailable,
-    /// Connected, but the rows do not land: no sync batch has succeeded since
-    /// boot, or the failures since the last success have persisted. A single
+    /// Connected, but the rows of at least one list do not land: it failed
+    /// before anything was read, or its failures have persisted. A single
     /// transient failure after a success keeps reading `Connected`, so a
     /// briefly unreachable peer does not flap the row.
     SyncFailing,

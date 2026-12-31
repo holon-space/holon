@@ -20,6 +20,7 @@ use holon_core::SyncTokenStore;
 use holon_mcp_client::IntegrationFileConfig;
 use holon_mcp_client::McpSidecar;
 use holon_mcp_client::SyncGate;
+use holon_mcp_client::SyncHealth;
 use holon_mcp_client::build_mcp_integration_over_io;
 use holon_turso::turso::DbHandle;
 use holon_turso::turso::TursoBackend;
@@ -71,6 +72,8 @@ struct OtherApp {
     can_subscribe: bool,
     routes: Arc<Vec<Route>>,
     lists: Arc<Mutex<Vec<Rows>>>,
+    /// The lists whose reads the app refuses.
+    refused: Arc<Mutex<HashSet<usize>>>,
     subscribed: Arc<Mutex<HashSet<String>>>,
     peer: Arc<Mutex<Option<Peer<RoleServer>>>>,
     /// Per list: the other columns of a record, and the column of its text.
@@ -88,6 +91,7 @@ impl OtherApp {
             can_subscribe,
             routes: Arc::new(routes),
             lists: Arc::new(Mutex::new(lists)),
+            refused: Arc::new(Mutex::new(HashSet::new())),
             subscribed: Arc::new(Mutex::new(HashSet::new())),
             peer: Arc::new(Mutex::new(None)),
             shapes: Arc::new(shapes),
@@ -189,6 +193,9 @@ impl ServerHandler for OtherApp {
             _ => None,
         });
         let answer = match found {
+            Some((list, _)) if self.refused.lock().unwrap().contains(&list) => {
+                Err(McpError::internal_error("refused", None))
+            }
             Some((list, key)) => {
                 let mut body = serde_json::Map::new();
                 body.insert(key, serde_json::Value::Array(self.rows_json(list)));
@@ -214,6 +221,9 @@ impl ServerHandler for OtherApp {
             .iter()
             .position(|r| matches!(r, Route::Resource { uri } if *uri == request.uri));
         let answer = match found {
+            Some(list) if self.refused.lock().unwrap().contains(&list) => {
+                Err(McpError::internal_error("refused", None))
+            }
             Some(list) => {
                 let body = serde_json::to_string(&self.rows_json(list)).unwrap();
                 Ok(ReadResourceResult {
@@ -660,4 +670,73 @@ fn an_outside_change_reaches_holon_within_the_read_time_of_its_list() {
         })
         .unwrap_or_else(|e| panic!("{e}"));
     counts.assert_none_zero();
+}
+
+/// The full sync, the timer and the change notice give one list the same name,
+/// so a good read by one of them clears what another saw fail. An example
+/// suffices: the ways to read a list are these three.
+#[tokio::test(start_paused = true)]
+async fn a_list_refused_at_first_reads_failing_until_a_notice_reads_it() {
+    let case = drawn_case(
+        vec![
+            Entity {
+                kind: Kind::ResourceList,
+                own_secs: Some(300),
+            },
+            Entity {
+                kind: Kind::ToolList,
+                own_secs: Some(60),
+            },
+        ],
+        true,
+        vec![Rows::new(), Rows::new()],
+        vec![],
+    );
+    let sidecar = McpSidecar::from_yaml(&case.sidecar_yaml).expect("case sidecar parses");
+    let app = OtherApp::new(
+        true,
+        case.routes.clone(),
+        case.initial.clone(),
+        vec![(serde_json::Map::new(), "title"); 2],
+    );
+    app.refused.lock().unwrap().insert(0);
+    let (client_io, server_io) = tokio::io::duplex(1 << 20);
+    let server = app.clone();
+    tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("server handshake");
+        let _ = running.waiting().await;
+    });
+    let db = setup_db().await;
+    let integration = build_mcp_integration_over_io(
+        client_io,
+        sidecar.clone(),
+        "drawn".into(),
+        db.clone(),
+        Arc::new(DbHandleCacheFactory::new(db.clone())),
+        Arc::new(NoTokens),
+        SyncGate::opened(),
+    )
+    .await
+    .expect("connect");
+    let health = integration.sync_engine.health();
+    integration.request_initial_sync().expect("initial sync");
+    app.change(1, &Op::Put("a".into(), "x".into())).await;
+
+    tokio::time::sleep(Duration::from_secs(400)).await;
+    assert_eq!(
+        holon_rows(&db, &sidecar, "e1", "title").await,
+        Rows::from([("a".into(), "x".into())]),
+        "the other list is read"
+    );
+    assert_eq!(health.get(), SyncHealth::Failing, "e0 was never read");
+
+    app.refused.lock().unwrap().clear();
+    app.change(0, &Op::Put("b".into(), "y".into())).await;
+    tokio::time::sleep(MAX_COALESCE + Duration::from_secs(1)).await;
+    assert_eq!(
+        holon_rows(&db, &sidecar, "e0", "title").await,
+        Rows::from([("b".into(), "y".into())]),
+        "the notice led to a read"
+    );
+    assert_eq!(health.get(), SyncHealth::Healthy, "every list was read");
 }
