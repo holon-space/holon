@@ -29,6 +29,7 @@ import dataclasses
 import itertools
 import json
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -93,6 +94,32 @@ class Device:
 
     def sh(self, command):
         return self.adb("shell", command)
+
+    def touch(self, x, y):
+        """A finger down and up at pixel (x, y) through the emulator's touch screen, over one console connection.
+        `event mouse <x> <y> <device> <buttonstate>`, device 0 = touch screen: the console's own help, emulator 36.6.
+        Returns how long the finger was down, in ms."""
+        with socket.create_connection(("127.0.0.1", int(self.serial.removeprefix("emulator-"))), timeout=10) as connection:
+            console = connection.makefile("rwb", buffering=0)
+
+            def say(line=None):
+                name = "auth" if (line or "").startswith("auth ") else line or "greeting"
+                if line is not None:
+                    console.write(f"{line}\n".encode())
+                while (raw := console.readline()) and (answer := raw.decode().strip()) != "OK":
+                    if answer.startswith("KO"):
+                        raise RuntimeError(f"emulator console, {name}: {answer}")
+                if not raw:
+                    raise RuntimeError(f"emulator console, {name}: the connection closed")
+
+            say()
+            token = Path.home() / ".emulator_console_auth_token"
+            if token.exists() and token.read_text().strip():
+                say(f"auth {token.read_text().strip()}")
+            down = time.monotonic()
+            say(f"event mouse {x} {y} 0 1")
+            say(f"event mouse {x} {y} 0 0")
+            return (time.monotonic() - down) * 1000
 
     def pid(self):
         return self.sh(f"pidof {self.package} || true").strip()
@@ -269,7 +296,10 @@ def tap_block(device):
     block_is_on_screen(device)
     scale = device.density() / 420
     x, y = int(BLOCK_AT[0] * scale), int(BLOCK_AT[1] * scale)
-    device.sh(f"input motionevent DOWN {x} {y} & sleep 0.08; input motionevent UP {x} {y}; wait")
+    if getattr(device, "console", False):
+        print(f"tap at {x},{y} by the console: {device.touch(x, y):.0f} ms over the socket", flush=True)
+    else:
+        device.sh(f"input motionevent DOWN {x} {y} & sleep 0.08; input motionevent UP {x} {y}; wait")
     held = hold_ms(device)
     if held is None:
         print(f"tap at {x},{y}: hold unknown", flush=True)
@@ -470,6 +500,19 @@ def rounds(what, one):
 KEYBOARD_LOG = re.compile(r"(show|hide)_keyboard_android|ImeTracker.*: on(Request(Show|Hide)|Shown|Hidden|Failed|Cancelled)\b")
 
 
+def by_console(one):
+    """`one`, with its taps through the emulator console's touch screen."""
+
+    def run(device, n):
+        device.console = True
+        try:
+            one(device, n)
+        finally:
+            device.console = False
+
+    return run
+
+
 def keyboard_again(device, n):
     """Back closes the keyboard and leaves the caret in the line. A tap into the same line must bring it back."""
     tap_block(device)
@@ -627,6 +670,12 @@ CASES = {
     "back-gesture": Case(KEPT, (keyboard_closes, back_gesture, in_background, unplug, icon)),
     # The last tap leaves the caret where it hit the block; the frame types "two" at the end.
     "tap-after-back": Case(KEPT, (rounds("the keyboard again", keyboard_again), shell("input keyevent KEYCODE_MOVE_END"))),
+    # Android takes the console's touch for a stylus unless handwriting is off; it is set before the app starts.
+    "tap-after-back-console": Case(
+        KEPT,
+        (rounds("the keyboard again by the console", by_console(keyboard_again)), shell("input keyevent KEYCODE_MOVE_END")),
+        before=(shell("settings put secure stylus_handwriting_enabled 0"),),
+    ),
     "tap-while-typing": Case(KEPT, (rounds("letters around a tap", letters_around_a_tap),), typed_after=False),
     "enter": Case(KEPT, (enter_keeps_the_keyboard,), typed_after=False),
     "display-size": setting(NEW, "wm density 480", "wm density reset"),
@@ -651,7 +700,7 @@ def saved_settings(device):
         f"cmd locale set-app-locales {device.package} --locales '{locales}'",
         f"wm density {density[1] if density else 'reset'}",
     ]
-    for table, key in (("system", "font_scale"), ("secure", "font_weight_adjustment"), ("global", "always_finish_activities")):
+    for table, key in (("system", "font_scale"), ("secure", "font_weight_adjustment"), ("global", "always_finish_activities"), ("secure", "stylus_handwriting_enabled")):
         value = device.sh(f"settings get {table} {key}").strip()
         commands.append(f"settings delete {table} {key}" if value == "null" else f"settings put {table} {key} {value}")
     return commands

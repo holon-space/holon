@@ -1,6 +1,8 @@
 """The keyboard cases pass on an app that does its part, and fail with the reason on an app that does not."""
 import contextlib
 import re
+import socket
+import threading
 import time
 
 import pytest
@@ -235,3 +237,69 @@ def test_a_preparing_tap_is_done_again_at_most_twice(monkeypatch, capsys, slow):
         rig.setup_tap(phone)
     assert phone.taps == min(slow + 1, 3)
     assert sum(line.startswith("the tap is done again") for line in capsys.readouterr().out.splitlines()) == min(slow, 2)
+
+
+class Console:
+    """An emulator console on a local port: greets, asks for the token, answers OK, and waits `slow` s before it
+    answers the finger's DOWN. Records each connection's lines."""
+
+    def __init__(self, slow, refuse=False):
+        self.slow, self.refuse, self.connections = slow, refuse, []
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.port = self.server.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            connection, _ = self.server.accept()
+            lines = []
+            self.connections.append(lines)
+            with connection, connection.makefile("rwb", buffering=0) as console:
+                console.write(b"Android Console: Authentication required\r\nAndroid Console: type 'auth <auth_token>'\r\n\r\nOK\r\n")
+                while line := console.readline():
+                    lines.append(line.decode().strip())
+                    if lines[-1].endswith(" 0 1"):
+                        time.sleep(self.slow)
+                    known = lines[-1].startswith(("auth token-1", "event mouse ")) and not self.refuse
+                    console.write(b"OK\r\n" if known else b"KO: unknown command\r\n")
+
+
+@pytest.mark.parametrize("slow", [0.0, 0.2, 0.45])
+def test_a_console_tap_is_one_connection_with_down_then_up_and_android_times_the_hold(monkeypatch, tmp_path, capsys, slow):
+    """The console's answers can be slow; the hold that counts is the one that Android recorded."""
+    console = Console(slow)
+    (tmp_path / ".emulator_console_auth_token").write_text("token-1\n")
+    monkeypatch.setattr(rig.Path, "home", lambda: tmp_path)
+    phone = TapPhone(monkeypatch, True, 0.0, 0, False, True)
+    device = rig.Device.__new__(rig.Device)
+    device.serial, device.block, device.console = f"emulator-{console.port}", phone.block, True
+    device.density, device.mcp, device.sh = (lambda: 840), phone.mcp, lambda command: phone.recent_queue()
+    phone.times = (1_000_000_000, 1_006_000_000)
+    rig.tap_block(device)
+    x, y = rig.BLOCK_AT[0] * 2, rig.BLOCK_AT[1] * 2
+    assert console.connections == [["auth token-1", f"event mouse {x} {y} 0 1", f"event mouse {x} {y} 0 0"]]
+    out = capsys.readouterr().out.splitlines()
+    over_the_socket = int(re.search(r"by the console: (\d+) ms over the socket", out[0])[1])
+    assert slow * 1000 <= over_the_socket < slow * 1000 + 150
+    assert out[-1] == f"tap at {x},{y}: the finger was down for 6 ms"
+
+
+@pytest.mark.parametrize("asks_again", [True, False])
+def test_the_console_case_counts_as_the_finger_case(monkeypatch, capsys, asks_again):
+    """The same rounds; only the way of the tap differs, and it is the finger again after the case."""
+    phone = TapPhone(monkeypatch, asks_again, 0.0, 0, False, True)
+    ways = []
+    phone.touch = lambda x, y: (ways.append("console"), phone.sh(f"input motionevent DOWN {x} {y} & sleep 0.08; input motionevent UP {x} {y}; wait"), 3.0)[2]
+    with pytest.raises(AssertionError, match="did not ask for it") if not asks_again else contextlib.nullcontext():
+        step_of("tap-after-back-console")(phone)
+    assert len(ways) == phone.taps and phone.taps >= rig.ROUNDS * 2 - (0 if asks_again else rig.ROUNDS)
+    assert not phone.console
+
+
+def test_a_refused_touch_is_an_error(monkeypatch, tmp_path):
+    console = Console(0.0, refuse=True)
+    monkeypatch.setattr(rig.Path, "home", lambda: tmp_path)
+    device = rig.Device.__new__(rig.Device)
+    device.serial = f"emulator-{console.port}"
+    with pytest.raises(RuntimeError, match="emulator console, event mouse 1 2 0 1: KO: unknown command"):
+        device.touch(1, 2)
