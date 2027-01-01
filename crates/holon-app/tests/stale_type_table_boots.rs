@@ -412,6 +412,24 @@ async fn seed_refused_pantry(dir: &Path) -> Vec<String> {
     rows
 }
 
+/// Refuses `pantry_item_raw` once more, as after the first seed.
+fn refuse_again(dir: &Path) {
+    let db = holon::storage::turso::TursoBackend::open_database(dir.join(LATER_DB))
+        .expect("open between the sessions");
+    let conn = db.connect(turso_core::ConnectOpts::new()).expect("connect");
+    let views = pantry_views(&conn);
+    rebuild_pantry_raw(
+        &conn,
+        "\"id\" TEXT PRIMARY KEY NOT NULL, \"name\" TEXT NOT NULL, \"quantity\" TEXT NOT \
+         NULL, \"unit\" TEXT, \"opened_at\" TEXT, \"best_before\" TEXT, \"properties\" \
+         TEXT, \"property_kinds\" TEXT, \"product_id\" TEXT",
+        &format!("{KEPT}, product_id"),
+    );
+    for (_, view_sql) in views {
+        exec(&conn, &view_sql);
+    }
+}
+
 fn assert_refusal_disclosed(booted: &Booted) {
     let current = conditions(&booted.bus);
     let shown = described(&current);
@@ -545,8 +563,8 @@ async fn a_changed_column_type_refuses_only_that_type_until_the_table_is_built_a
     );
     assert_eq!(
         tables_named(&later, QUARANTINED).await,
-        0,
-        "the document holds each row of the old table, so that table goes"
+        1,
+        "the old table stays, because it has rows"
     );
     assert_eq!(
         pantry_ids(&later).await,
@@ -631,7 +649,11 @@ async fn a_refused_type_stays_quarantined_across_boots_until_the_remedy() {
     )
     .await
     .expect("the remedy must run on a quarantined table");
-    assert_eq!(tables_named(&second, QUARANTINED).await, 0);
+    assert_eq!(
+        stored_snapshot(&second, QUARANTINED).await,
+        stored,
+        "the remedy keeps the old table, which has rows"
+    );
     stock(&second, "pantry-item:sugar", &[])
         .await
         .expect("after the remedy the type must be writable");
@@ -671,6 +693,36 @@ async fn pantry_ids(booted: &Booted) -> Vec<String> {
     ids
 }
 
+/// Waits until the served type shows exactly `wanted`: a read right after a
+/// write or the remedy can come before the view has the rows.
+async fn comes_to_show_ids(booted: &Booted, wanted: &[String], at: &str) {
+    let began = tokio::time::Instant::now();
+    let deadline = began + std::time::Duration::from_secs(20);
+    loop {
+        let shown = pantry_ids(booted).await;
+        if shown == wanted {
+            let line = format!("SHOWN_AFTER_MS {} {at}\n", began.elapsed().as_millis());
+            eprint!("{line}");
+            if let Ok(path) = std::env::var("SHOWN_AFTER_LOG") {
+                use std::io::Write;
+                let mut log = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path);
+                let log = log.as_mut().unwrap_or_else(|e| panic!("{path}: {e}"));
+                log.write_all(line.as_bytes())
+                    .unwrap_or_else(|e| panic!("{path}: {e}"));
+            }
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{at}: shows {shown:?}, not {wanted:?} within 20 s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// An entry beside the two of the seed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Entry {
@@ -682,9 +734,96 @@ enum Entry {
     OnlyInTheTable,
 }
 
+/// What happens around the remedy, beside the entries.
+#[derive(Debug, Clone, Copy, Default)]
+struct Around {
+    /// The document is from after the table: it has no pantry entry.
+    document_after: bool,
+    /// The old table has flour with another name than the document.
+    other_value: bool,
+    /// The remedy dies after it built the new table; the next start runs it.
+    dies: bool,
+    /// The built table is refused once more, and the remedy runs again.
+    twice: bool,
+}
+
+const OTHER_VALUE: &str = "a value only the old table has";
+const REMEDY_DIR: &str = "HOLON_TEST_REMEDY_THAT_DIES";
+
+/// Not a check of its own: a session that runs the remedy and dies in it.
+#[test]
+fn a_remedy_that_dies() {
+    let Ok(dir) = std::env::var(REMEDY_DIR) else {
+        return;
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let booted = boot(Path::new(&dir), LATER_DB).await;
+        settled(&booted).await;
+        holon_filesystem::crash_injection::die_after(0);
+        let ran = op(
+            &booted,
+            "type_table",
+            "rebuild_refused_table",
+            params(&[("type", Value::String("pantry_item".into()))]),
+        )
+        .await;
+        panic!("the remedy did not die: {ran:?}");
+    });
+}
+
+fn remedy_that_dies(dir: &Path) {
+    use std::os::unix::process::ExitStatusExt;
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "stale_type_table_boots::a_remedy_that_dies",
+            "--nocapture",
+        ])
+        .env(REMEDY_DIR, dir)
+        .output()
+        .expect("a process");
+    assert_eq!(
+        out.status.signal(),
+        Some(6),
+        "{:?}\n{}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The old tables, each with its rows as `id=name`.
+async fn kept_tables(booted: &Booted) -> Vec<(String, Vec<String>)> {
+    let mut kept = Vec::new();
+    for table in quarantine_tables(booted).await {
+        let rows = sql(
+            booted,
+            &format!("SELECT id, name FROM \"{table}\" ORDER BY id"),
+        )
+        .await;
+        let rows = (rows.iter())
+            .map(|row| format!("{:?}={:?}", row.get("id"), row.get("name")))
+            .collect();
+        kept.push((table, rows));
+    }
+    kept
+}
+
+/// How often the notices name `table` as kept.
+fn times_named(notices: &[String], table: &str) -> usize {
+    notices
+        .join("")
+        .matches(&format!("table {table} stays"))
+        .count()
+}
+
 /// While the type is refused, a person adds a person; then the remedy runs, and
 /// Holon starts twice more.
-async fn check_remedy(entries: &[Entry]) {
+async fn check_remedy(entries: &[Entry], around: Around) {
     let dir = tempfile::tempdir().expect("tempdir");
     seed_refused_pantry(dir.path()).await;
     let ids_of = |kind: Entry| -> Vec<String> {
@@ -694,16 +833,38 @@ async fn check_remedy(entries: &[Entry]) {
             .collect()
     };
     let only_in_table = ids_of(Entry::OnlyInTheTable);
-    let inserts: Vec<String> = (only_in_table.iter())
+    let mut inserts: Vec<String> = (only_in_table.iter())
         .map(|id| {
             format!("INSERT INTO pantry_item_raw (id, name, quantity) VALUES ('{id}', 'n', '1')")
         })
         .collect();
+    if around.other_value {
+        inserts.push(format!(
+            "UPDATE pantry_item_raw SET name = '{OTHER_VALUE}' WHERE id = 'pantry-item:flour'"
+        ));
+    }
+    if around.document_after {
+        std::fs::remove_dir_all(dir.path().join(".loro")).expect("the document goes");
+    }
     between_sessions(
         dir.path(),
         &inserts.iter().map(String::as_str).collect::<Vec<_>>(),
     );
 
+    let before = {
+        let first = boot(dir.path(), LATER_DB).await;
+        let kept = kept_tables(&first).await;
+        let failed = format!("{:?}", first._session.boot_report().failed());
+        if around.document_after {
+            assert_eq!(failed, "[]", "no entry in the document waits for the table");
+        } else {
+            assert!(failed.contains("'pantry-item' has no table"), "{failed}");
+        }
+        holon_app::shutdown_session(&first.injector)
+            .await
+            .expect("a stop");
+        kept
+    };
     let refusing = boot(dir.path(), LATER_DB).await;
     let refused = |booted: &Booted| -> Vec<String> {
         (described(&conditions(&booted.bus)).into_iter())
@@ -751,6 +912,22 @@ async fn check_remedy(entries: &[Entry]) {
     }
     settled(&refusing).await;
 
+    let refusing = if around.dies {
+        holon_app::shutdown_session(&refusing.injector)
+            .await
+            .expect("a stop");
+        drop(refusing);
+        remedy_that_dies(dir.path());
+        let next = boot(dir.path(), LATER_DB).await;
+        assert!(!refused(&next).is_empty(), "the remedy is offered again");
+        let kept = kept_tables(&next).await;
+        for table in &before {
+            assert!(kept.contains(table), "{table:?} after the death: {kept:#?}");
+        }
+        next
+    } else {
+        refusing
+    };
     op(
         &refusing,
         "type_table",
@@ -760,33 +937,46 @@ async fn check_remedy(entries: &[Entry]) {
     .await
     .expect("the remedy runs");
     let mut wanted = ids_of(Entry::Fits);
-    wanted.extend(["pantry-item:flour", "pantry-item:salt"].map(String::from));
+    if !around.document_after {
+        wanted.extend(["pantry-item:flour", "pantry-item:salt"].map(String::from));
+    }
     wanted.sort();
     let notices: Vec<String> = (described(&conditions(&refusing.bus)).into_iter())
         .filter(|c| c.contains("type pantry_item"))
         .collect();
-    assert_eq!(pantry_ids(&refusing).await, wanted, "{notices:#?}");
+    comes_to_show_ids(
+        &refusing,
+        &wanted,
+        &format!("after the remedy {notices:#?}"),
+    )
+    .await;
     let unfit = ids_of(Entry::DoesNotFit);
     for id in &unfit {
         let named = notices.join("").matches(&format!("'{id}'")).count();
         assert_eq!(named, 1, "the notice names {id} once: {notices:#?}");
     }
-    assert_eq!(
-        quarantine_tables(&refusing).await.len(),
-        usize::from(!only_in_table.is_empty()),
-        "the old table stays only for rows that the document does not have"
-    );
-    if !only_in_table.is_empty() {
-        assert!(notices.join("").contains(QUARANTINED), "{notices:#?}");
-        let list = only_in_table.join("', '");
-        let kept = format!("SELECT id FROM {QUARANTINED} WHERE id IN ('{list}')");
-        assert_eq!(sql(&refusing, &kept).await.len(), only_in_table.len());
+    let kept = kept_tables(&refusing).await;
+    for table in &before {
+        assert!(
+            kept.contains(table),
+            "an old table with rows stays: {kept:#?}"
+        );
     }
-    assert_eq!(
-        notices.is_empty(),
-        unfit.is_empty() && only_in_table.is_empty(),
-        "{notices:#?}"
-    );
+    for (table, _) in &kept {
+        assert_eq!(times_named(&notices, table), 1, "{table}: {notices:#?}");
+    }
+    if around.other_value {
+        let flour = format!("SELECT name FROM {QUARANTINED} WHERE id = 'pantry-item:flour'");
+        let held = sql(&refusing, &flour).await;
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(
+            held[0].get("name"),
+            Some(&Value::String(OTHER_VALUE.into()))
+        );
+    }
+    let list = only_in_table.join("', '");
+    let only = format!("SELECT id FROM {QUARANTINED} WHERE id IN ('{list}')");
+    assert_eq!(sql(&refusing, &only).await.len(), only_in_table.len());
     assert_eq!(refused(&refusing), Vec::<String>::new());
     holon_app::shutdown_session(&refusing.injector)
         .await
@@ -796,14 +986,66 @@ async fn check_remedy(entries: &[Entry]) {
     for start in ["the first start after", "the second start after"] {
         let booted = boot(dir.path(), LATER_DB).await;
         assert_eq!(refused(&booted), Vec::<String>::new(), "{start}");
-        assert_eq!(pantry_ids(&booted).await, wanted, "{start}");
+        comes_to_show_ids(&booted, &wanted, start).await;
         let failed = format!("{:?}", booted._session.boot_report().failed());
         for id in &unfit {
             let named = failed.matches(id.as_str()).count();
             assert_eq!(named, 1, "{start} names {id}, which stays stored: {failed}");
         }
         assert_eq!(failed == "[]", unfit.is_empty(), "{start}: {failed}");
+        assert_eq!(kept_tables(&booted).await, kept, "{start}");
+        let notices = described(&conditions(&booted.bus));
+        for (table, _) in &kept {
+            assert_eq!(times_named(&notices, table), 0, "{start}: {notices:#?}");
+        }
         holon_app::shutdown_session(&booted.injector)
+            .await
+            .expect("a stop");
+    }
+    if around.twice {
+        refuse_again(dir.path());
+        let again = boot(dir.path(), LATER_DB).await;
+        assert!(
+            !refused(&again).is_empty(),
+            "the built table is refused again"
+        );
+        op(
+            &again,
+            "type_table",
+            "rebuild_refused_table",
+            params(&[("type", Value::String("pantry_item".into()))]),
+        )
+        .await
+        .expect("the remedy runs a second time");
+        let second = kept_tables(&again).await;
+        for table in &kept {
+            assert!(
+                second.contains(table),
+                "the first old table stays: {second:#?}"
+            );
+        }
+        let new: Vec<&String> = (second.iter())
+            .map(|(table, _)| table)
+            .filter(|table| kept.iter().all(|(first, _)| first != *table))
+            .collect();
+        assert_eq!(
+            new.len(),
+            usize::from(!wanted.is_empty()),
+            "a second old table with a row stays under its own name: {second:#?}"
+        );
+        let notices: Vec<String> = (described(&conditions(&again.bus)).into_iter())
+            .filter(|c| c.contains("type pantry_item"))
+            .collect();
+        for (table, _) in &second {
+            let wanted = usize::from(Some(&table) == new.first());
+            assert_eq!(
+                times_named(&notices, table),
+                wanted,
+                "{table}: {notices:#?}"
+            );
+        }
+        comes_to_show_ids(&again, &wanted, "after the second remedy").await;
+        holon_app::shutdown_session(&again.injector)
             .await
             .expect("a stop");
     }
@@ -819,11 +1061,38 @@ fn the_remedy_loses_and_hides_no_entry() {
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(check_remedy(&[
-        Entry::Fits,
-        Entry::DoesNotFit,
-        Entry::OnlyInTheTable,
-    ]));
+    runtime.block_on(check_remedy(
+        &[Entry::Fits, Entry::DoesNotFit, Entry::OnlyInTheTable],
+        Around::default(),
+    ));
+    let fixed = [
+        Around {
+            other_value: true,
+            ..Around::default()
+        },
+        Around {
+            twice: true,
+            ..Around::default()
+        },
+        Around {
+            dies: true,
+            ..Around::default()
+        },
+        Around {
+            document_after: true,
+            ..Around::default()
+        },
+    ];
+    for around in fixed {
+        runtime.block_on(check_remedy(&[Entry::Fits], around));
+    }
+    // The second old table is empty.
+    let empty = Around {
+        document_after: true,
+        twice: true,
+        ..Around::default()
+    };
+    runtime.block_on(check_remedy(&[], empty));
     let config = proptest::test_runner::Config {
         failure_persistence: None,
         max_shrink_iters: 8,
@@ -831,10 +1100,22 @@ fn the_remedy_loses_and_hides_no_entry() {
     };
     let kinds = vec![Entry::Fits, Entry::DoesNotFit, Entry::OnlyInTheTable];
     let entries = proptest::collection::vec(proptest::sample::select(kinds), 0..5);
-    let result = proptest::test_runner::TestRunner::new(config).run(&entries, |entries| {
-        runtime.block_on(check_remedy(&entries));
-        Ok(())
-    });
+    let around = proptest::strategy::Strategy::prop_map(
+        proptest::array::uniform4(proptest::arbitrary::any::<bool>()),
+        |[document_after, other_value, dies, twice]| Around {
+            document_after,
+            other_value,
+            dies,
+            twice,
+        },
+    );
+    let result = proptest::test_runner::TestRunner::new(config).run(
+        &(entries, around),
+        |(entries, around)| {
+            runtime.block_on(check_remedy(&entries, around));
+            Ok(())
+        },
+    );
     if let Err(red) = result {
         panic!("{red}");
     }
@@ -906,6 +1187,15 @@ async fn run_remedy_then_write(booted: &Booted, foreign: &[&str]) {
     for table in foreign {
         kept.push(sql(booted, &format!("SELECT * FROM {table}")).await);
     }
+    let mut with_rows = Vec::new();
+    for table in quarantine_tables(booted).await {
+        if !sql(booted, &format!("SELECT 1 AS one FROM \"{table}\" LIMIT 1"))
+            .await
+            .is_empty()
+        {
+            with_rows.push(table);
+        }
+    }
     op(
         booted,
         "type_table",
@@ -922,8 +1212,8 @@ async fn run_remedy_then_write(booted: &Booted, foreign: &[&str]) {
     );
     assert_eq!(
         quarantine_tables(booted).await,
-        foreign.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
-        "no table that Holon quarantined is left, and every other one is"
+        with_rows,
+        "every old table with a row stays, and only an empty one goes"
     );
     for (table, rows) in foreign.iter().zip(kept) {
         assert_eq!(
@@ -936,12 +1226,13 @@ async fn run_remedy_then_write(booted: &Booted, foreign: &[&str]) {
         .await
         .expect("after the remedy the type must be writable");
     settled(booted).await;
-    let ids = pantry_ids(booted).await;
-    assert_eq!(
-        ids,
-        ["pantry-item:flour", "pantry-item:salt", "pantry-item:sugar"],
-        "the entries from before the refusal and the one after the remedy: {ids:?}"
-    );
+    let wanted = ["pantry-item:flour", "pantry-item:salt", "pantry-item:sugar"].map(String::from);
+    comes_to_show_ids(
+        booted,
+        &wanted,
+        "the entries from before the refusal and after the remedy",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
