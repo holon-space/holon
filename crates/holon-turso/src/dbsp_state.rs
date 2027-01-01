@@ -59,36 +59,34 @@ pub fn left_behind(state_tables: &[String], live_views: &[(String, u32)]) -> Vec
         .collect()
 }
 
-async fn names(handle: &DbHandle, sql: &str) -> Vec<String> {
-    handle
-        .query(sql, HashMap::new())
-        .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"))
-        .iter()
-        .map(|row| match row.get("name") {
-            Some(Value::String(name)) => name.clone(),
-            other => panic!("{sql}: name is {other:?}"),
-        })
-        .collect()
-}
-
-/// [`left_behind`] over what `handle`'s database holds right now.
+/// [`left_behind`] over what `handle`'s database holds right now. One query,
+/// because a view that is made between two looks left behind.
 pub async fn left_behind_in(handle: &DbHandle) -> Vec<String> {
-    let views = names(handle, "SELECT name FROM sqlite_schema WHERE type = 'view'").await;
-    let tables_named = |prefix: &str| {
-        format!("SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE '{prefix}%'")
-    };
-    let live_views: Vec<(String, u32)> = names(handle, &tables_named(DBSP_METADATA_TABLE_PREFIX))
+    let schema: Vec<(String, String)> = handle
+        .query("SELECT type, name FROM sqlite_schema", HashMap::new())
         .await
+        .unwrap_or_else(|e| panic!("read the schema: {e}"))
+        .iter()
+        .map(|row| match (row.get("type"), row.get("name")) {
+            (Some(Value::String(kind)), Some(Value::String(name))) => (kind.clone(), name.clone()),
+            other => panic!("a row of the schema is {other:?}"),
+        })
+        .collect();
+    let named = |kind: &str, prefix: &str| -> Vec<String> {
+        schema
+            .iter()
+            .filter(|(of, name)| of == kind && name.starts_with(prefix))
+            .map(|(_, name)| name.clone())
+            .collect()
+    };
+    let views = named("view", "");
+    let live_views: Vec<(String, u32)> = named("table", DBSP_METADATA_TABLE_PREFIX)
         .iter()
         .map(|marker| version_and_view(DBSP_METADATA_TABLE_PREFIX, marker))
         .filter(|(_, view)| views.iter().any(|v| v == view))
         .map(|(version, view)| (view.to_string(), version))
         .collect();
-    left_behind(
-        &names(handle, &tables_named(DBSP_TABLE_PREFIX)).await,
-        &live_views,
-    )
+    left_behind(&named("table", DBSP_TABLE_PREFIX), &live_views)
 }
 
 #[cfg(test)]
@@ -96,6 +94,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::turso::TursoBackend;
 
     const VIEWS: [&str; 4] = ["block", "block_with_path", "blocks", "a"];
     const SUFFIXES: [&str; 5] = ["", "__n3", "__n12__a4", "__n7__r", "__b1"];
@@ -136,6 +135,67 @@ mod tests {
         }
         prop_assert_eq!(left_behind(&tables, &live), expected);
         Ok(())
+    }
+
+    /// A view without a state table, one that counts, and a recursive one.
+    const QUERIES: [&str; 3] = [
+        "SELECT id, parent FROM item WHERE parent IS NOT NULL",
+        "SELECT parent, count(*) AS n FROM item GROUP BY parent",
+        "WITH RECURSIVE down AS (SELECT id, parent FROM item WHERE parent IS NULL UNION ALL \
+         SELECT i.id, i.parent FROM item i JOIN down d ON i.parent = d.id) \
+         SELECT id, parent FROM down",
+    ];
+
+    async fn make(handle: &DbHandle, name: &str, query: usize) {
+        let sql = format!("CREATE MATERIALIZED VIEW {name} AS {}", QUERIES[query]);
+        handle.execute_ddl(&sql).await.expect("make a view");
+    }
+
+    /// Makes `during` while the check runs: each view, by its index in
+    /// [`QUERIES`], after that many other queries.
+    async fn live_views_leave_nothing_behind(
+        before: &[usize],
+        during: &[(usize, usize)],
+    ) -> Result<(), TestCaseError> {
+        let (_backend, handle) = TursoBackend::new_in_memory().await.expect("a database");
+        handle
+            .execute_ddl("CREATE TABLE item (id TEXT PRIMARY KEY, parent TEXT)")
+            .await
+            .expect("make the table");
+        for (i, query) in before.iter().enumerate() {
+            make(&handle, &format!("before_{i}"), *query).await;
+        }
+        let (found, ()) = tokio::join!(left_behind_in(&handle), async {
+            for (i, (query, others)) in during.iter().enumerate() {
+                for _ in 0..*others {
+                    let other = handle.query("SELECT id FROM item", HashMap::new());
+                    other.await.expect("another query");
+                }
+                make(&handle, &format!("during_{i}"), *query).await;
+            }
+        });
+        prop_assert_eq!(found, Vec::<String>::new(), "while views are made");
+        prop_assert_eq!(
+            left_behind_in(&handle).await,
+            Vec::<String>::new(),
+            "at rest"
+        );
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 32, failure_persistence: None, ..ProptestConfig::default() })]
+
+        #[test]
+        fn a_view_that_is_made_during_the_check_is_not_left_behind(
+            before in proptest::collection::vec(0..QUERIES.len(), 0..3),
+            during in proptest::collection::vec((0..QUERIES.len(), 0usize..4), 1..4),
+        ) {
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            // The recursive view, made right after the first read.
+            runtime.block_on(live_views_leave_nothing_behind(&[], &[(2, 0)]))?;
+            runtime.block_on(live_views_leave_nothing_behind(&before, &during))?;
+        }
     }
 
     proptest! {
