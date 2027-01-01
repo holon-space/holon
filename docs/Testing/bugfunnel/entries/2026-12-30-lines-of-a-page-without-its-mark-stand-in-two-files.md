@@ -30,4 +30,3 @@ summary: >-
 - A wait for a file that is gone holds "nothing" (`decide/write.rs`, `net/places.rs`)
 - `tests/world/files/unmarked.rs` draws the pauses, edits on both sides, stops, lost messages and refused files
 - `FileWaitBack.tla` finds it: `OneCopy` is violated in `FileWaitBack_m2s0noGoneCounts.cfg`. The net has its own look at the file there, which can be older than the disk: without the look of the job `FewWrites` is violated, with an old look over a newer one `SeesTheDisk`
-- Known limit: a wait that an older version saved with the old hash, beside a file that is back before the start, ends with the next write of that file. Until then the lines stand in both files

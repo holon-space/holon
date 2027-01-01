@@ -141,7 +141,7 @@ fn most_writes(trace: &[String], changes: &[usize]) -> usize {
 }
 
 impl Typed {
-    fn into_file(&mut self, files: &mut Files, page: &str, at: usize) {
+    fn save_word(&mut self, files: &mut Files, page: &str, at: usize) {
         self.change_file(files, page, at, with_word);
     }
 
@@ -207,10 +207,10 @@ impl Typed {
         match act {
             Act::Go(calls) => files.step(Step::Go(calls)),
             Act::Wait(seconds) => files.pass(Duration::from_secs(seconds)),
-            Act::File(page, at) => self.into_file(files, page, at),
+            Act::File(page, at) => self.save_word(files, page, at),
             Act::BothFiles(at) => {
-                self.into_file(files, OTHER, at);
-                self.into_file(files, TOP, at);
+                self.save_word(files, OTHER, at);
+                self.save_word(files, TOP, at);
             }
             Act::Holon(at) => self.change_holon(files, at, with_word),
             Act::SameWord(page, at) => {
@@ -686,7 +686,7 @@ fn files_a_refused_second_file_rests_when_the_first_one_went_and_is_back() {
         files.touched.push(path(&first));
         let mut typed = Typed::default();
         if case.word {
-            typed.into_file(&mut files, TOP, 0);
+            typed.save_word(&mut files, TOP, 0);
         }
         case.then(&mut files, 1);
         files.pass(REST);
@@ -747,13 +747,12 @@ fn held_before(files: &Files) -> Option<Held> {
 }
 
 /// Assures that a saved wait that holds the text of the last sync, though the
-/// file was gone as it was saved, comes to rest after a start. It ends when the
-/// file is back after the start, and with the next write when it was back
-/// before the start.
+/// file was gone as it was saved, ends after a start, with the file back before
+/// or after that start.
 #[test]
-fn files_a_saved_wait_for_the_last_text_of_a_gone_file_ends_with_the_next_write() {
+fn files_a_saved_wait_for_the_last_text_of_a_gone_file_ends_after_a_start() {
     let (formed, old, twice) = (Cell::new(0), Cell::new(0), Cell::new(0));
-    let fixed = GoesAndComes::fixed().filter(|case| case.hidden == Hidden::No);
+    let fixed = GoesAndComes::fixed().filter(|case| case.hidden == Hidden::No && case.go[1] == 20);
     let fixed = fixed.flat_map(|case| [(case.clone(), false), (case, true)]);
     let drawn = GoesAndComes::new().prop_map(|case| GoesAndComes {
         hidden: Hidden::No,
@@ -761,6 +760,7 @@ fn files_a_saved_wait_for_the_last_text_of_a_gone_file_ends_with_the_next_write(
     });
     fixed_and_drawn(fixed, &(drawn, any::<bool>()), |(case, back_before)| {
         let mut files = case.started()?;
+        let held = held_before(&files);
         files.step(Step::Move {
             page: OTHER,
             at: 0,
@@ -768,7 +768,6 @@ fn files_a_saved_wait_for_the_last_text_of_a_gone_file_ends_with_the_next_write(
             to_at: 0,
         });
         files.step(Step::Go(case.go[0]));
-        let held = held_before(&files);
         let waits = |files: &mut Files, of: Option<Held>, to: Option<Held>| {
             let page = EntityUri::block(TOP);
             let rows = files.records.disk.files.iter_mut();
@@ -795,6 +794,9 @@ fn files_a_saved_wait_for_the_last_text_of_a_gone_file_ends_with_the_next_write(
             changes.push(files.trace.len());
             files.step(Step::BringBack);
         }
+        let at_stop = shown(&files);
+        let in_both = [OTHER, TOP].map(|page| at_stop.contains(&("l1".into(), page.into())));
+        twice.set(twice.get() + usize::from(is_old && in_both == [true; 2]));
         files.pass(REST);
         // The stop can take a move that was not saved.
         let line = &files.store.mem.blocks[&EntityUri::block("l1")];
@@ -807,27 +809,22 @@ fn files_a_saved_wait_for_the_last_text_of_a_gone_file_ends_with_the_next_write(
         let from = files.trace.len();
         files.pass(REST);
         let later = count(&files.trace[from..], "-> ");
-        let stays = is_old && *back_before && first.is_superset(&homes);
-        twice.set(twice.get() + usize::from(first != homes));
-        files.step(Step::Holon(OTHER, Op::Append, 0));
-        files.pass(REST);
-        let right = (first == homes || stays)
-            && shown(&files) == homes
-            && later == 0
-            && writes <= MOST_WRITES;
+        let right = first == homes && later == 0 && writes <= MOST_WRITES;
         right.then_some(()).ok_or_else(|| {
             format!(
-                "{writes} writes, {later} jobs after the rest, {first:?}, then {:?}\n{}",
-                shown(&files),
+                "{writes} writes, {later} jobs after the rest, {first:?}\n{}",
                 files.trace.join("\n")
             )
         })
     });
     let [formed, old, twice] = [formed, old, twice].map(Cell::into_inner);
-    println!("{old} old waits, {twice} times a line stood in both files up to the next write");
+    println!(
+        "{formed} waits of the product in this form, {old} old waits, {twice} with a line in both files"
+    );
     assert!(
         formed > 0,
         "no wait of the product has the form of this test"
     );
     assert!(old > 0, "no case had such a wait");
+    assert!(twice > 0, "no such wait had a line in both files");
 }

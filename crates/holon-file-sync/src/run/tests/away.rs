@@ -1031,7 +1031,7 @@ impl StorePort for NoMark<'_> {
     }
 }
 
-/// #2756: p1 lost its mark, went below q, and came straight back to the root.
+/// p1 lost its mark, went below q, and came straight back to the root.
 /// Holon wrote its lines into the file of q, and the own file of p1 shows them:
 /// they leave the file of q, as for a page with its mark.
 #[test]
@@ -1051,16 +1051,16 @@ fn a_line_of_a_page_without_its_mark_that_is_back_at_the_root_leaves_the_other_f
     let own = Pages::other_beside((file(), p1()), &own);
     let end = pages.run_in(&NoMark(&pages), Job::WriteOut(q()), &record, Some(own));
     let after = pages.text().expect("a file");
-    eprintln!(
-        "NOMARK file of q: {after:?}\nNOMARK record: {:#?}",
+    assert_eq!(
+        ids(&after),
+        ids("page block:q\nother {z}"),
+        "{after:?}\n{:#?}",
         new_record(&end)
     );
-    assert_eq!(ids(&after), ids("page block:q\nother {z}"), "{after:?}");
 }
 
-/// #2756: as above, and a person changes the words of l in the file of q. The
-/// new words come into Holon, or a kept copy holds them and a note names l;
-/// a later write does not put the old text over them in silence.
+/// As above, and a person changes the words of l in the file of q. The
+/// new words come into Holon, or a kept copy holds them and a note names l.
 #[test]
 fn an_edit_in_the_other_file_of_a_line_below_a_page_without_its_mark_is_not_lost() {
     const EDITED: &str = "page block:q\nother {z}\na {p1}\n>mine {l}\n>>below {n}\n>two {m}";
@@ -1090,20 +1090,7 @@ fn an_edit_in_the_other_file_of_a_line_below_a_page_without_its_mark_is_not_lost
         let copies = pages.world.copies.lock().expect("no panic").clone();
         let copied = copies.iter().any(|t| t.contains("mine"));
         let notes = told(&end);
-        let kept_rows = end.kept.clone();
         let named = format!("{notes:?}").contains("block:l");
-        let taken = new_record(&end);
-        let written = pages.run_in(asked, Job::WriteOut(q()), &taken, beside());
-        let after = pages.text().expect("a file");
-        eprintln!(
-            "EDIT2756 marked {marked}: writes {writes:?}\n  copies {copies:?} (kept rows {kept_rows:?})\n  notes {notes:?}\n  \
-             base after take-in {:?}\n  q.org after the next write {after:?}\n  kept rows of the write, all copies {:?}",
-            taken.base,
-            (
-                written.kept.len(),
-                pages.world.copies.lock().expect("no panic").clone()
-            )
-        );
         if !into_holon && !(copied && named) {
             wrong.push(format!(
                 "marked {marked}: the words \"mine\" are in no store write, copy and note"
