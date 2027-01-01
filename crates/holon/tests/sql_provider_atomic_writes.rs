@@ -528,6 +528,68 @@ fn a_reordered_properties_bag_is_not_an_edit() {
     });
 }
 
+fn a_mark() -> impl Strategy<Value = holon_api::MarkSpan> {
+    use holon_api::InlineMark::*;
+    let mark = prop::sample::select(vec![Bold, Italic, Code, Verbatim, Strike, Underline]);
+    (0usize..8, 1usize..=2, mark)
+        .prop_map(|(start, len, mark)| holon_api::MarkSpan::new(start, start + len, mark))
+}
+
+/// Marks are compared as marks, not as their JSON text: the same text
+/// written with the marks it holds in another order changes no marks, so
+/// the write is no step.
+#[test]
+fn the_same_marks_in_another_order_are_no_change() {
+    proptest!(cases(12), |(mut marks in prop::collection::vec(a_mark(), 2..=3))| {
+        holon_api::canonicalize_marks(&mut marks);
+        let canonical = holon_api::marks_to_json(&marks);
+        marks.reverse();
+        let reversed = holon_api::marks_to_json(&marks);
+        prop_assume!(reversed != canonical);
+        runtime().block_on(async {
+            let st = store().await;
+            create_block(&st, BLOCK).await;
+            st.db
+                .execute(
+                    &format!(
+                        "UPDATE block_raw SET content = 'abcdefghij', marks = '{reversed}' \
+                         WHERE id = '{BLOCK}'"
+                    ),
+                    vec![],
+                )
+                .await
+                .expect("store the marks in another order");
+            let stored = read_column(&st.db, "marks").await;
+            eprintln!("[marks-order] stored {stored:?}, written {canonical}");
+            let value = HashMap::from([
+                ("text".to_string(), s("abcdefghij")),
+                ("marks".to_string(), s(&canonical)),
+            ]);
+            let result = st
+                .provider
+                .execute_operation(
+                    &entity(),
+                    "set_field",
+                    params([
+                        ("id", s(BLOCK)),
+                        ("field", s("content")),
+                        ("value", Value::Object(value)),
+                    ]),
+                )
+                .await
+                .expect("set_field");
+            prop_assert!(
+                result.changes.iter().all(|d| d.field != "marks" && d.old_value == d.new_value),
+                "stored {:?}, written {}: changes {:?}",
+                stored,
+                canonical,
+                result.changes
+            );
+            Ok(())
+        })?;
+    });
+}
+
 /// A second update with the same values writes no column: `updated_at`, which
 /// only a write that changed something carries along, keeps the first value.
 #[test]

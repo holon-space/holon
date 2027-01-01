@@ -1102,6 +1102,72 @@ fn fixed_address_set_by_a_program_is_one_step() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// `letter` is typed behind `line`, then another program puts `sign`
+/// around the first word; one undo takes the letter back and keeps that
+/// format.
+fn check_format_set_outside(
+    loro: bool,
+    line: &str,
+    sign: &str,
+    letter: &str,
+) -> Result<(), String> {
+    let formatted = |text: &str| {
+        let (word, rest) = text.split_once(' ').expect("a line of two words");
+        format!("{sign}{word}{sign} {rest}")
+    };
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let app = boot(Place::Line, &[line.to_string()], loro).await;
+        let id = EntityUri::block("typed-over-0");
+        let (_, typed) = type_into(&app, Way::Appended, &id, letter).await;
+        app.converge(LIMIT, "typed-over outside").await;
+        let files = app.vault_file_contents().await;
+        let (path, file) = files
+            .iter()
+            .find(|(path, _)| path.ends_with("typed-over.org"))
+            .expect("the page file");
+        let edited = file.replace(
+            &format!("* {typed}\n"),
+            &format!("* {}\n", formatted(&typed)),
+        );
+        assert_ne!(&edited, file, "the file holds the letter: {file}");
+        app.write_org_file_and_await_ingest(path, &edited, "typed-over outside")
+            .await;
+        let authority = app.injector().resolve::<dyn WriteAuthorityReads>();
+        let outside = stored(authority.as_ref(), &id).await;
+        assert_eq!(
+            outside,
+            extract_block_marks(&formatted(&typed)),
+            "the program's format is stored"
+        );
+        let outcome = app.engine().undo().await.expect("undo");
+        let now = stored(authority.as_ref(), &id).await;
+        let wanted = extract_block_marks(&formatted(line));
+        eprintln!("[format-outside] loro={loro} {outside:?}, undo {outcome:?}: {now:?}");
+        if outcome == UndoOutcome::Applied && now == wanted {
+            Ok(())
+        } else {
+            Err(format!(
+                "loro={loro} {line:?}: undo is {outcome:?} and leaves {now:?}, not {wanted:?}"
+            ))
+        }
+    })
+}
+
+/// With Loro only: the SQL store erases the format at this undo, a fault of
+/// its own card.
+#[test]
+fn drawn_format_set_outside_after_typed_letters_stays_at_undo() {
+    check_format_set_outside(true, "plain words", "*", "a").unwrap_or_else(|e| panic!("{e}"));
+    proptest!(few_cases(), |(
+        line in "[a-z]{2,6}( [a-z]{1,5}){1,2}",
+        sign in prop::sample::select(vec!["*", "/", "_", "=", "~", "+"]),
+        letter in "[a-z]",
+    )| {
+        check_format_set_outside(true, &line, sign, &letter).map_err(TestCaseError::fail)?;
+    });
+}
+
 fn a_marked_line() -> impl Strategy<Value = (String, MarkSpan)> {
     use InlineMark::*;
     let mark = prop::sample::select(vec![Bold, Italic, Code, Verbatim, Strike, Underline]);
