@@ -905,6 +905,12 @@ impl EditorViewModel {
         self.handler.set_async_context(services);
     }
 
+    /// The block whose text this editor edits; births its creation affordance.
+    /// `None` when the write tier refuses that birth.
+    pub fn edit_target_id(&mut self) -> Option<holon_api::EntityUri> {
+        self.handler.edit_target_id()
+    }
+
     pub fn slot_birth(&self) -> Option<&crate::creation_slot::BirthOutcome> {
         self.handler.slot_birth()
     }

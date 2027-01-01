@@ -60,6 +60,7 @@ mod input_box_windowed;
 mod integration_sync_failing_row_windowed;
 mod integrations_row_narrow_window_windowed;
 mod integrations_sidebar_rows_windowed;
+mod key_after_first_letter_windowed;
 mod layers_keep_the_page_windowed;
 mod layout_editor;
 mod layout_insta;

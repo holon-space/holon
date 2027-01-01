@@ -1288,17 +1288,22 @@ fn caret_probe() -> bool {
 ///
 /// When this row IS the caret, resolve through the birth chokepoint: the caret
 /// may sit on a creation affordance, which has to become a real block before a
-/// structural op can name it. Otherwise the capture fired on an editor that
-/// does not hold the caret, and the row is its own target.
+/// structural op can name it. Otherwise the key came to an editor that the
+/// caret has already left, and the target is the block whose text it shows.
 ///
 /// `None` means the caret could not be resolved, or the write tier refused
 /// birthing it — the caller must not dispatch.
-fn structural_target(services: &Arc<dyn BuilderServices>, row_id: &str) -> Option<String> {
+fn structural_target(
+    services: &Arc<dyn BuilderServices>,
+    ctrl: &Mutex<EditorViewModel>,
+    row_id: &str,
+) -> Option<String> {
     if services
         .focused_block()
         .is_none_or(|caret| caret.as_str() != row_id)
     {
-        return Some(row_id.to_string());
+        let own = ctrl.lock().unwrap().edit_target_id();
+        return own.map(|u| u.as_str().to_string());
     }
     use holon_frontend::creation_slot::EditTarget;
     match services.caret_block_for_edit() {
@@ -1743,7 +1748,7 @@ impl Render for EditorView {
                     }
                     // Backspace-at-0 → join. Decision shared with the headless
                     // mirror via `structural_block_action`.
-                    let Some(target_id) = structural_target(&services, &row_id) else {
+                    let Some(target_id) = structural_target(&services, &ctrl, &row_id) else {
                         cx.stop_propagation();
                         return;
                     };
@@ -1769,7 +1774,7 @@ impl Render for EditorView {
                 let input = self.input.clone();
                 let ctrl = self.controller.clone();
                 move |_: &IndentInline, _window, cx: &mut App| {
-                    let Some(target_id) = structural_target(&services, &row_id) else {
+                    let Some(target_id) = structural_target(&services, &ctrl, &row_id) else {
                         cx.stop_propagation();
                         return;
                     };
@@ -1792,7 +1797,7 @@ impl Render for EditorView {
                 let input = self.input.clone();
                 let ctrl = self.controller.clone();
                 move |_: &OutdentInline, _window, cx: &mut App| {
-                    let Some(target_id) = structural_target(&services, &row_id) else {
+                    let Some(target_id) = structural_target(&services, &ctrl, &row_id) else {
                         cx.stop_propagation();
                         return;
                     };
