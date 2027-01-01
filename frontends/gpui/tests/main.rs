@@ -84,6 +84,7 @@ mod mcp_scroll_fail_loud;
 mod mcp_scroll_wheel_accordion;
 mod mcp_scroll_wheel_eager_panel;
 mod mcp_write_repaints_windowed;
+mod moved_query_in_a_drawer_windowed;
 mod named_source_rows_windowed;
 mod nested_band_height_spike;
 mod nested_page_chevron_gate;
