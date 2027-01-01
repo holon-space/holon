@@ -19,10 +19,14 @@ Android can end the process of a removed task after about one second. "recents"
 makes sure of that and wants a new process with its own session.
 "recents-at-once" taps the icon before, and wants a new window in the same
 process.
+
+"tap-after-back", "tap-while-typing" and "enter" check the keyboard in the same
+window; the last two change the block on purpose and type no "two".
 """
 
 import argparse
 import dataclasses
+import itertools
 import json
 import re
 import subprocess
@@ -51,6 +55,10 @@ MOST_PICTURES = 20
 PROBE_LETTERS = "bcdfghjklmpq"
 
 KEPT, NEW, NEW_PROCESS = "kept", "new", "new in a new process"
+# Below 500 ms the app takes a touch for a tap, above for a long press.
+MOST_HELD_MS = 300
+# More than a third of the rounds not counted: the emulator is no judge.
+MOST_NOT_COUNTED = 3
 
 
 @dataclasses.dataclass(frozen=True)
@@ -59,6 +67,7 @@ class Case:
     steps: tuple
     before: tuple = ()
     picture: bool = False
+    typed_after: bool = True
 
 
 class Device:
@@ -225,11 +234,65 @@ def reset_page(device):
     device.adb("push", str(local), f"{device.vault}/")
 
 
-def edit_block(device):
-    """Open the block's editor with the caret at the end, and wait until the keyboard types into it."""
+class NotCounted(Exception):
+    """Android held the finger down so long that the app may take the tap for a long press: no verdict on the app."""
+
+
+# One MotionEvent line of the RecentQueue of `dumpsys input` (AOSP EventEntry.cpp; newer builds write "ns").
+MOTION = re.compile(r"MotionEvent\(.*?eventTime=(\d+)(?:ns)?\b.*?action=(DOWN|UP)\b")
+
+
+def hold_ms(device):
+    """How long the last finger was down, from the times that Android recorded; None when the dump hides them."""
+    lines = device.sh("dumpsys input").splitlines()
+    starts = [k for k, line in enumerate(lines) if line.strip().startswith("RecentQueue:")]
+    assert starts, "dumpsys input has no RecentQueue"
+    head = lines[starts[0]]
+
+    def indent(line):
+        return len(line) - len(line.lstrip())
+
+    queue = list(itertools.takewhile(lambda line: indent(line) > indent(head), lines[starts[0] + 1 :]))
+    times = {action: int(found) for found, action in (m.groups() for m in map(MOTION.search, queue) if m)}
+    if set(times) != {"DOWN", "UP"}:
+        print(f"RecentQueue: {(queue or [head])[0].strip()[:160]}", flush=True)
+        return None
+    if times["UP"] < times["DOWN"]:
+        raise RuntimeError(f"Android recorded the UP of the tap before its DOWN: {times}")
+    return (times["UP"] - times["DOWN"]) / 1e6
+
+
+def tap_block(device):
+    """A finger that does not wait for the app. `input tap` sends UP only when the app has read DOWN, and with slow
+    frames the app sees a long press; here UP is a command of its own and queues while DOWN still waits.
+    `event mouse` of the emulator console is no finger: Android takes it for a stylus."""
     block_is_on_screen(device)
     scale = device.density() / 420
-    device.sh(f"input tap {int(BLOCK_AT[0] * scale)} {int(BLOCK_AT[1] * scale)}")
+    x, y = int(BLOCK_AT[0] * scale), int(BLOCK_AT[1] * scale)
+    device.sh(f"input motionevent DOWN {x} {y} & sleep 0.08; input motionevent UP {x} {y}; wait")
+    held = hold_ms(device)
+    if held is None:
+        print(f"tap at {x},{y}: hold unknown", flush=True)
+        return
+    print(f"tap at {x},{y}: the finger was down for {held:.0f} ms", flush=True)
+    if held > MOST_HELD_MS:
+        raise NotCounted(f"the finger was down for {held:.0f} ms: the app may take it for a long press")
+
+
+def setup_tap(device):
+    """A tap that prepares a case; Android holding it too long does not count, so it is done again, at most twice."""
+    for again in range(3):
+        try:
+            return tap_block(device)
+        except NotCounted as error:
+            if again == 2:
+                raise RuntimeError(f"a tap that prepares the case, three times: {error}") from None
+            print(f"the tap is done again: {error}", flush=True)
+
+
+def edit_block(device):
+    """Open the block's editor with the caret at the end, and wait until the keyboard types into it."""
+    setup_tap(device)
     wait_for("the keyboard is open", lambda: keyboard_shown(device))
     device.sh("input keyevent KEYCODE_MOVE_END")
     letters_arrive(device)
@@ -350,7 +413,9 @@ def remove_task_and_tap_icon(device):
 
 
 def keyboard_shown(device):
-    return "mInputShown=true" in device.sh("dumpsys input_method")
+    said = device.sh("dumpsys input_method")
+    assert "mInputShown=" in said, "dumpsys input_method names no mInputShown: the state of the keyboard is unknown"
+    return "mInputShown=true" in said
 
 
 def keyboard_closes(device):
@@ -358,6 +423,102 @@ def keyboard_closes(device):
     device.sh("input keyevent KEYCODE_BACK")
     wait_for("the keyboard is closed", lambda: not keyboard_shown(device))
     assert device.focused(), "Back closed the app together with the keyboard"
+
+
+ROUNDS = 10
+
+
+def restart_editor(device):
+    """A new process, with the caret in no line: the next tap is a focus gain, which opens the keyboard also where
+    a tap into the line that holds the caret does not."""
+    fresh_start(device)
+    edit_block(device)
+
+
+def rounds(what, one):
+    """All ROUNDS rounds of `one`. A round after a failed or not counted one starts from `restart_editor`: that round
+    can leave the keyboard closed, where Back would send the app to the background, or a menu open. Over NOT_COUNTED
+    rounds that Android held too long, the emulator is no judge."""
+
+    def step(device):
+        passed, counted, first, bad = 0, 0, None, False
+        for n in range(1, ROUNDS + 1):
+            if bad:
+                print(f"{what}, round {n}: starts from a new process", flush=True)
+                restart_editor(device)
+            try:
+                one(device, n)
+                passed, counted, bad = passed + 1, counted + 1, False
+                print(f"{what}, round {n}: PASS", flush=True)
+            except NotCounted as error:
+                bad = True
+                print(f"{what}, round {n}: NOT COUNTED {error}", flush=True)
+            except AssertionError as error:
+                if first is None:
+                    device.save_screen(f"first-failed-round-{n}")
+                counted, first, bad = counted + 1, first or error, True
+                print(f"{what}, round {n}: FAIL {error}", flush=True)
+        not_counted = ROUNDS - counted
+        verdict = f"{what}: {passed} of {counted} counted rounds passed, {not_counted} not counted"
+        print(verdict, flush=True)
+        assert passed == counted and not_counted <= MOST_NOT_COUNTED, f"{verdict}; the first that failed: {first}"
+
+    return step
+
+
+# Who asks for the keyboard, and what Android answers. Only these lines: the rest of the log can hold page text.
+KEYBOARD_LOG = re.compile(r"(show|hide)_keyboard_android|ImeTracker.*: on(Request(Show|Hide)|Shown|Hidden|Failed|Cancelled)\b")
+
+
+def keyboard_again(device, n):
+    """Back closes the keyboard and leaves the caret in the line. A tap into the same line must bring it back."""
+    tap_block(device)
+    keyboard_closes(device)
+    mark = device.now()
+    tap_block(device)
+    opened = happens(lambda: keyboard_shown(device), 20)
+    log = [line for line in device.log_since(mark) if KEYBOARD_LOG.search(line)]
+    if n == 1:
+        for line in log or ["no line: nobody asked for the keyboard, and Android said nothing"]:
+            print(f"the log of the tap after Back: {line}", flush=True)
+    if not opened:
+        asked = any("show_keyboard_android" in line for line in log)
+        raise AssertionError(f"the tap into the same line opened no keyboard within 20 s; the app {'asked' if asked else 'did not ask'} for it")
+
+
+def letters_around_a_tap(device, n):
+    """Type, tap into the same line in the middle of its word ("anchor" lies under BLOCK_AT), type on: no letter may
+    be lost. `input text` sends key events and does not use the soft keyboard's own text path (commitText), so this
+    case does not prove that path."""
+    wait_for("the keyboard is open", lambda: keyboard_shown(device))
+    device.sh("input keyevent KEYCODE_MOVE_END")
+    before = headline(device)
+    type_keys(device, "bcd")
+    tap_block(device)
+    type_keys(device, "fgh")
+    want = sorted(before + "bcdfgh")
+    happens(lambda: len(headline(device)) >= len(want), 20)
+    text = headline(device)
+    assert sorted(text) == want, f"{before!r}, then bcd, a tap and fgh, gave {text!r}"
+    # bcd went to the end; a tap that the app took moved the caret, so fgh stands inside a word of `before`.
+    at = [k for k in range(1, len(before)) if text == before[:k] + "fgh" + before[k:] + "bcd" and before[k - 1 : k + 1].isalpha()]
+    assert at, f"the tap moved the caret into no word: {before!r}, then bcd, a tap and fgh, gave {text!r}"
+    assert keyboard_shown(device), "the keyboard went"
+
+
+def enter_keeps_the_keyboard(device):
+    """Enter makes a new line, and the keyboard stays open for 3 s."""
+
+    def lines():
+        return len(re.findall(r"(?m)^\*+(?: |$)", device.file()))
+
+    before = lines()
+    device.sh("input keyevent KEYCODE_ENTER")
+    wait_for("the file has a new line", lambda: lines() == before + 1)
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        assert keyboard_shown(device), "the keyboard went after Enter"
+        time.sleep(0.25)
 
 
 def send(device, *commands):
@@ -464,6 +625,10 @@ CASES = {
     "keyboard": Case(KEPT, (changing(hardware_keyboard), unplug, keyboard_gone)),
     "back-key": Case(KEPT, (keyboard_closes, shell("input keyevent KEYCODE_BACK"), in_background, icon)),
     "back-gesture": Case(KEPT, (keyboard_closes, back_gesture, in_background, unplug, icon)),
+    # The last tap leaves the caret where it hit the block; the frame types "two" at the end.
+    "tap-after-back": Case(KEPT, (rounds("the keyboard again", keyboard_again), shell("input keyevent KEYCODE_MOVE_END"))),
+    "tap-while-typing": Case(KEPT, (rounds("letters around a tap", letters_around_a_tap),), typed_after=False),
+    "enter": Case(KEPT, (enter_keeps_the_keyboard,), typed_after=False),
     "display-size": setting(NEW, "wm density 480", "wm density reset"),
     "recents": Case(NEW_PROCESS, (remove_task, icon)),
     "recents-at-once": Case(NEW, (remove_task_and_tap_icon,)),
@@ -547,6 +712,8 @@ def check(device, name, case):
     started, joined = sessions(device, mark, entered)
     print(f"process {pid} -> {device.pid()}, new windows: {entered}, sessions started: {started}, joined: {joined}", flush=True)
     assert (started, joined) == ((1, 0) if ended else (0, entered)), f"{entered} new windows: {started} started a session, {joined} joined it"
+    if not case.typed_after:
+        return
     if case.window != KEPT:
         edit_block(device)
     type_keys(device, "two")

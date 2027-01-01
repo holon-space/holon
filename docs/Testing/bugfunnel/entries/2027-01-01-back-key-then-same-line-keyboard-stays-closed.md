@@ -4,7 +4,7 @@ date: 2027-01-01
 gap: ORACLE
 secondary: COVERAGE
 model: UNMODELLED
-status: PARTIAL
+status: FIXED
 summary: >-
   On a phone, after the back key closes the soft keyboard, a tap into the line
   that still has the caret does not bring the keyboard back.
@@ -52,5 +52,7 @@ the person:
 - Model: no spec models the keyboard requests. A spec does not pay off: after
   the fix each request follows one act of the person and depends on no order
   of events.
-- Open: the emulator run (back key, then the same line, 10 of 10), then set
-  the status to FIXED.
+- Emulator (Android, x86_64): the back key, then a tap into the same line,
+  opens the keyboard in 39 of 40 rounds with the fix and in 0 of 40 without it.
+  In the other round the page moved down by the height of the status bar
+  before the tap, so the script made no tap.

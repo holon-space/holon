@@ -118,8 +118,10 @@ class SlowKeyboard:
     def sh(self, command):
         since = -1.0 if self.tapped is None else self.clock - self.tapped
         shown, ready = since >= self.shown, since >= self.shown + self.ready
-        if command.startswith("input tap") and self.clock >= self.drawn:
+        if command.startswith("input motionevent DOWN ") and self.clock >= self.drawn:
             self.tapped = self.clock
+        elif command == "dumpsys input":
+            return "  RecentQueue: length=0\n"
         elif command == "input keyevent KEYCODE_MOVE_END":
             self.at_end = shown
         elif command.startswith("input text ") and ready:
