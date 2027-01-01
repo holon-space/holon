@@ -34,6 +34,7 @@ pub fn render(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
 /// shows its last drawing again until the block's shell is notified.
 pub(super) fn render_cached(node: &ReactiveViewModel, ctx: &GpuiRenderContext) -> AnyElement {
     render_as(node, ctx, |shell| {
+        ctx.with_gpui(|_, cx| shell.update(cx, |shell, _| shell.build_rows_in_sight()));
         CachedShell {
             child: AnyView::from(shell.clone())
                 .cached(gpui::StyleRefinement::default().size_full())

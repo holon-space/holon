@@ -187,6 +187,9 @@ pub struct GpuiRenderContext {
     /// context) declare `Nested`, because only there is the parent height
     /// indefinite.
     pub placement: crate::views::reactive_shell::ShellPlacement,
+    /// Build only the visible rows of a stacked collection: for a drawer's
+    /// page list, where nobody types.
+    pub(crate) rows_in_sight: bool,
     layout_style: futures_signals::signal::Mutable<style::LayoutStyle>,
     gpui: GpuiHandle,
 }
@@ -210,6 +213,7 @@ impl GpuiRenderContext {
             nav,
             live_block_ancestors: crate::entity_view_registry::LiveBlockAncestors::new(),
             placement: crate::views::reactive_shell::ShellPlacement::Panel,
+            rows_in_sight: false,
             layout_style: futures_signals::signal::Mutable::new(layout_style),
             gpui: GpuiHandle {
                 window: window as *mut _,
@@ -253,6 +257,7 @@ impl GpuiRenderContext {
             nav: self.nav.clone(),
             live_block_ancestors: self.live_block_ancestors.clone(),
             placement: crate::views::reactive_shell::ShellPlacement::Nested,
+            rows_in_sight: false,
             layout_style: self.layout_style.clone(),
             gpui: GpuiHandle {
                 window: self.gpui.window,

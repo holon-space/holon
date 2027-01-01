@@ -388,24 +388,6 @@ fn click(app: &mut TestApp, window: AnyWindowHandle, info: &ElementInfo) {
     });
 }
 
-fn wheel(app: &mut TestApp, window: AnyWindowHandle, x: f32, y: f32, dy: f32) {
-    app.update(|cx| {
-        window
-            .update(cx, |_, win, cx| {
-                win.dispatch_event(
-                    gpui::ScrollWheelEvent {
-                        position: gpui::point(gpui::px(x), gpui::px(y)),
-                        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy))),
-                        ..Default::default()
-                    }
-                    .to_platform_input(),
-                    cx,
-                );
-            })
-            .expect("the window is alive for a wheel event")
-    });
-}
-
 fn draw(app: &mut TestApp, window: AnyWindowHandle, bounds: &BoundsRegistry) {
     app.run_until_parked();
     app.update(|cx| {
@@ -454,25 +436,6 @@ fn settings_shows_every_crash_record_in_full() {
         integrations > 0,
         "the gear click opens the Settings modal, whose integrations section paints its rows"
     );
-    // The crash history lies below the fold of the modal, and rows out of sight
-    // are not built: scroll down to it as a person does.
-    let (x, y) = bounds
-        .all_elements()
-        .into_iter()
-        .find(|(id, _)| id.starts_with("text-integration:"))
-        .map(|(_, info)| info.center())
-        .expect("an integration row");
-    for _ in 0..10 {
-        let shown = painted_history(&bounds);
-        if [LONG_MESSAGE, SEEN_MESSAGE]
-            .iter()
-            .all(|m| shown.iter().any(|(_, text)| text == m))
-        {
-            break;
-        }
-        wheel(&mut app, window, x, y, -400.0);
-        draw(&mut app, window, &bounds);
-    }
     let painted = painted_history(&bounds);
     let bodies: Vec<&str> = painted
         .iter()

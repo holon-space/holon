@@ -41,13 +41,17 @@ sidebar closed the delay was gone. Card #2692.
 - The drawer's panel is a cached view (`drawer::render_panel`,
   `live_block::render_cached`); its elements stay in the `BoundsRegistry` when gpui
   shows its last drawing again.
-- A stacked content-height collection builds only the rows that meet the
-  content mask (`StackedRows` in `column.rs`); row heights are kept between
-  drawings.
+- In a drawer's block a stacked content-height collection builds only the rows
+  that meet the content mask (`StackedRows` in `column.rs`); row heights are
+  kept between drawings. Query results in a page, accordions and the Settings
+  modal still build every row: gpui gives keys only to a drawn editor, so a
+  letter typed into a row out of sight would be lost.
 - `frontends/gpui/tests/sidebar_draws_what_changed_windowed.rs`: real keys
   without a forced refresh; a letter and a blink build 0 sidebar rows, each
   drawing of the sidebar builds at most the rows in sight plus two, and the rows
   in sight are those of a full drawing after each step (add, rename, move,
-  delete, fold, scroll, open, height).
+  delete, fold, scroll, open, window size).
+- `frontends/gpui/tests/typed_row_out_of_sight_windowed.rs`: a letter reaches
+  the row with the caret after the wheel, Down or Enter took it out of sight.
 - Not shown: the first letter after a mouse click still draws the whole window
   once (gpui refreshes when the input changes from mouse to keyboard).

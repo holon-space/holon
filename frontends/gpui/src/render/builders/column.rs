@@ -88,11 +88,11 @@ pub(crate) fn is_main_panel_flow_column(node: &ReactiveViewModel) -> bool {
 /// (BugFunnel rows 230 + 232) and the main-panel `collection_view()` 0-height
 /// bug (BugFunnel 2026-07-22).
 ///
-/// A stacked collection lays out at the height of all its rows, but builds
-/// only the rows inside the visible area ([`StackedRows`]). The enclosing
-/// block-mode `ReactiveShell` subscribes to every nested collection's
-/// `MutableVec`, so a data change draws the shell and this reads a fresh
-/// snapshot.
+/// Every row is built, in sight or not, because an editor that is not built
+/// takes no keys. Only a drawer's rows are built on sight ([`StackedRows`],
+/// `GpuiRenderContext::rows_in_sight`). The enclosing block-mode
+/// `ReactiveShell` subscribes to every nested collection's `MutableVec`, so a
+/// data change draws the shell and this reads a fresh snapshot.
 ///
 /// Collapse filtering is applied here (the virtualized list did it via
 /// `ReactiveShell::compute_visible_indices`): descendants of a collapsed
@@ -140,7 +140,8 @@ pub(crate) fn eager_collection_div(view: &ReactiveView, ctx: &GpuiRenderContext)
         }
         rows.push(item);
     }
-    if layout.as_ref().map(|l| l.flow).unwrap_or_default() == ItemFlow::Stacked {
+    let stacked = layout.as_ref().map(|l| l.flow).unwrap_or_default() == ItemFlow::Stacked;
+    if stacked && ctx.rows_in_sight {
         list_div = list_div.child(StackedRows {
             id: ElementId::from(("stacked-rows", view as *const ReactiveView as usize)),
             rows,

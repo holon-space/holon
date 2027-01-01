@@ -15,6 +15,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt as _;
 use gpui::InputEvent;
 use holon_api::ContentType;
 use holon_api::EntityUri;
@@ -27,11 +28,16 @@ use holon_frontend::geometry::ElementInfo;
 use holon_frontend::geometry::GeometryProvider;
 use holon_frontend::geometry::Rect;
 use holon_frontend::reactive::BuilderServices;
+use holon_frontend::user_driver::UserDriver as _;
 use holon_gpui::bridge_hold::hold_row_bridge;
 use holon_gpui::bridge_hold::nested_views;
 use holon_gpui::bridge_hold::take_panels_built;
 use holon_gpui::bridge_hold::take_refreshes;
 use holon_gpui::bridge_hold::take_rows_built;
+use holon_gpui::user_driver::GpuiUserDriver;
+use holon_mcp::server::InteractionCommand;
+use holon_mcp::server::InteractionEvent;
+use holon_mcp::server::InteractionResponse;
 use proptest::prelude::*;
 
 use crate::pbt_harness::settle::HANG_DEADLINE;
@@ -44,7 +50,7 @@ use crate::pbt_harness::window::run_part;
 use crate::pbt_harness::windowed_wide::resize_window;
 
 const WIDTH: f32 = 1200.0;
-const HEIGHTS: [f32; 2] = [800.0, 420.0];
+const SIZES: [(f32, f32); 2] = [(WIDTH, 800.0), (1000.0, 420.0)];
 const SIDEBAR: &str = "block:default-left-sidebar";
 const WRITTEN: &str = "written-page";
 const TYPED: &str = "written-typed";
@@ -103,6 +109,7 @@ enum Step {
     Open {
         page: usize,
     },
+    /// The window gets the other size, lower and narrower or back.
     Height {
         which: bool,
     },
@@ -743,11 +750,12 @@ impl Sidebar<'_> {
             }
             Step::Height { which } => {
                 // `Win::resize` would settle, and that refreshes the window.
+                let (width, height) = SIZES[usize::from(*which)];
                 resize_window(
                     &mut self.win.app.borrow_mut(),
                     self.win.window,
-                    WIDTH,
-                    HEIGHTS[usize::from(*which)],
+                    width,
+                    height,
                 );
                 self.counts.hit("height");
             }
@@ -855,6 +863,14 @@ impl Sidebar<'_> {
 }
 
 fn run(title: &'static str, fixed: Vec<Case>, drawn: u32) {
+    with_sidebar(title, |sidebar| {
+        run_part(title, fixed, cases(), drawn, sidebar.counts, |case| {
+            sidebar.check(case)
+        })
+    });
+}
+
+fn with_sidebar(title: &'static str, judge: impl FnOnce(&Sidebar)) {
     let Booted {
         mut app,
         runtime,
@@ -881,11 +897,9 @@ fn run(title: &'static str, fixed: Vec<Case>, drawn: u32) {
     runtime
         .block_on(env.create_block(TYPED, WRITTEN, TYPED))
         .unwrap_or_else(|e| panic!("store {TYPED}: {e:#}"));
-    sidebar.win.resize(WIDTH, HEIGHTS[0]);
+    sidebar.win.resize(WIDTH, SIZES[0].1);
     sidebar.padding.set(sidebar.grip().x - sidebar.band().width);
-    run_part(title, fixed, cases(), drawn, &counts, |case| {
-        sidebar.check(case)
-    });
+    judge(&sidebar);
     Booted {
         app,
         runtime,
@@ -970,4 +984,54 @@ fn a_letter_beside_many_pages_builds_no_row() {
         steps: every_step(),
     }];
     run("Holon-Sidebar-Many", fixed, 0);
+}
+
+/// One example, not a property: each page out of sight takes the same error.
+#[test]
+fn a_click_by_id_on_a_page_out_of_sight_says_scroll_first() {
+    with_sidebar("Holon-Sidebar-Click", |sidebar| {
+        let case = Case {
+            pages: 60,
+            steps: Vec::new(),
+        };
+        sidebar.check(&case).expect("60 pages are drawn");
+        let (last, _) = sidebar.visible().pop().expect("a last page");
+        assert!(
+            sidebar.shown().iter().all(|row| row.id != last),
+            "vacuity: {last} is in sight"
+        );
+        let page = sidebar.win.main_root();
+        let engine = sidebar.win.env.reactive_engine.get().expect("an engine");
+        let (tx, mut commands) = futures::channel::mpsc::channel::<InteractionCommand>(8);
+        let driver = GpuiUserDriver::new(tx, Arc::new(sidebar.win.bounds.clone()), engine.clone());
+        let events = Cell::new(0);
+        let error = sidebar.win.runtime.block_on(async {
+            let id = EntityUri::block(&last);
+            let click = driver.click_entity(&id, "left_sidebar");
+            // The window is at rest, so a forced frame would draw the same.
+            let window = async {
+                while let Some(command) = commands.next().await {
+                    assert!(
+                        matches!(command.event, InteractionEvent::ForceFrame),
+                        "the click sent {:?}",
+                        command.event
+                    );
+                    events.set(events.get() + 1);
+                    let _ = command.response_tx.send(InteractionResponse {
+                        handled: true,
+                        detail: None,
+                        screenshot: None,
+                    });
+                }
+            };
+            tokio::select! {
+                clicked = click => clicked.expect_err("a page out of sight takes no click"),
+                () = window => panic!("the driver closed its channel"),
+            }
+        });
+        let error = format!("{error:#}");
+        assert!(events.get() > 0, "the driver asked for no frame");
+        assert!(error.contains("scroll the sidebar"), "{error}");
+        assert_eq!(sidebar.win.main_root(), page, "no other page opened");
+    });
 }

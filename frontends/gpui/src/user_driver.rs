@@ -479,7 +479,8 @@ impl GpuiUserDriver {
         self.element_center(entity_id).with_context(|| {
             format!(
                 "GpuiUserDriver::{verb}: no bounds recorded for entity {entity_id:?} — element \
-                 not rendered, or BoundsRegistry hasn't promoted staged → committed since it was \
+                 not rendered (a sidebar row out of sight is not: scroll the sidebar at a point \
+                 in it first), or BoundsRegistry hasn't promoted staged → committed since it was \
                  added. Tests should call \
                  `holon_integration_tests::polling::wait_for_element_bounds` before driving input \
                  on a freshly-rendered element."

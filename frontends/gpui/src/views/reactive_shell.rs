@@ -146,6 +146,8 @@ pub struct ReactiveShell {
     /// How often this shell was drawn. A drawing that gpui shows again does
     /// not count.
     drawings: u64,
+    /// See `GpuiRenderContext::rows_in_sight`.
+    rows_in_sight: bool,
     /// RAII pin on the engine watcher this shell consumes (block mode /
     /// live-query mode; `None` in collection mode). Dropping the shell drops
     /// the guard, which releases the watcher when this was the last
@@ -335,6 +337,7 @@ impl ReactiveShell {
             render_probe_last: std::cell::Cell::new(usize::MAX),
             live_block_ancestors,
             drawings: 0,
+            rows_in_sight: false,
             _watch_guard: watch_guard,
             awaits_first_delivery,
         };
@@ -404,6 +407,7 @@ impl ReactiveShell {
             render_probe_last: std::cell::Cell::new(usize::MAX),
             live_block_ancestors,
             drawings: 0,
+            rows_in_sight: false,
             _watch_guard: None,
             awaits_first_delivery: false,
         }
@@ -492,6 +496,10 @@ impl ReactiveShell {
 
     pub(crate) fn drawings(&self) -> u64 {
         self.drawings
+    }
+
+    pub(crate) fn build_rows_in_sight(&mut self) {
+        self.rows_in_sight = true;
     }
 
     pub fn block_id(&self) -> Option<&str> {
@@ -1000,7 +1008,7 @@ impl Render for ReactiveShell {
         // `CacheKey::LiveQuery` entries.
         if let Some(ref tree) = self.current_tree {
             let local = LocalEntityScope::new().with_cache(self.entity_cache.clone());
-            let gpui_ctx = GpuiRenderContext::new(
+            let mut gpui_ctx = GpuiRenderContext::new(
                 self.ctx.clone(),
                 self.services.clone(),
                 self.bounds_registry.clone(),
@@ -1011,6 +1019,7 @@ impl Render for ReactiveShell {
             )
             .with_live_block_ancestors(frame_ancestors.clone())
             .with_shell_placement(self.placement);
+            gpui_ctx.rows_in_sight = self.rows_in_sight;
             if self.awaits_first_delivery {
                 let text = "Loading…";
                 let loading = ReactiveViewModel::from_widget("loading", Default::default());
