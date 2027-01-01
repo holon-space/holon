@@ -167,6 +167,7 @@ mod typed_line_keeps_its_letters_windowed;
 mod typed_row_out_of_sight_windowed;
 mod undo_keys_give_the_line_back_windowed;
 mod undo_redo_keybinding;
+mod undo_redo_takes_back_a_link_or_format_windowed;
 mod undo_survives_blur_windowed;
 mod vault_loading_placeholder_windowed;
 mod window_chord_reentrant_dispatch;

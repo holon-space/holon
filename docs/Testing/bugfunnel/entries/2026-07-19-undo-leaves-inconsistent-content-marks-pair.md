@@ -19,9 +19,9 @@ summary: >-
   content step"). So the single undo entry could not restore the predecessor's
   marks: on undo replay the derived-marks follow-up re-derives marks from the
   restored (stripped, `[[…]]`-free) content → empty → the surviving link mark
-  is cleared. (Symmetric over-retention exists for a text-unchanged mark-add,
-  but that content write is vacuous and the engine never journals it, so it is
-  not an engine-undoable case.)
+  is cleared. (A write that leaves the text and changes only the marks is an
+  undo step of its own: the store reports the change of the marks, see
+  2027-01-01-undo-of-a-changed-link-address-takes-back-another-line.)
 source_line: 1020
 ---
 
@@ -41,9 +41,9 @@ own (`operation_dispatcher.rs:761-781`, "one user edit = one undoable
 content step"). So the single undo entry could not restore the predecessor's
 marks: on undo replay the derived-marks follow-up re-derives marks from the
 restored (stripped, `[[…]]`-free) content → empty → the surviving link mark
-is cleared. (Symmetric over-retention exists for a text-unchanged mark-add,
-but that content write is vacuous and the engine never journals it, so it is
-not an engine-undoable case.)
+is cleared. (A write that leaves the text and changes only the marks is an
+undo step of its own: the store reports the change of the marks, see
+2027-01-01-undo-of-a-changed-link-address-takes-back-another-line.)
 
 ## Missing piece
 

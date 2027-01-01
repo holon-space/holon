@@ -43,7 +43,7 @@ use crate::undo_survives_blur_windowed::settle_frame;
 use crate::undo_survives_blur_windowed::with_two_painted_rows;
 
 /// The page in the Loro document, if the store has one, then in the rows.
-async fn read(env: &TestEnvironment, root: &EntityUri) -> Page {
+pub(crate) async fn read(env: &TestEnvironment, root: &EntityUri) -> Page {
     let mut page = Page::new();
     if env.loro_enabled() {
         let store = env.loro_doc_store().expect("a Loro session").clone();

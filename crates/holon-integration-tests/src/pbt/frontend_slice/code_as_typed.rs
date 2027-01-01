@@ -368,6 +368,8 @@ fn a_text() -> impl Strategy<Value = String> {
             "[", "]", "[[", "]]", "*", "/", "=", "~", "_", ":", "TODO ", "DONE ", "\n", " ",
         ]).prop_map(String::from),
         2 => "[a-z]{1,4}",
+        // A word that a line of text would show with a format, as in `a *b* c`.
+        2 => ("[*/=~_+]", "[a-z]{1,3}").prop_map(|(sign, word)| format!(" {sign}{word}{sign} ")),
     ];
     prop::collection::vec(part, 1..=10).prop_map(|parts| parts.concat())
 }

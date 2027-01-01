@@ -528,6 +528,56 @@ fn edge_string_targets(value: &Value, field: &str) -> std::result::Result<Vec<St
 }
 
 impl LoroBlockOperations {
+    /// `set_field` of a text with the marks that the dispatcher read from it,
+    /// written as one value, as the SQL store writes them.
+    async fn set_text_with_marks(
+        &self,
+        id: &str,
+        text: &str,
+        marks: &[holon_api::MarkSpan],
+    ) -> Result<OperationResult> {
+        let block_uri = parse_block_id(id)?;
+        let backend = self.find_doc_for_block(id).await?;
+        let prior = match backend.get_block(id).await {
+            Ok(block) => block,
+            Err(ApiError::BlockNotFound { .. }) => return not_held(block_uri),
+            Err(e) => return Err(format!("set_field('content'): capture prior state: {e}").into()),
+        };
+        let prior_marks = prior.marks.clone().unwrap_or_default();
+        backend
+            .update_block_marked(id, text, marks)
+            .await
+            .map_err(|e| format!("Failed to update marked content: {e}"))?;
+        let inverse = HashMap::from([
+            ("id".to_string(), Value::String(id.to_string())),
+            ("field".to_string(), Value::String("content".to_string())),
+            (
+                "value".to_string(),
+                rich_content_value(&prior.content, &prior_marks),
+            ),
+        ]);
+        let mut changes = Vec::new();
+        // A write that changes only the marks is a step of its own.
+        if prior.content == text && prior_marks != marks {
+            changes.push(FieldDelta::new(
+                id,
+                "marks",
+                Value::String(holon_api::marks_to_json(&prior_marks)),
+                Value::String(holon_api::marks_to_json(marks)),
+            ));
+        }
+        changes.push(FieldDelta::new(
+            id,
+            "content",
+            Value::String(prior.content),
+            Value::String(text.to_string()),
+        ));
+        Ok(OperationResult::new(
+            changes,
+            block_op("set_field", inverse),
+        ))
+    }
+
     /// `set_field` of a text that a person typed over `before`. The value is
     /// the typed text, the text and marks an undo restores, or the marks of
     /// `before`.
@@ -596,12 +646,22 @@ impl LoroBlockOperations {
                 Value::String(holon_api::marks_to_json(&spliced.new.marks)),
             ),
         ]);
-        let changes = vec![FieldDelta::typed_text(
+        let mut changes = Vec::new();
+        // A write that changes only the marks is a step of its own.
+        if spliced.old.text == spliced.new.text && spliced.old.marks != spliced.new.marks {
+            changes.push(FieldDelta::new(
+                id,
+                "marks",
+                Value::String(holon_api::marks_to_json(&spliced.old.marks)),
+                Value::String(holon_api::marks_to_json(&spliced.new.marks)),
+            ));
+        }
+        changes.push(FieldDelta::typed_text(
             id,
             "content",
             Value::String(spliced.old.text),
             Value::String(spliced.new.text),
-        )];
+        ));
         Ok(OperationResult::new(
             changes,
             block_op("set_field", inverse),
@@ -1853,6 +1913,21 @@ impl OperationProvider for LoroBlockOperations {
                 .map_err(|e| format!("intent boundary: {e}"))?;
             if let Some(before) = params.get(holon_api::BEFORE_TEXT_PARAM) {
                 return self.set_typed_text(field, before, &params).await;
+            }
+            // Without marks the text goes alone: the editor that commits the
+            // shown label again keeps the stored marks.
+            if field == "content"
+                && params.contains_key(holon_api::TYPED_MARKS_PARAM)
+                && let Some(Value::String(text)) = params.get("value")
+            {
+                let marks = marks_param(&params, holon_api::TYPED_MARKS_PARAM)?;
+                if !marks.is_empty() {
+                    let id = params
+                        .get("id")
+                        .and_then(|v| v.as_string())
+                        .ok_or("set_field: missing 'id' parameter")?;
+                    return self.set_text_with_marks(id, text, &marks).await;
+                }
             }
         }
 

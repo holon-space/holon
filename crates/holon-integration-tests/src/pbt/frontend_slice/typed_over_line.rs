@@ -1,6 +1,7 @@
 //! A person types over, or on behind, a line or page name whose text carries
 //! format signs. The store then holds the text that the editor shows. Undo
-//! gives the old text and its marks back, redo the typed ones.
+//! gives the old text and its marks back, redo the typed ones. A new link
+//! address and a paste over a line are one undo step each, in both stores.
 //!
 //! Booted on the editor leg of the GPUI app ([`EditorLeg::Dispatch`]).
 //!
@@ -180,24 +181,62 @@ pub(super) async fn undo_and_redo<T: PartialEq + std::fmt::Debug>(
     after: &T,
     keys: usize,
 ) -> Result<(), String> {
-    let mut steps = 0;
-    while read().await != *before {
-        let outcome = app.engine().undo().await.expect("undo");
-        steps += 1;
-        if outcome != UndoOutcome::Applied || steps > keys {
-            let left = read().await;
-            return Err(format!("undo {steps} is {outcome:?} and leaves {left:?}"));
+    let states = [before, after];
+    let steps = undo_through(app, &read, &states, &[keys]).await?;
+    redo_through(app, &read, &states, &steps).await
+}
+
+/// Undo until `read` gives each of `states`, from the last back to the
+/// first; returns the undos between each two. At most `keys[n]` undos lead
+/// from `states[n + 1]` to `states[n]`.
+async fn undo_through<T: PartialEq + std::fmt::Debug>(
+    app: &HeadlessFrontendComponent,
+    read: &impl AsyncFn() -> T,
+    states: &[&T],
+    keys: &[usize],
+) -> Result<Vec<usize>, String> {
+    assert_eq!(states.len(), keys.len() + 1);
+    let mut taken = vec![0; keys.len()];
+    for n in (0..keys.len()).rev() {
+        while read().await != *states[n] {
+            let outcome = app.engine().undo().await.expect("undo");
+            taken[n] += 1;
+            if outcome != UndoOutcome::Applied || taken[n] > keys[n] {
+                let left = read().await;
+                return Err(format!(
+                    "undo {} towards state {n} is {outcome:?} and leaves {left:?}",
+                    taken[n]
+                ));
+            }
         }
     }
-    for step in 1..=steps {
-        let outcome = app.engine().redo().await.expect("redo");
-        if outcome != UndoOutcome::Applied {
-            return Err(format!("redo {step} of {steps} is {outcome:?}"));
+    Ok(taken)
+}
+
+/// Redo `steps[n]` times from each `states[n]`: it gives `states[n + 1]`.
+async fn redo_through<T: PartialEq + std::fmt::Debug>(
+    app: &HeadlessFrontendComponent,
+    read: &impl AsyncFn() -> T,
+    states: &[&T],
+    steps: &[usize],
+) -> Result<(), String> {
+    for (n, &count) in steps.iter().enumerate() {
+        for step in 1..=count {
+            let outcome = app.engine().redo().await.expect("redo");
+            if outcome != UndoOutcome::Applied {
+                return Err(format!(
+                    "redo {step} of {count} towards state {} is {outcome:?}",
+                    n + 1
+                ));
+            }
         }
-    }
-    let again = read().await;
-    if again != *after {
-        return Err(format!("{steps} undos and redos leave {again:?}"));
+        let again = read().await;
+        if again != *states[n + 1] {
+            return Err(format!(
+                "{count} redos towards state {} leave {again:?}",
+                n + 1
+            ));
+        }
     }
     Ok(())
 }
@@ -364,7 +403,7 @@ async fn targets(
     ids
 }
 
-async fn boot(place: Place, texts: &[String]) -> HeadlessFrontendComponent {
+async fn boot(place: Place, texts: &[String], loro: bool) -> HeadlessFrontendComponent {
     let files = vault(place, texts);
     let files: Vec<(&str, &str)> = files
         .iter()
@@ -373,7 +412,7 @@ async fn boot(place: Place, texts: &[String]) -> HeadlessFrontendComponent {
     HeadlessFrontendComponent::new_for_wiring(
         &files,
         Duration::from_millis(300),
-        true,
+        loro,
         EditorLeg::Dispatch,
         keystone_boot_clock(),
         None,
@@ -385,53 +424,250 @@ async fn boot(place: Place, texts: &[String]) -> HeadlessFrontendComponent {
 }
 
 fn check(way: Way, place: Place, texts: &[String]) -> Result<(), String> {
+    check_typed(way, place, texts, typed_of(place))
+}
+
+fn typed_of(place: Place) -> fn(char) -> String {
     match place {
-        Place::Code => check_typed(way, place, texts, |_| " x".into()),
-        Place::LinePage => check_typed(way, place, texts, |_| " *c*".into()),
-        _ => check_typed(way, place, texts, |first| format!("{first} typed twice")),
+        Place::Code => |_| " x".into(),
+        Place::LinePage => |_| " *c*".into(),
+        _ => |first| format!("{first} typed twice"),
     }
 }
 
-/// `typed` gets a first letter of its own for each block, which keeps two
-/// pages from one name.
 fn check_typed(
     way: Way,
     place: Place,
     texts: &[String],
     typed: fn(char) -> String,
 ) -> Result<(), String> {
+    check_edits(way, place, true, texts, &[], typed)
+}
+
+/// What a person does to one line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Edit {
+    /// The letters of the case, typed the way of the case.
+    Typed,
+    /// One letter more in the address of the first link; its words stay.
+    Retargeted,
+    /// The words of the line pasted over it, without their format.
+    PastedPlain,
+    /// The shown text pasted over it again.
+    PastedSame,
+}
+
+/// Paste `text(shown)` over all of `id`; returns the text the editor showed
+/// before and the pasted one.
+async fn paste_into(
+    app: &HeadlessFrontendComponent,
+    id: &EntityUri,
+    text: impl FnOnce(&str) -> String,
+) -> (String, String) {
+    let reactive = app.reactive();
+    let mut vm = editor(&reactive, id).await;
+    let shown = vm.buffer().to_string();
+    let text = text(&shown);
+    dispatch_text_change(&mut vm, reactive.as_ref(), &text).expect("the editor takes the paste");
+    answered(&reactive).await;
+    (shown, text)
+}
+
+/// Each line of `ids` as the file holds it, once the file is written.
+async fn in_file(app: &HeadlessFrontendComponent, ids: &[EntityUri]) -> Vec<Text> {
+    app.converge(LIMIT, "typed-over file").await;
+    let files = app.vault_file_contents().await;
+    let (_, file) = files
+        .iter()
+        .find(|(path, _)| path.ends_with("typed-over.org"))
+        .expect("the page file");
+    let lines: Vec<&str> = file.lines().collect();
+    ids.iter()
+        .map(|id| {
+            let drawer = format!(":ID: {}", id.id());
+            let at = lines
+                .iter()
+                .position(|line| line.trim() == drawer)
+                .unwrap_or_else(|| panic!("{id} is not in the file:\n{file}"));
+            let head = lines[..at]
+                .iter()
+                .rev()
+                .find_map(|line| line.strip_prefix("* "))
+                .unwrap_or_else(|| panic!("{id} has no headline in the file:\n{file}"));
+            extract_block_marks(head)
+        })
+        .collect()
+}
+
+/// Each line of `ids` as an editor opened on it shows it, once it shows the
+/// stored text.
+async fn on_screen(
+    app: &HeadlessFrontendComponent,
+    authority: &dyn WriteAuthorityReads,
+    ids: &[EntityUri],
+) -> Vec<String> {
+    let reactive = app.reactive();
+    let mut screen = Vec::new();
+    for id in ids {
+        let (text, marks) = stored(authority, id).await;
+        let wanted = holon_org_format::render_inline_marks(&text, &marks);
+        let show = async {
+            loop {
+                let shown = editor(&reactive, id).await.buffer().to_string();
+                if shown == wanted {
+                    return shown;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let shown = tokio::time::timeout(LIMIT, show).await;
+        screen.push(shown.unwrap_or_else(|_| editor_late(&wanted)));
+    }
+    screen
+}
+
+fn editor_late(wanted: &str) -> String {
+    format!("no editor shows {wanted:?} within {LIMIT:?}")
+}
+
+/// The file and the editors hold `lines`, as the store does.
+async fn held_everywhere(
+    app: &HeadlessFrontendComponent,
+    authority: &dyn WriteAuthorityReads,
+    ids: &[EntityUri],
+    lines: &[Text],
+) -> Result<(), String> {
+    let file = in_file(app, ids).await;
+    let screen = on_screen(app, authority, ids).await;
+    let wanted: Vec<String> = lines
+        .iter()
+        .map(|(text, marks)| holon_org_format::render_inline_marks(text, marks))
+        .collect();
+    if file == lines && screen == wanted {
+        Ok(())
+    } else {
+        Err(format!(
+            "stored {lines:?}, in the file {file:?}, shown {screen:?}"
+        ))
+    }
+}
+
+/// Target `n` gets `edits[n]` one after the other, a target past their end
+/// gets [`Edit::Typed`]. After the edits of each target, undo gives it back
+/// and redo gives the edited target, and no other target changes. On a
+/// page of lines undo then gives back every line, the last first, and redo
+/// all; the file and the editors hold the stored lines at both ends.
+fn check_edits(
+    way: Way,
+    place: Place,
+    loro: bool,
+    texts: &[String],
+    edits: &[Vec<Edit>],
+    typed: fn(char) -> String,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     runtime.block_on(async {
-        let app = boot(place, texts).await;
+        let app = boot(place, texts, loro).await;
         let authority = app.injector().resolve::<dyn WriteAuthorityReads>();
         let ids = targets(&app, authority.as_ref(), place, texts).await;
+        let read = async || {
+            let mut lines = Vec::new();
+            for id in &ids {
+                lines.push(stored(authority.as_ref(), id).await);
+            }
+            lines
+        };
+        let mut states = vec![read().await];
+        let mut keys = Vec::new();
         let mut wrong = Vec::new();
-        for (id, first) in ids.iter().zip('a'..='z') {
-            let typed = typed(first);
+        for ((n, id), first) in ids.iter().enumerate().zip('a'..='z') {
             let before = stored(authority.as_ref(), id).await;
-            let (shown, text) = type_into(&app, way, id, &typed).await;
-            let after = stored(authority.as_ref(), id).await;
-            let wanted = match place {
-                // A page name is plain text.
-                Place::Code | Place::PageName => (text.clone(), Vec::new()),
-                _ => extract_block_marks(&text),
-            };
-            let keys = shown.chars().count() + typed.chars().count();
-            let history = undo_and_redo(
-                &app,
-                async || stored(authority.as_ref(), id).await,
-                &before,
-                &after,
-                keys,
-            )
-            .await;
-            let row = format!(
-                "{way:?} {place:?} {id}: stored {before:?}, shown {shown:?}, then shown \
-                 {text:?}, stored {after:?}, wanted {wanted:?}, undo and redo {history:?}"
+            let mut steps = 0;
+            for edit in edits.get(n).map_or(&[Edit::Typed][..], Vec::as_slice) {
+                let typed = typed(first);
+                let was = stored(authority.as_ref(), id).await;
+                let (shown, text) = match edit {
+                    Edit::Typed => type_into(&app, way, id, &typed).await,
+                    Edit::Retargeted => {
+                        paste_into(&app, id, |shown| {
+                            let at = shown.find("][").expect("a link with words");
+                            format!("{}x{}", &shown[..at], &shown[at..])
+                        })
+                        .await
+                    }
+                    Edit::PastedPlain => paste_into(&app, id, |_| was.0.clone()).await,
+                    Edit::PastedSame => paste_into(&app, id, str::to_string).await,
+                };
+                let now = stored(authority.as_ref(), id).await;
+                let held = match (edit, place) {
+                    (Edit::PastedSame, _) => now == was,
+                    // Whether the marks stay is not judged here.
+                    (Edit::PastedPlain, _) => now.0 == extract_block_marks(&text).0,
+                    // A page name is plain text.
+                    (_, Place::Code | Place::PageName) => now == (text.clone(), Vec::new()),
+                    _ => now == extract_block_marks(&text),
+                };
+                let row = format!(
+                    "{way:?} {place:?} loro={loro} {id} {edit:?}: stored {was:?}, shown \
+                     {shown:?}, then shown {text:?}, stored {now:?}"
+                );
+                eprintln!("[typed-over] {row}");
+                if !held {
+                    wrong.push(format!("{row}: the store does not hold the shown text"));
+                }
+                // An earlier write changed a line, so a step is there to undo.
+                let lines = read().await;
+                if *edit == Edit::PastedSame && lines != states[0] {
+                    let undone = app.engine().undo().await.expect("undo");
+                    let back = read().await;
+                    let redone = app.engine().redo().await.expect("redo");
+                    if undone != UndoOutcome::Applied
+                        || back == lines
+                        || redone != UndoOutcome::Applied
+                        || read().await != lines
+                    {
+                        wrong.push(format!(
+                            "{row}: the undo after it is {undone:?} and leaves {back:?}, \
+                             the redo is {redone:?}"
+                        ));
+                    }
+                }
+                steps += match edit {
+                    Edit::Typed => shown.chars().count() + typed.chars().count(),
+                    _ => 1,
+                };
+            }
+            let after = read().await;
+            let last = states.last().expect("the state before");
+            let history = undo_and_redo(&app, &read, last, &after, steps).await;
+            eprintln!(
+                "[typed-over] {id}: stored {before:?}, then {:?}, undo and redo {history:?}",
+                after[n]
             );
-            eprintln!("[typed-over] {row}");
-            if after != wanted || history.is_err() {
-                wrong.push(row);
+            if let Err(e) = history {
+                wrong.push(format!(
+                    "{way:?} {place:?} loro={loro} {id}: undo and redo {e}"
+                ));
+            }
+            states.push(after);
+            keys.push(steps);
+        }
+        if matches!(place, Place::Line) && wrong.is_empty() {
+            let all: Vec<&Vec<Text>> = states.iter().collect();
+            let whole = async {
+                let steps = undo_through(&app, &read, &all, &keys).await?;
+                held_everywhere(&app, authority.as_ref(), &ids, all[0])
+                    .await
+                    .map_err(|e| format!("after all undos: {e}"))?;
+                redo_through(&app, &read, &all, &steps).await?;
+                held_everywhere(&app, authority.as_ref(), &ids, all[all.len() - 1])
+                    .await
+                    .map_err(|e| format!("after all redos: {e}"))
+            };
+            let whole = whole.await;
+            eprintln!("[typed-over] whole history loro={loro}: {whole:?}");
+            if let Err(e) = whole {
+                wrong.push(format!("{way:?} loro={loro} whole history: {e}"));
             }
         }
         if wrong.is_empty() {
@@ -447,7 +683,7 @@ fn check_typed(
 fn check_marks(place: Place, texts: &[String], spans: &[MarkSpan]) -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     runtime.block_on(async {
-        let app = boot(place, texts).await;
+        let app = boot(place, texts, true).await;
         let authority = app.injector().resolve::<dyn WriteAuthorityReads>();
         let ids = targets(&app, authority.as_ref(), place, texts).await;
         let mut wrong = Vec::new();
@@ -609,6 +845,263 @@ fn fixed_mark_inside_a_word_of_a_joined_line_stays() {
     check_marks(Place::Joined, &texts, &[span]).unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// `lines` with their edits, in each store.
+fn check_fixed_edits(lines: &[(&str, &[Edit])]) {
+    let (texts, edits): (Vec<String>, Vec<Vec<Edit>>) = lines
+        .iter()
+        .map(|(text, edits)| (text.to_string(), edits.to_vec()))
+        .unzip();
+    for loro in [true, false] {
+        check_edits(
+            Way::Appended,
+            Place::Line,
+            loro,
+            &texts,
+            &edits,
+            typed_of(Place::Line),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+#[test]
+fn fixed_words_pasted_without_their_format_are_one_step() {
+    use Edit::*;
+    check_fixed_edits(&[
+        ("first", &[Typed]),
+        ("*one two*", &[PastedPlain]),
+        ("~one two~", &[PastedPlain]),
+        ("/one two/", &[PastedPlain]),
+        ("[[https://example.org/a][one two]]", &[PastedPlain]),
+        ("[[Other Page]]", &[PastedPlain]),
+        ("[[Other Page][one two]]", &[PastedPlain]),
+        ("*one* two", &[PastedPlain]),
+    ]);
+}
+
+/// The last line is typed into after the addresses changed, so undo takes
+/// back its letters first.
+#[test]
+fn fixed_link_addresses_changed_are_one_step_each() {
+    use Edit::*;
+    check_fixed_edits(&[
+        ("first", &[Typed]),
+        (
+            "[[https://example.org/a][one two]]",
+            &[Retargeted, Retargeted],
+        ),
+        ("[[Other Page][one two]]", &[Retargeted]),
+        (
+            "[[https://a.org/x][one]] and [[https://b.org/y][two]]",
+            &[Retargeted],
+        ),
+        ("plain words", &[Typed]),
+    ]);
+}
+
+#[test]
+fn fixed_same_text_pasted_again_makes_no_step() {
+    use Edit::*;
+    check_fixed_edits(&[
+        ("first", &[Typed]),
+        ("*one two*", &[PastedSame]),
+        (
+            "[[https://example.org/a][one two]]",
+            &[Retargeted, PastedSame],
+        ),
+    ]);
+}
+
+/// Pastes that leave each line as it was make no step, so the paste at the
+/// end has none to take back.
+#[test]
+fn fixed_same_text_pasted_after_lines_left_as_they_were_makes_no_step() {
+    use Edit::*;
+    check_fixed_edits(&[
+        ("*one two*", &[PastedPlain]),
+        ("__ab__", &[PastedSame]),
+        ("a_b", &[PastedPlain]),
+        ("__ncehk__", &[PastedSame]),
+    ]);
+}
+
+const LINK: &str = "[[https://example.org/a][one two]]";
+
+fn retarget(shown: &str) -> String {
+    shown.replace("example.org/a]", "example.org/ax]")
+}
+
+/// The address of a link is changed; `then` runs; one undo gives `wanted`
+/// of the line before and after the change.
+fn check_link_then(
+    loro: bool,
+    then: impl AsyncFnOnce(&HeadlessFrontendComponent),
+    wanted: impl FnOnce(Text, Text, UndoOutcome) -> Result<(), String>,
+) -> Result<(), String> {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let app = boot(Place::Line, &[LINK.to_string()], loro).await;
+        let id = EntityUri::block("typed-over-0");
+        let authority = app.injector().resolve::<dyn WriteAuthorityReads>();
+        let before = stored(authority.as_ref(), &id).await;
+        paste_into(&app, &id, retarget).await;
+        let after = stored(authority.as_ref(), &id).await;
+        assert_eq!(after, extract_block_marks(&retarget(LINK)));
+        then(&app).await;
+        let outcome = app.engine().undo().await.expect("undo");
+        let authority = app.injector().resolve::<dyn WriteAuthorityReads>();
+        let now = stored(authority.as_ref(), &id).await;
+        eprintln!("[typed-over] loro={loro} {before:?} then {after:?}, undo {outcome:?}: {now:?}");
+        wanted(before, now, outcome).map_err(|e| format!("loro={loro}: {e}"))
+    })
+}
+
+/// Undo of the change of an address that another program changed again
+/// keeps that program's address and tells why, as it does for a text.
+#[test]
+fn fixed_address_changed_outside_stays_at_undo() {
+    let outside = LINK.replace("example.org/a]", "example.org/outside]");
+    let mut wrong = Vec::new();
+    for loro in [true, false] {
+        let write = async |app: &HeadlessFrontendComponent| {
+            app.converge(LIMIT, "typed-over outside").await;
+            let files = app.vault_file_contents().await;
+            let (path, file) = files
+                .iter()
+                .find(|(path, _)| path.ends_with("typed-over.org"))
+                .expect("the page file");
+            assert!(
+                file.contains(&retarget(LINK)),
+                "the file holds the change: {file}"
+            );
+            let edited = file.replace(&retarget(LINK), &outside);
+            app.write_org_file_and_await_ingest(path, &edited, "typed-over outside")
+                .await;
+        };
+        let wanted = extract_block_marks(&outside);
+        check_link_then(loro, write, |_, now, outcome| {
+            if now == wanted && matches!(outcome, UndoOutcome::StaleDropped { .. }) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "undo is {outcome:?} and leaves {now:?}, not {wanted:?}"
+                ))
+            }
+        })
+        .unwrap_or_else(|e| wrong.push(e));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Undo does not survive a restart (undo_does_not_survive_a_restart.rs): the
+/// changed address stays.
+#[test]
+fn fixed_address_changed_before_a_restart_has_no_undo() {
+    let mut wrong = Vec::new();
+    for loro in [true, false] {
+        check_link_then(
+            loro,
+            async |app: &HeadlessFrontendComponent| app.reboot().await,
+            |_, now, outcome| {
+                let wanted = extract_block_marks(&retarget(LINK));
+                if now == wanted && outcome == UndoOutcome::Empty {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "undo is {outcome:?} and leaves {now:?}, not {wanted:?}"
+                    ))
+                }
+            },
+        )
+        .unwrap_or_else(|e| wrong.push(e));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Another program puts a letter before the changed link, so the places of
+/// the marks shift: undo refuses and tells, and the letter and the address
+/// stay.
+#[test]
+fn fixed_letter_put_before_a_changed_address_outside_stays_at_undo() {
+    let outside = format!("x{}", retarget(LINK));
+    let mut wrong = Vec::new();
+    for loro in [true, false] {
+        let write = async |app: &HeadlessFrontendComponent| {
+            app.converge(LIMIT, "typed-over outside").await;
+            let files = app.vault_file_contents().await;
+            let (path, file) = files
+                .iter()
+                .find(|(path, _)| path.ends_with("typed-over.org"))
+                .expect("the page file");
+            let edited = file.replace(&retarget(LINK), &outside);
+            assert_ne!(&edited, file, "the file holds the change: {file}");
+            app.write_org_file_and_await_ingest(path, &edited, "typed-over outside")
+                .await;
+        };
+        let wanted = extract_block_marks(&outside);
+        check_link_then(loro, write, |_, now, outcome| {
+            if now == wanted && matches!(outcome, UndoOutcome::StaleDropped { .. }) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "undo is {outcome:?} and leaves {now:?}, not {wanted:?}"
+                ))
+            }
+        })
+        .unwrap_or_else(|e| wrong.push(e));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Letters typed into the line after its address changed are taken back
+/// first, then the address.
+#[test]
+fn fixed_letters_typed_after_a_changed_address_go_first() {
+    use Edit::*;
+    check_fixed_edits(&[("first", &[Typed]), (LINK, &[Retargeted, Typed])]);
+}
+
+/// A program that sets the text of a line with another link address makes
+/// a step that one undo takes back.
+#[test]
+fn fixed_address_set_by_a_program_is_one_step() {
+    let mut wrong = Vec::new();
+    for loro in [true, false] {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        runtime.block_on(async {
+            let app = boot(Place::Line, &[LINK.to_string()], loro).await;
+            let id = EntityUri::block("typed-over-0");
+            let authority = app.injector().resolve::<dyn WriteAuthorityReads>();
+            let before = stored(authority.as_ref(), &id).await;
+            let params = [
+                ("id", Value::String(id.to_string())),
+                ("field", Value::String("content".to_string())),
+                ("value", Value::String(retarget(LINK))),
+            ];
+            let params = params.into_iter().map(|(key, value)| (key.into(), value));
+            app.engine()
+                .execute_operation(
+                    &EntityName::new("block"),
+                    "set_field",
+                    params.collect(),
+                    OpOrigin::User,
+                )
+                .await
+                .expect("set_field");
+            let after = stored(authority.as_ref(), &id).await;
+            let undone = app.engine().undo().await.expect("undo");
+            let back = stored(authority.as_ref(), &id).await;
+            eprintln!("[typed-over] loro={loro} set {before:?} to {after:?}, undo {undone:?}: {back:?}");
+            if after == before || undone != UndoOutcome::Applied || back != before {
+                wrong.push(format!(
+                    "loro={loro}: set {after:?}, undo is {undone:?} and leaves {back:?}, not {before:?}"
+                ));
+            }
+        });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 fn a_marked_line() -> impl Strategy<Value = (String, MarkSpan)> {
     use InlineMark::*;
     let mark = prop::sample::select(vec![Bold, Italic, Code, Verbatim, Strike, Underline]);
@@ -636,6 +1129,35 @@ fn a_line() -> impl Strategy<Value = String> {
             .prop_map(|(sign, word, rest)| format!("{sign}{word}{sign}{rest}")),
         1 => "[a-z]{1,6}(_[a-z]{1,6}){1,3}",
         1 => "[a-z]{2,6}".prop_map(|page| format!("[[{page}]]")),
+        1 => a_link(),
+    ]
+}
+
+/// A link with words of its own, to a page or to a web address.
+fn a_link() -> impl Strategy<Value = String> {
+    ("[a-z]{2,6}", "[a-z]{1,5}( [a-z]{1,4})?", any::<bool>()).prop_map(|(to, words, web)| {
+        if web {
+            format!("[[https://{to}.org/a][{words}]]")
+        } else {
+            format!("[[{to}][{words}]]")
+        }
+    })
+}
+
+/// A line with one or two edits; only a link with words gets a new address.
+fn an_edited_line() -> impl Strategy<Value = (String, Vec<Edit>)> {
+    use Edit::*;
+    let edits = |edits: Vec<Edit>| prop::collection::vec(prop::sample::select(edits), 1..=2);
+    prop_oneof![
+        (a_line(), edits(vec![Typed, PastedPlain, PastedSame])),
+        (
+            a_link(),
+            // The address changes before an edit can take the link away.
+            edits(vec![Typed, Retargeted, PastedPlain, PastedSame]).prop_map(|mut edits| {
+                edits.sort_by_key(|edit| *edit != Retargeted);
+                edits
+            })
+        ),
     ]
 }
 
@@ -662,9 +1184,12 @@ pub(super) fn few_cases() -> ProptestConfig {
 fn drawn_lines_hold_the_shown_text() {
     proptest!(few_cases(), |(
         way in a_way(),
-        lines in prop::collection::vec(a_line(), 1..=8),
+        loro in any::<bool>(),
+        lines in prop::collection::vec(an_edited_line(), 1..=8),
     )| {
-        check(way, Place::Line, &lines).map_err(TestCaseError::fail)?;
+        let (texts, edits): (Vec<String>, Vec<Vec<Edit>>) = lines.into_iter().unzip();
+        check_edits(way, Place::Line, loro, &texts, &edits, typed_of(Place::Line))
+            .map_err(TestCaseError::fail)?;
     });
 }
 

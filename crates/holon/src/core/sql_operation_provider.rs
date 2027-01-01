@@ -3076,7 +3076,7 @@ impl SqlOperationProvider {
         write_seq: Option<i64>,
     ) -> Result<OperationResult> {
         let block = id.to_string();
-        let ((old_content, old_marks, new_content), _) = self
+        let ((old_content, old_marks, new_content, new_marks), _) = self
             .planned(move |this| async move {
                 let id = block.as_str();
                 let Some((is_source, old_content, old_marks)) = this.read_content_row(id).await?
@@ -3128,7 +3128,7 @@ impl SqlOperationProvider {
                 );
                 Ok((
                     unbound(std::iter::once(update).chain(links)),
-                    (old_content, old_marks, content),
+                    (old_content, old_marks, content, marks),
                 ))
             })
             .await
@@ -3139,15 +3139,18 @@ impl SqlOperationProvider {
             "content",
             Self::rich_content_value(old_content.as_string().unwrap_or_default(), &old_marks),
         );
+        let mut changes = Vec::new();
+        // A write that changes only the marks is a step of its own.
+        if let Some(new_marks) = new_marks
+            && old_content == new_content
+            && marks_of_column(&old_marks)? != marks_of_column(&new_marks)?
+        {
+            changes.push(FieldDelta::new(id, "marks", old_marks, new_marks));
+        }
         // Reported also when the value is the same: this is how
         // `OperationEngine::changes_are_vacuous` proves that a replay changed
         // nothing.
-        let changes = vec![FieldDelta::new(
-            id.to_string(),
-            "content",
-            old_content,
-            new_content,
-        )];
+        changes.push(FieldDelta::new(id, "content", old_content, new_content));
         Ok(OperationResult::new(changes, inverse))
     }
 
