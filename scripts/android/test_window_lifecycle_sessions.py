@@ -95,8 +95,7 @@ class SlowKeyboard:
     keyboard has the editor's connection `ready` seconds after that. Android drops each letter that comes before.
     The page file has each key `saved` seconds after the press."""
 
-    # A serial of no emulator: the taps of this device go through `input tap`.
-    block, serial = "window-lifecycle-1", "phone-1"
+    block = "window-lifecycle-1"
 
     def __init__(self, monkeypatch, shown, ready, drawn=0.0, saved=0.0):
         self.shown, self.ready, self.drawn, self.saved = shown, ready, drawn, saved
@@ -119,8 +118,10 @@ class SlowKeyboard:
     def sh(self, command):
         since = -1.0 if self.tapped is None else self.clock - self.tapped
         shown, ready = since >= self.shown, since >= self.shown + self.ready
-        if command.startswith("input tap") and self.clock >= self.drawn:
+        if command.startswith("input motionevent DOWN ") and self.clock >= self.drawn:
             self.tapped = self.clock
+        elif command == "dumpsys input":
+            return "  RecentQueue: length=0\n"
         elif command == "input keyevent KEYCODE_MOVE_END":
             self.at_end = shown
         elif command.startswith("input text ") and ready:

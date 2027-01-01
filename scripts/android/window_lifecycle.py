@@ -26,9 +26,9 @@ window; the last two change the block on purpose and type no "two".
 
 import argparse
 import dataclasses
+import itertools
 import json
 import re
-import socket
 import subprocess
 import sys
 import time
@@ -57,6 +57,8 @@ PROBE_LETTERS = "bcdfghjklmpq"
 KEPT, NEW, NEW_PROCESS = "kept", "new", "new in a new process"
 # Below 500 ms the app takes a touch for a tap, above for a long press.
 MOST_HELD_MS = 300
+# More than a third of the rounds not counted: the emulator is no judge.
+MOST_NOT_COUNTED = 3
 
 
 @dataclasses.dataclass(frozen=True)
@@ -91,32 +93,6 @@ class Device:
 
     def sh(self, command):
         return self.adb("shell", command)
-
-    def touch(self, x, y):
-        """A finger down and up at pixel (x, y) through the emulator's touch screen, over one console connection.
-        `event mouse <x> <y> <device> <buttonstate>`, device 0 = touch screen: the console's own help, emulator 36.6.
-        Returns how long the finger was down, in ms."""
-        with socket.create_connection(("127.0.0.1", int(self.serial.removeprefix("emulator-"))), timeout=10) as connection:
-            console = connection.makefile("rwb", buffering=0)
-
-            def say(line=None):
-                name = "auth" if (line or "").startswith("auth ") else line or "greeting"
-                if line is not None:
-                    console.write(f"{line}\n".encode())
-                while (raw := console.readline()) and (answer := raw.decode().strip()) != "OK":
-                    if answer.startswith("KO"):
-                        raise RuntimeError(f"emulator console, {name}: {answer}")
-                if not raw:
-                    raise RuntimeError(f"emulator console, {name}: the connection closed")
-
-            say()
-            token = Path.home() / ".emulator_console_auth_token"
-            if token.exists() and token.read_text().strip():
-                say(f"auth {token.read_text().strip()}")
-            down = time.monotonic()
-            say(f"event mouse {x} {y} 0 1")
-            say(f"event mouse {x} {y} 0 0")
-            return (time.monotonic() - down) * 1000
 
     def pid(self):
         return self.sh(f"pidof {self.package} || true").strip()
@@ -258,25 +234,65 @@ def reset_page(device):
     device.adb("push", str(local), f"{device.vault}/")
 
 
+class NotCounted(Exception):
+    """Android held the finger down so long that the app may take the tap for a long press: no verdict on the app."""
+
+
+# One MotionEvent line of the RecentQueue of `dumpsys input` (AOSP EventEntry.cpp; newer builds write "ns").
+MOTION = re.compile(r"MotionEvent\(.*?eventTime=(\d+)(?:ns)?\b.*?action=(DOWN|UP)\b")
+
+
+def hold_ms(device):
+    """How long the last finger was down, from the times that Android recorded; None when the dump hides them."""
+    lines = device.sh("dumpsys input").splitlines()
+    starts = [k for k, line in enumerate(lines) if line.strip().startswith("RecentQueue:")]
+    assert starts, "dumpsys input has no RecentQueue"
+    head = lines[starts[0]]
+
+    def indent(line):
+        return len(line) - len(line.lstrip())
+
+    queue = list(itertools.takewhile(lambda line: indent(line) > indent(head), lines[starts[0] + 1 :]))
+    times = {action: int(found) for found, action in (m.groups() for m in map(MOTION.search, queue) if m)}
+    if set(times) != {"DOWN", "UP"}:
+        print(f"RecentQueue: {(queue or [head])[0].strip()[:160]}", flush=True)
+        return None
+    if times["UP"] < times["DOWN"]:
+        raise RuntimeError(f"Android recorded the UP of the tap before its DOWN: {times}")
+    return (times["UP"] - times["DOWN"]) / 1e6
+
+
 def tap_block(device):
-    """`input tap` sends the finger's UP only when the app has read the DOWN; with slow frames the app then sees a long
-    press. The emulator's touch screen queues the UP at once, as a finger does."""
+    """A finger that does not wait for the app. `input tap` sends UP only when the app has read DOWN, and with slow
+    frames the app sees a long press; here UP is a command of its own and queues while DOWN still waits.
+    `event mouse` of the emulator console is no finger: Android takes it for a stylus."""
     block_is_on_screen(device)
     scale = device.density() / 420
     x, y = int(BLOCK_AT[0] * scale), int(BLOCK_AT[1] * scale)
-    if not device.serial.startswith("emulator-"):
-        # Only an emulator has a console; on a phone `input tap` is the one way, with the long press risk above.
-        device.sh(f"input tap {x} {y}")
+    device.sh(f"input motionevent DOWN {x} {y} & sleep 0.08; input motionevent UP {x} {y}; wait")
+    held = hold_ms(device)
+    if held is None:
+        print(f"tap at {x},{y}: hold unknown", flush=True)
         return
-    held = device.touch(x, y)
     print(f"tap at {x},{y}: the finger was down for {held:.0f} ms", flush=True)
     if held > MOST_HELD_MS:
-        raise RuntimeError(f"the emulator held the finger down for {held:.0f} ms: the app may take it for a long press")
+        raise NotCounted(f"the finger was down for {held:.0f} ms: the app may take it for a long press")
+
+
+def setup_tap(device):
+    """A tap that prepares a case; Android holding it too long does not count, so it is done again, at most twice."""
+    for again in range(3):
+        try:
+            return tap_block(device)
+        except NotCounted as error:
+            if again == 2:
+                raise RuntimeError(f"a tap that prepares the case, three times: {error}") from None
+            print(f"the tap is done again: {error}", flush=True)
 
 
 def edit_block(device):
     """Open the block's editor with the caret at the end, and wait until the keyboard types into it."""
-    tap_block(device)
+    setup_tap(device)
     wait_for("the keyboard is open", lambda: keyboard_shown(device))
     device.sh("input keyevent KEYCODE_MOVE_END")
     letters_arrive(device)
@@ -420,26 +436,32 @@ def restart_editor(device):
 
 
 def rounds(what, one):
-    """All ROUNDS rounds of `one`. A failed round can leave the keyboard closed, and Back would then send the app to the
-    background: the round after it starts from `restart_editor`, so that each round says something of its own."""
+    """All ROUNDS rounds of `one`. A round after a failed or not counted one starts from `restart_editor`: that round
+    can leave the keyboard closed, where Back would send the app to the background, or a menu open. Over NOT_COUNTED
+    rounds that Android held too long, the emulator is no judge."""
 
     def step(device):
-        passed, first = 0, None
+        passed, counted, first, bad = 0, 0, None, False
         for n in range(1, ROUNDS + 1):
-            if first is not None and not keyboard_shown(device):
-                print(f"{what}, round {n}: the keyboard is closed, the round starts from a new process", flush=True)
+            if bad:
+                print(f"{what}, round {n}: starts from a new process", flush=True)
                 restart_editor(device)
             try:
                 one(device, n)
-                passed += 1
+                passed, counted, bad = passed + 1, counted + 1, False
                 print(f"{what}, round {n}: PASS", flush=True)
+            except NotCounted as error:
+                bad = True
+                print(f"{what}, round {n}: NOT COUNTED {error}", flush=True)
             except AssertionError as error:
                 if first is None:
                     device.save_screen(f"first-failed-round-{n}")
-                first = first or error
+                counted, first, bad = counted + 1, first or error, True
                 print(f"{what}, round {n}: FAIL {error}", flush=True)
-        print(f"{what}: {passed} of {ROUNDS}", flush=True)
-        assert passed == ROUNDS, f"{what}: {passed} of {ROUNDS} rounds passed, the first that failed: {first}"
+        not_counted = ROUNDS - counted
+        verdict = f"{what}: {passed} of {counted} counted rounds passed, {not_counted} not counted"
+        print(verdict, flush=True)
+        assert passed == counted and not_counted <= MOST_NOT_COUNTED, f"{verdict}; the first that failed: {first}"
 
     return step
 
