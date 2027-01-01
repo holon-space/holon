@@ -1,6 +1,8 @@
 """The keyboard cases pass on an app that does its part, and fail with the reason on an app that does not."""
 import contextlib
 import re
+import socket
+import threading
 import time
 
 import pytest
@@ -15,12 +17,14 @@ class TapPhone:
     """The editor of one block, with the keyboard open, as `edit_block` leaves it. A tap asks for the keyboard when the
     editor gets the caret, and again for each tap only with `asks_again`. Android shows it `delay` s after a request,
     and drops the first `lost` letters after each tap. Enter makes a line and, with `enter_closes`, closes the keyboard.
-    Without `readable`, dumpsys names no state of the keyboard."""
+    Without `readable`, dumpsys names no state of the keyboard. The emulator holds each finger down for `held` ms; the
+    app takes a touch of 500 ms or more, or any with `long_press`, for a long press: no request, the caret stays."""
 
-    block = "window-lifecycle-1"
+    block, serial = "window-lifecycle-1", "emulator-1"
 
-    def __init__(self, monkeypatch, asks_again, delay, lost, enter_closes, readable):
+    def __init__(self, monkeypatch, asks_again, delay, lost, enter_closes, readable, held=20.0, long_press=False):
         self.asks_again, self.delay, self.lost, self.enter_closes, self.readable = asks_again, delay, lost, enter_closes, readable
+        self.held, self.long_press, self.saved, self.touches = held, long_press, [], []
         self.editing = True
         self.clock, self.shown_at, self.text, self.caret, self.lines, self.dropping, self.log = 0.0, 0.0, "anchorone", 9, 1, 0, []
         monkeypatch.setattr(time, "sleep", lambda seconds: setattr(self, "clock", self.clock + seconds))
@@ -33,6 +37,16 @@ class TapPhone:
         rig.tap_block(self)
         rig.wait_for("the keyboard is open", self.shown)
         self.caret = len(self.text)
+
+    def touch(self, x, y):
+        self.touches.append((x, y))
+        self.clock += self.held / 1000
+        if not self.long_press and self.held < 500:
+            self.sh(f"input tap {x} {y}")
+        return self.held
+
+    def save_screen(self, name):
+        self.saved.append(name)
 
     def shown(self):
         return self.shown_at is not None and self.clock >= self.shown_at
@@ -109,17 +123,30 @@ def test_the_log_of_one_tap_names_who_asks_and_nothing_of_the_page(monkeypatch, 
     lost=st.integers(0, 2),
     enter_closes=st.booleans(),
     readable=st.booleans(),
+    held=st.sampled_from([20.0, 299.0, 301.0, 1200.0]),
+    long_press=st.booleans(),
 )
-@example("tap-after-back", False, 0.0, 0, False, True)
-@example("tap-after-back", True, NEVER, 0, False, True)
-@example("tap-while-typing", True, 0.0, 1, False, True)
-@example("enter", True, 0.0, 0, True, True)
-@example("enter", True, 0.0, 0, False, False)
-def test_a_keyboard_case_passes_only_on_an_app_that_does_its_part(name, asks_again, delay, lost, enter_closes, readable):
+@example("tap-after-back", False, 0.0, 0, False, True, 20.0, False)
+@example("tap-after-back", True, NEVER, 0, False, True, 20.0, False)
+@example("tap-after-back", True, 0.0, 0, False, True, 20.0, True)
+@example("tap-after-back", True, 0.0, 0, False, True, 301.0, False)
+@example("tap-while-typing", True, 0.0, 1, False, True, 20.0, False)
+@example("tap-while-typing", True, 0.0, 0, False, True, 20.0, True)
+@example("tap-while-typing", True, 0.0, 0, False, True, 1200.0, False)
+@example("enter", True, 0.0, 0, True, True, 20.0, False)
+@example("enter", True, 0.0, 0, False, False, 20.0, False)
+def test_a_keyboard_case_passes_only_on_an_app_that_does_its_part(name, asks_again, delay, lost, enter_closes, readable, held, long_press):
     with pytest.MonkeyPatch.context() as monkeypatch:
-        phone = TapPhone(monkeypatch, asks_again, delay, lost, enter_closes, readable)
-        opens = asks_again and delay < 20
-        good = readable and {"tap-after-back": opens, "tap-while-typing": lost == 0, "enter": not enter_closes}[name]
+        phone = TapPhone(monkeypatch, asks_again, delay, lost, enter_closes, readable, held, long_press)
+        taps = name != "enter"
+        # tap-after-back taps before it reads the keyboard; tap-while-typing reads it first.
+        if taps and held > rig.MOST_HELD_MS and (readable or name == "tap-after-back"):
+            # A slow emulator is no fault of the app: the case stops with its own message, no round counts it.
+            with pytest.raises(RuntimeError, match=rf"the emulator held the finger down for {held:.0f} ms"):
+                step_of(name)(phone)
+            return
+        opens = asks_again and delay < 20 and not long_press
+        good = readable and {"tap-after-back": opens, "tap-while-typing": lost == 0 and not long_press, "enter": not enter_closes}[name]
         if good:
             step_of(name)(phone)
         else:
@@ -137,6 +164,7 @@ def test_all_rounds_run_after_a_failed_one_and_the_first_names_the_cause(monkeyp
     said = [line for line in out if re.search(r", round \d+: (PASS|FAIL)", line)]
     assert [line.split(": ")[1].split()[0] for line in said] == ["FAIL"] * rig.ROUNDS
     assert out[-1].endswith(f": 0 of {rig.ROUNDS}")
+    assert phone.saved == ["first-failed-round-1"]
     if name == "tap-after-back":
         # Each round fails for the cause itself, not because an earlier round left the keyboard closed.
         assert all(line.endswith("opened no keyboard within 20 s; the app did not ask for it") for line in said), said
@@ -146,3 +174,54 @@ def test_a_tap_into_the_middle_keeps_each_letter(monkeypatch):
     phone = TapPhone(monkeypatch, asks_again=True, delay=0.0, lost=0, enter_closes=False, readable=True)
     step_of("tap-while-typing")(phone)
     assert sorted(phone.text) == sorted("anchorone" + "bcdfgh" * rig.ROUNDS)
+
+
+class Console:
+    """An emulator console on a local port: greets, asks for the token, answers OK, and waits `slow` s before it
+    answers the finger's DOWN. Records each connection's lines."""
+
+    def __init__(self, slow, refuse=False):
+        self.slow, self.refuse, self.connections = slow, refuse, []
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.port = self.server.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            connection, _ = self.server.accept()
+            lines = []
+            self.connections.append(lines)
+            with connection, connection.makefile("rwb", buffering=0) as console:
+                console.write(b"Android Console: Authentication required\r\nAndroid Console: type 'auth <auth_token>'\r\n\r\nOK\r\n")
+                while line := console.readline():
+                    lines.append(line.decode().strip())
+                    if lines[-1].endswith(" 0 1"):
+                        time.sleep(self.slow)
+                    known = lines[-1].startswith(("auth token-1", "event mouse ")) and not self.refuse
+                    console.write(b"OK\r\n" if known else b"KO: unknown command\r\n")
+
+
+@pytest.mark.parametrize("slow, fails", [(0.0, False), (0.2, False), (0.45, True)])
+def test_a_tap_is_one_connection_with_down_then_up_and_a_slow_one_is_named(monkeypatch, tmp_path, capsys, slow, fails):
+    console = Console(slow)
+    (tmp_path / ".emulator_console_auth_token").write_text("token-1\n")
+    monkeypatch.setattr(rig.Path, "home", lambda: tmp_path)
+    device = rig.Device.__new__(rig.Device)
+    device.serial, device.block = f"emulator-{console.port}", "window-lifecycle-1"
+    device.density = lambda: 840
+    device.mcp = lambda tool, arguments: {"content": [{"type": "text", "text": f"{device.block}  x=78 y=120 w=300 h=30 visible\n"}]}
+    with pytest.raises(RuntimeError, match=r"the emulator held the finger down for \d+ ms") if fails else contextlib.nullcontext():
+        rig.tap_block(device)
+    x, y = rig.BLOCK_AT[0] * 2, rig.BLOCK_AT[1] * 2
+    assert console.connections == [["auth token-1", f"event mouse {x} {y} 0 1", f"event mouse {x} {y} 0 0"]]
+    held = int(re.search(r"down for (\d+) ms", capsys.readouterr().out)[1])
+    assert slow * 1000 <= held < slow * 1000 + 150
+
+
+def test_a_refused_touch_is_an_error(monkeypatch, tmp_path):
+    console = Console(0.0, refuse=True)
+    monkeypatch.setattr(rig.Path, "home", lambda: tmp_path)
+    device = rig.Device.__new__(rig.Device)
+    device.serial = f"emulator-{console.port}"
+    with pytest.raises(RuntimeError, match="emulator console, event mouse 1 2 0 1: KO: unknown command"):
+        device.touch(1, 2)

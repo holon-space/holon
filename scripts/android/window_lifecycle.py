@@ -28,6 +28,7 @@ import argparse
 import dataclasses
 import json
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -54,6 +55,8 @@ MOST_PICTURES = 20
 PROBE_LETTERS = "bcdfghjklmpq"
 
 KEPT, NEW, NEW_PROCESS = "kept", "new", "new in a new process"
+# Below 500 ms the app takes a touch for a tap, above for a long press.
+MOST_HELD_MS = 300
 
 
 @dataclasses.dataclass(frozen=True)
@@ -88,6 +91,32 @@ class Device:
 
     def sh(self, command):
         return self.adb("shell", command)
+
+    def touch(self, x, y):
+        """A finger down and up at pixel (x, y) through the emulator's touch screen, over one console connection.
+        `event mouse <x> <y> <device> <buttonstate>`, device 0 = touch screen: the console's own help, emulator 36.6.
+        Returns how long the finger was down, in ms."""
+        with socket.create_connection(("127.0.0.1", int(self.serial.removeprefix("emulator-"))), timeout=10) as connection:
+            console = connection.makefile("rwb", buffering=0)
+
+            def say(line=None):
+                name = "auth" if (line or "").startswith("auth ") else line or "greeting"
+                if line is not None:
+                    console.write(f"{line}\n".encode())
+                while (raw := console.readline()) and (answer := raw.decode().strip()) != "OK":
+                    if answer.startswith("KO"):
+                        raise RuntimeError(f"emulator console, {name}: {answer}")
+                if not raw:
+                    raise RuntimeError(f"emulator console, {name}: the connection closed")
+
+            say()
+            token = Path.home() / ".emulator_console_auth_token"
+            if token.exists() and token.read_text().strip():
+                say(f"auth {token.read_text().strip()}")
+            down = time.monotonic()
+            say(f"event mouse {x} {y} 0 1")
+            say(f"event mouse {x} {y} 0 0")
+            return (time.monotonic() - down) * 1000
 
     def pid(self):
         return self.sh(f"pidof {self.package} || true").strip()
@@ -230,9 +259,19 @@ def reset_page(device):
 
 
 def tap_block(device):
+    """`input tap` sends the finger's UP only when the app has read the DOWN; with slow frames the app then sees a long
+    press. The emulator's touch screen queues the UP at once, as a finger does."""
     block_is_on_screen(device)
     scale = device.density() / 420
-    device.sh(f"input tap {int(BLOCK_AT[0] * scale)} {int(BLOCK_AT[1] * scale)}")
+    x, y = int(BLOCK_AT[0] * scale), int(BLOCK_AT[1] * scale)
+    if not device.serial.startswith("emulator-"):
+        # Only an emulator has a console; on a phone `input tap` is the one way, with the long press risk above.
+        device.sh(f"input tap {x} {y}")
+        return
+    held = device.touch(x, y)
+    print(f"tap at {x},{y}: the finger was down for {held:.0f} ms", flush=True)
+    if held > MOST_HELD_MS:
+        raise RuntimeError(f"the emulator held the finger down for {held:.0f} ms: the app may take it for a long press")
 
 
 def edit_block(device):
@@ -395,6 +434,8 @@ def rounds(what, one):
                 passed += 1
                 print(f"{what}, round {n}: PASS", flush=True)
             except AssertionError as error:
+                if first is None:
+                    device.save_screen(f"first-failed-round-{n}")
                 first = first or error
                 print(f"{what}, round {n}: FAIL {error}", flush=True)
         print(f"{what}: {passed} of {ROUNDS}", flush=True)
@@ -428,6 +469,7 @@ def letters_around_a_tap(device, n):
     be lost. `input text` sends key events and does not use the soft keyboard's own text path (commitText), so this
     case does not prove that path."""
     wait_for("the keyboard is open", lambda: keyboard_shown(device))
+    device.sh("input keyevent KEYCODE_MOVE_END")
     before = headline(device)
     type_keys(device, "bcd")
     tap_block(device)
@@ -436,6 +478,9 @@ def letters_around_a_tap(device, n):
     happens(lambda: len(headline(device)) >= len(want), 20)
     text = headline(device)
     assert sorted(text) == want, f"{before!r}, then bcd, a tap and fgh, gave {text!r}"
+    # bcd went to the end; a tap that the app took moved the caret, so fgh stands inside a word of `before`.
+    at = [k for k in range(1, len(before)) if text == before[:k] + "fgh" + before[k:] + "bcd" and before[k - 1 : k + 1].isalpha()]
+    assert at, f"the tap moved the caret into no word: {before!r}, then bcd, a tap and fgh, gave {text!r}"
     assert keyboard_shown(device), "the keyboard went"
 
 
