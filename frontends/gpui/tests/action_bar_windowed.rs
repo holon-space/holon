@@ -287,7 +287,7 @@ impl Fixture<'_> {
     /// eats the bottom of the screen, so the inset is non-zero while the
     /// keyboard height is not. Desktop leaves both at 0 and cannot tell the two
     /// apart, which is exactly why this has to be set explicitly.
-    fn rest_with_bottom_chrome(&mut self) {
+    pub(crate) fn rest_with_bottom_chrome(&mut self) {
         let rebind = self.rebind;
         self.app.update(|cx| {
             rebind.set_safe_area_bottom(RESTING_INSET_PX, cx);
