@@ -1,10 +1,15 @@
 //! A page loses its mark below a line of another page and comes back to the
 //! root: its own file has its lines, and the other file no longer.
 
+use std::cell::Cell;
+
+use holon_file_sync::record::Held;
+use holon_file_sync::record::Row;
 use proptest::prelude::*;
 
 use super::super::endless::fixed_and_drawn;
 use super::super::oracle::copied_words;
+use super::super::oracle::word_list;
 use super::cases::ORDERS;
 use super::ledger::crash_loses_unsaved;
 use super::*;
@@ -25,6 +30,9 @@ enum Act {
     Holon(usize),
     /// A person adds a word to this line in both files.
     BothFiles(usize),
+    /// A person types over the first word of this line, in the file of this
+    /// page and with another word in Holon.
+    SameWord(&'static str, usize),
     Crash,
     /// Nobody can read the file of this page while the next act runs.
     Unreadable(&'static str),
@@ -100,28 +108,98 @@ fn each_at_home() -> BTreeSet<(String, String)> {
         .collect()
 }
 
+fn over_the_first(text: &str, word: &str) -> String {
+    fields::with_title(text, |title| {
+        let first = word_list(title)
+            .into_iter()
+            .next()
+            .expect("a line has a word");
+        title.replacen(&first, word, 1)
+    })
+}
+
 fn count(trace: &[String], what: &str) -> usize {
     trace.iter().filter(|line| line.contains(what)).count()
 }
 
+/// The most writes of one page between two of these places in the trace.
+fn most_writes(trace: &[String], changes: &[usize]) -> usize {
+    let ends = changes[1..].iter().copied().chain([trace.len()]);
+    let between = changes.iter().zip(ends).map(|(from, to)| {
+        let mut writes = BTreeMap::new();
+        for line in trace[*from..to]
+            .iter()
+            .filter(|l| l.contains("-> WriteOut"))
+        {
+            *writes.entry(line).or_insert(0) += 1;
+        }
+        writes.into_values().max().unwrap_or(0)
+    });
+    let most = between.max().expect("there was a change");
+    println!("at most {most} writes of one page after one change");
+    most
+}
+
 impl Typed {
     fn into_file(&mut self, files: &mut Files, page: &str, at: usize) {
+        self.change_file(files, page, at, with_word);
+    }
+
+    /// `false`: the file does not show the line.
+    fn change_file(
+        &mut self,
+        files: &mut Files,
+        page: &str,
+        at: usize,
+        change: fn(&str, &str) -> String,
+    ) -> bool {
         let Some(name) = file_of(files, page) else {
-            return;
+            return false;
         };
         let text = files.disk.text(&name).unwrap().to_string();
         let mut outline = read_outline(&text).unwrap();
         let mut lines = outline.lines.iter_mut();
         let Some(line) = lines.find(|line| line.id.as_deref() == Some(LINES[at])) else {
-            return;
+            return false;
         };
         let word = files.ledger.new_word();
-        line.text = with_word(&line.text, &word);
+        let was = std::mem::take(&mut line.text);
+        line.text = change(&was, &word);
+        self.typed_over(&was, &line.text);
         files
             .disk
             .write_in_place(&name, &text_with(&text, &outline));
         files.touched.push(path(&name));
         self.words.push((word, LINES[at]));
+        true
+    }
+
+    fn change_holon(
+        &mut self,
+        files: &mut Files,
+        at: usize,
+        change_text: fn(&str, &str) -> String,
+    ) {
+        let block = EntityUri::block(LINES[at]);
+        let word = files.ledger.new_word();
+        let was = files.store.mem.blocks[&block].content.clone();
+        let text = change_text(&was, &word);
+        self.typed_over(&was, &text);
+        let write = BlockWrite::SetField {
+            block,
+            field: BlockWriteField::Content,
+            value: Some(Value::String(text)),
+        };
+        change(files, &[write]);
+        self.in_holon.insert(word.clone());
+        self.words.push((word, LINES[at]));
+    }
+
+    /// A word that the person took away is not asked for.
+    fn typed_over(&mut self, was: &str, now: &str) {
+        let [was, now] = [was, now].map(words_in);
+        self.words
+            .retain(|(word, _)| !was.contains(word) || now.contains(word));
     }
 
     fn act(&mut self, files: &mut Files, act: Act) {
@@ -134,18 +212,11 @@ impl Typed {
                 self.into_file(files, OTHER, at);
                 self.into_file(files, TOP, at);
             }
-            Act::Holon(at) => {
-                let block = EntityUri::block(LINES[at]);
-                let word = files.ledger.new_word();
-                let text = with_word(&files.store.mem.blocks[&block].content, &word);
-                let write = BlockWrite::SetField {
-                    block,
-                    field: BlockWriteField::Content,
-                    value: Some(Value::String(text)),
-                };
-                change(files, &[write]);
-                self.in_holon.insert(word.clone());
-                self.words.push((word, LINES[at]));
+            Act::Holon(at) => self.change_holon(files, at, with_word),
+            Act::SameWord(page, at) => {
+                if self.change_file(files, page, at, over_the_first) {
+                    self.change_holon(files, at, over_the_first);
+                }
             }
             Act::Crash => {
                 let words = |files: &Files| -> BTreeSet<String> {
@@ -234,19 +305,30 @@ impl DownAndUp {
         }
         let copied = copied_words(&files.disk, &seen.notices, &BTreeSet::new());
         let blocks = files.store.mem.blocks.values();
-        let mut stand: BTreeSet<String> = blocks.flat_map(|b| words_in(&b.content)).collect();
-        for (word, line) in typed.words.iter().filter(|(word, _)| !stand.contains(word)) {
+        let stand: BTreeSet<String> = blocks.flat_map(|b| words_in(&b.content)).collect();
+        let gone = || typed.words.iter().filter(|(word, _)| !stand.contains(word));
+        for (word, line) in gone() {
             if !copied.contains(word) {
                 wrong.push(format!("{word} of {line} stands nowhere"));
             }
+            // Of more than one such line in a copy the notice names one.
             let names = |notice: &Notice| {
-                matches!(&notice.what, What::KeptCopy {
+                let What::KeptCopy {
                     at,
-                    page: Some(PageOfCopy::HasHolonsLine { page, line: Some(id) }),
+                    page:
+                        Some(PageOfCopy::HasHolonsLine {
+                            page,
+                            line: Some(id),
+                        }),
                     ..
-                } if page.id() == TOP
-                    && id.id() == *line
-                    && words_in(files.disk.text(at.as_str()).unwrap()).contains(word))
+                } = &notice.what
+                else {
+                    return false;
+                };
+                let copy = words_in(files.disk.text(at.as_str()).unwrap());
+                page.id() == TOP
+                    && copy.contains(word)
+                    && gone().any(|(word, line)| id.id() == *line && copy.contains(word))
             };
             if own_file && !seen.notices.iter().any(names) {
                 wrong.push(format!("no notice names the page and {line} for {word}"));
@@ -272,6 +354,7 @@ fn acts() -> impl Strategy<Value = Vec<Act>> {
         2 => (page(), 0..LINES.len()).prop_map(|(page, at)| Act::File(page, at)),
         2 => (0..LINES.len()).prop_map(Act::Holon),
         1 => (0..LINES.len()).prop_map(Act::BothFiles),
+        1 => (page(), 0..LINES.len()).prop_map(|(page, at)| Act::SameWord(page, at)),
         1 => Just(Act::Crash),
         1 => page().prop_map(Act::Unreadable),
     ];
@@ -291,6 +374,7 @@ fn files_the_lines_of_a_page_without_its_mark_leave_the_other_file() {
             vec![],
             vec![Act::BothFiles(0)],
             vec![Act::File(OTHER, 1)],
+            vec![Act::SameWord(OTHER, 1)],
             vec![Act::Go(3), Act::Crash],
         ]
         .map(|back| (vec![Act::Go(calls)], back))
@@ -299,6 +383,7 @@ fn files_the_lines_of_a_page_without_its_mark_leave_the_other_file() {
         (vec![Act::Wait(400)], vec![]),
         (vec![Act::Wait(400)], vec![Act::BothFiles(0)]),
         (vec![Act::Wait(400)], vec![Act::File(OTHER, 1)]),
+        (vec![Act::Wait(400)], vec![Act::SameWord(OTHER, 1)]),
         (vec![Act::Wait(400), Act::BothFiles(2)], vec![]),
         (
             vec![Act::Wait(400)],
@@ -442,6 +527,17 @@ struct GoesAndComes {
 }
 
 const TOP_FILE: &str = "b.outline";
+/// Of one page after one change from outside.
+const MOST_WRITES: usize = 4;
+
+/// The line with its child is on the page with its mark.
+fn homes_after_the_move() -> BTreeSet<(String, String)> {
+    let moved = |(line, page): (String, String)| match line.as_str() {
+        "l1" | "l2" => (line, TOP.to_string()),
+        _ => (line, page),
+    };
+    each_at_home().into_iter().map(moved).collect()
+}
 
 impl GoesAndComes {
     fn new() -> impl Strategy<Value = Self> {
@@ -526,13 +622,15 @@ fn files_a_moved_line_leaves_the_old_file_when_the_new_one_went_and_is_back() {
             to_at: 0,
         });
         files.step(Step::Go(case.go[0]));
-        let from = files.trace.len();
+        let mut changes = vec![files.trace.len()];
         files.step(Step::DeleteFile(TOP_FILE));
         case.then(&mut files, 0);
         files.step(Step::Go(case.go[1]));
+        changes.push(files.trace.len());
         files.step(Step::BringBack);
         if case.hidden == Hidden::Refused {
             files.step(Step::Go(case.go[1]));
+            changes.push(files.trace.len());
             files.step(Step::Unparsable(TOP_FILE, false));
         }
         if case.word {
@@ -543,14 +641,9 @@ fn files_a_moved_line_leaves_the_old_file_when_the_new_one_went_and_is_back() {
         files
             .rest()
             .map_err(|why| format!("{why:?}\n{}", trace(&files)))?;
-        let mut homes = each_at_home();
-        for line in ["l1", "l2"] {
-            homes.remove(&(line.to_string(), OTHER.to_string()));
-            homes.insert((line.to_string(), TOP.to_string()));
-        }
         let shown = shown(&files);
-        let writes = count(&files.trace[from..], "-> WriteOut");
-        (shown == homes && writes <= 12)
+        let writes = most_writes(&files.trace, &changes);
+        (shown == homes_after_the_move() && writes <= MOST_WRITES)
             .then_some(())
             .ok_or_else(|| format!("{writes} writes, {shown:?}\n{}", trace(&files)))
     });
@@ -569,11 +662,13 @@ fn files_a_refused_second_file_rests_when_the_first_one_went_and_is_back() {
         let text = files.disk.text(&first).unwrap().to_string();
         case.hide(&mut files);
         files.step(Step::Go(case.go[0]));
+        let mut changes = vec![files.trace.len()];
         files.disk.remove(&first);
         files.ledger.unreadable.remove(&first);
         files.touched.push(path(&first));
         case.then(&mut files, 0);
         files.step(Step::Go(case.go[1]));
+        changes.push(files.trace.len());
         files.disk.create(&first, &text);
         files.touched.push(path(&first));
         let mut typed = Typed::default();
@@ -610,13 +705,116 @@ fn files_a_refused_second_file_rests_when_the_first_one_went_and_is_back() {
             })
             .count();
         let lines = LINES.map(|id| files.store.mem.blocks.contains_key(&EntityUri::block(id)));
-        let right = lost.is_empty() && later == 0 && told + 1 == both && lines == [true; 3];
+        let writes = most_writes(&files.trace, &changes);
+        let right = lost.is_empty()
+            && later == 0
+            && writes <= MOST_WRITES
+            && told + 1 == both
+            && lines == [true; 3];
         right.then_some(()).ok_or_else(|| {
             format!(
-                "lost {lost:?}, {later} jobs after the rest, {told} of {both} files told, {lines:?}\n{:#?}\n{}",
+                "{writes} writes, lost {lost:?}, {later} jobs after the rest, {told} of {both} files told, {lines:?}\n{:#?}\n{}",
                 seen.notices,
                 files.trace.join("\n")
             )
         })
     });
+}
+
+/// What a wait held before it could hold "nothing": the text of the last sync
+/// of the file of this page.
+fn held_before(files: &Files) -> Option<Held> {
+    let mut rows = files.records.disk.files.iter();
+    let row = rows.find(|row| row.file.as_str() == TOP_FILE)?;
+    let Base::Known { text, .. } = &row.base else {
+        return None;
+    };
+    let text = TextHash::of(text);
+    Some(Held::Text(TextHash::of(&format!("{text:?}\n"))))
+}
+
+/// Assures that a saved wait that holds the text of the last sync, though the
+/// file was gone as it was saved, comes to rest after a start. It ends when the
+/// file is back after the start, and with the next write when it was back
+/// before the start.
+#[test]
+fn files_a_saved_wait_for_the_last_text_of_a_gone_file_ends_with_the_next_write() {
+    let (formed, old, twice) = (Cell::new(0), Cell::new(0), Cell::new(0));
+    let fixed = GoesAndComes::fixed().filter(|case| case.hidden == Hidden::No);
+    let fixed = fixed.flat_map(|case| [(case.clone(), false), (case, true)]);
+    let drawn = GoesAndComes::new().prop_map(|case| GoesAndComes {
+        hidden: Hidden::No,
+        ..case
+    });
+    fixed_and_drawn(fixed, &(drawn, any::<bool>()), |(case, back_before)| {
+        let mut files = case.started()?;
+        files.step(Step::Move {
+            page: OTHER,
+            at: 0,
+            to: TOP,
+            to_at: 0,
+        });
+        files.step(Step::Go(case.go[0]));
+        let held = held_before(&files);
+        let waits = |files: &mut Files, of: Option<Held>, to: Option<Held>| {
+            let page = EntityUri::block(TOP);
+            let rows = files.records.disk.files.iter_mut();
+            let waits = rows.flat_map(|row| &mut row.waits);
+            let of_page = waits.filter(|w| w.row == Row::Page(page.clone()) && Some(w.held) == of);
+            of_page
+                .map(|wait| wait.held = to.expect("a last sync"))
+                .count()
+        };
+        formed.set(formed.get() + waits(&mut files, held, held));
+        files.step(Step::DeleteFile(TOP_FILE));
+        case.then(&mut files, 0);
+        files.step(Step::Go(case.go[1]));
+        if *back_before {
+            files.step(Step::BringBack);
+        }
+        let held = held_before(&files);
+        let is_old = waits(&mut files, held.and(Some(Held::Nothing)), held) > 0;
+        old.set(old.get() + usize::from(is_old));
+        let mut changes = vec![files.trace.len()];
+        files.step(Step::Crash(0));
+        if !back_before {
+            files.step(Step::Go(case.go[1]));
+            changes.push(files.trace.len());
+            files.step(Step::BringBack);
+        }
+        files.pass(REST);
+        // The stop can take a move that was not saved.
+        let line = &files.store.mem.blocks[&EntityUri::block("l1")];
+        let homes = match line.parent_id == EntityUri::block(TOP) {
+            true => homes_after_the_move(),
+            false => each_at_home(),
+        };
+        let first = shown(&files);
+        let writes = most_writes(&files.trace, &changes);
+        let from = files.trace.len();
+        files.pass(REST);
+        let later = count(&files.trace[from..], "-> ");
+        let stays = is_old && *back_before && first.is_superset(&homes);
+        twice.set(twice.get() + usize::from(first != homes));
+        files.step(Step::Holon(OTHER, Op::Append, 0));
+        files.pass(REST);
+        let right = (first == homes || stays)
+            && shown(&files) == homes
+            && later == 0
+            && writes <= MOST_WRITES;
+        right.then_some(()).ok_or_else(|| {
+            format!(
+                "{writes} writes, {later} jobs after the rest, {first:?}, then {:?}\n{}",
+                shown(&files),
+                files.trace.join("\n")
+            )
+        })
+    });
+    let [formed, old, twice] = [formed, old, twice].map(Cell::into_inner);
+    println!("{old} old waits, {twice} times a line stood in both files up to the next write");
+    assert!(
+        formed > 0,
+        "no wait of the product has the form of this test"
+    );
+    assert!(old > 0, "no case had such a wait");
 }
