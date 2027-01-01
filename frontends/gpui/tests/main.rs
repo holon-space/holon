@@ -139,6 +139,7 @@ mod sim_driver_waits_windowed;
 mod slash_command_text_hidden_windowed;
 #[cfg(feature = "pbt")]
 mod soft_keyboard_survives_spurious_blur;
+mod soft_keyboard_tap_windowed;
 mod sort_notice_windowed;
 mod start_picture_windowed;
 mod state_toggle_switch_windowed;
