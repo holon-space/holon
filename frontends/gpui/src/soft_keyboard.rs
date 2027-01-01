@@ -7,6 +7,10 @@
 //! focus generation counter: every focus bumps it; a blur schedules a
 //! deferred hide that only fires if no focus arrived in the meantime.
 //!
+//! A tap on a text input asks for the keyboard again even when the input
+//! already has the focus: the system's back key closes the keyboard and
+//! leaves the focus where it was ([`input_tapped`]).
+//!
 //! Only [`platform_show_keyboard`] / [`platform_hide_keyboard`] are
 //! platform-specific. The decision *policy* compiles on every target so a
 //! windowed PBT on the desktop can drive it and read back
@@ -17,6 +21,8 @@ use std::sync::atomic::Ordering;
 
 use gpui::App;
 use gpui::FocusHandle;
+use gpui::MouseButton;
+use gpui::MouseDownEvent;
 use gpui::Window;
 
 static KEYBOARD_FOCUS_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -51,6 +57,18 @@ pub fn editor_focus_gained() -> u64 {
     tracing::debug!(generation, "soft keyboard: show (editor focus)");
     platform_show_keyboard();
     generation
+}
+
+/// A press on a text input, in the capture phase so the input cannot stop it.
+/// Only a left press is a tap: the touch classifier sends a long press as a
+/// right press and a scroll as wheel events. A tap claims no generation,
+/// because the focus change it may cause claims its own.
+pub fn input_tapped(event: &MouseDownEvent, _: &mut Window, _: &mut App) {
+    if event.button != MouseButton::Left {
+        return;
+    }
+    tracing::debug!("soft keyboard: show (tap on a text input)");
+    platform_show_keyboard();
 }
 
 /// A text input reported a focus-out EVENT (gpui `InputEvent::Blur`, or a

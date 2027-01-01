@@ -614,7 +614,11 @@ pub fn render_search_overlay(
                         .p(px(12.0))
                         .border_b_1()
                         .border_color(theme.border)
-                        .child(Input::new(&input)),
+                        .child(
+                            div()
+                                .capture_any_mouse_down(crate::soft_keyboard::input_tapped)
+                                .child(Input::new(&input)),
+                        ),
                 )
                 .child(
                     div()
