@@ -329,14 +329,14 @@ impl ProfileResolving for NoProfiles {
     }
 }
 
-fn build_engine(store: &Arc<Mutex<Store>>) -> Arc<ReactiveEngine> {
+fn build_engine(engine: Arc<dyn holon_api::OperationEngine>) -> Arc<ReactiveEngine> {
     let disclosure = BootDisclosure::new(PlatformCapabilities::current());
     disclosure.performed(BootStep::ThemeAndPreferences);
     disclosure.performed(BootStep::PublishErrorTracker);
     let parts = holon_frontend::SessionParts::with_capabilities(
         None,
         Arc::new(NoBlocks),
-        Some(Arc::new(StoreEngine(store.clone()))),
+        Some(engine),
         Arc::new(NoUi),
         Arc::new(NoProfiles),
         holon_api::link_parser::LinkTargetClassifier::default(),
@@ -478,7 +478,7 @@ async fn idle() {
 impl World {
     fn new() -> Self {
         let store = Arc::new(Mutex::new(Store::default()));
-        let engine = build_engine(&store);
+        let engine = build_engine(Arc::new(StoreEngine(store.clone())));
         let notices = Arc::new(Mutex::new(Vec::new()));
         let shown = notices.clone();
         engine
@@ -969,4 +969,178 @@ fn typed_letters_reach_the_store_once_or_the_person_is_told() {
         seen.iter().all(|n| *n > 20),
         "too few cases of a kind: {seen:?}"
     );
+}
+
+/// The store answers a split and each question "is this line still there" only
+/// when the test lets it.
+#[derive(Default)]
+struct Gates {
+    split: Option<oneshot::Sender<()>>,
+    questions: Vec<(EntityUri, oneshot::Sender<bool>)>,
+}
+
+struct GateEngine(Arc<Mutex<Gates>>);
+
+const NEW_LINE: &str = "block:new";
+
+#[async_trait::async_trait]
+impl holon_api::OperationEngine for GateEngine {
+    fn admit(
+        &self,
+        request: holon_api::admission::OpRequest,
+    ) -> Result<holon_api::admission::Ticket> {
+        unreachable!("the session runs what it admits: {}", request.op_name)
+    }
+
+    fn run(&self, _: holon_api::admission::Ticket) -> BoxFuture<'static, Result<OpOutcome>> {
+        unreachable!("no ticket was given out")
+    }
+
+    fn execute_operation(
+        &self,
+        _: &EntityName,
+        op_name: &str,
+        _: holon_api::StorageEntity,
+        _: OpOrigin,
+    ) -> BoxFuture<'static, Result<OpOutcome>> {
+        assert_eq!(op_name, "split_block", "the test sends only a split");
+        let (answer, answered) = oneshot::channel();
+        self.0.lock().unwrap().split = Some(answer);
+        async move {
+            answered.await.expect("the test answers the split");
+            let focus = HashMap::from([
+                ("block_id".to_string(), Value::String(NEW_LINE.into())),
+                ("cursor_offset".to_string(), Value::Integer(0)),
+            ]);
+            Ok(OpOutcome::proven(Some(Value::Object(focus))))
+        }
+        .boxed()
+    }
+
+    fn commit_keystroke(&self, _: SourceKeystroke) -> BoxFuture<'static, Result<OpOutcome>> {
+        unreachable!("the test types nothing")
+    }
+
+    async fn available_operations(
+        &self,
+        _: &str,
+    ) -> Vec<holon_api::render_types::OperationDescriptor> {
+        Vec::new()
+    }
+
+    async fn has_operation(&self, _: &str, _: &str) -> bool {
+        false
+    }
+
+    async fn block_exists(&self, id: &EntityUri) -> Result<bool> {
+        let (answer, answered) = oneshot::channel();
+        self.0.lock().unwrap().questions.push((id.clone(), answer));
+        Ok(answered.await.expect("the test answers every question"))
+    }
+
+    async fn undo(&self) -> Result<UndoOutcome> {
+        unreachable!("the test does not undo")
+    }
+
+    async fn redo(&self) -> Result<UndoOutcome> {
+        unreachable!("the test does not redo")
+    }
+
+    async fn can_undo(&self) -> bool {
+        false
+    }
+
+    async fn can_redo(&self) -> bool {
+        false
+    }
+}
+
+/// Where the person goes while the store is asked whether their line is there,
+/// and whether that place is still there.
+#[derive(Debug, Clone, Copy)]
+enum WhileAsked {
+    /// To another line that the store still has.
+    ToALineThatStays,
+    /// To another line, then back to the gone line.
+    BackToTheGoneLine,
+}
+
+/// Fixed cases, not drawn: the one order they test is a move of the person
+/// between the question and its answer; each of the two ends is listed.
+#[test]
+fn a_move_while_the_store_is_asked_about_the_gone_line_keeps_the_caret_where_the_person_went() {
+    for case in [WhileAsked::ToALineThatStays, WhileAsked::BackToTheGoneLine] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a current-thread runtime builds");
+        runtime.block_on(move_while_asked(case));
+    }
+}
+
+async fn move_while_asked(case: WhileAsked) {
+    let uri = |id: &str| EntityUri::parse(id).unwrap();
+    let (split_line, gone, stays) = (uri("block:split"), uri("block:gone"), uri("block:stays"));
+    let gates = Arc::new(Mutex::new(Gates::default()));
+    let engine = build_engine(Arc::new(GateEngine(gates.clone())));
+    let services: Arc<dyn BuilderServices> = engine.clone();
+    services.set_focus(Some(split_line.clone()));
+    let params = HashMap::from([
+        ("id".to_string(), Value::String(split_line.to_string())),
+        ("position".to_string(), Value::Integer(0)),
+    ]);
+    let answer = tokio::spawn(
+        services.dispatch_intent_awaiting_result(OperationIntent::new(
+            "block".into(),
+            "split_block".into(),
+            params,
+        )),
+    );
+    let split = until(&gates, |g| g.split.take()).await;
+    services.set_focus(Some(gone.clone()));
+    split.send(()).expect("the split waits for its answer");
+    let (asked, first) = until(&gates, |g| g.questions.pop()).await;
+    assert_eq!(asked, gone, "the answer asks for the person's line");
+    let expected = match case {
+        WhileAsked::ToALineThatStays => {
+            services.set_focus(Some(stays.clone()));
+            stays
+        }
+        WhileAsked::BackToTheGoneLine => {
+            services.set_focus(Some(stays));
+            services.set_focus(Some(gone.clone()));
+            uri(NEW_LINE)
+        }
+    };
+    first.send(false).expect("the question waits");
+    let mut turns = 0;
+    while !answer.is_finished() {
+        let next = gates.lock().unwrap().questions.pop();
+        if let Some((asked, question)) = next {
+            question.send(asked != gone).expect("the question waits");
+        }
+        assert!(turns < 1000, "the answer did not end within 1000 turns");
+        turns += 1;
+        idle().await;
+    }
+    answer
+        .await
+        .expect("the dispatch task ends")
+        .expect("the split has an answer");
+    assert_eq!(
+        BuilderServices::focused_block(engine.as_ref()),
+        Some(expected),
+        "{case:?}: the caret after the answer; the store said the person's line {gone} is gone"
+    );
+}
+
+async fn until<T>(gates: &Arc<Mutex<Gates>>, mut take: impl FnMut(&mut Gates) -> Option<T>) -> T {
+    for _ in 0..1000 {
+        if let Some(found) = take(&mut gates.lock().unwrap()) {
+            return found;
+        }
+        idle().await;
+    }
+    panic!("the store was not asked within 1000 turns");
 }
