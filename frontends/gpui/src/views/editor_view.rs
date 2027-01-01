@@ -351,9 +351,9 @@ impl EditorView {
                 &input,
                 window,
                 move |this, entity, event, window, cx| match event {
+                    // No keyboard request here: gpui also sends this event
+                    // when the window comes back to the front.
                     InputEvent::Focus => {
-                        this.note_focus_gained();
-
                         // Promote this block to be the UiState.focused_block.
                         // Without this, clicking inside an editable_text gives
                         // the underlying Input gpui-focus but `focused_block`
@@ -1985,9 +1985,14 @@ impl Render for EditorView {
                 }
             })
             .child(
-                Input::new(&self.input)
-                    .appearance(false)
-                    .py(px(LayoutStyle::for_window(&*self.services).block_text_py)),
+                div()
+                    .w_full()
+                    .capture_any_mouse_down(crate::soft_keyboard::input_tapped)
+                    .child(
+                        Input::new(&self.input)
+                            .appearance(false)
+                            .py(px(LayoutStyle::for_window(&*self.services).block_text_py)),
+                    ),
             )
             .when_some(popup_overlay, |d, overlay| d.child(overlay))
     }
