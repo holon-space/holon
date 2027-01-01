@@ -33,6 +33,7 @@ use holon::api::operation_dispatcher::OperationDispatcher;
 use holon::di::DbHandleProvider;
 use holon::di::LateRef;
 use holon::di::LateService;
+use holon::di::schema_providers::UnservedTypes;
 use holon_api::EntityName;
 use holon_api::OperationDescriptor;
 use holon_api::OperationParam;
@@ -314,6 +315,7 @@ pub async fn redeclare_stored_types(
     db_handle: &holon::storage::turso::DbHandle,
     registry: &TypeRegistry,
     dispatcher: &holon::api::operation_dispatcher::OperationDispatcher,
+    unserved: &UnservedTypes,
 ) -> std::result::Result<(), String> {
     let stored = authority
         .stored_definitions()
@@ -325,6 +327,15 @@ pub async fn redeclare_stored_types(
         .map(|u| (u.key, u.error))
         .collect();
     for type_def in &stored.readable {
+        // Only a shipped type is held at boot. Declaring a held type again
+        // would serve a new table beside the one that holds its rows.
+        if unserved.condition(&type_def.name) == Some(ConditionKind::TYPE_TABLE_REFUSED) {
+            refused.push((
+                type_def.name.clone(),
+                "a declared type is held with the remedy of a shipped type".to_string(),
+            ));
+            continue;
+        }
         if let Err(e) = declare_admitted(
             profiles, type_def, authority, db_handle, registry, dispatcher,
         )

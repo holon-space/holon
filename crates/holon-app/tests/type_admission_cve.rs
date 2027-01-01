@@ -530,3 +530,60 @@ entities:
     assert_eq!(refusal.field.as_deref(), Some("note"));
     assert_eq!(refusal.home, "no-such-home");
 }
+
+/// A declared type that is held as refused is not declared again, and the
+/// start step fails naming it.
+///
+/// An example, not drawn: only a shipped type is held at boot, so no start
+/// reaches this state, and the function is driven directly.
+#[test]
+fn a_declared_type_held_with_the_remedy_of_a_shipped_type_fails_the_start_step() {
+    let rt = runtime();
+    rt.clone().block_on(async {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let engine = boot_fresh_db(dir.path().join("fresh.db")).await;
+        let profiles = holon_capability::registry::shipped_profiles().expect("shipped profiles");
+        let authority = holon::core::type_declaration::SqlTypeWriteAuthority(
+            engine.db_handle().clone(),
+            std::sync::Arc::new(holon_api::SystemClock),
+        );
+        holon_app::type_admission::declare_type_admitted(
+            &profiles,
+            &boolean_computed_type("gen_held", "holon-native"),
+            &authority,
+            engine.db_handle(),
+            &TypeRegistry::new(),
+            &engine.get_dispatcher(),
+        )
+        .await
+        .expect("`holon-native` admits the type");
+        let unserved = holon::di::schema_providers::UnservedTypes::default();
+        unserved.insert(
+            "gen_held",
+            "gen_held_raw",
+            holon_conditions::ConditionKind::TYPE_TABLE_REFUSED,
+            "refused in a test".to_string(),
+        );
+
+        let next_start = TypeRegistry::new();
+        let err = holon_app::type_admission::redeclare_stored_types(
+            &profiles,
+            &authority,
+            engine.db_handle(),
+            &next_start,
+            &engine.get_dispatcher(),
+            &unserved,
+        )
+        .await
+        .expect_err("a held declared type fails the start step");
+
+        assert!(
+            err.contains("'gen_held'") && err.contains("held with the remedy of a shipped type"),
+            "the failure names the type and why: {err}"
+        );
+        assert!(
+            !next_start.contains("gen_held"),
+            "a held type is not declared again"
+        );
+    });
+}

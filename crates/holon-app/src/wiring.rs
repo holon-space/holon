@@ -745,6 +745,7 @@ impl FrontendInjectorExt for Injector {
                             engine.db_handle(),
                             &registry,
                             &engine.get_dispatcher(),
+                            &resolver.resolve::<holon::di::schema_providers::UnservedTypes>(),
                         )
                         .await;
                         #[cfg(feature = "crash-injection")]

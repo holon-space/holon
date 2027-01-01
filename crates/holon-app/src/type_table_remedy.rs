@@ -1,7 +1,7 @@
 //! The remedy for a refused type table (`ConditionKind::TypeTableRefused`):
 //! serve the type from a table created from its declaration and filled from the
-//! document, in this session. A table that Holon recorded as a quarantine goes
-//! when the document holds its rows, else it stays and a notice names it.
+//! document, in this session. A table that Holon recorded as a quarantine stays
+//! when it has a row, and a notice names it; only an empty one goes.
 
 use std::sync::Arc;
 
@@ -43,7 +43,7 @@ pub fn rebuild_refused_table_descriptor() -> OperationDescriptor {
         display_name: "Build the table again".to_string(),
         description: "Serve a type whose stored table was refused. The table is built again from \
                       your entries. No entry is deleted. An entry that does not fit the type is \
-                      kept, and a notice names it. NOT UNDOABLE."
+                      kept, and a notice names it. An old table that has rows stays. NOT UNDOABLE."
             .to_string(),
         required_params: vec![OperationParam::from_hint(
             "type".to_string(),
@@ -165,10 +165,17 @@ impl OperationProvider for TypeTableRemedyProvider {
             }
             None => RebuiltRows::default(),
         };
+        #[cfg(feature = "crash-injection")]
+        holon_filesystem::crash_injection::place();
         let raw_table = TursoAdapter::raw_table_name(&type_def);
         let mut keep = Vec::new();
         let mut not_shown = left_out;
+        // A row of the old table can have its id in the document and another
+        // value, so no comparison decides what is dropped.
         for table in table_shape::quarantines(&db, &raw_table).await?.stored {
+            if table.rows == 0 {
+                continue;
+            }
             let sql = format!("SELECT * FROM \"{}\"", table.name);
             let only_here = (db.query(&sql, Default::default()).await?.iter())
                 .filter(|row| match row.get("id") {
@@ -176,13 +183,12 @@ impl OperationProvider for TypeTableRemedyProvider {
                     _ => true,
                 })
                 .count();
-            if only_here > 0 {
-                not_shown.push(format!(
-                    "{only_here} rows are only in the old table {}, which stays",
-                    table.name
-                ));
-                keep.push(table.name);
-            }
+            not_shown.push(format!(
+                "the old table {} stays because it has {} rows; {only_here} of them are not \
+                 in your entries",
+                table.name, table.rows
+            ));
+            keep.push(table.name);
         }
         table_shape::end_quarantine(&db, &raw_table, &keep).await?;
         holon::core::type_declaration::derive_write_authority(
