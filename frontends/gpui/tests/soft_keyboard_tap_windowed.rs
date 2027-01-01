@@ -1,6 +1,8 @@
 //! A tap into a line that can be edited asks the system for the soft keyboard,
 //! also when the line has the caret already: the system's back key closes the
-//! keyboard and leaves the focus where it was. No other act asks for it.
+//! keyboard and leaves the focus where it was. No act other than a tap or a
+//! cursor that comes into a line (Enter, the closing search, a jump from the
+//! search) asks for it.
 //!
 //! Drawn: sequences of acts on the phone-shaped outline of the action-bar rig,
 //! with the window active: finger taps into a line, a long press on the caret
@@ -10,11 +12,15 @@
 //! the background and back, a letter from a hardware keyboard, a tap on the
 //! page title (a line without an editor), the phone turning and back, and the
 //! search: opened with its button, the back key maybe, a tap into its field,
-//! closed with a tap beside it.
+//! closed with a tap beside it, Enter after a tap into a line, and a jump from
+//! the search to the page of the outline.
 //!
 //! Oracle, read from `keyboard_show_requests` / `keyboard_hide_requests` after
 //! each act, with every deferred hide run out:
-//! - K1: a tap into a line raises at least one show request;
+//! - K1: a tap into a line raises at least one show request, and no hide
+//!   follows it;
+//! - a cursor that comes into a line with Enter or a jump raises a show and no
+//!   hide: see [`Act::Enter`], [`Act::Jump`];
 //! - K2: every other act raises none;
 //! - K3: a report from the system raises neither a show nor a hide;
 //! - turning the phone raises neither a show nor a hide;
@@ -30,8 +36,12 @@ use gpui::Point;
 use holon_api::EntityUri;
 use holon_frontend::geometry::ElementInfo;
 use holon_frontend::geometry::GeometryProvider;
+use holon_frontend::user_driver::UserDriver;
+use holon_gpui::search_ui::hit_row_id;
+use holon_gpui::search_ui::hit_subtitle_id;
 use holon_gpui::soft_keyboard;
 use holon_integration_tests::pbt::composed::case_budget::cases_or;
+use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_CONTENT;
 use holon_integration_tests::pbt::window_slice::seed::GRAFT_PAGE_ID;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
@@ -86,6 +96,11 @@ enum Act {
     /// hide comes, because its focus gain claims a newer generation than the
     /// hide of the search; with no line with the caret a hide comes.
     Search { back_between: bool },
+    /// A tap into the row, then Enter: a new line takes the cursor.
+    Enter(usize),
+    /// The search opened with its button, the title of the page of the outline
+    /// typed, and a tap on its hit: the page opens with the cursor in a line.
+    Jump,
 }
 
 fn act_strategy() -> impl Strategy<Value = Act> {
@@ -101,6 +116,8 @@ fn act_strategy() -> impl Strategy<Value = Act> {
         1 => Just(Act::TapTitle),
         1 => Just(Act::Turn),
         1 => any::<bool>().prop_map(|back_between| Act::Search { back_between }),
+        1 => (0..ROWS.len()).prop_map(Act::Enter),
+        1 => Just(Act::Jump),
     ]
 }
 
@@ -109,6 +126,27 @@ fn static_examples() -> Vec<Vec<Act>> {
     vec![
         // The back key, then the same line.
         vec![Tap(1), SystemKeyboard(true), SystemKeyboard(false), Tap(1)],
+        // A tap into a line after a tap into another one hides nothing.
+        vec![Tap(0), SystemKeyboard(true), Tap(1), Tap(2), Tap(0)],
+        // The cursor in a line that Enter made, then the search over it.
+        vec![
+            Enter(1),
+            SystemKeyboard(true),
+            Search {
+                back_between: false,
+            },
+        ],
+        // A jump with no line with the cursor, and from the caret line.
+        vec![Jump],
+        vec![Tap(2), SystemKeyboard(true), Jump, Tap(1)],
+        // Enter after the back key, and twice in a row.
+        vec![
+            Tap(1),
+            SystemKeyboard(true),
+            SystemKeyboard(false),
+            Enter(1),
+        ],
+        vec![Enter(2), Enter(0)],
         // The back key twice, the app in the background and back, the same
         // line.
         vec![
@@ -319,19 +357,17 @@ fn perform(f: &mut Fixture<'_>, act: Act, n: usize) -> Result<(), String> {
     let before = requests();
     let caret_before = caret_line(f);
     match act {
-        Act::Tap(row) => {
-            let at = center(&painted_row(f, row)?);
-            touch_tap(f.app, f.window, at);
+        Act::Tap(row) => tap_line(f, act, n, row, &before, caret_before)?,
+        Act::Enter(row) => {
+            tap_line(f, act, n, row, &before, caret_before)?;
+            let tapped = requests();
+            press(f, "enter")?;
+            let line = wait_for_cursor_line(f, &row_uri(row))
+                .map_err(|e| format!("act {n} {act:?}: Enter in {}: {e}", row_uri(row)))?;
             finish(f);
-            let after = requests();
-            if after.show == before.show {
-                return Err(format!(
-                    "act {n} {act:?}: a tap into {} (caret before: {:?}) asked for no keyboard",
-                    row_uri(row),
-                    caret_before.map(row_uri)
-                ));
-            }
+            came_into_a_line(act, n, &tapped, Some(line))?;
         }
+        Act::Jump => jump_to_the_page(f, act, n)?,
         Act::LongPressCaretLine => {
             let Some(row) = caret_before else {
                 return Ok(());
@@ -490,6 +526,12 @@ fn perform(f: &mut Fixture<'_>, act: Act, n: usize) -> Result<(), String> {
                     "act {n} {act:?}: a tap into the search field asked for no keyboard"
                 ));
             }
+            if tapped.hide != field.hide {
+                return Err(format!(
+                    "act {n} {act:?}: a tap into the search field was followed by {} hides",
+                    tapped.hide - field.hide
+                ));
+            }
             if !search_open(f) {
                 return Err(format!(
                     "act {n} {act:?}: the tap into the search field closed it"
@@ -503,12 +545,12 @@ fn perform(f: &mut Fixture<'_>, act: Act, n: usize) -> Result<(), String> {
                 ));
             }
             let closed = requests();
-            match caret_line(f) {
-                Some(row) if closed.show == tapped.show || closed.hide != tapped.hide => {
+            match cursor_line(f) {
+                Some(line) if closed.show == tapped.show || closed.hide != tapped.hide => {
                     return Err(format!(
                         "act {n} {act:?}: the search closed and {} has the caret again, but the \
                          app asked {} times and hid {} times",
-                        row_uri(row),
+                        line,
                         closed.show - tapped.show,
                         closed.hide - tapped.hide
                     ));
@@ -526,7 +568,7 @@ fn perform(f: &mut Fixture<'_>, act: Act, n: usize) -> Result<(), String> {
     let after = requests();
     let is_tap = matches!(
         act,
-        Act::Tap(_) | Act::LongPressCaretLine | Act::Search { .. }
+        Act::Tap(_) | Act::LongPressCaretLine | Act::Search { .. } | Act::Enter(_) | Act::Jump
     );
     if !is_tap && after.show != before.show {
         return Err(format!(
@@ -538,6 +580,278 @@ fn perform(f: &mut Fixture<'_>, act: Act, n: usize) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether something on the page has the focus of the window.
+fn page_has_focus(f: &mut Fixture<'_>) -> bool {
+    let window = f.window;
+    f.app.update(|cx| {
+        window
+            .update(cx, |_, w, cx| w.focused(cx).is_some())
+            .unwrap_or_else(|e| panic!("the window under test is gone: {e}"))
+    })
+}
+
+fn press(f: &mut Fixture<'_>, keys: &str) -> Result<(), String> {
+    let keystroke = gpui::Keystroke::parse(keys).map_err(|e| format!("parse {keys:?}: {e:#}"))?;
+    let window = f.window;
+    f.app.update(|cx| {
+        window
+            .update(cx, |_, w, cx| w.dispatch_keystroke(keystroke, cx))
+            .unwrap_or_else(|e| panic!("the window under test is gone: {e}"))
+    });
+    finish(f);
+    Ok(())
+}
+
+/// The line drawn with its editor, of any row of the page.
+fn editor_line(f: &Fixture<'_>) -> Option<String> {
+    f.bounds
+        .all_elements()
+        .into_iter()
+        .map(|(_, info)| info)
+        .find(|info| info.widget_type.as_ref() == "editable_text" && info.has_visible_area())
+        .and_then(|info| info.entity_id.as_deref().map(str::to_string))
+}
+
+/// The engine's focused block: the cursor, also where the drawing shows no
+/// editor for it.
+fn engine_caret(f: &Fixture<'_>) -> Option<String> {
+    f.env
+        .reactive_engine
+        .get()
+        .expect("reactive engine after start_app")
+        .ui_state()
+        .focused_block()
+        .map(|caret| caret.to_string())
+}
+
+/// The line with the cursor: the one drawn with its editor, else the engine's
+/// focused block while the window focus is on the page. The page title has no
+/// editor, so a cursor on it is in no line.
+fn cursor_line(f: &mut Fixture<'_>) -> Option<String> {
+    if let Some(line) = editor_line(f) {
+        return Some(line);
+    }
+    let page = EntityUri::block(GRAFT_PAGE_ID).to_string();
+    engine_caret(f).filter(|caret| *caret != page && page_has_focus(f))
+}
+
+/// How long the line the engine names as the cursor may take to get an editor
+/// that holds the window focus.
+const CURSOR_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Waits until the engine names a line other than `other` as the cursor and
+/// that line has a drawn editor with the window focus; returns the line. Past
+/// the deadline the message names both: the line the engine names, and its
+/// editor and who holds the window focus.
+fn wait_for_cursor_line(f: &mut Fixture<'_>, other: &str) -> Result<String, String> {
+    let deadline = std::time::Instant::now() + CURSOR_DEADLINE;
+    loop {
+        let caret = engine_caret(f).filter(|caret| caret != other);
+        let editor = match caret.as_deref() {
+            Some(line) => painted(f, line, "editable_text"),
+            None => None,
+        };
+        if let (Some(line), Some(true)) = (&caret, editor.as_ref().and_then(|e| e.focused)) {
+            return Ok(line.clone());
+        }
+        if std::time::Instant::now() >= deadline {
+            let editor = match editor {
+                Some(e) => format!(
+                    "is drawn at ({}, {}, {}x{}) with focused: {:?}",
+                    e.x, e.y, e.width, e.height, e.focused
+                ),
+                None => "is not drawn".to_string(),
+            };
+            let holders = focused_editors(f);
+            let window_focus = page_has_focus(f);
+            return Err(format!(
+                "within {CURSOR_DEADLINE:?} the line the engine names as the cursor ({caret:?}, \
+                 other than {other}) got no editor with the window focus: its editor {editor}; \
+                 drawn editors with the window focus: {holders:?} (the window has a focus: \
+                 {window_focus}); {}",
+                lines_and_caret(f)
+            ));
+        }
+        f.settle();
+    }
+}
+
+/// The lines whose drawn editor holds the window focus.
+fn focused_editors(f: &Fixture<'_>) -> Vec<String> {
+    f.bounds
+        .all_elements()
+        .into_iter()
+        .filter(|(_, info)| {
+            info.widget_type.as_ref() == "editable_text" && info.focused == Some(true)
+        })
+        .map(|(id, info)| format!("{id} {:?}", info.entity_id))
+        .collect()
+}
+
+/// Each painted line (id, widget, box) and the engine's focused block, for a
+/// message; no text.
+fn lines_and_caret(f: &Fixture<'_>) -> String {
+    let lines: Vec<String> = f
+        .bounds
+        .all_elements()
+        .into_iter()
+        .filter(|(_, info)| matches!(info.widget_type.as_ref(), "editable_text" | "rendered_text"))
+        .map(|(id, info)| {
+            format!(
+                "{id} {} {:?} ({}, {}, {}x{}) focused: {:?}",
+                info.widget_type,
+                info.entity_id,
+                info.x,
+                info.y,
+                info.width,
+                info.height,
+                info.focused
+            )
+        })
+        .collect();
+    format!(
+        "painted lines: {lines:?}; engine caret: {:?}",
+        engine_caret(f)
+    )
+}
+
+fn painted_rows(f: &Fixture<'_>) -> Vec<String> {
+    (0..ROWS.len())
+        .filter(|&row| painted_row(f, row).is_ok())
+        .map(row_uri)
+        .collect()
+}
+
+/// A tap into `row` asks for the keyboard, and no hide follows it.
+fn tap_line(
+    f: &mut Fixture<'_>,
+    act: Act,
+    n: usize,
+    row: usize,
+    before: &Requests,
+    caret_before: Option<usize>,
+) -> Result<(), String> {
+    let at = center(&painted_row(f, row)?);
+    touch_tap(f.app, f.window, at);
+    finish(f);
+    let after = requests();
+    if after.show == before.show {
+        return Err(format!(
+            "act {n} {act:?}: a tap into {} (caret before: {:?}) asked for no keyboard",
+            row_uri(row),
+            caret_before.map(row_uri)
+        ));
+    }
+    if after.hide != before.hide {
+        return Err(format!(
+            "act {n} {act:?}: a tap into {} (caret before: {:?}, after: {:?}) was followed by {} \
+             hides",
+            row_uri(row),
+            caret_before.map(row_uri),
+            caret_line(f).map(row_uri),
+            after.hide - before.hide
+        ));
+    }
+    Ok(())
+}
+
+/// The cursor came into `line` since `from`: the app asked for the keyboard and
+/// hid nothing.
+fn came_into_a_line(
+    act: Act,
+    n: usize,
+    from: &Requests,
+    line: Option<String>,
+) -> Result<(), String> {
+    let now = requests();
+    let (asked, hid) = (now.show - from.show, now.hide - from.hide);
+    if asked == 0 || hid != 0 {
+        return Err(format!(
+            "act {n} {act:?}: the cursor came into {line:?}, but the app asked {asked} times and \
+             hid {hid} times"
+        ));
+    }
+    Ok(())
+}
+
+/// Types `text` into the field that has the focus.
+fn type_text(f: &mut Fixture<'_>, text: &str) -> Result<(), String> {
+    let rt = f.runtime.clone();
+    for ch in text.chars() {
+        let key = match ch {
+            ' ' => "space".to_string(),
+            ch => ch.to_string(),
+        };
+        rt.block_on(f.driver.send_raw_keystroke(&key, &[]))
+            .map_err(|e| format!("type {key:?}: {e:#}"))?;
+    }
+    finish(f);
+    Ok(())
+}
+
+/// The hit row of the search that names the page of the outline.
+fn page_hit(f: &Fixture<'_>) -> Result<ElementInfo, String> {
+    let page = EntityUri::block(GRAFT_PAGE_ID).to_string();
+    let mut names = Vec::new();
+    for i in 0.. {
+        let Some(row) = f
+            .bounds
+            .element_info(&hit_row_id(i))
+            .filter(|row| row.has_visible_area())
+        else {
+            break;
+        };
+        let name = f
+            .bounds
+            .element_info(&hit_subtitle_id(i))
+            .and_then(|subtitle| subtitle.displayed_text)
+            .map(|text| text.to_string());
+        if name.as_deref() == Some(page.as_str()) {
+            return Ok(row);
+        }
+        names.push(name);
+    }
+    Err(format!(
+        "no hit of the search names {page}; hits: {names:?}"
+    ))
+}
+
+fn jump_to_the_page(f: &mut Fixture<'_>, act: Act, n: usize) -> Result<(), String> {
+    let button = f
+        .bounds
+        .element_info("search-open")
+        .ok_or_else(|| format!("act {n} {act:?}: the window paints no search button"))?;
+    touch_tap(f.app, f.window, at(button.center()));
+    finish(f);
+    if !search_open(f) {
+        return Err(format!(
+            "act {n} {act:?}: the search button opened no search"
+        ));
+    }
+    type_text(f, GRAFT_PAGE_CONTENT).map_err(|e| format!("act {n} {act:?}: {e}"))?;
+    let hit = page_hit(f).map_err(|e| format!("act {n} {act:?}: {e}"))?;
+    let typed = requests();
+    touch_tap(f.app, f.window, at(hit.center()));
+    finish(f);
+    if search_open(f) {
+        return Err(format!(
+            "act {n} {act:?}: the tap on the hit left the search open"
+        ));
+    }
+    let page = EntityUri::block(GRAFT_PAGE_ID).to_string();
+    let line = wait_for_cursor_line(f, &page)
+        .map_err(|e| format!("act {n} {act:?}: the jump to the page: {e}"))?;
+    finish(f);
+    let rows = painted_rows(f);
+    if rows.is_empty() {
+        return Err(format!(
+            "act {n} {act:?}: the jump opened no page with the rows; {}",
+            lines_and_caret(f)
+        ));
+    }
+    came_into_a_line(act, n, &typed, Some(line))
 }
 
 fn run_case(f: &mut Fixture<'_>, acts: &[Act]) -> Result<(), String> {
@@ -556,12 +870,27 @@ fn boot(acts: &[Act]) -> Result<(), String> {
     out
 }
 
+/// Runs every fixed case, each in a window of its own, and joins all reds.
+fn run_examples(examples: &[Vec<Act>]) -> Result<(), String> {
+    let reds: Vec<String> = examples
+        .iter()
+        .filter_map(|acts| boot(acts).err())
+        .collect();
+    if reds.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} of {} fixed cases failed:\n{}",
+        reds.len(),
+        examples.len(),
+        reds.join("\n\n")
+    ))
+}
+
 #[test]
 fn each_tap_into_a_line_and_nothing_else_asks_for_the_keyboard() {
-    for acts in static_examples() {
-        if let Err(e) = boot(&acts) {
-            panic!("[soft-kbd-tap] static example failed: {e}");
-        }
+    if let Err(e) = run_examples(&static_examples()) {
+        panic!("[soft-kbd-tap] {e}");
     }
     let mut runner = TestRunner::new(Config {
         cases: cases_or("PROPTEST_CASES", 4),
