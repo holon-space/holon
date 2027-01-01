@@ -19,6 +19,9 @@ Android can end the process of a removed task after about one second. "recents"
 makes sure of that and wants a new process with its own session.
 "recents-at-once" taps the icon before, and wants a new window in the same
 process.
+
+"tap-after-back", "tap-while-typing" and "enter" check the keyboard in the same
+window; the last two change the block on purpose and type no "two".
 """
 
 import argparse
@@ -59,6 +62,7 @@ class Case:
     steps: tuple
     before: tuple = ()
     picture: bool = False
+    typed_after: bool = True
 
 
 class Device:
@@ -225,11 +229,15 @@ def reset_page(device):
     device.adb("push", str(local), f"{device.vault}/")
 
 
-def edit_block(device):
-    """Open the block's editor with the caret at the end, and wait until the keyboard types into it."""
+def tap_block(device):
     block_is_on_screen(device)
     scale = device.density() / 420
     device.sh(f"input tap {int(BLOCK_AT[0] * scale)} {int(BLOCK_AT[1] * scale)}")
+
+
+def edit_block(device):
+    """Open the block's editor with the caret at the end, and wait until the keyboard types into it."""
+    tap_block(device)
     wait_for("the keyboard is open", lambda: keyboard_shown(device))
     device.sh("input keyevent KEYCODE_MOVE_END")
     letters_arrive(device)
@@ -350,7 +358,9 @@ def remove_task_and_tap_icon(device):
 
 
 def keyboard_shown(device):
-    return "mInputShown=true" in device.sh("dumpsys input_method")
+    said = device.sh("dumpsys input_method")
+    assert "mInputShown=" in said, "dumpsys input_method names no mInputShown: the state of the keyboard is unknown"
+    return "mInputShown=true" in said
 
 
 def keyboard_closes(device):
@@ -358,6 +368,90 @@ def keyboard_closes(device):
     device.sh("input keyevent KEYCODE_BACK")
     wait_for("the keyboard is closed", lambda: not keyboard_shown(device))
     assert device.focused(), "Back closed the app together with the keyboard"
+
+
+ROUNDS = 10
+
+
+def restart_editor(device):
+    """A new process, with the caret in no line: the next tap is a focus gain, which opens the keyboard also where
+    a tap into the line that holds the caret does not."""
+    fresh_start(device)
+    edit_block(device)
+
+
+def rounds(what, one):
+    """All ROUNDS rounds of `one`. A failed round can leave the keyboard closed, and Back would then send the app to the
+    background: the round after it starts from `restart_editor`, so that each round says something of its own."""
+
+    def step(device):
+        passed, first = 0, None
+        for n in range(1, ROUNDS + 1):
+            if first is not None and not keyboard_shown(device):
+                print(f"{what}, round {n}: the keyboard is closed, the round starts from a new process", flush=True)
+                restart_editor(device)
+            try:
+                one(device, n)
+                passed += 1
+                print(f"{what}, round {n}: PASS", flush=True)
+            except AssertionError as error:
+                first = first or error
+                print(f"{what}, round {n}: FAIL {error}", flush=True)
+        print(f"{what}: {passed} of {ROUNDS}", flush=True)
+        assert passed == ROUNDS, f"{what}: {passed} of {ROUNDS} rounds passed, the first that failed: {first}"
+
+    return step
+
+
+# Who asks for the keyboard, and what Android answers. Only these lines: the rest of the log can hold page text.
+KEYBOARD_LOG = re.compile(r"(show|hide)_keyboard_android|ImeTracker.*: on(Request(Show|Hide)|Shown|Hidden|Failed|Cancelled)\b")
+
+
+def keyboard_again(device, n):
+    """Back closes the keyboard and leaves the caret in the line. A tap into the same line must bring it back."""
+    tap_block(device)
+    keyboard_closes(device)
+    mark = device.now()
+    tap_block(device)
+    opened = happens(lambda: keyboard_shown(device), 20)
+    log = [line for line in device.log_since(mark) if KEYBOARD_LOG.search(line)]
+    if n == 1:
+        for line in log or ["no line: nobody asked for the keyboard, and Android said nothing"]:
+            print(f"the log of the tap after Back: {line}", flush=True)
+    if not opened:
+        asked = any("show_keyboard_android" in line for line in log)
+        raise AssertionError(f"the tap into the same line opened no keyboard within 20 s; the app {'asked' if asked else 'did not ask'} for it")
+
+
+def letters_around_a_tap(device, n):
+    """Type, tap into the same line in the middle of its word ("anchor" lies under BLOCK_AT), type on: no letter may
+    be lost. `input text` sends key events and does not use the soft keyboard's own text path (commitText), so this
+    case does not prove that path."""
+    wait_for("the keyboard is open", lambda: keyboard_shown(device))
+    before = headline(device)
+    type_keys(device, "bcd")
+    tap_block(device)
+    type_keys(device, "fgh")
+    want = sorted(before + "bcdfgh")
+    happens(lambda: len(headline(device)) >= len(want), 20)
+    text = headline(device)
+    assert sorted(text) == want, f"{before!r}, then bcd, a tap and fgh, gave {text!r}"
+    assert keyboard_shown(device), "the keyboard went"
+
+
+def enter_keeps_the_keyboard(device):
+    """Enter makes a new line, and the keyboard stays open for 3 s."""
+
+    def lines():
+        return len(re.findall(r"(?m)^\*+(?: |$)", device.file()))
+
+    before = lines()
+    device.sh("input keyevent KEYCODE_ENTER")
+    wait_for("the file has a new line", lambda: lines() == before + 1)
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        assert keyboard_shown(device), "the keyboard went after Enter"
+        time.sleep(0.25)
 
 
 def send(device, *commands):
@@ -464,6 +558,10 @@ CASES = {
     "keyboard": Case(KEPT, (changing(hardware_keyboard), unplug, keyboard_gone)),
     "back-key": Case(KEPT, (keyboard_closes, shell("input keyevent KEYCODE_BACK"), in_background, icon)),
     "back-gesture": Case(KEPT, (keyboard_closes, back_gesture, in_background, unplug, icon)),
+    # The last tap leaves the caret where it hit the block; the frame types "two" at the end.
+    "tap-after-back": Case(KEPT, (rounds("the keyboard again", keyboard_again), shell("input keyevent KEYCODE_MOVE_END"))),
+    "tap-while-typing": Case(KEPT, (rounds("letters around a tap", letters_around_a_tap),), typed_after=False),
+    "enter": Case(KEPT, (enter_keeps_the_keyboard,), typed_after=False),
     "display-size": setting(NEW, "wm density 480", "wm density reset"),
     "recents": Case(NEW_PROCESS, (remove_task, icon)),
     "recents-at-once": Case(NEW, (remove_task_and_tap_icon,)),
@@ -547,6 +645,8 @@ def check(device, name, case):
     started, joined = sessions(device, mark, entered)
     print(f"process {pid} -> {device.pid()}, new windows: {entered}, sessions started: {started}, joined: {joined}", flush=True)
     assert (started, joined) == ((1, 0) if ended else (0, entered)), f"{entered} new windows: {started} started a session, {joined} joined it"
+    if not case.typed_after:
+        return
     if case.window != KEPT:
         edit_block(device)
     type_keys(device, "two")
