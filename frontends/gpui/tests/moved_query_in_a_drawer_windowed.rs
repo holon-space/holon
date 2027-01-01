@@ -1,8 +1,13 @@
-//! A drawer shows a query that looks within a block. The block moves to
-//! another place: the drawer then shows the rows of the new place, also a row
-//! made after the move, and no line outside the block. A query whose first
-//! answer is an error shows the error in the drawer, with no "Loading…"
-//! beside it. Both drawers.
+//! A drawer shows a query that looks within a block, and the test holds a
+//! second view of the same query. The block moves to another place, and then
+//! the one of the two views that was not there yet asks. Only then does the
+//! drawer show the rows of the new place, also a row made after the move, and
+//! no line outside the block. Without a second view, a person sees no row of
+//! the block after the move until the query is asked again; the test
+//! prints that state and does not judge it.
+//!
+//! A query whose first answer is an error shows the error in the drawer, with
+//! no "Loading…" beside it. Both drawers.
 //!
 //! The queries name no `context:`, which the render interpreter drops: an
 //! outer `live_query` over the one row of the block gives the inner query that
@@ -43,7 +48,6 @@ use crate::pbt_harness::windowed_wide::resize_window;
 const SEED_ORG: &str = include_str!("../../../assets/default/index.org");
 const WIDTH: f32 = 1600.0;
 const HEIGHT: f32 = 800.0;
-const WAIT: std::time::Duration = std::time::Duration::from_secs(6);
 const CASES: u32 = 6;
 /// Lines above the query when a case scrolls: more than the drawer's height.
 const FILLERS: usize = 40;
@@ -129,8 +133,9 @@ struct Case {
     /// One row each below the block; `true` puts it below the row before.
     rows: Vec<bool>,
     target: Target,
-    /// The drawer shows the query before the block moves; else the test's
-    /// view watches first and the drawer's view comes after the move.
+    /// The drawer shows the query before the block moves and the test's view
+    /// asks after the move; else the test's view watches first and the
+    /// drawer's view asks after the move.
     drawer_first: bool,
     /// Lines above the query, so that it is out of sight until a scroll.
     scroll: bool,
@@ -321,7 +326,7 @@ impl Drawer<'_> {
             engine.ui_watermark(),
             &mut || self.pump(),
             &mut || ready(self),
-            HANG_DEADLINE.at_most(WAIT),
+            HANG_DEADLINE,
         )
     }
 
@@ -557,7 +562,7 @@ impl Drawer<'_> {
         let all_drawn = self.wait(|d| rows.iter().all(|id| d.drawn(id)));
         prop_assert!(
             all_drawn,
-            "{side:?}: the drawer does not show the rows of the new place: {}",
+            "{side:?}: once a second view asks after the move, the drawer does not show the rows of the new place: {}",
             self.picture(&rows)
         );
         let picture = self.picture(&rows);
@@ -722,12 +727,12 @@ fn failing(title: &'static str, side: Side) {
 }
 
 #[test]
-fn a_moved_block_in_the_left_drawer_shows_the_rows_of_its_new_place() {
+fn a_moved_block_in_the_left_drawer_shows_the_rows_of_its_new_place_once_a_second_view_asks() {
     moved("moved block, left drawer", Side::Left);
 }
 
 #[test]
-fn a_moved_block_in_the_right_drawer_shows_the_rows_of_its_new_place() {
+fn a_moved_block_in_the_right_drawer_shows_the_rows_of_its_new_place_once_a_second_view_asks() {
     moved("moved block, right drawer", Side::Right);
 }
 

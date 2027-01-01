@@ -5,7 +5,8 @@
 //! key is red.
 //!
 //! Not drawn, known wrong today: arrows at once, a line of only a space, and
-//! "b " with Tab.
+//! "b " with Tab. On a page without lines the test checks the stored text, not
+//! the place of the cursor after quick keys.
 
 use std::cell::Cell;
 use std::cell::RefCell;
