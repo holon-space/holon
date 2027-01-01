@@ -17,6 +17,8 @@ use holon_api::EntityName;
 use holon_api::EntityUri;
 use holon_api::OpOrigin;
 use holon_api::Value;
+use holon_conditions::ConditionKind;
+use holon_conditions::FileSyncKind;
 use holon_core::WriteAuthorityReads;
 use holon_frontend::operations::OperationIntent;
 use holon_frontend::reactive::BuilderServices;
@@ -80,7 +82,11 @@ enum Step {
     AgentDelete(Pick),
     /// Another program deletes the person's line from the file. Not drawn: each
     /// one waits until the file is written and read again.
-    FileDelete,
+    FileDelete {
+        /// It reads the file only after Holon has written each line into it.
+        /// Else its save can meet that write, and then the line comes back.
+        reads_all: bool,
+    },
     /// Move a line to the other page.
     AgentMove(Pick),
     Answer(u8),
@@ -473,25 +479,50 @@ impl Walk<'_> {
                 self.deleted
                     .extend(before.into_iter().filter(|id| !after.contains(id)));
             }
-            (FileDelete, _) => {
+            (FileDelete { reads_all }, _) => {
                 let line = self.spare_line(PersonsLine).await.expect("a spare line");
                 let mut page = &self.pages[0];
                 if !self.lines_of(page).await.contains(&line) {
                     page = &self.pages[1];
                 }
+                let name = format!("{}.org", page.id());
+                let lines = self.lines_of(page).await;
                 // `delete_line_from_file` waits for the answers that are held
                 // here.
-                let files = self.app.vault_file_contents().await;
-                let name = format!("{}.org", page.id());
-                let (_, text) = files
-                    .iter()
-                    .find(|(path, _)| path.ends_with(&name))
-                    .expect("the page has a file");
-                let (without, _) = holon_orgmode::subtree::cut_subtree(text, line.id())
+                let read = async {
+                    loop {
+                        let files = self.app.vault_file_contents().await;
+                        let (_, text) = files
+                            .into_iter()
+                            .find(|(path, _)| path.ends_with(&name))
+                            .expect("the page has a file");
+                        if !reads_all || lines.iter().all(|line| text.contains(line.id())) {
+                            return text;
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                };
+                let text = tokio::time::timeout(LIMIT, read)
+                    .await
+                    .unwrap_or_else(|_| panic!("{name} lacks a line after {LIMIT:?}"));
+                let (without, _) = holon_orgmode::subtree::cut_subtree(&text, line.id())
                     .expect("the file holds the line");
                 self.app.save_vault_file(&name, &without).await;
-                assert!(self.block(&line).await.is_none(), "the file takes {line}");
-                self.deleted.push(line);
+                if self.block(&line).await.is_none() {
+                    self.deleted.push(line);
+                } else {
+                    assert!(!reads_all, "the file takes {line}");
+                    let told = self.app.degraded_bus().expect("a bus").current();
+                    assert!(
+                        told.iter().any(|c| matches!(
+                            &c.reason,
+                            ConditionKind::FileSync(notice)
+                                if notice.kind == FileSyncKind::LinesStay
+                                    && notice.detail.headline.contains(page.id())
+                        )),
+                        "{line} is back and no notice says so: {told:?}"
+                    );
+                }
             }
             (AgentMove(which), _) => {
                 let Some(line) = self.spare_line(which).await else {
@@ -682,7 +713,16 @@ fn a_person_whose_line_an_agent_deletes_goes_to_the_new_line() {
 
 #[test]
 fn a_person_whose_line_goes_from_the_file_goes_to_the_new_line() {
-    fixed(&[ENTER, Click(3), FileDelete, Answer(0)]);
+    let delete = FileDelete { reads_all: true };
+    fixed(&[ENTER, Click(3), delete, Answer(0)]);
+}
+
+/// The save meets Holon's write of the new line: the person's line is gone, or
+/// it is back, a notice says so, and the person is still in it.
+#[test]
+fn a_person_whose_line_goes_from_the_file_beside_the_write_of_enter_is_told_if_it_is_back() {
+    let delete = FileDelete { reads_all: false };
+    fixed(&[ENTER, Click(3), delete, Answer(0)]);
 }
 
 /// The line is still there, only on another page.

@@ -1080,21 +1080,39 @@ fn the_recorder_reads_each_step_once() {
     );
 }
 
-/// Enter at the end of g-one once or twice, and perhaps a click on another
-/// block, all while the session answers nothing. Once it answers, the caret is
-/// where the person went, and typed text goes there.
+/// What the person does between Enter and its answer.
+#[derive(Clone, Copy, Debug)]
+enum Meanwhile {
+    Stay,
+    Click(&'static str),
+    /// The window ends, and the next one opens before the answer.
+    NextWindow,
+    /// The window ends, and the answer comes while no window exists.
+    NoWindow,
+}
+
+/// Enter at the end of g-one once or twice, and then a [`Meanwhile`], all
+/// while the session answers nothing. Once it answers, the caret is where the
+/// person went, and typed text goes there. A next window gets no caret from
+/// the answer.
 ///
-/// Not drawn: these are all states of one window; `late_answer.rs` draws the
-/// moves without a window.
+/// Not drawn: these are all the states; `late_answer.rs` draws the moves
+/// without a window.
 #[test]
 fn a_late_answer_to_enter_leaves_the_caret_where_the_person_went() {
     let mut wrong = Vec::new();
     for enters in [1, 2] {
-        for click in [None, Some("block:g-two"), Some("block:g-three")] {
-            let shown = enter_before_the_answer(enters, click);
-            eprintln!("rig G: {enters} Enter, then click {click:?}: {shown:?}");
+        for then in [
+            Meanwhile::Stay,
+            Meanwhile::Click("block:g-two"),
+            Meanwhile::Click("block:g-three"),
+            Meanwhile::NextWindow,
+            Meanwhile::NoWindow,
+        ] {
+            let shown = enter_before_the_answer(enters, then);
+            eprintln!("rig G: {enters} Enter, then {then:?}: {shown:?}");
             if let Err(e) = shown {
-                wrong.push(format!("{enters} Enter, then click {click:?}: {e}"));
+                wrong.push(format!("{enters} Enter, then {then:?}: {e}"));
             }
         }
     }
@@ -1106,7 +1124,7 @@ fn a_late_answer_to_enter_leaves_the_caret_where_the_person_went() {
     );
 }
 
-fn enter_before_the_answer(enters: usize, click: Option<&str>) -> Result<(), String> {
+fn enter_before_the_answer(enters: usize, then: Meanwhile) -> Result<(), String> {
     use holon_frontend::reactive::BuilderServices;
     const WORD: &str = "zebra";
     let slot = Box::leak(Box::new(SessionSlot::new(process_start().clone())));
@@ -1119,6 +1137,7 @@ fn enter_before_the_answer(enters: usize, click: Option<&str>) -> Result<(), Str
     open_editor(&mut app, &running, start, &mut None, &mut Draws::default());
     key(&mut app, &running, "end", &[]);
     let before = ids(&store_order(&running));
+    let errors = running.session.error_tracker().errors();
 
     let held = hold_tokio_workers_until_released(&running.rt_handle);
     let send_and_wait = |app: &mut TestApp, event, done: &dyn Fn() -> bool| {
@@ -1143,30 +1162,68 @@ fn enter_before_the_answer(enters: usize, click: Option<&str>) -> Result<(), Str
         };
         send_and_wait(&mut app, enter, &|| journal.pending().len() == n);
     }
-    if let Some(block) = click {
-        let click = InteractionEvent::MouseClick {
-            position: block_center(&running, block).expect("the block is on screen"),
-            button: "left".into(),
-            modifiers: vec![],
-        };
-        let caret_is_there = || {
-            running
-                .engine
-                .focused_block()
-                .is_some_and(|b| b.as_str() == block)
-        };
-        send_and_wait(&mut app, click, &caret_is_there);
+    let answered =
+        || journal.pending().is_empty() && store_order(&running).len() == before.len() + enters;
+    match then {
+        Meanwhile::Stay => drop(held),
+        Meanwhile::Click(block) => {
+            let click = InteractionEvent::MouseClick {
+                position: block_center(&running, block).expect("the block is on screen"),
+                button: "left".into(),
+                modifiers: vec![],
+            };
+            let caret_is_there = || {
+                running
+                    .engine
+                    .focused_block()
+                    .is_some_and(|b| b.as_str() == block)
+            };
+            send_and_wait(&mut app, click, &caret_is_there);
+            drop(held);
+        }
+        Meanwhile::NextWindow => {
+            end(app, EndAfter::Key, &running);
+            app = open(&running);
+            assert_eq!(journal.pending().len(), enters, "no Enter has its answer");
+            drop(held);
+        }
+        Meanwhile::NoWindow => {
+            end(app, EndAfter::Key, &running);
+            drop(held);
+            assert!(
+                wait_without_window(answered),
+                "every Enter has its answer, without a window"
+            );
+            app = open(&running);
+        }
     }
-    drop(held);
 
-    wait_for(&mut app, &running, "every Enter has its answer", || {
-        journal.pending().is_empty() && store_order(&running).len() == before.len() + enters
-    });
+    wait_for(&mut app, &running, "every Enter has its answer", answered);
     let after = ids(&store_order(&running));
-    let place = match click {
-        Some(block) => block.to_string(),
+    let place = match then {
         // Each Enter puts its new line directly below g-one.
-        None => after[after.iter().position(|id| id == start).expect("g-one") + 1].clone(),
+        Meanwhile::Stay => {
+            after[after.iter().position(|id| id == start).expect("g-one") + 1].clone()
+        }
+        Meanwhile::Click(block) => block.to_string(),
+        Meanwhile::NextWindow | Meanwhile::NoWindow => {
+            wait_for(
+                &mut app,
+                &running,
+                "the next window shows the lines",
+                || after.iter().all(|b| block_center(&running, b).is_some()),
+            );
+            if let Some(caret) = running.engine.focused_block() {
+                end(app, EndAfter::Rest, &running);
+                return Err(format!(
+                    "the answer puts the caret of the next window into {caret}"
+                ));
+            }
+            editor_is_open(&mut app, &running, false);
+            let place = "block:g-two";
+            open_editor(&mut app, &running, place, &mut None, &mut Draws::default());
+            place.to_string()
+        }
     };
     let edits = poll_until(HANG_DEADLINE.at_most(Duration::from_secs(5)), || {
         pump(&mut app, &running.rt_handle);
@@ -1189,11 +1246,12 @@ fn enter_before_the_answer(enters: usize, click: Option<&str>) -> Result<(), Str
         .map(|(id, _)| id)
         .collect();
     end(app, EndAfter::Rest, &running);
-    if edits && typed.handled && holds == [place.clone()] {
+    let errors = running.session.error_tracker().errors() - errors;
+    if edits && typed.handled && holds == [place.clone()] && errors == 0 {
         return Ok(());
     }
     Err(format!(
         "the person is in {place}, its editor is open: {edits}, the caret is in {caret:?}, the \
-         word stands in {holds:?}"
+         word stands in {holds:?}, {errors} operations failed"
     ))
 }
