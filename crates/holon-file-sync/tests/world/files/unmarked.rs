@@ -638,14 +638,27 @@ fn files_a_moved_line_leaves_the_old_file_when_the_new_one_went_and_is_back() {
         }
         case.then(&mut files, 1);
         let trace = |files: &Files| files.trace.join("\n");
-        files
-            .rest()
-            .map_err(|why| format!("{why:?}\n{}", trace(&files)))?;
+        // The judge does not know a file that is back with a refused text.
+        let later = if case.hidden == Hidden::Refused {
+            files.pass(REST);
+            let from = files.trace.len();
+            files.pass(REST);
+            count(&files.trace[from..], "-> ")
+        } else {
+            let end = files.rest();
+            end.map_err(|why| format!("{why:?}\n{}", trace(&files)))?;
+            0
+        };
         let shown = shown(&files);
         let writes = most_writes(&files.trace, &changes);
-        (shown == homes_after_the_move() && writes <= MOST_WRITES)
+        (shown == homes_after_the_move() && writes <= MOST_WRITES && later == 0)
             .then_some(())
-            .ok_or_else(|| format!("{writes} writes, {shown:?}\n{}", trace(&files)))
+            .ok_or_else(|| {
+                format!(
+                    "{writes} writes, {later} jobs after the rest, {shown:?}\n{}",
+                    trace(&files)
+                )
+            })
     });
 }
 
