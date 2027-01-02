@@ -28,8 +28,13 @@ pub type ListenedTo = std::sync::Arc<dyn Fn(&str) -> Listened + Send + Sync>;
 /// What `DbHandle::rebuild_watch_view` did with one view.
 #[derive(Debug)]
 pub enum ViewRebuild {
-    Dropped,
-    Recreated { sql: String },
+    /// `preloaded`: a pin held the view.
+    Dropped {
+        preloaded: bool,
+    },
+    Recreated {
+        sql: String,
+    },
 }
 
 /// The changes that take a subscriber holding `before` of `relation` to

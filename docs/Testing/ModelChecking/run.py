@@ -647,6 +647,7 @@ VIEW_SWEEP = {
         "NeverUntaken": ("INVARIANT", True, "witness of NoLeak"),
         "NeverOldRelease": ("INVARIANT", True, "witness of NoUnderCount"),
         "NeverWaitForBase": ("INVARIANT", True, "witness of OpenHasView"),
+        "NeverPreloadMade": ("PROPERTY", True, "witness of OpenHasView: a reset drops the preload"),
         "NeverWriteWaits": ("INVARIANT", True, "witness of OneDropPerWrite"),
     },
     # Keep = 0 above: with three views each drop and each fault is reachable. Keep = 1 here,
@@ -664,6 +665,7 @@ VIEW_SWEEP = {
            "epoch": ("NoUnderCount",),
            "deps": ("OpenHasView",),
            "stop": ("OneDropPerWrite",),
+           "forget": ("OpenHasView",),
        }.items()},
 }
 KEYSTROKE = {

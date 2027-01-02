@@ -24,9 +24,9 @@ pub(crate) const KEPT_IDLE_VIEWS: usize = 20;
 
 /// Proof that its holder keeps one materialized view alive.
 ///
-/// `generation` pins the grant to the reset epoch it was issued in: a release
-/// racing a `ResetWatchViews` names a view of a bygone epoch and is discarded
-/// instead of decrementing a freshly created one.
+/// `generation` pins the grant to the view it was issued for: a release that
+/// comes after that view was dropped is discarded instead of decrementing a
+/// view that was made again under the same name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseGrant {
     pub lease_id: u64,
@@ -115,6 +115,7 @@ impl MatviewStats {
             if let ViewState::Live {
                 leases,
                 pinned: is_pinned,
+                ..
             } = state
             {
                 if *leases == 0 && !*is_pinned {
@@ -160,5 +161,10 @@ pub(crate) enum ViewState {
     /// when it completes.
     Creating { waiters: Vec<ViewWaiter> },
     /// The view exists. Without a lease and without a pin it is idle.
-    Live { leases: u32, pinned: bool },
+    Live {
+        leases: u32,
+        pinned: bool,
+        /// The generation of each grant on this view.
+        generation: u64,
+    },
 }

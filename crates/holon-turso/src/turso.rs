@@ -465,7 +465,8 @@ struct ActorState {
     look_for_idle: bool,
     /// The end of the last command that could write.
     last_write: Mono,
-    /// Bumped by `ResetWatchViews`; grants from earlier generations are inert.
+    /// The generation of the next view that is made. Above that of each lease
+    /// whose view was dropped, so those leases are inert.
     generation: u64,
     next_lease_id: u64,
     matview_stats: Arc<MatviewStats>,
@@ -532,7 +533,7 @@ impl ActorState {
     /// Put `view_name` where its leases and its pin say it belongs. An idle
     /// view keeps its place in the order.
     fn sort_idle(&mut self, view_name: &str) {
-        let Some(ViewState::Live { leases, pinned }) = self.views.get(view_name) else {
+        let Some(ViewState::Live { leases, pinned, .. }) = self.views.get(view_name) else {
             unreachable!("only a live view is in use or idle, not '{view_name}'");
         };
         let at = self.idle.iter().position(|name| name == view_name);
@@ -553,21 +554,26 @@ impl ActorState {
         }
     }
 
-    /// The engine dropped `view_name`. A view in use keeps its leases: whoever
-    /// dropped it recreates it.
+    /// The engine dropped `view_name`, so the next caller makes it again,
+    /// whatever held it.
     fn forget_dropped(&mut self, view_name: &str) {
-        if matches!(
-            self.views.get(view_name),
-            Some(ViewState::Live {
-                leases: 0,
-                pinned: false
-            })
+        let Some(ViewState::Live { leases, pinned, .. }) = self.views.get(view_name) else {
+            return;
+        };
+        let leased = *leases > 0;
+        if planted_faults::fault!(
+            "holon-turso::a-dropped-view-in-use-still-counts",
+            false,
+            leased || *pinned
         ) {
-            self.views.remove(view_name);
-            self.idle.retain(|name| name != view_name);
-            self.available_resources
-                .remove(&Resource::schema(view_name.to_string()));
+            return;
         }
+        self.generation += u64::from(leased);
+        self.views.remove(view_name);
+        self.idle.retain(|name| name != view_name);
+        self.available_resources
+            .remove(&Resource::schema(view_name.to_string()));
+        self.publish_matview_stats();
     }
 
     /// When the next idle view may go, if one may.
@@ -3527,6 +3533,7 @@ impl TursoBackend {
                 ViewState::Live {
                     leases: 0,
                     pinned: false,
+                    generation: state.generation,
                 },
             );
             state
@@ -4778,6 +4785,7 @@ impl TursoBackend {
             ViewState::Live {
                 leases: 0,
                 pinned: false,
+                generation: state.generation,
             },
         );
         Self::serve_waiters(state, view_name, waiters);
@@ -4802,12 +4810,18 @@ impl TursoBackend {
     /// caller that is gone has no other holder, so it ends here.
     fn serve_waiters(state: &mut ActorState, view_name: &str, waiters: Vec<ViewWaiter>) {
         for waiter in waiters {
-            let grant = LeaseGrant {
-                lease_id: state.next_lease_id(),
-                generation: state.generation,
-            };
-            let Some(ViewState::Live { leases, pinned }) = state.views.get_mut(view_name) else {
+            let lease_id = state.next_lease_id();
+            let Some(ViewState::Live {
+                leases,
+                pinned,
+                generation,
+            }) = state.views.get_mut(view_name)
+            else {
                 unreachable!("matview '{view_name}' is Live while its waiters are served");
+            };
+            let grant = LeaseGrant {
+                lease_id,
+                generation: *generation,
             };
             match waiter {
                 ViewWaiter::Lease(response) => {
@@ -4837,18 +4851,22 @@ impl TursoBackend {
         lease_id: u64,
         generation: u64,
     ) {
+        let current = match state.views.get(view_name) {
+            Some(ViewState::Live { generation, .. }) => *generation,
+            Some(ViewState::Creating { .. }) | None => state.generation,
+        };
         if planted_faults::fault!(
             "holon-turso::a-release-of-an-older-epoch-counts",
-            generation != state.generation,
+            generation != current,
             false
         ) {
             tracing::debug!(
                 view = %view_name,
                 lease_id,
                 grant_generation = generation,
-                current_generation = state.generation,
+                current_generation = current,
                 "[TursoBackend::Actor] discarding a matview lease release from a bygone \
-                 generation — its view was already dropped by a reset"
+                 generation — its view was already dropped"
             );
             return;
         }
@@ -5001,6 +5019,14 @@ impl TursoBackend {
             ),
         };
 
+        let held_by = match state.views.get(name) {
+            Some(ViewState::Live {
+                leases,
+                pinned,
+                generation,
+            }) => Some((*leases, *pinned, *generation)),
+            Some(ViewState::Creating { .. }) | None => None,
+        };
         let drop_sql = format!("DROP VIEW IF EXISTS {name}");
         Self::note_view_drop(conn, &state.matview_stats, &drop_sql)
             .await
@@ -5018,7 +5044,11 @@ impl TursoBackend {
             let sql = match (listened(name), listened_before) {
                 (Listened::Listened { sql: Some(sql) }, _)
                 | (Listened::Unlistened, Listened::Listened { sql: Some(sql) }) => sql,
-                (Listened::Unlistened, Listened::Unlistened) => return Ok(ViewRebuild::Dropped),
+                (Listened::Unlistened, Listened::Unlistened) => {
+                    return Ok(ViewRebuild::Dropped {
+                        preloaded: held_by.is_some_and(|(_, pinned, _)| pinned),
+                    });
+                }
                 _ => {
                     return Err(StorageError::DatabaseError(
                         "dropped, but it has live subscribers and no recorded SQL to recreate it \
@@ -5039,6 +5069,25 @@ impl TursoBackend {
                         &e,
                     )
                 })?;
+            if let Some((leases, pinned, generation)) = planted_faults::fault!(
+                "holon-turso::a-view-made-again-loses-its-leases",
+                held_by,
+                None
+            ) {
+                state.views.insert(
+                    name.to_string(),
+                    ViewState::Live {
+                        leases,
+                        pinned,
+                        generation,
+                    },
+                );
+                state
+                    .available_resources
+                    .insert(Resource::schema(name.to_string()));
+                state.sort_idle(name);
+                state.publish_matview_stats();
+            }
 
             let Some(before) = held else {
                 return Ok(ViewRebuild::Recreated { sql });

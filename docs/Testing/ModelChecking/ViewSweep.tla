@@ -14,12 +14,14 @@
 (*   "deps"    - a view that another view stands on, or waits for, is in   *)
 (*               use                                                       *)
 (*   "stop"    - no drop starts while a write is new                       *)
+(*   "forget"  - the actor forgets a view that the reset drops, whatever   *)
+(*               holds it, a pin too                                       *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Off, Views, Pages, Preload, Dep, Keep, MaxWrites, MaxGen
 
-ASSUME /\ Off \subseteq {"leases", "untaken", "epoch", "deps", "stop"}
+ASSUME /\ Off \subseteq {"leases", "untaken", "epoch", "deps", "stop", "forget"}
        /\ Views \subseteq Nat
        /\ Preload \subseteq Views
        /\ Dep \in [Views -> Views \cup {0}]
@@ -34,17 +36,18 @@ VARIABLES
     exists,   \* the view is in the database file
     leases,   \* the actor's lease count of each view
     creating, \* the askers parked on a view that waits for the view it stands on
+    pinned,   \* the views the actor holds as live without a lease
     idle,     \* views without a lease and without a pin, oldest first
     q,        \* the actor's queue: acquire, release and write commands
-    gen,      \* the epoch of the actor; a reset starts a new one
+    gen,      \* the epoch of each view; a reset that drops it starts a new one
     pc,       \* each page: "closed", "asking", "gone", "answered", "open"
-    view,     \* the view each page asks for or holds
+    view,     \* the view each page asks for or holds, None for a closed or gone one
     dropping, \* the view the actor drops right now, None for none
     fresh,    \* a write came and 2 seconds of quiet have not passed yet
     writes,   \* writes so far
     waits     \* drops that the newest write waited for
 
-vars == <<exists, leases, creating, idle, q, gen, pc, view, dropping, fresh, writes, waits>>
+vars == <<exists, leases, creating, pinned, idle, q, gen, pc, view, dropping, fresh, writes, waits>>
 
 Msg(k, p, v, g) == [k |-> k, p |-> p, v |-> v, g |-> g]
 NoPage == "none"
@@ -61,11 +64,11 @@ IdleNow == {v \in Views : InIdle(v) /\ ~HasUser(v)}
 StandsOn(v) == {w \in Views : Dep[w] = v /\ exists[w]}
 Busy == dropping # None
 
-\* The releases of the pages of S, with the epoch now, in some order.
+\* The releases of the pages of S, with the epoch of their view, in some order.
 RECURSIVE Releases(_)
 Releases(S) == IF S = {} THEN <<>>
                ELSE LET p == CHOOSE x \in S : TRUE
-                    IN <<Msg("release", p, view[p], gen)>> \o Releases(S \ {p})
+                    IN <<Msg("release", p, view[p], gen[view[p]])>> \o Releases(S \ {p})
 
 Init ==
     /\ exists \in [Views -> BOOLEAN]
@@ -73,11 +76,12 @@ Init ==
     /\ \A w \in Views : exists[w] /\ Dep[w] # 0 => exists[Dep[w]]
     /\ leases = [v \in Views |-> 0]
     /\ creating = [v \in Views |-> {}]
+    /\ pinned = Preload
     /\ idle = Sorted({v \in Views : exists[v] /\ v \notin Preload})
     /\ q = <<>>
-    /\ gen = 0
+    /\ gen = [v \in Views |-> 0]
     /\ pc = [p \in Pages |-> "closed"]
-    /\ view \in [Pages -> Views]
+    /\ view = [p \in Pages |-> None]
     /\ dropping = None
     /\ fresh = FALSE
     /\ writes = 0
@@ -90,7 +94,7 @@ Ask(p) ==
         /\ view' = [view EXCEPT ![p] = v]
         /\ q' = Append(q, Msg("acquire", p, v, 0))
     /\ pc' = [pc EXCEPT ![p] = "asking"]
-    /\ UNCHANGED <<exists, leases, creating, idle, gen, dropping, fresh, writes, waits>>
+    /\ UNCHANGED <<exists, leases, creating, pinned, idle, gen, dropping, fresh, writes, waits>>
 
 \* Models: crates/holon-turso/src/turso.rs:LeaseReply::drop (the asker goes;
 \* an answer that came and was not read gives its lease back).
@@ -100,21 +104,23 @@ Leave(p) ==
        /\ UNCHANGED q
     \/ /\ pc[p] = "answered"
        /\ pc' = [pc EXCEPT ![p] = "closed"]
-       /\ q' = IF On("untaken") THEN Append(q, Msg("release", p, view[p], gen)) ELSE q
-    /\ UNCHANGED <<exists, leases, creating, idle, gen, view, dropping, fresh, writes, waits>>
+       /\ q' = IF On("untaken") THEN Append(q, Msg("release", p, view[p], gen[view[p]])) ELSE q
+    /\ view' = [view EXCEPT ![p] = None]
+    /\ UNCHANGED <<exists, leases, creating, pinned, idle, gen, dropping, fresh, writes, waits>>
 
 \* The page reads its answer and listens.
 Take(p) ==
     /\ pc[p] = "answered"
     /\ pc' = [pc EXCEPT ![p] = "open"]
-    /\ UNCHANGED <<exists, leases, creating, idle, q, gen, view, dropping, fresh, writes, waits>>
+    /\ UNCHANGED <<exists, leases, creating, pinned, idle, q, gen, view, dropping, fresh, writes, waits>>
 
 \* Models: crates/holon-turso/src/turso.rs:release_view_lease (the stream ends).
 Close(p) ==
     /\ pc[p] = "open"
     /\ pc' = [pc EXCEPT ![p] = "closed"]
-    /\ q' = Append(q, Msg("release", p, view[p], gen))
-    /\ UNCHANGED <<exists, leases, creating, idle, gen, view, dropping, fresh, writes, waits>>
+    /\ q' = Append(q, Msg("release", p, view[p], gen[view[p]]))
+    /\ view' = [view EXCEPT ![p] = None]
+    /\ UNCHANGED <<exists, leases, creating, pinned, idle, gen, dropping, fresh, writes, waits>>
 
 \* Models: crates/holon-turso/src/turso.rs:DbHandle::execute
 Key ==
@@ -123,14 +129,14 @@ Key ==
     /\ q' = Append(q, Msg("write", NoPage, 0, 0))
     /\ fresh' = TRUE
     /\ waits' = 0
-    /\ UNCHANGED <<exists, leases, creating, idle, gen, pc, view, dropping>>
+    /\ UNCHANGED <<exists, leases, creating, pinned, idle, gen, pc, view, dropping>>
 
 \* Modelling choice: 2 seconds without a write pass once the last write is done.
 Quiet ==
     /\ fresh
     /\ \A i \in 1..Len(q) : q[i].k # "write"
     /\ fresh' = FALSE
-    /\ UNCHANGED <<exists, leases, creating, idle, q, gen, pc, view, dropping, writes, waits>>
+    /\ UNCHANGED <<exists, leases, creating, pinned, idle, q, gen, pc, view, dropping, writes, waits>>
 
 \* The answers to the askers Ps of view v, now made: those still there take a
 \* lease; a gone asker takes one only with the rule "untaken" off.
@@ -141,7 +147,7 @@ Answered(Ps, v) ==
                                  THEN IF pc[p] = "asking" THEN "answered" ELSE "closed"
                                  ELSE pc[p]]
        /\ idle' = IF took # {} THEN Without(idle, {v})
-                  ELSE IF leases[v] = 0 /\ ~InIdle(v) /\ v \notin Preload
+                  ELSE IF leases[v] = 0 /\ ~InIdle(v) /\ v \notin pinned
                        THEN Append(idle, v) ELSE idle
 
 \* Models: crates/holon-turso/src/turso.rs:handle_view_waiter
@@ -149,13 +155,13 @@ Acquire ==
     /\ ~Busy /\ q # <<>> /\ Head(q).k = "acquire"
     /\ LET p == Head(q).p
            v == Head(q).v
-           ready == exists[v] \/ Dep[v] = 0 \/ exists[Dep[v]]
+           ready == exists[v] \/ v \in pinned \/ Dep[v] = 0 \/ exists[Dep[v]]
        IN IF ready
-          THEN /\ exists' = [exists EXCEPT ![v] = TRUE]
+          THEN /\ exists' = [exists EXCEPT ![v] = @ \/ v \notin pinned]
                /\ Answered({p}, v)
-               /\ UNCHANGED creating
+               /\ UNCHANGED <<creating, pinned>>
           ELSE /\ creating' = [creating EXCEPT ![v] = @ \cup {p}]
-               /\ UNCHANGED <<exists, leases, idle, pc>>
+               /\ UNCHANGED <<exists, leases, pinned, idle, pc>>
     /\ q' = Tail(q)
     /\ UNCHANGED <<gen, view, dropping, fresh, writes, waits>>
 
@@ -166,28 +172,28 @@ Made(v) ==
     /\ exists' = [exists EXCEPT ![v] = TRUE]
     /\ Answered(creating[v], v)
     /\ creating' = [creating EXCEPT ![v] = {}]
-    /\ UNCHANGED <<q, gen, view, dropping, fresh, writes, waits>>
+    /\ UNCHANGED <<pinned, q, gen, view, dropping, fresh, writes, waits>>
 
 \* Models: crates/holon-turso/src/turso.rs:handle_release_view_lease
 Release ==
     /\ ~Busy /\ q # <<>> /\ Head(q).k = "release"
     /\ LET v == Head(q).v
-           counts == (Head(q).g = gen \/ ~On("epoch")) /\ leases[v] > 0
+           counts == (Head(q).g = gen[v] \/ ~On("epoch")) /\ leases[v] > 0
        IN /\ leases' = IF counts THEN [leases EXCEPT ![v] = @ - 1] ELSE leases
-          /\ idle' = IF counts /\ leases[v] = 1 /\ v \notin Preload
+          /\ idle' = IF counts /\ leases[v] = 1 /\ v \notin pinned
                      THEN Append(idle, v) ELSE idle
     /\ q' = Tail(q)
-    /\ UNCHANGED <<exists, creating, gen, pc, view, dropping, fresh, writes, waits>>
+    /\ UNCHANGED <<exists, creating, pinned, gen, pc, view, dropping, fresh, writes, waits>>
 
 Write ==
     /\ ~Busy /\ q # <<>> /\ Head(q).k = "write"
     /\ q' = Tail(q)
-    /\ UNCHANGED <<exists, leases, creating, idle, gen, pc, view, dropping, fresh, writes, waits>>
+    /\ UNCHANGED <<exists, leases, creating, pinned, idle, gen, pc, view, dropping, fresh, writes, waits>>
 
 \* The views the drop may pick.
 Candidates ==
     IF On("leases") THEN IdleNow
-    ELSE {v \in Views : exists[v] /\ v \notin Preload /\ ~HasUser(v)}
+    ELSE {v \in Views : exists[v] /\ v \notin pinned /\ ~HasUser(v)}
 Oldest(S) == CHOOSE v \in S : \E i \in 1..Len(idle) :
                  idle[i] = v /\ \A j \in 1..(i - 1) : idle[j] \notin S
 
@@ -198,7 +204,7 @@ SweepStart ==
     /\ Cardinality(Candidates) > Keep
     /\ IF On("leases") THEN dropping' = Oldest(Candidates)
        ELSE \E v \in Candidates : dropping' = v
-    /\ UNCHANGED <<exists, leases, creating, idle, q, gen, pc, view, fresh, writes, waits>>
+    /\ UNCHANGED <<exists, leases, creating, pinned, idle, q, gen, pc, view, fresh, writes, waits>>
 
 \* Models: crates/holon-turso/src/turso.rs:reap_view (the DROP of the view and
 \* of every view that stands on it).
@@ -210,48 +216,57 @@ SweepEnd ==
        /\ idle' = Without(idle, gone)
     /\ dropping' = None
     /\ waits' = IF \E i \in 1..Len(q) : q[i].k = "write" THEN waits + 1 ELSE waits
-    /\ UNCHANGED <<creating, q, gen, pc, view, fresh, writes>>
+    /\ UNCHANGED <<creating, pinned, q, gen, pc, view, fresh, writes>>
 
-\* Models: crates/holon-turso/src/turso.rs:handle_reset_watch_views
-\* Modelling choice: the reset keeps the pinned views and ends every stream;
-\* the ended streams send their releases with the old epoch.
-Reset ==
-    /\ ~Busy /\ gen < MaxGen /\ \A v \in Views : creating[v] = {}
-    /\ LET held == {p \in Pages : pc[p] \in {"answered", "open"}}
+\* Models: crates/holon-turso/src/turso.rs:handle_rebuild_watch_view (the reset
+\* takes each view in a step of its own; the engine refuses one that another
+\* view stands on).
+\* Modelling choice: a view that is made again in the same step is no step here.
+\* This one drops: nobody listens, or the CREATE fails. Its pages ask again, and
+\* their old leases come back with the old epoch.
+\* Modelling choice: MaxGen bounds the views that are dropped between two starts.
+Reset(v) ==
+    /\ ~Busy /\ exists[v] /\ StandsOn(v) = {} /\ Cardinality({w \in Views : gen[w] > 0}) < MaxGen
+    /\ LET held == {p \in Pages : pc[p] \in {"answered", "open"} /\ view[p] = v}
        IN /\ q' = q \o Releases(held)
           /\ pc' = [p \in Pages |-> IF p \in held THEN "closed" ELSE pc[p]]
-    /\ exists' = [v \in Views |-> exists[v] /\ v \in Preload]
-    /\ leases' = [v \in Views |-> 0]
-    /\ idle' = <<>>
-    /\ gen' = gen + 1
-    /\ UNCHANGED <<creating, view, dropping, fresh, writes, waits>>
+          /\ view' = [p \in Pages |-> IF p \in held THEN None ELSE view[p]]
+    /\ exists' = [exists EXCEPT ![v] = FALSE]
+    /\ leases' = [leases EXCEPT ![v] = 0]
+    /\ pinned' = IF On("forget") THEN pinned \ {v} ELSE pinned
+    /\ idle' = Without(idle, {v})
+    /\ gen' = [gen EXCEPT ![v] = @ + 1]
+    /\ UNCHANGED <<creating, dropping, fresh, writes, waits>>
 
 \* Models: crates/holon-turso/src/turso.rs:TursoBackend::new (a start after
 \* a quit or a kill: the file stays, a drop in flight did not happen, the
-\* views without a pin are idle).
+\* preload is made and pinned, the other views are idle).
 Restart ==
+    /\ exists' = [v \in Views |-> exists[v] \/ v \in Preload]
+    /\ pinned' = Preload
     /\ idle' = Sorted({v \in Views : exists[v] /\ v \notin Preload})
     /\ leases' = [v \in Views |-> 0]
     /\ creating' = [v \in Views |-> {}]
     /\ q' = <<>>
-    /\ gen' = 0
+    /\ gen' = [v \in Views |-> 0]
     /\ pc' = [p \in Pages |-> "closed"]
+    /\ view' = [p \in Pages |-> None]
     /\ dropping' = None
     /\ fresh' = FALSE
     /\ waits' = 0
-    /\ UNCHANGED <<exists, view, writes>>
+    /\ UNCHANGED writes
 
 Page(p) == Ask(p) \/ Leave(p) \/ Take(p) \/ Close(p)
 Actor == Acquire \/ Release \/ Write \/ (\E v \in Views : Made(v)) \/ SweepStart \/ SweepEnd
 
-Next == (\E p \in Pages : Page(p)) \/ Actor \/ Key \/ Quiet \/ Reset \/ Restart
+Next == (\E p \in Pages : Page(p)) \/ Actor \/ Key \/ Quiet \/ (\E v \in Views : Reset(v)) \/ Restart
 
 \* Strong fairness of SweepEnd assumes that Holon is not killed inside every
 \* single drop. A drop that itself ends Holon at each start is not covered.
 Spec == Init /\ [][Next]_vars /\ WF_vars(Actor) /\ SF_vars(SweepEnd) /\ WF_vars(Quiet)
 
 Holders(v) == Cardinality({p \in Pages : pc[p] \in {"answered", "open"} /\ view[p] = v})
-Pending(v) == Cardinality({i \in 1..Len(q) : q[i].k = "release" /\ q[i].v = v /\ q[i].g = gen})
+Pending(v) == Cardinality({i \in 1..Len(q) : q[i].k = "release" /\ q[i].v = v /\ q[i].g = gen[v]})
 
 \* An open page never loses its view.
 OpenHasView == \A p \in Pages : pc[p] \in {"answered", "open"} => exists[view[p]]
@@ -268,9 +283,11 @@ AtRestFew == <>[](~fresh /\ q = <<>> /\ \A p \in Pages : pc[p] \in {"closed", "o
 \* Witnesses: each must be violated, so that the properties above are not empty.
 NeverDropBesideOpen == ~(Busy /\ \E p \in Pages : pc[p] = "open")
 NeverUntaken == ~\E p \in Pages : pc[p] = "gone"
-NeverOldRelease == ~\E i \in 1..Len(q) : q[i].k = "release" /\ q[i].g < gen
+NeverOldRelease == ~\E i \in 1..Len(q) : q[i].k = "release" /\ q[i].g < gen[q[i].v]
 NeverWaitForBase == \A v \in Views : creating[v] = {}
 NeverWriteWaits == waits = 0
+\* A reset dropped the preload, and the first page that asks makes it again.
+NeverPreloadMade == [][~(Acquire /\ \E v \in Preload : ~exists[v] /\ exists'[v])]_vars
 \* Needs Keep > 0: the last page of a view goes, and the clean-up leaves the view.
 NeverKeptIdle == [][~(Release /\ idle' # idle /\ Cardinality(IdleNow') \in 1..Keep)]_vars
 =============================================================================

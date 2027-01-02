@@ -726,7 +726,8 @@ fn counters_follow_every_answer(rounds: &[Vec<Op>], drawn: &mut Drawn) {
         let (db, clock) = booted().await;
         let mut model = Model::default();
         let mut waiting: BTreeMap<usize, (Op, Caller)> = BTreeMap::new();
-        let mut held: Vec<(View, LeaseGrant)> = Vec::new();
+        // Each with the generation of the model in which it was answered.
+        let mut held: Vec<(View, LeaseGrant, u64)> = Vec::new();
         let mut unread: Vec<Unread> = Vec::new();
         let mut callers = 0usize..;
 
@@ -744,8 +745,8 @@ fn counters_follow_every_answer(rounds: &[Vec<Op>], drawn: &mut Drawn) {
             for op in after_fill {
                 match *op {
                     Op::Release(index) if !held.is_empty() => {
-                        let (view, grant) = held.remove(index % held.len());
-                        model.release(view, grant.generation);
+                        let (view, grant, generation) = held.remove(index % held.len());
+                        model.release(view, generation);
                         back.push(Back::Grant(view, grant));
                         drawn.given_back_into_a_full_queue += 1;
                     }
@@ -763,9 +764,9 @@ fn counters_follow_every_answer(rounds: &[Vec<Op>], drawn: &mut Drawn) {
                 match *op {
                     Op::Release(index) => {
                         if !held.is_empty() {
-                            let (view, grant) = held.remove(index % held.len());
+                            let (view, grant, generation) = held.remove(index % held.len());
                             db.release_view_lease(view.name(), grant);
-                            model.release(view, grant.generation);
+                            model.release(view, generation);
                         }
                         continue;
                     }
@@ -846,7 +847,8 @@ fn counters_follow_every_answer(rounds: &[Vec<Op>], drawn: &mut Drawn) {
                 }
                 answers.insert(id, (answer.is_ok(), stats));
                 // ALLOW(ok): printed above, and a failure is in `answers`.
-                held.extend(answer.ok().flatten());
+                let granted = answer.ok().flatten();
+                held.extend(granted.map(|(view, grant)| (view, grant, model.generation_of[&id])));
             }
 
             let at = format!("round {round} of {rounds:?}");

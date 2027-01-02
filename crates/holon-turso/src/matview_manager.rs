@@ -1221,6 +1221,7 @@ impl MatviewManager {
         });
 
         let mut recreated = Vec::new();
+        let mut preloaded = Vec::new();
         let mut failures = Vec::new();
         for name in &names {
             match self
@@ -1228,7 +1229,8 @@ impl MatviewManager {
                 .rebuild_watch_view(name, listened.clone())
                 .await
             {
-                Ok(ViewRebuild::Dropped) => {}
+                Ok(ViewRebuild::Dropped { preloaded: false }) => {}
+                Ok(ViewRebuild::Dropped { preloaded: true }) => preloaded.push(name.as_str()),
                 Ok(ViewRebuild::Recreated { sql }) => {
                     recreated.push(name.clone());
                     let rebuilt_at = self.db_handle.drop_log_len();
@@ -1238,10 +1240,13 @@ impl MatviewManager {
             }
         }
         tracing::info!(
-            "[MatviewManager] Dropped {} watch views and recreated {} for their live subscribers",
+            "[MatviewManager] Dropped {} watch views and recreated {} for their live subscribers; \
+             {} preloaded views are made again at their first opening",
             names.len(),
-            recreated.len()
+            recreated.len(),
+            preloaded.len()
         );
+        tracing::debug!("[MatviewManager] Preloaded views to be made again: {preloaded:?}");
         anyhow::ensure!(
             failures.is_empty(),
             "{} watch view(s) could not be rebuilt: {}. Rebuilt: [{}]",

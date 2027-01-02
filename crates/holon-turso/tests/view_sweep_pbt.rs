@@ -33,7 +33,10 @@ const QUERIES: usize = 27;
 /// before each other watch view, so it is the oldest idle one at a start.
 const REFUSED: &str = "watch_view_0-refused";
 const REFUSAL: &str = "the database refused to drop an idle view";
-const PRELOAD_SQL: &str = "SELECT id FROM items";
+const PRELOAD_SQL: &str = "SELECT id, content FROM items";
+/// The query of the preload, after the plain ones and the reader of the base
+/// view.
+const PRELOAD: usize = QUERIES;
 const WAIT: Duration = Duration::from_secs(20);
 /// The clean-up dropped nothing for this long.
 const STANDSTILL: Duration = Duration::from_secs(5);
@@ -44,7 +47,9 @@ fn plain_sql(q: usize) -> String {
 
 /// The last query reads the view of the first one.
 fn sql(q: usize) -> String {
-    if q == QUERIES - 1 {
+    if q == PRELOAD {
+        PRELOAD_SQL.to_string()
+    } else if q == QUERIES - 1 {
         format!(
             "SELECT id, content FROM {}",
             MatviewManager::compute_view_name(&plain_sql(0))
@@ -58,7 +63,7 @@ fn expected(items: &BTreeMap<String, String>, q: usize) -> BTreeMap<String, Stri
     let needle = if q == QUERIES - 1 { 0 } else { q }.to_string();
     items
         .iter()
-        .filter(|(_, content)| content.contains(&needle))
+        .filter(|(_, content)| q == PRELOAD || content.contains(&needle))
         .map(|(id, content)| (id.clone(), content.clone()))
         .collect()
 }
@@ -82,14 +87,19 @@ enum Op {
     QuitWithRefused,
     /// Somebody else makes a view over the base view, past the actor's leases.
     ReadFromOutside,
+    /// The reset of the app.
+    Reset,
+    /// A page asks for its view, the reset comes before it listens, and the
+    /// page opens all the same. The lease from before the reset goes last.
+    ResetBeforeListening(usize),
 }
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (0..QUERIES).prop_map(Op::Open),
+        4 => (0..=PRELOAD).prop_map(Op::Open),
         3 => (0usize..8).prop_map(Op::Close),
         4 => (0..QUERIES, 1..=QUERIES).prop_map(|(from, n)| Op::Visit(from, n)),
-        2 => (0..QUERIES).prop_map(Op::Want),
+        2 => (0..=PRELOAD).prop_map(Op::Want),
         3 => ((0usize..4), "[0-5]{1,3}").prop_map(|(id, c)| Op::Write(id, c)),
         1 => (0usize..4).prop_map(Op::Delete),
         2 => (1usize..6).prop_map(Op::Type),
@@ -97,6 +107,8 @@ fn op() -> impl Strategy<Value = Op> {
         2 => (0u64..60).prop_map(Op::Quit),
         1 => Just(Op::QuitWithRefused),
         1 => Just(Op::ReadFromOutside),
+        2 => Just(Op::Reset),
+        1 => (0..=PRELOAD).prop_map(Op::ResetBeforeListening),
     ]
 }
 
@@ -127,6 +139,9 @@ struct Drawn {
     /// Two looks at the file, with more idle views than may stay, that both
     /// ended before the quiet time after a write was over.
     looks_beside_typing: usize,
+    reset_beside_an_open_page: usize,
+    /// The preload opened after a reset dropped it.
+    preload_made_again: usize,
 }
 
 /// The log of the clean-up.
@@ -147,10 +162,19 @@ impl std::io::Write for Log {
 impl Log {
     /// The lines that tell a refused drop.
     fn refusals(&self) -> Vec<String> {
+        self.lines_with(REFUSAL)
+    }
+
+    /// The lines that tell a reset.
+    fn resets(&self) -> Vec<String> {
+        self.lines_with("for their live subscribers")
+    }
+
+    fn lines_with(&self, what: &str) -> Vec<String> {
         String::from_utf8(self.0.lock().expect("log").clone())
             .expect("utf-8 log")
             .lines()
-            .filter(|line| line.contains(REFUSAL))
+            .filter(|line| line.contains(what))
             .map(str::to_string)
             .collect()
     }
@@ -177,6 +201,12 @@ impl Page {
             .acquire_view_lease(&MatviewManager::compute_view_name(&sql(q)), &sql(q))
             .await
             .unwrap_or_else(|e| panic!("lease query {q}: {e:#}"));
+        // The manager below would make the view itself and hide its absence.
+        let leased = MatviewManager::compute_view_name(&sql(q));
+        assert!(
+            views_in_file(handle).await.contains(&leased),
+            "the view {leased} of query {q} is leased and is not in the file"
+        );
         let (view, stream) = manager
             .ensure_and_subscribe(&sql(q), None)
             .await
@@ -239,6 +269,12 @@ struct Session {
     manager: MatviewManager,
     pages: Vec<Page>,
     preload: String,
+    /// Until a reset drops it, the pin of the start holds the preload.
+    preload_pinned: bool,
+    /// By reset of this session: how many preloaded views it dropped.
+    resets: Vec<usize>,
+    /// The resets told before this session.
+    resets_before: usize,
     /// The views given back in this session, newest first.
     closed: Vec<Closed>,
     /// The views of earlier sessions that nobody asked for in this one.
@@ -283,6 +319,7 @@ impl Session {
         let manager = MatviewManager::new(handle.clone(), Arc::new(tokio::sync::Mutex::new(())));
         let preload = MatviewManager::compute_view_name(PRELOAD_SQL);
         let told_before = log.refusals().len();
+        let resets_before = log.resets().len();
         handle
             .ensure_pinned_view(&preload, PRELOAD_SQL)
             .await
@@ -305,6 +342,9 @@ impl Session {
             manager,
             pages: Vec::new(),
             preload,
+            preload_pinned: true,
+            resets: Vec::new(),
+            resets_before,
             closed: Vec::new(),
             left,
             refused,
@@ -329,7 +369,8 @@ impl Session {
     }
 
     fn given_back(&mut self, view: String) {
-        if self.pages.iter().any(|p| p.view == view) {
+        let pinned = self.preload_pinned && view == self.preload;
+        if pinned || self.pages.iter().any(|p| p.view == view) {
             return;
         }
         self.taken(&view);
@@ -381,8 +422,68 @@ impl Session {
         if self.pages.iter().any(|p| p.view == page.view) {
             drawn.second_page_of_a_query += 1;
         }
+        drawn.preload_made_again += usize::from(q == PRELOAD && !self.preload_pinned);
         self.taken(&page.view);
         self.pages.push(page);
+    }
+
+    /// Only the views of open pages stay, and the ones the engine refuses to
+    /// drop: [`REFUSED`] and a base view that another view reads.
+    async fn reset(&mut self, drawn: &mut Drawn) -> Result<(), TestCaseError> {
+        let base_was_read = self.base_is_read(&views_in_file(&self.handle).await);
+        let open: BTreeSet<String> = self.pages.iter().map(|p| p.view.clone()).collect();
+        drawn.reset_beside_an_open_page += usize::from(!open.is_empty());
+        let refused = self.manager.rebuild_watch_views().await.err();
+        let views = views_in_file(&self.handle).await;
+        prop_assert!(
+            open.is_subset(&views),
+            "the reset took {:?} from open pages",
+            open.difference(&views).collect::<Vec<_>>()
+        );
+        let base = base();
+        let others: Vec<&String> = views
+            .difference(&open)
+            .filter(|v| *v != REFUSED && !(**v == base && base_was_read))
+            .collect();
+        prop_assert!(others.is_empty(), "the reset left {others:?}");
+        prop_assert!(
+            refused.is_some() || !self.refused,
+            "the reset does not tell that {REFUSED} stays"
+        );
+        if let Some(e) = refused {
+            prop_assert!(
+                self.refused || base_was_read,
+                "the reset failed without a view that the engine refuses to drop: {e:#}"
+            );
+        }
+        let preload_dropped = self.preload_pinned && !open.contains(&self.preload);
+        self.resets.push(usize::from(preload_dropped));
+        self.preload_pinned &= !preload_dropped;
+        self.closed.retain(|c| views.contains(&c.view));
+        self.left.retain(|v| views.contains(v));
+        Ok(())
+    }
+
+    async fn reset_before_listening(
+        &mut self,
+        q: usize,
+        items: &BTreeMap<String, String>,
+        drawn: &mut Drawn,
+    ) -> Result<(), TestCaseError> {
+        if q == QUERIES - 1 {
+            self.ask(0).await;
+        }
+        let (view, sql) = (MatviewManager::compute_view_name(&sql(q)), sql(q));
+        let lease = self
+            .handle
+            .acquire_view_lease(&view, &sql)
+            .await
+            .expect("lease a view");
+        self.taken(&view);
+        self.reset(drawn).await?;
+        self.open(q, items, drawn).await;
+        self.handle.release_view_lease(&view, lease);
+        Ok(())
     }
 
     fn close(&mut self, n: usize) {
@@ -406,7 +507,10 @@ impl Session {
                 page.view
             );
         }
-        prop_assert!(views.contains(&self.preload), "the preload view is gone");
+        prop_assert!(
+            !self.preload_pinned || views.contains(&self.preload),
+            "the preload view is gone"
+        );
         prop_assert!(
             !self.refused || views.contains(REFUSED),
             "{REFUSED} is gone, so its drop was not refused"
@@ -461,7 +565,7 @@ impl Session {
         }
         Ok(views
             .iter()
-            .filter(|v| **v != self.preload && **v != REFUSED)
+            .filter(|v| !(self.preload_pinned && **v == self.preload) && **v != REFUSED)
             .filter(|v| !(**v == base && base_is_read))
             .filter(|v| self.pages.iter().all(|p| p.view != **v))
             .cloned()
@@ -492,6 +596,15 @@ impl Session {
                 prop_assert!(
                     !refusal_due || self.log.refusals().len() == self.told_before + 1,
                     "nothing tells that {REFUSED} stays"
+                );
+                let told = self.log.resets().split_off(self.resets_before);
+                prop_assert!(
+                    told.len() == self.resets.len()
+                        && told.iter().zip(&self.resets).all(|(line, preloaded)| {
+                            line.contains(&format!("; {preloaded} preloaded views"))
+                        }),
+                    "resets that dropped {:?} preloaded views are told as {told:?}",
+                    self.resets
                 );
                 return Ok(());
             }
@@ -625,6 +738,8 @@ async fn run(ops: Vec<Op>, log: &Log, drawn: &mut Drawn) -> Result<(), TestCaseE
                     .expect("make a view over the base view");
                 session.outside = true;
             }
+            Op::Reset => session.reset(drawn).await?,
+            Op::ResetBeforeListening(q) => session.reset_before_listening(q, &items, drawn).await?,
             Op::QuitWithRefused => {
                 if !session.refused {
                     session
@@ -670,6 +785,42 @@ fn fixed_cases() -> Vec<(&'static str, Vec<Op>)> {
     use Op::*;
     let reader = QUERIES - 1;
     vec![
+        (
+            "the preload opened after a reset, beside an open page",
+            vec![
+                Open(1),
+                Reset,
+                Open(PRELOAD),
+                Write(0, "1".into()),
+                Visit(2, 24),
+                Rest,
+            ],
+        ),
+        (
+            "a lease from before a reset given back after it",
+            vec![
+                ResetBeforeListening(1),
+                Visit(2, 24),
+                Write(0, "1".into()),
+                Rest,
+            ],
+        ),
+        (
+            "two pages of a query, one from before a reset",
+            vec![
+                Open(1),
+                Reset,
+                Open(1),
+                Close(1),
+                Visit(2, 24),
+                Write(0, "1".into()),
+                Rest,
+            ],
+        ),
+        (
+            "a page from before a reset closed after it",
+            vec![Open(1), Reset, Close(0), Visit(2, KEEP), Rest],
+        ),
         ("as many closed as may stay", vec![Visit(1, KEEP)]),
         ("one closed too many", vec![Visit(1, KEEP + 1)]),
         (
@@ -716,7 +867,7 @@ fn at_rest_only_views_in_use_the_last_closed_and_the_preload_stay() {
     let log = Log::default();
     let writer = log.clone();
     let _scope = crate::scoped_tracing::Scope::new(
-        "error",
+        "error,holon_turso::matview_manager=info",
         tracing_subscriber::fmt::layer()
             .with_writer(move || writer.clone())
             .with_ansi(false),
