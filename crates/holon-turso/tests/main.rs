@@ -58,6 +58,7 @@ mod time_functions_matview;
 mod type_table_add_column_under_matview;
 mod unregistered_dependency_fast_fail;
 mod upgrade_rebuilds_views_and_derived;
+mod view_sweep_pbt;
 mod views_of_another_engine_build;
 mod warm_reboot_keeps_matviews;
 mod watch_context_dedup_maintenance;

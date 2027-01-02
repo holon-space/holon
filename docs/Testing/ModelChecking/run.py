@@ -23,7 +23,7 @@ that does not skip first checks that GENERATOR_INPUTS is what the build reads;
 --write-generator-inputs rewrites it from the build.
 
 Each row of the tables (EXPECTED, RED_TEST_ORACLES, RI_ROWS,
-WORK_RUNTIME, INTEGRATION_SUPERVISOR, ADVICE_RULE_WATCH, NET_EXECUTOR, KEYSTROKE) is one property with its expected outcome. The rows of one
+WORK_RUNTIME, INTEGRATION_SUPERVISOR, ADVICE_RULE_WATCH, NET_EXECUTOR, VIEW_SWEEP, KEYSTROKE) is one property with its expected outcome. The rows of one
 config that must hold share one TLC run; a row that must be violated (a witness, a
 known defect) runs alone. TLC stops at the first violation: the other rows of that
 run are reported "not checked", which is a mismatch. Liveness is checked once on
@@ -639,6 +639,33 @@ NET_EXECUTOR = {
         "NoStepBack": ("INVARIANT", True, "teeth: an older answer goes back"),
     },
 }
+VIEW_SWEEP = {
+    "ViewSweep_holds": {
+        "AtRestFew": ("PROPERTY", False, "property"),
+        **{p: ("INVARIANT", False, "property") for p in ("OpenHasView", "NoLeak", "NoUnderCount", "OneDropPerWrite")},
+        "NeverDropBesideOpen": ("INVARIANT", True, "witness of OpenHasView"),
+        "NeverUntaken": ("INVARIANT", True, "witness of NoLeak"),
+        "NeverOldRelease": ("INVARIANT", True, "witness of NoUnderCount"),
+        "NeverWaitForBase": ("INVARIANT", True, "witness of OpenHasView"),
+        "NeverWriteWaits": ("INVARIANT", True, "witness of OneDropPerWrite"),
+    },
+    # Keep = 0 above: with three views each drop and each fault is reachable. Keep = 1 here,
+    # without a preload: a closed view stays, and a second one is dropped.
+    "ViewSweep_keeps": {
+        "AtRestFew": ("PROPERTY", False, "property"),
+        **{p: ("INVARIANT", False, "property") for p in ("OpenHasView", "NoLeak", "NoUnderCount", "OneDropPerWrite")},
+        "NeverKeptIdle": ("PROPERTY", True, "witness of AtRestFew: a closed view stays"),
+        "NeverDropBesideOpen": ("INVARIANT", True, "witness of AtRestFew: a view over the limit is dropped"),
+    },
+    **{f"ViewSweep_no_{rule}": {prop: ("INVARIANT", True, f"teeth: the rule {rule!r} is off") for prop in props}
+       for rule, props in {
+           "leases": ("OpenHasView",),
+           "untaken": ("NoLeak",),
+           "epoch": ("NoUnderCount",),
+           "deps": ("OpenHasView",),
+           "stop": ("OneDropPerWrite",),
+       }.items()},
+}
 KEYSTROKE = {
     "Keystroke_main": keystroke_rows(witnesses=[
         ("NoStaleEcho", "NoLostKeystroke"),
@@ -1141,7 +1168,7 @@ def all_rows() -> list[Row]:
     keystroke = {spec: with_witnesses(spec, r) for spec, r in KEYSTROKE.items()}
     out += [Row(f"{spec}.{prop}", spec, None, kind, (prop,), "violated" if v else "holds", why)
             for spec, props in {**WORK_RUNTIME, **INTEGRATION_SUPERVISOR,
-                                **ADVICE_RULE_WATCH, **NET_EXECUTOR, **keystroke}.items() for prop, (kind, v, why) in props.items()]
+                                **ADVICE_RULE_WATCH, **NET_EXECUTOR, **VIEW_SWEEP, **keystroke}.items() for prop, (kind, v, why) in props.items()]
     keys = [r.key for r in out]
     assert len(keys) == len(set(keys)), sorted(k for k in keys if keys.count(k) > 1)
     return out

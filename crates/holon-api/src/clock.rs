@@ -231,6 +231,9 @@ pub struct Timings {
     pub boot_gate_watchdog: Duration,
     /// A schema statement waits this long for a table or view that it needs.
     pub ddl_dependency_wait: Duration,
+    /// The database drops an idle watch view only after this long without a
+    /// write.
+    pub idle_view_quiet: Duration,
 }
 
 impl Default for Timings {
@@ -241,6 +244,7 @@ impl Default for Timings {
             boot_gate_warn_every: Duration::from_secs(60),
             boot_gate_watchdog: Duration::from_secs(600),
             ddl_dependency_wait: Duration::from_secs(120),
+            idle_view_quiet: Duration::from_secs(2),
         }
     }
 }
