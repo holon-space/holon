@@ -6929,7 +6929,9 @@ mod diff_checkout_race_tests {
             "tags meta edit must produce at least one PendingChange (got none)"
         );
         let mut tid_index = HashMap::new();
-        let (changed, settled) = incremental_block_changes(&raw, &pending, &mut tid_index).unwrap();
+        let (changed, settled) = super::incremental_tests::guarded(&raw, || {
+            incremental_block_changes(&raw, &pending, &mut tid_index)
+        });
         assert!(settled, "incremental pass must settle");
         let b1 = changed
             .get("block:b1")
@@ -7216,7 +7218,9 @@ mod incremental_tests {
             target: p,
         }];
 
-        let (changed, _) = incremental_block_changes(&doc, &pending, &mut tid_index).unwrap();
+        let (changed, _) = guarded(&doc, || {
+            incremental_block_changes(&doc, &pending, &mut tid_index)
+        });
 
         for sid in ["P", "A", "G"] {
             assert!(
@@ -7264,7 +7268,9 @@ mod incremental_tests {
             },
         ];
 
-        let (changed, settled) = incremental_block_changes(&doc, &pending, &mut tid_index).unwrap();
+        let (changed, settled) = guarded(&doc, || {
+            incremental_block_changes(&doc, &pending, &mut tid_index)
+        });
 
         assert!(settled, "all survivors are meta-complete → settled");
         assert!(
@@ -7307,7 +7313,9 @@ mod incremental_tests {
         let mut tid_index: HashMap<loro::TreeID, String> = HashMap::new();
         let pending = vec![PendingChange::Container(cid)];
 
-        let (changed, settled) = incremental_block_changes(&doc, &pending, &mut tid_index).unwrap();
+        let (changed, settled) = guarded(&doc, || {
+            incremental_block_changes(&doc, &pending, &mut tid_index)
+        });
 
         assert!(settled, "the owning node is meta-complete → settled");
         assert!(
@@ -7362,8 +7370,9 @@ mod incremental_tests {
             target: c,
         }];
 
-        let (_changed, settled) =
-            incremental_block_changes(&doc, &pending, &mut tid_index).unwrap();
+        let (_changed, settled) = guarded(&doc, || {
+            incremental_block_changes(&doc, &pending, &mut tid_index)
+        });
 
         assert!(
             !settled,
@@ -7408,7 +7417,9 @@ mod incremental_tests {
             },
         ];
 
-        let (changed, settled) = incremental_block_changes(&doc, &pending, &mut tid_index).unwrap();
+        let (changed, settled) = guarded(&doc, || {
+            incremental_block_changes(&doc, &pending, &mut tid_index)
+        });
 
         assert!(settled, "all nodes are meta-complete → settled");
         assert!(
@@ -7444,7 +7455,9 @@ mod incremental_tests {
             target: x,
         }];
 
-        let (changed, settled) = incremental_block_changes(&doc, &pending, &mut tid_index).unwrap();
+        let (changed, settled) = guarded(&doc, || {
+            incremental_block_changes(&doc, &pending, &mut tid_index)
+        });
 
         assert!(settled);
         assert!(

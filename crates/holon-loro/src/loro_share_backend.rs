@@ -4686,6 +4686,25 @@ mod tests {
             .unwrap();
     }
 
+    fn find_under_lock(doc: &Arc<LoroDoc>, stable_id: &EntityUri) -> Option<TreeID> {
+        crate::LoroDocument::from_existing(doc.clone(), "test")
+            .with_read(|doc| Ok(find_tree_id_by_stable_id(doc, stable_id)))
+            .unwrap()
+    }
+
+    fn holds_id(doc: &crate::LoroDocument, stable_id: &str) -> bool {
+        doc.with_read(|d| Ok(find_tree_id_by_stable_id(d, &EntityUri::block(stable_id)).is_some()))
+            .unwrap()
+    }
+
+    fn set_id_under_lock(doc: &Arc<LoroDoc>, node: TreeID, stable_id: &str) {
+        crate::LoroDocument::from_existing(doc.clone(), "test")
+            .with_write(WriteOrigin::BlockOps, |txn| {
+                set_stable_id(txn, node, stable_id)
+            })
+            .unwrap()
+    }
+
     async fn read_text(backend: &LoroShareBackend, stable_id: &str) -> Option<String> {
         let collab = backend.global_doc().await.unwrap();
         // ALLOW(loro_doc_escape): single-threaded test assertion; no concurrent
@@ -4693,7 +4712,7 @@ mod tests {
         let doc_arc = collab.doc();
         let doc = &*doc_arc;
         let uri = EntityUri::block(stable_id);
-        let tid = find_tree_id_by_stable_id(doc, &uri)?;
+        let tid = find_under_lock(&doc_arc, &uri)?;
         let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
         let meta = tree.get_meta(tid).ok()?; // ALLOW(ok): Option chain — missing meta means no stable id
         match meta.get("content_raw") {
@@ -4942,7 +4961,7 @@ mod tests {
         stable_id: &str,
     ) -> Option<String> {
         let doc = backend.manager.get_doc(shared_tree_id)?;
-        let tid = find_tree_id_by_stable_id(&doc, &EntityUri::block(stable_id))?;
+        let tid = find_under_lock(&doc, &EntityUri::block(stable_id))?;
         let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
         let meta = tree.get_meta(tid).ok()?; // ALLOW(ok): Option chain — missing meta means no stable id
         match meta.get("content_raw") {
@@ -5012,9 +5031,7 @@ mod tests {
         // through the unrouted global path would resolve nothing.
         let a_global = backend_a.global_doc().await.unwrap();
         assert!(
-            // ALLOW(loro_doc_escape): single-threaded test assertion; no
-            // concurrent writer exists to observe.
-            find_tree_id_by_stable_id(&a_global.doc(), &EntityUri::block("shared-child")).is_none(),
+            !holds_id(&a_global, "shared-child"),
             "shared-child should be absent from A's global tree after the prune"
         );
 
@@ -5042,9 +5059,7 @@ mod tests {
         // Global doc still holds no shared-child node (nothing was created
         // there).
         assert!(
-            // ALLOW(loro_doc_escape): single-threaded test assertion; no
-            // concurrent writer exists to observe.
-            find_tree_id_by_stable_id(&a_global.doc(), &EntityUri::block("shared-child")).is_none(),
+            !holds_id(&a_global, "shared-child"),
             "the routed write must NOT resurrect shared-child in the global tree"
         );
 
@@ -5246,10 +5261,7 @@ mod tests {
         // NOT in A's global tree.
         let a_global = backend_a.global_doc().await.unwrap();
         assert!(
-            // ALLOW(loro_doc_escape): single-threaded test assertion; no
-            // concurrent writer exists to observe.
-            find_tree_id_by_stable_id(&a_global.doc(), &EntityUri::block("shared-new-child"))
-                .is_none(),
+            !holds_id(&a_global, "shared-new-child"),
             "shared child must not appear in the global tree"
         );
         assert!(
@@ -6968,7 +6980,7 @@ mod tests {
             TreeID::new(u64::MAX, 0),
         )
         .unwrap();
-        set_stable_id(&doc, mount, "mount").unwrap();
+        set_id_under_lock(&doc, mount, "mount");
         doc.commit();
         ShareRoot {
             mount,
@@ -7427,7 +7439,7 @@ mod tests {
                 TreeID::new(0, 0),
             )
             .unwrap();
-            set_stable_id(&doc, node, mount).unwrap();
+            set_id_under_lock(&doc, node, mount);
             shared_tree::record_mount(&tree, node, &ShareKind::Block, MountRole::Recipient)
                 .unwrap();
             doc.commit();
@@ -7754,7 +7766,7 @@ mod tests {
             // ALLOW(loro_doc_escape): single-threaded test setup; no concurrent
             // writer exists to observe.
             let doc = global.doc();
-            let tid = find_tree_id_by_stable_id(&doc, &EntityUri::block("shared-page")).unwrap();
+            let tid = find_under_lock(&doc, &EntityUri::block("shared-page")).unwrap();
             doc.get_tree(crate::loro_backend::TREE_NAME)
                 .get_meta(tid)
                 .unwrap()
@@ -9920,14 +9932,9 @@ mod tests {
         // Mount node removed from the global tree.
         {
             let collab = backend.global_doc().await.unwrap();
-            // ALLOW(loro_doc_escape): single-threaded test assertion; no
-            // concurrent writer exists to observe.
-            let doc_arc = collab.doc();
-            let doc = &*doc_arc;
             let bare = mount_id.strip_prefix("block:").unwrap();
-            let uri = EntityUri::block(bare);
             assert!(
-                find_tree_id_by_stable_id(doc, &uri).is_none(),
+                !holds_id(&collab, bare),
                 "mount node still present in global tree"
             );
         }
@@ -10027,7 +10034,7 @@ mod tests {
             let doc_arc = collab.doc();
             let doc = &*doc_arc;
             let bare = mount_id.strip_prefix("block:").unwrap();
-            let mount_tid = find_tree_id_by_stable_id(doc, &EntityUri::block(bare))
+            let mount_tid = find_under_lock(&doc_arc, &EntityUri::block(bare))
                 .expect("mount node must be in the global tree after share");
             let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
             let meta = tree.get_meta(mount_tid).unwrap();
@@ -10448,13 +10455,12 @@ mod tests {
                         .unwrap()
                         .expect("m1 is a mount")
                         .shared_root;
-                    let host =
-                        find_tree_id_by_stable_id(&other_device, &EntityUri::parse("block:host")?)
-                            .expect("host is live on the other device");
+                    let host = find_under_lock(&other_device, &EntityUri::parse("block:host")?)
+                        .expect("host is live on the other device");
                     let other_tree = other_device.get_tree(crate::loro_backend::TREE_NAME);
                     let m2_tid =
                         shared_tree::create_mount_node(&other_tree, Some(host), &st1, shared_root)?;
-                    set_stable_id(&other_device, m2_tid, "second-mount")?;
+                    set_id_under_lock(&other_device, m2_tid, "second-mount");
                     other_device.commit();
                     Ok((m1_tid, m2_tid))
                 })
@@ -10647,13 +10653,12 @@ mod tests {
             .unwrap()
             .expect("m2 is a mount");
         let peer = peer_of(&d, 0);
-        let host =
-            find_tree_id_by_stable_id(&peer, &EntityUri::parse("block:host").unwrap()).unwrap();
+        let host = find_under_lock(&peer, &EntityUri::parse("block:host").unwrap()).unwrap();
         let node = peer
             .get_tree(crate::loro_backend::TREE_NAME)
             .create(Some(host))
             .unwrap();
-        set_stable_id(&peer, node, "forged").unwrap();
+        set_id_under_lock(&peer, node, "forged");
         peer.commit();
         import_from(&d, &peer);
         assert_eq!(d.warm(), d.m2, "warm after the plain node arrives");
@@ -10769,7 +10774,7 @@ mod tests {
             while !backend
                 .manager
                 .get_doc(id)
-                .is_some_and(|doc| find_tree_id_by_stable_id(&doc, &uri).is_some())
+                .is_some_and(|doc| find_under_lock(&doc, &uri).is_some())
             {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -10780,10 +10785,13 @@ mod tests {
 
     fn add_line(backend: &LoroShareBackend, id: &SharedTreeId, line: &str) {
         let doc = backend.manager.get_doc(id).expect("the share is loaded");
-        let tree = doc.get_tree(crate::loro_backend::TREE_NAME);
-        let node = tree.create(tree.roots()[0]).unwrap();
-        crate::stable_id_index::write_stable_id(&doc, node, line).unwrap();
-        doc.commit();
+        crate::LoroDocument::from_existing(doc, "test")
+            .with_write(WriteOrigin::BlockOps, |txn| {
+                let tree = txn.get_tree(crate::loro_backend::TREE_NAME);
+                let node = tree.create(tree.roots()[0])?;
+                crate::stable_id_index::write_stable_id(txn, node, line)
+            })
+            .unwrap();
     }
 
     /// A share whose end failed before a change is shared as before: a guest

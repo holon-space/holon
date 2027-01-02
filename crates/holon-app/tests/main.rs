@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 mod a_join_keeps_persons_and_types;
+mod a_kill_during_a_quit_loses_no_word;
 mod a_long_start_ends_ready;
 mod a_quit_takes_in_no_waiting_file;
 mod arc_affects_consistency;

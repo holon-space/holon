@@ -4,9 +4,12 @@
 //! Invariant I-IDX, after every transition and after each op inside a write
 //! batch: a lookup answers the scan's smallest carrier, and a miss means the
 //! scan holds no carrier. Checked through the backend's lookup and through the
-//! doc's index; outside a batch the index's whole live set equals the scan.
+//! doc's index; outside a batch the index's whole live set equals the scan. In
+//! both, the irregular nodes are the live mounts and the live nodes without id.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -19,15 +22,28 @@ use holon_loro::LoroDocument;
 use holon_loro::STABLE_ID;
 use holon_loro::TREE_NAME;
 use holon_loro::WriteOrigin;
+use holon_loro::irregular_nodes;
 use holon_loro::loro_backend::LoroBackend;
+use holon_loro::shared_tree::HistoryRetention;
+use holon_loro::shared_tree::SharedTreeId;
+use holon_loro::shared_tree::create_mount_node;
+use holon_loro::shared_tree::first_mount_below;
+use holon_loro::shared_tree::live_mounts;
+use holon_loro::shared_tree::read_mount_info;
+use holon_loro::shared_tree::share_subtree;
+use holon_loro::shared_tree::unmount;
 use holon_loro::write_stable_id;
 use loro::ExportMode;
 use loro::Frontiers;
+use loro::LoroDoc;
 use loro::LoroTree;
 use loro::TreeID;
 use loro::TreeParentId;
+use loro::UndoManager;
 use proptest::prelude::*;
 use proptest::sample::Index;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
 use proptest_state_machine::ReferenceStateMachine;
 use proptest_state_machine::StateMachineTest;
 use proptest_state_machine::prop_state_machine;
@@ -123,6 +139,15 @@ enum BatchOp {
     Revert {
         to: Index,
     },
+    Mount {
+        parent: Option<Index>,
+    },
+    HalfBorn {
+        parent: Option<Index>,
+    },
+    Unmark {
+        mount: Index,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +202,25 @@ enum Transition {
     Revert {
         to: Index,
     },
+    /// Takes back this device's last commit.
+    Undo,
+    /// Moves a subtree into a document of its own, with a mount in its place.
+    Share {
+        node: Index,
+    },
+    /// Removes a mount; `bring_back` takes the subtree in again.
+    Unshare {
+        mount: Index,
+        bring_back: bool,
+    },
+    /// Peer B creates a mount and A imports it.
+    PeerMount {
+        parent: Option<Index>,
+    },
+    /// Takes the mark of a mount from a live node.
+    Unmark {
+        mount: Index,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -201,6 +245,9 @@ impl ReferenceStateMachine for Ref {
             1 => any::<Index>().prop_map(|node| BatchOp::Delete { node }),
             1 => any::<Index>().prop_map(|node| BatchOp::Revive { node }),
             1 => any::<Index>().prop_map(|to| BatchOp::Revert { to }),
+            1 => opt_index().prop_map(|parent| BatchOp::Mount { parent }),
+            1 => opt_index().prop_map(|parent| BatchOp::HalfBorn { parent }),
+            1 => any::<Index>().prop_map(|mount| BatchOp::Unmark { mount }),
         ];
         prop_oneof![
             6 => (0..POOL, opt_index()).prop_map(|(sid, parent)| Transition::Create { sid, parent }),
@@ -226,6 +273,12 @@ impl ReferenceStateMachine for Ref {
             3 => proptest::collection::vec(batch_op, 1..6).prop_map(|ops| Transition::Batch { ops }),
             1 => Just(Transition::Reload),
             1 => any::<Index>().prop_map(|to| Transition::Revert { to }),
+            3 => Just(Transition::Undo),
+            2 => any::<Index>().prop_map(|node| Transition::Share { node }),
+            1 => (any::<Index>(), any::<bool>())
+                .prop_map(|(mount, bring_back)| Transition::Unshare { mount, bring_back }),
+            1 => opt_index().prop_map(|parent| Transition::PeerMount { parent }),
+            1 => any::<Index>().prop_map(|mount| Transition::Unmark { mount }),
         ]
         .boxed()
     }
@@ -243,6 +296,9 @@ struct Sut {
     history: Vec<Frontiers>,
     large_imports: usize,
     fresh_ids: usize,
+    undo: UndoManager,
+    /// The document of each share, by the id in its mount.
+    shares: HashMap<String, LoroDoc>,
 }
 
 impl Sut {
@@ -259,11 +315,13 @@ impl Sut {
                 doc.clone(),
                 std::sync::Arc::new(holon_api::SystemClock),
             ),
-            doc,
+            doc: doc.clone(),
             half_born: Vec::new(),
             history: Vec::new(),
             large_imports: 0,
             fresh_ids: 0,
+            undo: doc.with_read(|d| Ok(UndoManager::new(d))).unwrap(),
+            shares: HashMap::new(),
         }
     }
 
@@ -298,6 +356,27 @@ impl Sut {
         peer.apply_update(&self.doc.export_snapshot().unwrap())
             .unwrap();
         peer
+    }
+
+    /// The backend deletes no mount without the store of its share, so a
+    /// subtree with a mount is deleted on the tree.
+    fn delete(&self, id: &str) {
+        let node = self.doc.find_by_stable_id(id).unwrap().expect("a live id");
+        let holds_mount = self
+            .doc
+            .with_read(|d| Ok(first_mount_below(&d.get_tree(TREE_NAME), node)?.is_some()))
+            .unwrap();
+        if holds_mount {
+            self.doc
+                .with_write(WriteOrigin::BlockOps, |d| {
+                    Ok(d.get_tree(TREE_NAME).delete(node)?)
+                })
+                .unwrap();
+        } else {
+            self.rt
+                .block_on(self.backend.delete_block(&format!("block:{id}")))
+                .unwrap();
+        }
     }
 
     fn import_from(&self, peer: &LoroDocument) {
@@ -341,9 +420,7 @@ impl Sut {
             }
             Transition::Delete { node } => {
                 if let Some((_, id)) = pick(&live, node) {
-                    self.rt
-                        .block_on(self.backend.delete_block(&format!("block:{id}")))
-                        .unwrap();
+                    self.delete(&id);
                 }
             }
             Transition::Move { node, to } => {
@@ -446,9 +523,7 @@ impl Sut {
                         Ok(true)
                     })
                     .unwrap();
-                self.rt
-                    .block_on(self.backend.delete_block(&format!("block:{victim_id}")))
-                    .unwrap();
+                self.delete(&victim_id);
                 if moved {
                     self.import_from(&peer);
                 }
@@ -514,8 +589,77 @@ impl Sut {
                     doc.clone(),
                     std::sync::Arc::new(holon_api::SystemClock),
                 );
+                self.undo = doc.with_read(|d| Ok(UndoManager::new(d))).unwrap();
                 self.doc = doc;
             }
+            Transition::Undo => {
+                let undo = &mut self.undo;
+                self.doc
+                    .with_write(WriteOrigin::BatchRollback, |txn| {
+                        txn.arm_origin();
+                        undo.undo()?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            Transition::Share { node } => {
+                let share = SharedTreeId::new_random();
+                let shared = self
+                    .doc
+                    .with_write(WriteOrigin::BlockOps, |d| {
+                        let tree = d.get_tree(TREE_NAME);
+                        let mut nodes = Vec::new();
+                        for (n, _) in &live {
+                            if first_mount_below(&tree, *n)?.is_none() {
+                                nodes.push(*n);
+                            }
+                        }
+                        let Some(n) = pick(&nodes, node) else {
+                            return Ok(None);
+                        };
+                        let parent = match tree.parent(n) {
+                            Some(TreeParentId::Node(parent)) => Some(parent),
+                            _ => None,
+                        };
+                        let full = HistoryRetention::Full;
+                        let result = share_subtree(d, n, parent, share.clone(), full)?;
+                        Ok(Some(result.extracted.shared_doc))
+                    })
+                    .unwrap();
+                if let Some(shared) = shared {
+                    self.shares.insert(share.to_string(), shared);
+                }
+            }
+            Transition::Unshare { mount, bring_back } => {
+                let shares = &self.shares;
+                self.doc
+                    .with_write(WriteOrigin::BlockOps, |d| {
+                        let tree = d.get_tree(TREE_NAME);
+                        let Some(mount) = pick(&mounts(d), mount) else {
+                            return Ok(());
+                        };
+                        let info = read_mount_info(&tree, mount)?.expect("a whole mount");
+                        let shared = shares.get(&info.shared_tree_id.to_string());
+                        // A root that an earlier unshare or a delete took away
+                        // stays away; the ops before the refusal are committed.
+                        match unmount(d, mount, shared.filter(|_| *bring_back)) {
+                            Err(e) if e.to_string().starts_with("Failed to reintegrate") => Ok(()),
+                            other => other,
+                        }
+                    })
+                    .unwrap();
+            }
+            Transition::PeerMount { parent } => {
+                let parent = parent.as_ref().and_then(|at| pick(&live, at)).map(|p| p.0);
+                let peer = self.peer();
+                peer.with_write(WriteOrigin::BlockOps, |d| create_mount(d, parent))
+                    .unwrap();
+                self.import_from(&peer);
+            }
+            Transition::Unmark { mount } => self
+                .doc
+                .with_write(WriteOrigin::BlockOps, |d| unmark(d, mount))
+                .unwrap(),
             Transition::Revert { to } => {
                 if let Some(frontiers) = pick(&self.history, to) {
                     self.doc
@@ -541,9 +685,12 @@ impl Sut {
                     taken.insert(id.clone(), Vec::new());
                     id
                 }
-                BatchOp::Delete { .. } | BatchOp::Revive { .. } | BatchOp::Revert { .. } => {
-                    String::new()
-                }
+                BatchOp::Delete { .. }
+                | BatchOp::Revive { .. }
+                | BatchOp::Revert { .. }
+                | BatchOp::Mount { .. }
+                | BatchOp::HalfBorn { .. }
+                | BatchOp::Unmark { .. } => String::new(),
             })
             .collect();
         let history = self.history.clone();
@@ -597,7 +744,17 @@ impl Sut {
                         d.revert_to(&frontiers)?;
                         touched.extend(scan_tree(&tree).into_keys());
                     }
+                    BatchOp::Mount { parent } => {
+                        let parent = parent.as_ref().and_then(|at| pick(&candidates, at));
+                        create_mount(d, parent)?;
+                    }
+                    BatchOp::HalfBorn { parent } => {
+                        let parent = parent.as_ref().and_then(|at| pick(&candidates, at));
+                        tree.create(parent)?;
+                    }
+                    BatchOp::Unmark { mount } => unmark(d, mount)?,
                 }
+                check_irregular(d, "inside a write batch");
                 let scan = scan_tree(&tree);
                 let mut ids: Vec<String> = touched.clone();
                 ids.extend((0..POOL).map(sid));
@@ -664,7 +821,47 @@ impl Sut {
             scan,
             "the index's live set differs from the full scan"
         );
+        self.doc
+            .with_read(|d| {
+                check_irregular(d, "after the transition");
+                Ok(())
+            })
+            .unwrap();
     }
+}
+
+fn check_irregular(doc: &LoroDoc, when: &str) {
+    let tree = doc.get_tree(TREE_NAME);
+    let mut scan: BTreeSet<TreeID> = live_mounts(doc).into_iter().collect();
+    scan.extend(
+        tree.get_nodes(false)
+            .into_iter()
+            .filter(|n| !matches!(n.parent, TreeParentId::Deleted | TreeParentId::Unexist))
+            .map(|n| n.id)
+            .filter(|&n| carried_id(&tree, n).is_none()),
+    );
+    assert_eq!(irregular_nodes(doc), scan, "the irregular nodes {when}");
+}
+
+fn mounts(doc: &LoroDoc) -> Vec<TreeID> {
+    let mut mounts: Vec<TreeID> = live_mounts(doc).into_iter().collect();
+    mounts.sort();
+    mounts
+}
+
+fn create_mount(doc: &LoroDoc, parent: Option<TreeID>) -> anyhow::Result<()> {
+    let root = TreeID::new(u64::MAX - 1, 0);
+    let share = SharedTreeId::new_random();
+    create_mount_node(&doc.get_tree(TREE_NAME), parent, &share, root)?;
+    Ok(())
+}
+
+fn unmark(doc: &LoroDoc, mount: &Index) -> anyhow::Result<()> {
+    if let Some(mount) = pick(&mounts(doc), mount) {
+        let meta = doc.get_tree(TREE_NAME).get_meta(mount)?;
+        meta.delete("mount_kind")?;
+    }
+    Ok(())
 }
 
 /// Deleted nodes whose parent is a deleted node, not the deleted marker: a
@@ -730,14 +927,27 @@ prop_state_machine! {
     fn stable_id_index_matches_the_full_scan(sequential 1..40 => StableIdIndexTest);
 }
 
+/// An index that picks the item `at` of four, and the first or the last item of
+/// a shorter list for 0 and 3.
+fn index_at(at: usize) -> Index {
+    let mut runner = TestRunner::deterministic();
+    loop {
+        let index = any::<Index>().new_tree(&mut runner).unwrap().current();
+        if index.index(4) == at {
+            return index;
+        }
+    }
+}
+
 /// The shapes the state machine must reach, pinned so each one runs on every
 /// run instead of when the generator happens to draw it.
-fn replay(transitions: &[Transition]) {
+fn replay(transitions: &[Transition]) -> Sut {
     let mut sut = Sut::new();
     for transition in transitions {
         sut.apply(transition);
         sut.check();
     }
+    sut
 }
 
 #[test]
@@ -768,6 +978,22 @@ fn a_large_import_is_found() {
 }
 
 #[test]
+fn an_undone_delete_and_an_undone_share_are_found() {
+    let (root, leaf) = (index_at(0), index_at(3));
+    let sut = replay(&[
+        Transition::CreateChain {
+            sids: vec![0, 1, 2],
+            parent: None,
+        },
+        Transition::Delete { node: root },
+        Transition::Undo,
+        Transition::Share { node: leaf },
+        Transition::Undo,
+    ]);
+    assert_eq!(sut.scan().len(), 3, "each block is there again");
+}
+
+#[test]
 fn a_duplicated_id_answers_its_smallest_carrier() {
     replay(&[
         Transition::Create {
@@ -781,8 +1007,9 @@ fn a_duplicated_id_answers_its_smallest_carrier() {
     ]);
 }
 
-/// The import puts `page` below a node that A deleted, and deletes the child
-/// of `page`. Loro's event names the page only.
+/// The import puts `page` below a node that A deleted, and deletes the children
+/// of `page`: one with an id, a mount and one without an id. Loro's event names
+/// the page only.
 #[test]
 fn a_child_deleted_below_a_page_that_moves_into_a_deleted_node_is_not_found() {
     let sut = Sut::new();
@@ -799,14 +1026,25 @@ fn a_child_deleted_below_a_page_that_moves_into_a_deleted_node_is_not_found() {
             ))
             .unwrap();
     }
-    sut.check();
     let node = |id: &str| sut.doc.find_by_stable_id(id).unwrap().unwrap();
-    let (victim, page, child) = (node("victim"), node("page"), node("child"));
+    let (victim, page) = (node("victim"), node("page"));
+    sut.doc
+        .with_write(WriteOrigin::BlockOps, |d| {
+            create_mount(d, Some(page))?;
+            Ok(d.get_tree(TREE_NAME).create(page)?)
+        })
+        .unwrap();
+    sut.check();
     let peer = sut.peer();
     peer.with_write(WriteOrigin::BlockOps, |d| {
         let tree = d.get_tree(TREE_NAME);
+        let children = tree.children(page).expect("three children");
+        assert_eq!(children.len(), 3);
         tree.mov(page, victim)?;
-        Ok(tree.delete(child)?)
+        for child in children {
+            tree.delete(child)?;
+        }
+        Ok(())
     })
     .unwrap();
     sut.rt
@@ -814,6 +1052,34 @@ fn a_child_deleted_below_a_page_that_moves_into_a_deleted_node_is_not_found() {
         .unwrap();
     sut.import_from(&peer);
     sut.check();
+}
+
+/// The drawn mounts carry no id, so they stay irregular without their mark. A
+/// peer can also put the mark on a block with an id: there the mark decides.
+#[test]
+fn a_block_with_an_id_is_irregular_while_a_peer_marks_it_as_a_mount() {
+    let sut = replay(&[Transition::Create {
+        sid: 0,
+        parent: None,
+    }]);
+    let node = sut.doc.find_by_stable_id(&sid(0)).unwrap().unwrap();
+    let peer = sut.peer();
+    for marked in [true, false] {
+        peer.with_write(WriteOrigin::BlockOps, |d| {
+            let meta = d.get_tree(TREE_NAME).get_meta(node)?;
+            if marked {
+                meta.insert("mount_kind", "shared_tree")?;
+            } else {
+                meta.delete("mount_kind")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        sut.import_from(&peer);
+        sut.check();
+        let named = sut.doc.with_read(|d| Ok(irregular_nodes(d))).unwrap();
+        assert_eq!(named.contains(&node), marked);
+    }
 }
 
 #[test]

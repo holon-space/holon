@@ -202,7 +202,7 @@ impl SharedTreeStore for InMemorySharedTreeStore {
 }
 
 // Mount node metadata keys
-const MOUNT_KIND: &str = "mount_kind";
+pub(crate) const MOUNT_KIND: &str = "mount_kind";
 const MOUNT_KIND_VALUE: &str = "shared_tree";
 const MOUNT_SHARED_TREE_ID: &str = "shared_tree_id";
 const MOUNT_SHARED_ROOT: &str = "shared_root";

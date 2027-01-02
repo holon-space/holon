@@ -304,7 +304,15 @@ Stable id → `TreeID` lookups go through the doc's stable-id index
 doc-lock registry entry, complete (a miss means no live node carries the id),
 fed by the doc's tree events plus `write_stable_id` (the only production writer
 of `STABLE_ID`, pinned by an architecture rule); duplicates answer the smallest
-`TreeID`.
+`TreeID`. It also names the live nodes that are a mount or carry no id, which is
+all that the file sync reader needs to know whether a document is settled.
+
+The rows of one owner (`replace_scope`) come from the owner index beside it
+(`crates/holon-loro/src/owner_index.rs`): keys only, fed by the doc's events. A
+question inside an open write batch is an error, and so is each question on a
+type while one of its rows cannot be read: the owner of that row is not known.
+Both indexes are handed out under the document lock only
+(`doc_lock::indexes_of`).
 
 **Trait Implementations:**
 
