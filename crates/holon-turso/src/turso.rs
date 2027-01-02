@@ -82,6 +82,7 @@ use crate::commit_event::CommitEvent;
 use crate::matview_lease::KEPT_IDLE_VIEWS;
 use crate::matview_lease::LeaseGrant;
 use crate::matview_lease::MatviewStats;
+use crate::matview_lease::ViewLease;
 use crate::matview_lease::ViewState;
 use crate::matview_lease::ViewWaiter;
 use crate::schema_catalog::CatalogColumn;
@@ -1816,6 +1817,26 @@ impl DbHandle {
         .await
     }
 
+    /// [`Self::acquire_view_lease`] with a lease that gives itself back.
+    pub(crate) async fn lease_view(&self, view_name: &str, select_sql: &str) -> Result<ViewLease> {
+        let asked_at = self.drop_log_len();
+        let grant = self.acquire_view_lease(view_name, select_sql).await?;
+        if planted_faults::fault!(
+            "holon-turso::a-view-asked-for-is-idle-until-it-has-a-listener",
+            false,
+            true
+        ) {
+            self.release_view_lease(view_name, grant);
+        }
+        Ok(ViewLease {
+            view_name: view_name.to_string(),
+            grant,
+            actor: self.tx.downgrade(),
+            stats: self.matview_stats.clone(),
+            asked_at,
+        })
+    }
+
     /// Create the view if absent and hold it open for the life of the process.
     /// A pin is never released, so the view is never idle.
     pub async fn ensure_pinned_view(&self, view_name: &str, select_sql: &str) -> Result<()> {
@@ -1842,36 +1863,7 @@ impl DbHandle {
     /// Give back a lease. Fire-and-forget by design: a releasing `Drop` never
     /// blocks and never needs a runtime, also when the actor's queue is full.
     pub fn release_view_lease(&self, view_name: &str, grant: LeaseGrant) {
-        let cmd = DbCommand::ReleaseViewLease {
-            view_name: view_name.to_string(),
-            lease_id: grant.lease_id,
-            generation: grant.generation,
-        };
-        match self.tx.try_send(cmd) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                tracing::warn!(
-                    view = %view_name,
-                    "[DbHandle] actor queue full on matview lease release; the actor takes it \
-                     before its next command"
-                );
-                if !planted_faults::fault!(
-                    "holon-turso::a-release-into-a-full-queue-is-lost",
-                    false,
-                    true
-                ) {
-                    self.matview_stats
-                        .overflow_release(view_name.to_string(), grant);
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                tracing::debug!(
-                    view = %view_name,
-                    "[DbHandle] actor gone before matview lease release; the database it owned is \
-                     gone with it"
-                );
-            }
-        }
+        crate::matview_lease::release(&self.tx, &self.matview_stats, view_name, grant);
     }
 
     /// Drop every `watch_view_%` in the database and start a new lease
@@ -1928,6 +1920,11 @@ impl DbHandle {
         self.matview_stats.snapshot()
     }
 
+    /// How many views were made because somebody asked for them.
+    pub fn views_made(&self) -> u64 {
+        self.matview_stats.made()
+    }
+
     /// Table dependencies of a view's SELECT, parsed caller-side.
     ///
     /// Fail loud: a swallowed parse error becomes "no dependencies", which
@@ -1940,7 +1937,8 @@ impl DbHandle {
                 StorageError::DatabaseError(format!(
                     "matview '{view_name}': failed to parse its SELECT while extracting table \
                      dependencies; a mis-ordered CREATE would hang waiting for dependencies \
-                     instead of failing. SQL: {select_sql}. Parse error: {e}"
+                     instead of failing. SQL: {}. Parse error: {e}",
+                    redact_sql_for_logs(select_sql)
                 ))
             })
     }
@@ -2072,7 +2070,7 @@ impl DbHandle {
                 }
             }
         });
-        ReceiverStream::new(rx)
+        RowChangeStream::new(rx)
     }
 }
 
@@ -2425,7 +2423,47 @@ impl From<RowChange> for ChangeData {
 }
 
 /// Stream of batched view changes with metadata
-pub type RowChangeStream = ReceiverStream<BatchWithMetadata<RowChange>>;
+pub struct RowChangeStream {
+    rx: ReceiverStream<BatchWithMetadata<RowChange>>,
+    /// Dropped after `rx`, so nobody listens to a view without a lease.
+    _lease: Option<ViewLease>,
+}
+
+impl RowChangeStream {
+    /// A stream that holds no view itself.
+    pub fn new(rx: mpsc::Receiver<BatchWithMetadata<RowChange>>) -> Self {
+        Self {
+            rx: ReceiverStream::new(rx),
+            _lease: None,
+        }
+    }
+
+    /// A stream that keeps its view in the file.
+    pub(crate) fn leased(
+        rx: mpsc::Receiver<BatchWithMetadata<RowChange>>,
+        lease: ViewLease,
+    ) -> Self {
+        Self {
+            rx: ReceiverStream::new(rx),
+            _lease: planted_faults::fault!(
+                "holon-turso::a-stream-does-not-carry-its-lease",
+                Some(lease),
+                None
+            ),
+        }
+    }
+}
+
+impl tokio_stream::Stream for RowChangeStream {
+    type Item = BatchWithMetadata<RowChange>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.rx).poll_next(cx)
+    }
+}
 
 /// Coalesce CDC row changes within a batch to prevent UI flicker.
 ///
@@ -4780,6 +4818,7 @@ impl TursoBackend {
         let Some(waiters) = Self::take_creating(state, view_name) else {
             return;
         };
+        state.matview_stats.note_made();
         state.views.insert(
             view_name.to_string(),
             ViewState::Live {
@@ -4797,12 +4836,12 @@ impl TursoBackend {
             return;
         };
         let message = format!("matview '{view_name}' could not be created: {error}");
-        tracing::error!("[TursoBackend::Actor] {message}");
+        tracing::warn!("[TursoBackend::Actor] {message}");
         // The view that it reads may be idle now.
         state.look_for_idle = true;
         state.publish_matview_stats();
         for waiter in waiters {
-            waiter.fail(message.clone());
+            waiter.fail(&error, &message);
         }
     }
 
@@ -5199,10 +5238,10 @@ impl TursoBackend {
         state.publish_matview_stats();
         for (name, view_state) in ended {
             if let ViewState::Creating { waiters, .. } = view_state {
+                let message =
+                    format!("matview '{name}': its CREATE was abandoned by a watch-view reset");
                 for waiter in waiters {
-                    waiter.fail(format!(
-                        "matview '{name}': its CREATE was abandoned by a watch-view reset"
-                    ));
+                    waiter.fail(&StorageError::DatabaseError(message.clone()), &message);
                 }
             }
         }

@@ -2,7 +2,7 @@
 //! that depend on it in the shared known-view cache.
 //!
 //! Wider than that and every drop anywhere costs every other view a
-//! `sqlite_master` probe on its next `ensure_view`. Narrower than that and a
+//! miss on its next `ensure_view`. Narrower than that and a
 //! view chained on a dropped base stays "known" after it is gone, so
 //! `ensure_view` skips its `CREATE` and the next read fails.
 
@@ -34,8 +34,8 @@ fn manager(handle: &DbHandle) -> MatviewManager {
     MatviewManager::new(handle.clone(), Arc::new(tokio::sync::Mutex::new(())))
 }
 
-/// `sqlite_master` probes the manager has issued: a cache hit issues none.
-fn probes(manager: &MatviewManager) -> u64 {
+/// How often the manager was asked for a view that it did not know.
+fn misses(manager: &MatviewManager) -> u64 {
     manager.cache_metrics().1
 }
 
@@ -57,24 +57,24 @@ async fn dropping_one_view_keeps_an_unrelated_view_known() {
         .await
         .expect("drop");
 
-    let before = probes(&manager);
-    manager
+    let before = misses(&manager);
+    let _lease = manager
         .ensure_view("SELECT id, content FROM items")
         .await
         .expect("re-ensure unrelated");
     assert_eq!(
-        probes(&manager),
+        misses(&manager),
         before,
-        "dropping {dropped} made the unrelated {unrelated} unknown: it paid a sqlite_master probe"
+        "dropping {dropped} made the unrelated {unrelated} unknown: the cache missed"
     );
 
-    let creates_before = manager.cache_metrics().2;
-    manager
+    let creates_before = handle.views_made();
+    let _lease = manager
         .ensure_view("SELECT id FROM items")
         .await
         .expect("re-ensure dropped");
     assert_eq!(
-        manager.cache_metrics().2,
+        handle.views_made(),
         creates_before + 1,
         "the dropped view {dropped} stayed known, so ensure_view did not recreate it"
     );
@@ -105,7 +105,7 @@ async fn dropping_a_base_view_forgets_the_view_chained_on_it() {
         .await
         .expect("drop base");
 
-    manager
+    let _lease = manager
         .ensure_view("SELECT id, content FROM items")
         .await
         .expect("recreate base");
@@ -124,7 +124,7 @@ async fn dropping_a_base_view_forgets_the_view_chained_on_it() {
 
 /// The engine refuses to drop a view another view reads, so the chained view
 /// can never outlive its base. The actor forgets the views before it drops
-/// them, so a refused drop costs a probe but never a stale cache hit.
+/// them, so a refused drop costs a miss but never a stale cache hit.
 #[tokio::test]
 async fn dropping_only_the_base_view_is_refused_and_both_views_stay() {
     let handle = live_database().await;
@@ -152,7 +152,11 @@ async fn dropping_only_the_base_view_is_refused_and_both_views_stay() {
         .ensure_view(&chained_sql)
         .await
         .expect("re-ensure chained");
-    assert_eq!(again, chained, "the chained view keeps its name");
+    assert_eq!(
+        again.view_name(),
+        chained.view_name(),
+        "the chained view keeps its name"
+    );
     for view in [&base, &chained] {
         handle
             .query(&format!("SELECT id FROM {view}"), HashMap::new())
@@ -233,10 +237,7 @@ async fn a_view_dropped_before_its_subscriber_registers_is_recreated_for_it() {
         .await
         .expect("drop");
 
-    let mut stream = manager
-        .subscribe_ensured(&view, sql, None)
-        .await
-        .expect("subscribe");
+    let mut stream = manager.subscribe(view, sql, None).await.expect("subscribe");
     insert_item(&handle, "b").await;
     next_batch(
         &mut stream,

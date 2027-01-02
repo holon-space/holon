@@ -417,7 +417,8 @@ async fn join(own: bool, owner_type: bool) {
             joiner.row("gen_both", "gen-both:joiner", "jb").await;
             let sql = "SELECT id, title FROM gen_both";
             let list = joiner.engine.matview_manager().ensure_view(sql).await;
-            stored_list = Some(list.expect("a stored list of the type"));
+            let list = list.expect("a stored list of the type");
+            stored_list = Some(list.view_name().to_string());
             let open = joiner
                 .engine
                 .query_and_watch(sql.to_string(), Default::default(), None)

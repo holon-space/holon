@@ -63,13 +63,17 @@ async fn one_non_finite_row_fails_the_whole_read_of_a_view() {
         .await
         .expect("create view");
     assert_eq!(
-        manager.query_view(&view).await.expect("finite rows").len(),
+        manager
+            .query_view(view.view_name())
+            .await
+            .expect("finite rows")
+            .len(),
         1
     );
 
     insert(&handle, "r1", 1.0e308).await;
     let err = manager
-        .query_view(&view)
+        .query_view(view.view_name())
         .await
         .expect_err("the view now holds an infinite d for r1");
     let err = format!("{err:#}");

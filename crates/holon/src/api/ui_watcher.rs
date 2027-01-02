@@ -838,7 +838,20 @@ pub fn enrich_stream(
     let (tx, rx) = mpsc::channel(64);
     crate::util::spawn_actor(async move {
         tokio::pin!(raw);
-        while let Some(batch) = raw.next().await {
+        loop {
+            // A quiet stream must still end with its consumer: it holds the
+            // view's lease.
+            let batch = tokio::select! {
+                () = tx.closed(), if !planted_faults::fault!(
+                    "holon::a-closed-page-is-seen-only-at-the-next-change",
+                    false,
+                    true
+                ) => break,
+                next = raw.next() => match next {
+                    Some(batch) => batch,
+                    None => break,
+                },
+            };
             let enriched = enrich_batch(batch.inner.items, &profile_resolver, &renderer);
             let enriched_batch = WithMetadata {
                 inner: Batch { items: enriched },

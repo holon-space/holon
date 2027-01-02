@@ -931,7 +931,8 @@ mod tests {
                 match way {
                     CreatesWatchViews::Preload => {
                         let sql = format!("SELECT anchor_id AS id FROM {VIEW}");
-                        views.preload(&sql).await.map(drop)
+                        views.preload(&sql).await;
+                        Ok(())
                     }
                     CreatesWatchViews::Rebuild => views.rebuild_watch_views().await.map(drop),
                 }

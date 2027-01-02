@@ -29,13 +29,13 @@ use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
+use crate::matview_lease::ViewLease;
 use crate::sql_parser::extract_table_refs;
 use crate::sql_parser::parse_sql;
 use crate::turso::DbHandle;
 use crate::turso::RowChange;
 use crate::turso::RowChangeStream;
 use crate::turso::WATCH_KEY_COLUMN;
-use crate::turso::priority;
 use crate::util::strip_order_by;
 use crate::watch_view_rebuild::Listened;
 use crate::watch_view_rebuild::ListenedTo;
@@ -703,14 +703,10 @@ pub struct MatviewManager {
     /// Bumped after a demux routes a batch and after a reporting
     /// subscription applies one: each change of [`Self::delivery_ledger`].
     delivery_changed: Arc<tokio::sync::watch::Sender<u64>>,
-    /// Counters for measuring cache effectiveness. `cache_hits` is the number
-    /// of `ensure_view`/`preload` calls that returned via the in-memory cache
-    /// without a `view_exists` SQL round trip. `exists_calls` is the number of
-    /// `view_exists` SQL round trips actually issued. `ddl_creates` counts
-    /// successful CREATE MATERIALIZED VIEW executions.
+    /// How often a view was asked for that the cache knew, and how often one
+    /// that it did not know.
     cache_hits: Arc<AtomicU64>,
-    exists_calls: Arc<AtomicU64>,
-    ddl_creates: Arc<AtomicU64>,
+    cache_misses: Arc<AtomicU64>,
 }
 
 /// What [`MatviewManager::rebuild_watch_views`] did, for its caller to
@@ -871,8 +867,7 @@ impl MatviewManager {
             delivery: shared.delivery,
             delivery_changed: shared.delivery_changed,
             cache_hits: Arc::new(AtomicU64::new(0)),
-            exists_calls: Arc::new(AtomicU64::new(0)),
-            ddl_creates: Arc::new(AtomicU64::new(0)),
+            cache_misses: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -966,14 +961,12 @@ impl MatviewManager {
             .unwrap_or(0)
     }
 
-    /// Snapshot of (cache_hits, exists_calls, ddl_creates). Useful for tests
-    /// and one-off profiling — the cache is a hot path so we keep counters
-    /// in atomics even in release builds.
-    pub fn cache_metrics(&self) -> (u64, u64, u64) {
+    /// How often a view was asked for that the cache knew, and how often one
+    /// that it did not know.
+    pub fn cache_metrics(&self) -> (u64, u64) {
         (
             self.cache_hits.load(Ordering::Relaxed),
-            self.exists_calls.load(Ordering::Relaxed),
-            self.ddl_creates.load(Ordering::Relaxed),
+            self.cache_misses.load(Ordering::Relaxed),
         )
     }
 
@@ -1267,101 +1260,132 @@ impl MatviewManager {
         format!("watch_view_{:x}", hasher.finish())
     }
 
-    /// Ensure a materialized view exists for the given SQL, creating it if
-    /// needed.
-    ///
-    /// Steps: prime FDW cache (if applicable) → check existence → acquire DDL
-    /// mutex → double-check → clean orphaned DBSP state tables → strip
-    /// ORDER BY → CREATE MATERIALIZED VIEW with dependency tracking.
+    /// Ask for the view of `sql`: it is in the file, and stays there, until the
+    /// returned lease goes. The database makes the view if the file does not
+    /// have it, without the ORDER BY.
     ///
     /// A query that reads a fine `clock` grain gets that grain's row seeded
     /// before its view exists, and a `clock_reader` row per grain, so each
     /// keeps ticking while the view lives.
     #[tracing::instrument(skip(self, sql), fields(view_name = tracing::field::Empty))]
-    pub async fn ensure_view(&self, sql: &str) -> Result<String> {
-        self.prime_fdw_caches(sql).await?;
-
+    pub async fn ensure_view(&self, sql: &str) -> Result<ViewLease> {
         let view_name = Self::compute_view_name(sql);
         tracing::Span::current().record("view_name", view_name.as_str());
+        self.prime_fdw_caches(sql).await?;
+        let select = strip_order_by(sql);
+        self.hold_view(&view_name, sql, || {
+            self.db_handle.lease_view(&view_name, &select)
+        })
+        .await
+    }
 
-        if self.is_view_known(&view_name).await {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(
-                "[MatviewManager] View {} cached as known, reusing",
-                view_name
-            );
-            return Ok(view_name);
+    /// Ask for the view of `sql` and keep it for the whole session.
+    pub async fn pin_view(&self, sql: &str) -> Result<String> {
+        if planted_faults::fault!("holon-turso::a-preloaded-view-has-no-pin", false, true) {
+            return Ok(self.ensure_view(sql).await?.view_name().to_string());
         }
+        let view_name = Self::compute_view_name(sql);
+        let select = strip_order_by(sql);
+        self.hold_view(&view_name, sql, || {
+            self.db_handle.ensure_pinned_view(&view_name, &select)
+        })
+        .await?;
+        Ok(view_name)
+    }
 
-        let probed_at = self.db_handle.drop_log_len();
-        if self.view_exists(&view_name).await
-            && self.mark_view_known(&view_name, sql, probed_at).await
-        {
-            tracing::debug!(
-                "[MatviewManager] View {} already exists, reusing",
-                view_name
-            );
-            return Ok(view_name);
+    /// Hold `view_name` with `hold`, and do around it what the database does
+    /// not: the clock grains that `sql` reads, and the record of `sql`.
+    async fn hold_view<T, F>(&self, view_name: &str, sql: &str, hold: impl Fn() -> F) -> Result<T>
+    where
+        F: Future<Output = holon_core::storage::Result<T>>,
+    {
+        // The clean-up can drop the idle view just before the database takes
+        // the hold and makes it again. The second look finds it held.
+        for _ in 0..2 {
+            let ddl_guard = self.ddl_mutex.lock().await;
+            let asked_at = self.db_handle.drop_log_len();
+            let grains = if self.is_view_known(view_name).await {
+                self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                Vec::new()
+            } else {
+                self.cache_misses.fetch_add(1, Ordering::Relaxed);
+                // The one choke point every mint passes through, whichever
+                // watch API asked for it.
+                if std::env::var("HOLON_TRACE_VIEWS").is_ok() {
+                    tracing::warn!(
+                        view_name = %view_name,
+                        sql = %crate::turso::redact_sql_for_logs(sql),
+                        "[diag-cdc-leak] query_and_watch: SQL → view"
+                    );
+                }
+                self.seed_clock_grains(view_name, sql).await?
+            };
+            let mut held = std::pin::pin!(hold());
+            // The database answers in order: when it answers the second request
+            // first, the CREATE waits there for a missing name, and whoever
+            // builds that name may need the mutex.
+            let answer = tokio::select! {
+                biased;
+                answer = &mut held => Some(answer),
+                _ = self.db_handle.get_phase() => None,
+            };
+            drop(ddl_guard);
+            // Chained, not spelled into the message: the render path downcasts
+            // to `StorageError::MissingDependencies` to name the integration
+            // that owns the missing tables.
+            let held = match answer {
+                Some(answer) => answer,
+                None => held.await,
+            }
+            .map_err(|e| {
+                anyhow::Error::new(e).context(format!(
+                    "Failed to create materialized view {view_name}: {}",
+                    crate::turso::redact_sql_for_logs(sql)
+                ))
+            })?;
+            if !self.mark_view_known(view_name, sql, asked_at).await {
+                continue;
+            }
+            for grain in grains {
+                self.db_handle
+                    .execute_values(
+                        "INSERT INTO clock_reader (view, grain) VALUES (?, ?) ON CONFLICT(view, \
+                         grain) DO NOTHING",
+                        vec![
+                            holon_api::Value::String(view_name.to_string()),
+                            holon_api::Value::String(grain.as_str().to_string()),
+                        ],
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "record that view {view_name} reads the '{}' clock grain",
+                            grain.as_str()
+                        )
+                    })?;
+            }
+            return Ok(held);
         }
+        anyhow::bail!(
+            "materialized view {view_name} was dropped twice while it was asked for; a \
+             subscriber to it would receive nothing"
+        )
+    }
 
-        tracing::debug!(
-            "[MatviewManager] View {} does not exist, creating...",
-            view_name
-        );
-
-        let ddl_guard = self.ddl_mutex.lock().await;
-        tracing::debug!(
-            "[MatviewManager] Acquired DDL mutex for view: {}",
-            view_name
-        );
-
-        // Re-check the cache and sqlite_master under the DDL mutex — another
-        // task may have created the view while we were waiting.
-        if self.is_view_known(&view_name).await {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(
-                "[MatviewManager] View {} cached while waiting for DDL mutex, reusing",
-                view_name
-            );
-            return Ok(view_name);
-        }
-        let probed_at = self.db_handle.drop_log_len();
-        if self.view_exists(&view_name).await
-            && self.mark_view_known(&view_name, sql, probed_at).await
-        {
-            tracing::debug!(
-                "[MatviewManager] View {} was created while waiting for DDL mutex, reusing",
-                view_name
-            );
-            return Ok(view_name);
-        }
-
-        self.cleanup_orphaned_dbsp_tables(&view_name).await?;
-
-        let sql_for_view = strip_order_by(sql);
-        let create_view_sql = format!(
-            "CREATE MATERIALIZED VIEW IF NOT EXISTS {} AS {}",
-            view_name, sql_for_view
-        );
-        tracing::debug!(
-            "[MatviewManager] Creating materialized view: {}",
-            crate::turso::redact_sql_for_logs(&create_view_sql)
-        );
-
-        let provides = vec![Resource::schema(view_name.clone())];
-        // Fail loud: a parse failure here silently became "no dependencies",
-        // which mis-orders matview creation and manifests as a boot HANG
-        // ("waiting for dependencies") rather than an error. Surface it.
-        let stmts = parse_sql(&sql_for_view).with_context(|| {
+    /// Make the fine clock grains that `sql` reads tick.
+    async fn seed_clock_grains(
+        &self,
+        view_name: &str,
+        sql: &str,
+    ) -> Result<Vec<holon_api::clock::Grain>> {
+        let stmts = parse_sql(sql).with_context(|| {
             format!(
-                "MatviewManager::ensure_view: failed to parse SELECT SQL for matview \
-                 '{view_name}' while extracting table dependencies; mis-ordered DDL would hang \
-                 on missing deps. SQL: {}",
-                crate::turso::redact_sql_for_logs(&sql_for_view)
+                "failed to parse the SELECT of matview '{view_name}' while looking for clock \
+                 grains. SQL: {}",
+                crate::turso::redact_sql_for_logs(sql)
             )
         })?;
-        let requires = extract_table_refs(&stmts);
-        let grains = fine_clock_grains(&requires, &sql_for_view)?;
+        let grains = fine_clock_grains(&extract_table_refs(&stmts), sql)?;
         if !grains.is_empty() {
             let seeder = self.clock_seeder.get().ok_or_else(|| {
                 anyhow::Error::new(holon_api::QueryRefused(format!(
@@ -1374,145 +1398,15 @@ impl MatviewManager {
                 seeder.seed(*grain).await?;
             }
         }
-
-        tracing::debug!(
-            "[MatviewManager] DDL deps — provides: {:?}, requires: {:?}",
-            provides,
-            requires
-        );
-
-        let created_at = self.db_handle.drop_log_len();
-        let mut create = std::pin::pin!(self.db_handle.execute_ddl_with_deps(
-            &create_view_sql,
-            provides,
-            requires,
-            priority::DDL_MATVIEW,
-        ));
-        // The database answers in order: when it answers the second request
-        // first, the CREATE waits there for a missing name, and whoever builds
-        // that name may need the mutex.
-        let answer = tokio::select! {
-            biased;
-            answer = &mut create => Some(answer),
-            _ = self.db_handle.get_phase() => None,
-        };
-        drop(ddl_guard);
-        match answer {
-            Some(answer) => answer,
-            None => create.await,
-        }
-        // Chained, not spelled into the message: the render path downcasts
-        // to `StorageError::MissingDependencies` to name the integration
-        // that owns the missing tables. Every consumer of this Err formats
-        // it with `{:#}`, so the cause is still recorded.
-        .map_err(|e| {
-            anyhow::Error::new(e).context(format!(
-                "Failed to create materialized view {view_name}: {}",
-                crate::turso::redact_sql_for_logs(&create_view_sql)
-            ))
-        })?;
-
-        self.ddl_creates.fetch_add(1, Ordering::Relaxed);
-        if !self.mark_view_known(&view_name, sql, created_at).await {
-            anyhow::bail!(
-                "materialized view {view_name} was dropped while it was being created; a \
-                 subscriber to it would receive nothing"
-            );
-        }
-        for grain in grains {
-            self.db_handle
-                .execute_values(
-                    "INSERT INTO clock_reader (view, grain) VALUES (?, ?) ON CONFLICT(view, grain) \
-                     DO NOTHING",
-                    vec![
-                        holon_api::Value::String(view_name.clone()),
-                        holon_api::Value::String(grain.as_str().to_string()),
-                    ],
-                )
-                .await
-                .with_context(|| {
-                    format!(
-                        "record that view {view_name} reads the '{}' clock grain",
-                        grain.as_str()
-                    )
-                })?;
-        }
-        // The one choke point every mint passes through, whichever watch API
-        // asked for it. Attributing a mint to its SQL from any other place
-        // misses the callers that do not go through `query_and_watch`.
-        if std::env::var("HOLON_TRACE_VIEWS").is_ok() {
-            tracing::warn!(
-                view_name = %view_name,
-                sql = %crate::turso::redact_sql_for_logs(sql),
-                "[diag-cdc-leak] query_and_watch: SQL → view"
-            );
-        }
-        tracing::debug!("[MatviewManager] Successfully created view: {}", view_name);
-        Ok(view_name)
+        Ok(grains)
     }
 
-    /// Like `ensure_view` but retries on transient errors (for startup
-    /// preloading).
-    ///
-    /// Logs warnings instead of failing — a preload failure is non-fatal
-    /// because `watch_query` will create the view lazily later.
-    pub async fn preload(&self, sql: &str) -> Result<String> {
-        let view_name = Self::compute_view_name(sql);
-
-        if self.is_view_known(&view_name).await {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(
-                "[MatviewManager] preload: view {} cached as known, skipping",
-                view_name
-            );
-            return Ok(view_name);
+    /// `pin_view` for the start of the app. A failure is told and is not
+    /// fatal: the first watch makes the view.
+    pub async fn preload(&self, sql: &str) {
+        if let Err(e) = self.pin_view(sql).await {
+            tracing::warn!("[MatviewManager] preload: {e:#}");
         }
-
-        let probed_at = self.db_handle.drop_log_len();
-        if self.view_exists(&view_name).await
-            && self.mark_view_known(&view_name, sql, probed_at).await
-        {
-            tracing::debug!(
-                "[MatviewManager] preload: view {} already exists, skipping",
-                view_name
-            );
-            return Ok(view_name);
-        }
-
-        let sql_for_view = strip_order_by(sql);
-        let create_view_sql = format!(
-            "CREATE MATERIALIZED VIEW IF NOT EXISTS {} AS {}",
-            view_name, sql_for_view
-        );
-
-        let _ddl_guard = self.ddl_mutex.lock().await;
-        // A preload failure is disclosed, not fatal: `watch_query` creates the
-        // view lazily later, so the app degrades to a cold first render rather
-        // than failing to boot.
-        let created_at = self.db_handle.drop_log_len();
-        match self.db_handle.execute_ddl(&create_view_sql).await {
-            Ok(_) => {
-                self.ddl_creates.fetch_add(1, Ordering::Relaxed);
-                if self.mark_view_known(&view_name, sql, created_at).await {
-                    tracing::info!("[MatviewManager] preload: created view {}", view_name);
-                } else {
-                    tracing::warn!(
-                        "[MatviewManager] preload: view {} was dropped while it was being \
-                         created; the first watch creates it",
-                        view_name
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "[MatviewManager] preload: failed to create view {}: {}\n{}",
-                    view_name,
-                    e,
-                    crate::turso::redact_sql_for_logs(&create_view_sql)
-                );
-            }
-        }
-        Ok(view_name)
     }
 
     /// Query all rows from a materialized view.
@@ -1623,12 +1517,12 @@ impl MatviewManager {
     /// key is read while the deleted row is still in hand
     /// (`RowChange::watch_key`).
     ///
-    /// Private: the drop log is checked only by [`Self::subscribe_ensured`].
+    /// Private: the drop log is checked only by [`Self::subscribe`].
     async fn subscribe_cdc_keyed(
         &self,
         view_name: &str,
         watch_key: Option<&str>,
-    ) -> Result<RowChangeStream> {
+    ) -> Result<mpsc::Receiver<BatchWithMetadata<RowChange>>> {
         let (tx, rx) = mpsc::channel(1024);
         self.subscriptions
             .lock()
@@ -1671,45 +1565,51 @@ impl MatviewManager {
         ack_rx
             .await
             .map_err(|_| anyhow::anyhow!("CDC demux dropped subscription ack for '{view_name}'"))?;
-        Ok(tokio_stream::wrappers::ReceiverStream::new(rx))
+        Ok(rx)
     }
 
-    /// Subscribe to `view_name`, which `ensure_view(sql)` returned.
+    /// Subscribe to the view of `sql` that `lease` holds. The stream carries
+    /// the lease.
     ///
-    /// A view dropped between that return and the registration would leave
-    /// the stream silently empty, so the registration is checked against the
-    /// drop log and the view recreated from `sql` if it is gone.
-    pub async fn subscribe_ensured(
+    /// A view dropped all the same before the registration, by a reset or a
+    /// schema step, would leave the stream silently empty. So the drops are
+    /// looked at after the registration, and a lost view is asked for again.
+    pub async fn subscribe(
         &self,
-        view_name: &str,
+        mut lease: ViewLease,
         sql: &str,
         watch_key: Option<&str>,
     ) -> Result<RowChangeStream> {
-        let stream = self.subscribe_cdc_keyed(view_name, watch_key).await?;
-        if self.is_view_known(view_name).await {
-            return Ok(stream);
-        }
-        let recreated = self.ensure_view(sql).await?;
         assert_eq!(
-            recreated, view_name,
-            "ensure_view named a different view for the same SQL"
+            lease.view_name(),
+            Self::compute_view_name(sql),
+            "the lease is for the view of another SQL"
         );
-        anyhow::ensure!(
-            self.is_view_known(view_name).await,
-            "view {view_name} was dropped again right after it was recreated for a new \
-             subscriber, whose stream would receive nothing"
-        );
-        Ok(stream)
+        let rx = self
+            .subscribe_cdc_keyed(lease.view_name(), watch_key)
+            .await?;
+        if lease.is_lost()
+            && !planted_faults::fault!("holon-turso::a-page-keeps-a-lost-lease", false, true)
+        {
+            lease = self.ensure_view(sql).await?;
+            anyhow::ensure!(
+                !lease.is_lost(),
+                "view {lease} was dropped again right after it was recreated for a new \
+                 subscriber, whose stream would receive nothing"
+            );
+        }
+        Ok(RowChangeStream::leased(rx, lease))
     }
 
-    /// `ensure_view` + [`Self::subscribe_ensured`].
+    /// `ensure_view` + [`Self::subscribe`].
     pub async fn ensure_and_subscribe(
         &self,
         sql: &str,
         watch_key: Option<&str>,
     ) -> Result<(String, RowChangeStream)> {
-        let view_name = self.ensure_view(sql).await?;
-        let stream = self.subscribe_ensured(&view_name, sql, watch_key).await?;
+        let lease = self.ensure_view(sql).await?;
+        let view_name = lease.view_name().to_string();
+        let stream = self.subscribe(lease, sql, watch_key).await?;
         Ok((view_name, stream))
     }
 
@@ -1746,18 +1646,6 @@ impl MatviewManager {
             stream,
             view_name,
         })
-    }
-
-    async fn view_exists(&self, view_name: &str) -> bool {
-        self.exists_calls.fetch_add(1, Ordering::Relaxed);
-        let check_sql = format!(
-            "SELECT name FROM sqlite_master WHERE type='view' AND name='{}'",
-            view_name
-        );
-        match self.db_handle.query(&check_sql, HashMap::new()).await {
-            Ok(results) => !results.is_empty(),
-            Err(_) => false,
-        }
     }
 
     /// Whether the cache still vouches for `view_name`.
@@ -1875,15 +1763,6 @@ impl MatviewManager {
             }
         }
         Ok(())
-    }
-
-    /// Disclose (never DROP) residual `__turso_internal_dbsp_state_*` tables.
-    /// The `__turso_internal_` prefix is reserved: a user `DROP TABLE` bails
-    /// `Cannot drop system table ...`. Disposal belongs to Turso's own
-    /// CREATE/DROP MATERIALIZED VIEW path — see the free-function
-    /// [`cleanup_orphaned_dbsp_state`] doc for the full rationale.
-    async fn cleanup_orphaned_dbsp_tables(&self, view_name: &str) -> anyhow::Result<()> {
-        cleanup_orphaned_dbsp_state(&self.db_handle, view_name).await
     }
 }
 
@@ -2353,17 +2232,18 @@ mod tests {
             .ensure_and_subscribe("SELECT id, v FROM items", None)
             .await
             .expect("subscribe listened");
-        for view in [&unlistened, &listened] {
+        let unlistened = unlistened.view_name();
+        for view in [unlistened, listened.as_str()] {
             handle
                 .execute_ddl(&format!("DROP VIEW IF EXISTS {view}"))
                 .await
                 .expect("drop view");
         }
 
-        assert!(!manager.is_view_known(&unlistened).await);
+        assert!(!manager.is_view_known(unlistened).await);
         let recorded = manager.view_sql.lock().expect("view_sql mutex").clone();
         assert!(
-            !recorded.contains_key(&unlistened),
+            !recorded.contains_key(unlistened),
             "{unlistened} is dropped and nobody listens to it, so its SQL must go: {recorded:?}"
         );
         assert!(

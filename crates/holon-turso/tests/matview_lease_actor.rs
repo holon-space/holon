@@ -1034,6 +1034,8 @@ fn callers_that_go_away_beside_the_actor_leave_no_lease() {
             }
             view_exists(&db, PROBE_VIEW).await;
             assert_eq!(db.matview_stats().leased_views, 0);
+            // Not in each round: the next callers must also meet an idle view
+            // and a running drop.
             if round % 8 == 0 {
                 clean_up(&db, &clock).await;
                 assert!(!view_exists(&db, PROBE_VIEW).await, "round {round}");

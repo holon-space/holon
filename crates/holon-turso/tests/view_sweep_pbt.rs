@@ -16,7 +16,7 @@ use holon_api::Change;
 use holon_api::SystemClock;
 use holon_api::Timings;
 use holon_api::Value;
-use holon_turso::matview_lease::LeaseGrant;
+use holon_turso::matview_lease::ViewLease;
 use holon_turso::matview_manager::MatviewManager;
 use holon_turso::turso::DbHandle;
 use holon_turso::turso::RowChangeStream;
@@ -90,8 +90,14 @@ enum Op {
     /// The reset of the app.
     Reset,
     /// A page asks for its view, the reset comes before it listens, and the
-    /// page opens all the same. The lease from before the reset goes last.
+    /// page opens all the same.
     ResetBeforeListening(usize),
+    /// A page asks before a reset and goes without listening, after another
+    /// page opened the same query.
+    LeaveAfterReset(usize),
+    /// A page asks for its view and listens only after many other pages were
+    /// opened and closed and the clean-up ended.
+    OpenLate(usize),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -109,6 +115,8 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::ReadFromOutside),
         2 => Just(Op::Reset),
         1 => (0..=PRELOAD).prop_map(Op::ResetBeforeListening),
+        1 => (0..=PRELOAD).prop_map(Op::LeaveAfterReset),
+        1 => (0..=PRELOAD).prop_map(Op::OpenLate),
     ]
 }
 
@@ -142,6 +150,8 @@ struct Drawn {
     reset_beside_an_open_page: usize,
     /// The preload opened after a reset dropped it.
     preload_made_again: usize,
+    /// A page that asked and did not listen yet, beside a clean-up.
+    asked_beside_the_clean_up: usize,
 }
 
 /// The log of the clean-up.
@@ -185,7 +195,16 @@ struct Page {
     view: String,
     rows: BTreeMap<String, String>,
     stream: RowChangeStream,
-    lease: LeaseGrant,
+}
+
+/// The answer to a page that asked for its view and does not listen yet.
+type Asked = ViewLease;
+
+async fn ask_for(manager: &MatviewManager, q: usize) -> Asked {
+    manager
+        .ensure_view(&sql(q))
+        .await
+        .unwrap_or_else(|e| panic!("ask for query {q}: {e:#}"))
 }
 
 fn text(row: &holon_core::storage::StorageEntity, column: &str) -> String {
@@ -196,19 +215,10 @@ fn text(row: &holon_core::storage::StorageEntity, column: &str) -> String {
 }
 
 impl Page {
-    async fn open(handle: &DbHandle, manager: &MatviewManager, q: usize) -> Self {
-        let lease = handle
-            .acquire_view_lease(&MatviewManager::compute_view_name(&sql(q)), &sql(q))
-            .await
-            .unwrap_or_else(|e| panic!("lease query {q}: {e:#}"));
-        // The manager below would make the view itself and hide its absence.
-        let leased = MatviewManager::compute_view_name(&sql(q));
-        assert!(
-            views_in_file(handle).await.contains(&leased),
-            "the view {leased} of query {q} is leased and is not in the file"
-        );
-        let (view, stream) = manager
-            .ensure_and_subscribe(&sql(q), None)
+    async fn listen(manager: &MatviewManager, q: usize, asked: Asked) -> Self {
+        let view = MatviewManager::compute_view_name(&sql(q));
+        let stream = manager
+            .subscribe(asked, &sql(q), None)
             .await
             .unwrap_or_else(|e| panic!("open query {q}: {e:#}"));
         let rows = manager
@@ -223,7 +233,6 @@ impl Page {
             view,
             rows,
             stream,
-            lease,
         }
     }
 
@@ -268,6 +277,8 @@ struct Session {
     handle: DbHandle,
     manager: MatviewManager,
     pages: Vec<Page>,
+    /// The view of a page that asked for it and does not listen yet.
+    asked: Option<String>,
     preload: String,
     /// Until a reset drops it, the pin of the start holds the preload.
     preload_pinned: bool,
@@ -320,11 +331,7 @@ impl Session {
         let preload = MatviewManager::compute_view_name(PRELOAD_SQL);
         let told_before = log.refusals().len();
         let resets_before = log.resets().len();
-        handle
-            .ensure_pinned_view(&preload, PRELOAD_SQL)
-            .await
-            .expect("pin the preload");
-        manager.preload(PRELOAD_SQL).await.expect("preload");
+        manager.pin_view(PRELOAD_SQL).await.expect("preload");
         let mut left = views_in_file(&handle).await;
         left.remove(&preload);
         let refused = left.remove(REFUSED);
@@ -341,6 +348,7 @@ impl Session {
             handle,
             manager,
             pages: Vec::new(),
+            asked: None,
             preload,
             preload_pinned: true,
             resets: Vec::new(),
@@ -407,10 +415,38 @@ impl Session {
     }
 
     async fn open(&mut self, q: usize, items: &BTreeMap<String, String>, drawn: &mut Drawn) {
+        let asked = self.ask_for(q).await;
+        self.listen(q, asked, items, drawn).await;
+    }
+
+    async fn ask_for(&mut self, q: usize) -> Asked {
         if q == QUERIES - 1 {
             self.ask(0).await;
         }
-        let mut page = Page::open(&self.handle, &self.manager, q).await;
+        let asked = ask_for(&self.manager, q).await;
+        // Here, because listening makes an absent view and hides the absence.
+        assert!(
+            views_in_file(&self.handle)
+                .await
+                .contains(asked.view_name()),
+            "the view {asked} of query {q} is leased and is not in the file"
+        );
+        asked
+    }
+
+    async fn listen(
+        &mut self,
+        q: usize,
+        asked: Asked,
+        items: &BTreeMap<String, String>,
+        drawn: &mut Drawn,
+    ) {
+        let mut page = Page::listen(&self.manager, q, asked).await;
+        assert!(
+            views_in_file(&self.handle).await.contains(&page.view),
+            "the view {} of query {q} is open and is not in the file",
+            page.view
+        );
         page.reach(&expected(items, q)).await;
         if let Some(closed) = self.closed.iter().find(|c| c.view == page.view) {
             if closed.must_stay {
@@ -470,26 +506,51 @@ impl Session {
         items: &BTreeMap<String, String>,
         drawn: &mut Drawn,
     ) -> Result<(), TestCaseError> {
-        if q == QUERIES - 1 {
-            self.ask(0).await;
-        }
-        let (view, sql) = (MatviewManager::compute_view_name(&sql(q)), sql(q));
-        let lease = self
-            .handle
-            .acquire_view_lease(&view, &sql)
-            .await
-            .expect("lease a view");
-        self.taken(&view);
+        let asked = self.ask_for(q).await;
+        self.taken(&MatviewManager::compute_view_name(&sql(q)));
+        self.reset(drawn).await?;
+        self.listen(q, asked, items, drawn).await;
+        Ok(())
+    }
+
+    async fn leave_after_reset(
+        &mut self,
+        q: usize,
+        items: &BTreeMap<String, String>,
+        drawn: &mut Drawn,
+    ) -> Result<(), TestCaseError> {
+        let asked = self.ask_for(q).await;
+        self.taken(&MatviewManager::compute_view_name(&sql(q)));
         self.reset(drawn).await?;
         self.open(q, items, drawn).await;
-        self.handle.release_view_lease(&view, lease);
+        drop(asked);
+        Ok(())
+    }
+
+    async fn open_late(
+        &mut self,
+        q: usize,
+        items: &BTreeMap<String, String>,
+        drawn: &mut Drawn,
+    ) -> Result<(), TestCaseError> {
+        let asked = self.ask_for(q).await;
+        let view = MatviewManager::compute_view_name(&sql(q));
+        self.taken(&view);
+        self.asked = Some(view);
+        for other in (0..QUERIES - 1).filter(|other| *other != q) {
+            self.open(other, items, drawn).await;
+            self.close(self.pages.len() - 1);
+        }
+        drawn.asked_beside_the_clean_up += usize::from(self.over_the_limit());
+        self.rest(drawn).await?;
+        self.listen(q, asked, items, drawn).await;
+        self.asked = None;
         Ok(())
     }
 
     fn close(&mut self, n: usize) {
         let page = self.pages.remove(n);
         let view = page.view.clone();
-        self.handle.release_view_lease(&view, page.lease);
         drop(page);
         self.given_back(view);
     }
@@ -505,6 +566,12 @@ impl Session {
                 views.contains(&page.view),
                 "the view {} of an open page is gone",
                 page.view
+            );
+        }
+        if let Some(view) = &self.asked {
+            prop_assert!(
+                views.contains(view),
+                "the view {view} is gone, and the page that asked for it does not listen yet"
             );
         }
         prop_assert!(
@@ -568,6 +635,7 @@ impl Session {
             .filter(|v| !(self.preload_pinned && **v == self.preload) && **v != REFUSED)
             .filter(|v| !(**v == base && base_is_read))
             .filter(|v| self.pages.iter().all(|p| p.view != **v))
+            .filter(|v| self.asked.as_ref() != Some(*v))
             .cloned()
             .collect())
     }
@@ -584,7 +652,8 @@ impl Session {
                 let over = idle.len() > KEEP;
                 drawn.rest_over_the_limit += usize::from(over);
                 drawn.open_page_beside_the_clean_up += usize::from(over && !self.pages.is_empty());
-                let unleased = self.pages.iter().all(|p| p.view != base());
+                let unleased =
+                    self.pages.iter().all(|p| p.view != base()) && self.asked != Some(base());
                 drawn.base_held_by_its_reader +=
                     usize::from(views.contains(&dependent()) && unleased);
                 drawn.base_held_from_outside +=
@@ -740,6 +809,8 @@ async fn run(ops: Vec<Op>, log: &Log, drawn: &mut Drawn) -> Result<(), TestCaseE
             }
             Op::Reset => session.reset(drawn).await?,
             Op::ResetBeforeListening(q) => session.reset_before_listening(q, &items, drawn).await?,
+            Op::LeaveAfterReset(q) => session.leave_after_reset(q, &items, drawn).await?,
+            Op::OpenLate(q) => session.open_late(q, &items, drawn).await?,
             Op::QuitWithRefused => {
                 if !session.refused {
                     session
@@ -797,13 +868,17 @@ fn fixed_cases() -> Vec<(&'static str, Vec<Op>)> {
             ],
         ),
         (
-            "a lease from before a reset given back after it",
+            "a page that asked before a reset and listens after it",
             vec![
                 ResetBeforeListening(1),
                 Visit(2, 24),
                 Write(0, "1".into()),
                 Rest,
             ],
+        ),
+        (
+            "a page that asked before a reset and goes after another opened",
+            vec![LeaveAfterReset(1), Visit(2, 24), Write(0, "1".into()), Rest],
         ),
         (
             "two pages of a query, one from before a reset",
@@ -820,6 +895,10 @@ fn fixed_cases() -> Vec<(&'static str, Vec<Op>)> {
         (
             "a page from before a reset closed after it",
             vec![Open(1), Reset, Close(0), Visit(2, KEEP), Rest],
+        ),
+        (
+            "a page that asked and listens after the clean-up",
+            vec![OpenLate(1), Write(0, "1".into()), Rest],
         ),
         ("as many closed as may stay", vec![Visit(1, KEEP)]),
         ("one closed too many", vec![Visit(1, KEEP + 1)]),

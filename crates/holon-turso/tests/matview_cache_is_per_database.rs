@@ -12,7 +12,7 @@
 //!   queries reading a view that does not exist.
 //!
 //! The first property only has teeth CONCURRENTLY. Sequentially the
-//! `sqlite_master` probe in `ensure_view` already stops the second create, so a
+//! cache already stops the second create, so a
 //! sequential version passes even with per-manager state and proves nothing.
 
 use std::collections::HashMap;
@@ -63,12 +63,12 @@ async fn racing_managers_on_one_database_materialise_the_view_once() {
         second.ensure_view(WATCHED_SELECT)
     );
     assert_eq!(
-        a.expect("first ensure"),
-        b.expect("second ensure"),
+        a.expect("first ensure").view_name(),
+        b.expect("second ensure").view_name(),
         "both managers name the same view"
     );
 
-    let creates = first.cache_metrics().2 + second.cache_metrics().2;
+    let creates = handle.views_made();
     assert_eq!(
         creates, 1,
         "the racing managers issued {creates} CREATE MATERIALIZED VIEW statements for one view; \
@@ -92,16 +92,17 @@ async fn each_database_materialises_its_own_view() {
         .expect("ensure in second database");
 
     assert_eq!(
-        view_one, view_two,
+        view_one.view_name(),
+        view_two.view_name(),
         "the same SELECT hashes to the same name in both databases — the premise that makes \
          cross-database sharing dangerous"
     );
     assert!(
-        view_exists_in_schema(&one, &view_one).await,
+        view_exists_in_schema(&one, view_one.view_name()).await,
         "{view_one} missing from the first database's schema"
     );
     assert!(
-        view_exists_in_schema(&two, &view_two).await,
+        view_exists_in_schema(&two, view_two.view_name()).await,
         "{view_two} missing from the SECOND database's schema — its CREATE was skipped because \
          another database had already made that name known"
     );
@@ -118,17 +119,12 @@ async fn each_database_materialises_its_own_view() {
 async fn a_reaped_view_is_rebuilt_by_the_next_manager() {
     let (handle, clock) = crate::idle_views::in_memory();
     handle.execute_ddl(ITEMS_DDL).await.expect("create items");
-    let view = manager(&handle)
+    let lease = manager(&handle)
         .ensure_view(WATCHED_SELECT)
         .await
         .expect("first ensure");
-
-    // Take and release the only lease, so the view is idle.
-    let grant = handle
-        .acquire_view_lease(&view, WATCHED_SELECT)
-        .await
-        .expect("lease");
-    handle.release_view_lease(&view, grant);
+    let view = lease.view_name().to_string();
+    drop(lease);
     crate::idle_views::clean_up(&handle, &clock, "items").await;
     assert!(
         !view_exists_in_schema(&handle, &view).await,
@@ -140,9 +136,9 @@ async fn a_reaped_view_is_rebuilt_by_the_next_manager() {
         .await
         .expect("ensure after reap");
 
-    assert_eq!(rebuilt, view, "same SELECT, same view name");
+    assert_eq!(rebuilt.view_name(), view, "same SELECT, same view name");
     assert!(
-        view_exists_in_schema(&handle, &rebuilt).await,
+        view_exists_in_schema(&handle, rebuilt.view_name()).await,
         "{rebuilt} was handed back as usable but is NOT in the schema — the cache \
          still lists a view the actor reaped, so every query against it reads a view \
          that does not exist"
@@ -173,7 +169,9 @@ async fn a_view_dropped_as_a_rebuild_dependent_is_rebuilt_by_the_next_manager() 
     let view = manager(&handle)
         .ensure_view(&watch_select)
         .await
-        .expect("watch over the base view");
+        .expect("watch over the base view")
+        .view_name()
+        .to_string();
     assert!(
         view_exists_in_schema(&handle, &view).await,
         "{view} not created"
@@ -197,9 +195,9 @@ async fn a_view_dropped_as_a_rebuild_dependent_is_rebuilt_by_the_next_manager() 
         .await
         .expect("ensure after the cascade drop");
 
-    assert_eq!(rebuilt, view, "same SELECT, same view name");
+    assert_eq!(rebuilt.view_name(), view, "same SELECT, same view name");
     assert!(
-        view_exists_in_schema(&handle, &rebuilt).await,
+        view_exists_in_schema(&handle, rebuilt.view_name()).await,
         "{rebuilt} was handed back as usable but is NOT in the schema — it was dropped as \
          a rebuild dependent and the cache never learned"
     );

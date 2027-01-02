@@ -63,7 +63,22 @@ pub(crate) struct Envelope {
 #[derive(Clone)]
 pub(crate) struct ActorSender(mpsc::Sender<Envelope>);
 
+/// An [`ActorSender`] that does not keep the actor alive.
+#[derive(Clone)]
+pub(crate) struct WeakActorSender(mpsc::WeakSender<Envelope>);
+
+impl WeakActorSender {
+    /// `None` when the actor is gone or about to go.
+    pub(crate) fn upgrade(&self) -> Option<ActorSender> {
+        self.0.upgrade().map(ActorSender)
+    }
+}
+
 impl ActorSender {
+    pub(crate) fn downgrade(&self) -> WeakActorSender {
+        WeakActorSender(self.0.downgrade())
+    }
+
     pub(crate) fn channel(capacity: usize) -> (Self, mpsc::Receiver<Envelope>) {
         let (tx, rx) = mpsc::channel(capacity);
         (Self(tx), rx)

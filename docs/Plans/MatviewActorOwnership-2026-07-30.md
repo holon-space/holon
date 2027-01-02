@@ -27,8 +27,12 @@ Increments 1 and 2 are in scope for the first lane, 3 and 4 follow later.
   and replies to all waiters. `requires` parsed CALLER-side
   (`parse_sql`/`extract_table_refs`) so parse failures fail loud before send.
 - `ReleaseViewLease { view_name, lease_id, generation }` — one-way, no response.
-  Decrement; on zero and not pinned: reap inline (dependents per F3 rule, `DROP
-  VIEW IF EXISTS`, disclose DBSP residue, remove entry — which prunes the SQL).
+  Decrement; on zero and not pinned the view is IDLE, it is not dropped. While
+  more than 20 views are idle and no write came for `Timings::idle_view_quiet`,
+  the actor drops one idle view per turn, the one idle for the longest time
+  first. A view that another view reads is never dropped alone. A drop that the
+  engine refuses is told once, and that view is left alone for the session.
+  `watch_view_%` views in the file without a lease at the start are idle.
   Stale generation (post-reset) silently OK; unknown view at current generation
   = ERROR log (guard bookkeeping bug).
 - `EnsurePinnedView { view_name, select_sql, response }` — `preload()` path:
@@ -55,8 +59,12 @@ DELETED WHOLESALE (when their last consumer goes — some deletions land in
 Inc 3): `MatviewLeaseRegistry`, `REGISTRIES` static + `DatabaseId` keying,
 `reap_mutex`, reaping marker set, `reap_pending`, `forget_if_unleased`, reaper
 task + release channel, `known_views` cache + both `view_exists` probes,
-`view_sql` map, `rematerialize_if_reaped`, all five `ddl_mutex`es and
-`MatviewManager::new`'s mutex parameter.
+`view_sql` map, `rematerialize_if_reaped`.
+
+KEPT: one `ddl_mutex` per database. It does not guard the use of a view. It
+keeps a new watch out of a schema step of several statements: an advice rule
+that drops and makes its view, a join that replaces the tables of a type, and
+`rebuild_watch_views`. Nobody may wait for the release of a lease under it.
 
 STAYS OUTSIDE: demux task + eager `Unsubscribe` (c2; routing not lifecycle),
 FDW priming (idempotent, ordinary `Query`/`Execute` before the command), the
@@ -69,8 +77,8 @@ stream-carried guard, `reconcile_named_view`.
   re-subscribe-during-reap is deterministic queue order (Release completes
   reap, Acquire recreates).
 - **F2** — all matview DDL is actor command processing; no external mutex.
-- **F3** — reap inline during release; a dependent with live leases refuses the
-  reap LOUDLY; the only serialization is the command queue every query already
+- **F3** — the clean-up is a turn of the actor; a view that a dependent reads
+  is not idle; the only serialization is the command queue every query already
   traverses.
 
 ## 4. Round-trip budget

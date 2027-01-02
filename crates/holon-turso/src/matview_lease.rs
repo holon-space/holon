@@ -12,12 +12,18 @@
 //! window in which a view is both leased and being dropped.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use holon_core::storage::Result;
 use holon_core::storage::StorageError;
+use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+
+use crate::actor_watch::ActorSender;
+use crate::actor_watch::WeakActorSender;
+use crate::turso::DbCommand;
 
 /// The idle views that stay in the file.
 pub(crate) const KEPT_IDLE_VIEWS: usize = 20;
@@ -33,6 +39,53 @@ pub struct LeaseGrant {
     pub generation: u64,
 }
 
+/// Keeps one watch view in the file until it is dropped. It does not keep the
+/// database open.
+#[must_use = "the view is idle as soon as its lease is dropped"]
+pub struct ViewLease {
+    pub(crate) view_name: String,
+    pub(crate) grant: LeaseGrant,
+    pub(crate) actor: WeakActorSender,
+    pub(crate) stats: Arc<MatviewStats>,
+    /// The length of the drop log before the lease was asked for.
+    pub(crate) asked_at: usize,
+}
+
+impl ViewLease {
+    pub fn view_name(&self) -> &str {
+        &self.view_name
+    }
+
+    /// Whether the view was dropped since the lease was asked for, so this
+    /// lease may hold nothing.
+    pub(crate) fn is_lost(&self) -> bool {
+        let (dropped, _) = self.stats.drops_since(self.asked_at);
+        dropped.contains(&self.view_name)
+    }
+}
+
+impl std::fmt::Display for ViewLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.view_name)
+    }
+}
+
+impl std::fmt::Debug for ViewLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ViewLease({}, {:?})", self.view_name, self.grant)
+    }
+}
+
+impl Drop for ViewLease {
+    fn drop(&mut self) {
+        if let Some(actor) = self.actor.upgrade()
+            && !planted_faults::fault!("holon-turso::a-dropped-lease-stays", false, true)
+        {
+            release(&actor, &self.stats, &self.view_name, self.grant);
+        }
+    }
+}
+
 /// Lease counters the actor republishes after every mutation, so a `DbHandle`
 /// reads them without an actor round trip.
 #[derive(Debug, Default)]
@@ -40,6 +93,8 @@ pub struct MatviewStats {
     leased_views: AtomicU64,
     active_leases: AtomicU64,
     pinned: AtomicU64,
+    /// Views whose `CREATE` the actor ran.
+    made: AtomicU64,
     /// Releases that found the actor's queue full. The actor gives them back
     /// before the next command it takes, so a release never waits and never
     /// needs a runtime.
@@ -70,6 +125,14 @@ impl MatviewStats {
     /// transitive closure of the views that depend on them.
     pub(crate) fn note_dropped(&self, names: impl IntoIterator<Item = String>) {
         self.drop_log.lock().expect("drop-log mutex").extend(names);
+    }
+
+    pub(crate) fn note_made(&self) {
+        self.made.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn made(&self) -> u64 {
+        self.made.load(Ordering::Relaxed)
     }
 
     /// Length of the drop log: a position to read it from later.
@@ -134,6 +197,45 @@ impl MatviewStats {
     }
 }
 
+/// Give back a lease. A releasing `Drop` never blocks and never needs a
+/// runtime, also when the actor's queue is full.
+pub(crate) fn release(
+    actor: &ActorSender,
+    stats: &MatviewStats,
+    view_name: &str,
+    grant: LeaseGrant,
+) {
+    let cmd = DbCommand::ReleaseViewLease {
+        view_name: view_name.to_string(),
+        lease_id: grant.lease_id,
+        generation: grant.generation,
+    };
+    match actor.try_send(cmd) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!(
+                view = %view_name,
+                "[DbHandle] actor queue full on matview lease release; the actor takes it \
+                 before its next command"
+            );
+            if !planted_faults::fault!(
+                "holon-turso::a-release-into-a-full-queue-is-lost",
+                false,
+                true
+            ) {
+                stats.overflow_release(view_name.to_string(), grant);
+            }
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            tracing::debug!(
+                view = %view_name,
+                "[DbHandle] actor gone before matview lease release; the database it owned is \
+                 gone with it"
+            );
+        }
+    }
+}
+
 /// A caller parked on a view whose `CREATE` has not completed yet.
 pub(crate) enum ViewWaiter {
     Lease(oneshot::Sender<Result<LeaseGrant>>),
@@ -143,13 +245,24 @@ pub(crate) enum ViewWaiter {
 impl ViewWaiter {
     /// Answer this waiter with a failure. The receiver may already be gone
     /// (caller timed out or was cancelled); that is not itself an error.
-    pub(crate) fn fail(self, message: String) {
+    /// Missing tables keep their type: the render path names who owns them.
+    pub(crate) fn fail(self, error: &StorageError, message: &str) {
+        let error = match error {
+            StorageError::MissingDependencies {
+                sql_preview,
+                missing,
+            } => StorageError::MissingDependencies {
+                sql_preview: sql_preview.clone(),
+                missing: missing.clone(),
+            },
+            _ => StorageError::DatabaseError(message.to_string()),
+        };
         match self {
             Self::Lease(tx) => {
-                let _ = tx.send(Err(StorageError::DatabaseError(message)));
+                let _ = tx.send(Err(error));
             }
             Self::Pin(tx) => {
-                let _ = tx.send(Err(StorageError::DatabaseError(message)));
+                let _ = tx.send(Err(error));
             }
         }
     }

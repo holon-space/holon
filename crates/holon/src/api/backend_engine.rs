@@ -547,12 +547,6 @@ impl BackendEngine {
         self.matview_manager.add_hook(hook).await;
     }
 
-    /// Snapshot of (cache_hits, exists_calls, ddl_creates) from the matview
-    /// manager.
-    pub fn matview_cache_metrics(&self) -> (u64, u64, u64) {
-        self.matview_manager.cache_metrics()
-    }
-
     /// Set up a CDC-driven view: ensure_view + initial query + CDC stream.
     /// Used by tests to build `LiveData` instances on top of arbitrary SELECTs.
     pub async fn watch_view(&self, sql: &str) -> Result<crate::sync::WatchResult> {
@@ -798,7 +792,7 @@ impl BackendEngine {
         );
         for sql in sql_queries {
             let sql_with_params = Self::inline_parameters(sql, &HashMap::new())?;
-            self.matview_manager.preload(&sql_with_params).await?;
+            self.matview_manager.preload(&sql_with_params).await;
         }
         tracing::info!("[BackendEngine] preload_views: completed");
         Ok(())
@@ -810,14 +804,14 @@ impl BackendEngine {
     /// watch later asks for, or the watch would create a second view.
     pub async fn preload_keyed_watch_views(&self) -> Result<()> {
         self.matview_manager
-            .ensure_view(crate::api::block_domain::FOCUS_ROOT_MEMBERSHIP_SQL)
+            .pin_view(crate::api::block_domain::FOCUS_ROOT_MEMBERSHIP_SQL)
             .await?;
         for sql in [
             crate::api::block_domain::root_subtree_watch_sql(),
             crate::api::block_domain::leaf_watch_sql(),
         ] {
             self.matview_manager
-                .ensure_view(&self.apply_sql_transforms(&sql))
+                .pin_view(&self.apply_sql_transforms(&sql))
                 .await?;
         }
         Ok(())
@@ -1260,8 +1254,8 @@ impl BackendEngine {
         // loop forever on a permanent failure. A TRANSIENT error (a dependency
         // table not built yet) is NOT swallowed — it propagates so the watcher
         // retries.
-        let view_name = match self.matview_manager.ensure_view(&sql_with_params).await {
-            Ok(view_name) => view_name,
+        let lease = match self.matview_manager.ensure_view(&sql_with_params).await {
+            Ok(lease) => lease,
             Err(e) if Self::is_permanent_matview_conversion_error(&e) => {
                 tracing::warn!(
                     sql = %holon_turso::turso::redact_sql_for_logs(&sql_with_params),
@@ -1282,9 +1276,10 @@ impl BackendEngine {
             }
             Err(e) => return Err(e),
         };
+        let view_name = lease.view_name().to_string();
         let cdc_stream = self
             .matview_manager
-            .subscribe_ensured(&view_name, &sql_with_params, None)
+            .subscribe(lease, &sql_with_params, None)
             .await?;
 
         // The snapshot read deliberately does NOT re-apply the ORDER BY that
@@ -1570,7 +1565,7 @@ impl BackendEngine {
             }
         });
 
-        tokio_stream::wrappers::ReceiverStream::new(rx)
+        RowChangeStream::new(rx)
     }
 
     /// Create a RowChangeStream that emits initial rows as the first `Created`
@@ -1659,7 +1654,7 @@ impl BackendEngine {
             }
         });
 
-        tokio_stream::wrappers::ReceiverStream::new(rx)
+        RowChangeStream::new(rx)
     }
 
     /// Execute a block operation. It is admitted into the write order when

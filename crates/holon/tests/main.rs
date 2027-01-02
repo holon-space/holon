@@ -12,6 +12,8 @@ mod block_live_data_catch_up;
 mod block_op_catalog_parity;
 #[cfg(feature = "test-helpers")]
 mod capability_certification;
+#[cfg(feature = "test-helpers")]
+mod closed_page_gives_back_its_view;
 mod computed_tier_dual_path;
 #[cfg(feature = "test-helpers")]
 mod convert_block_to_page_e2e;
