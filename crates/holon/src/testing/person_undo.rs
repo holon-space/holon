@@ -35,7 +35,8 @@ pub const BLOCK: &str = "block:b";
 const PARENTS: [&str; 2] = ["block:p1", "block:p2"];
 const TEXTS: [&str; 3] = ["milk run", "phone the bank", "water"];
 const KINDS: [Option<&str>; 3] = [None, Some("person"), Some("recipe")];
-const KEYWORDS: [&str; 4] = ["TODO", "DOING", "DONE", "CLOSED"];
+/// The empty keyword is how the state toggle, the text and an agent clear it.
+const KEYWORDS: [&str; 5] = ["TODO", "DOING", "DONE", "CLOSED", ""];
 /// Id, parent and title of the page below nothing and of the page below it.
 pub const PAGES: [[&str; 3]; 2] = [
     ["block:top", "sentinel:no_parent", "Garden"],
@@ -479,11 +480,19 @@ impl From<UndoOutcome> for Outcome {
 /// The ring of a document that declares no keywords of its own.
 fn next_keyword(state: Option<&str>) -> &'static str {
     match state {
-        None | Some("") | Some("CLOSED") => "TODO",
+        None | Some("CLOSED") => "TODO",
         Some("TODO") => "DOING",
         Some("DOING") => "DONE",
         Some("DONE") => "",
         Some(other) => unreachable!("{other} is not drawn"),
+    }
+}
+
+/// The state a write of `keyword` leaves: no state has one form, absent.
+fn state_of(keyword: &str) -> Value {
+    match keyword {
+        "" => Value::REMOVED,
+        keyword => keyword.into(),
     }
 }
 
@@ -655,10 +664,12 @@ async fn history(engine: &BackendEngine) -> Vec<[String; 3]> {
         .collect()
 }
 
-/// Runs `steps` on [`BLOCK`]; `read` gives the block as its store holds it.
+/// Runs `steps` on [`BLOCK`]; `read` gives the block as its store holds it,
+/// `block` as the store gives it to the write of its page.
 pub async fn undo_takes_back_own_steps(
     engine: &BackendEngine,
     read: impl AsyncFn() -> Doc,
+    block: impl AsyncFn() -> holon_api::Block,
     steps: &[Step],
 ) -> Result<(), TestCaseError> {
     let mut model = Model {
@@ -674,12 +685,12 @@ pub async fn undo_takes_back_own_steps(
             Step::Click => {
                 let next = next_keyword(model.doc.state.as_string());
                 write(engine, "cycle_task_state", &[], OpOrigin::User).await;
-                model.person_writes(Field::State, next.into(), None);
+                model.person_writes(Field::State, state_of(next), None);
                 None
             }
             Step::Pick(keyword) => {
                 set(engine, Field::State, (*keyword).into(), OpOrigin::User).await;
-                model.person_writes(Field::State, (*keyword).into(), None);
+                model.person_writes(Field::State, state_of(keyword), None);
                 None
             }
             Step::Type(c) => {
@@ -735,7 +746,11 @@ pub async fn undo_takes_back_own_steps(
                 ] {
                     if let Some(value) = value {
                         set(engine, field, value.clone(), agent()).await;
-                        model.write(field, shown(value));
+                        let kept = match (field, value.as_string()) {
+                            (Field::State, Some(keyword)) => state_of(keyword),
+                            _ => shown(value),
+                        };
+                        model.write(field, kept);
                     }
                 }
                 None
@@ -770,6 +785,11 @@ pub async fn undo_takes_back_own_steps(
             step,
             before
         );
+        let lost = state_lost_in_its_page(block().await);
+        prop_assert!(
+            lost.is_empty(),
+            "the page after step {k} {step:?} from {before:?} is written without {lost:?}"
+        );
         if let Some((actual, expected)) = outcomes {
             prop_assert_eq!(
                 Outcome::from(actual),
@@ -783,6 +803,25 @@ pub async fn undo_takes_back_own_steps(
     }
     prop_assert_eq!(history(engine).await, model.history, "history");
     Ok(())
+}
+
+/// What the org file of a page that holds `line` would say it cannot hold of
+/// the line's state.
+fn state_lost_in_its_page(mut line: holon_api::Block) -> Vec<holon_api::RenderLoss> {
+    use holon_api::EntityUri;
+    let mut page =
+        holon_api::Block::new_text(EntityUri::block("page"), EntityUri::no_parent(), "Page");
+    page.set_page(true);
+    line.parent_id = page.id.clone();
+    let path = std::path::Path::new("Page.org");
+    let rendered = holon_org_format::OrgRenderer::render_document(&page, &[line], path, &page.id)
+        .expect("render the page");
+    let state = holon_org_format::models::org_props::TASK_STATE;
+    rendered
+        .losses
+        .into_iter()
+        .filter(|loss| loss.field == state)
+        .collect()
 }
 
 pub fn steps() -> impl Strategy<Value = Vec<Step>> {
@@ -857,6 +896,32 @@ pub fn examples() -> Vec<(String, Vec<Step>)> {
         (
             "an agent closes the task after the undo".into(),
             vec![Step::Click, Step::Undo, agent_state("CLOSED"), Step::Redo],
+        ),
+        (
+            "a click after DONE takes the state away, and undo and redo walk it".into(),
+            vec![
+                Step::Click,
+                Step::Click,
+                Step::Click,
+                Step::Click,
+                Step::Undo,
+                Step::Redo,
+                Step::Click,
+                Step::Undo,
+                Step::Undo,
+            ],
+        ),
+        (
+            "the empty keyword takes the state away, by the person and by an agent".into(),
+            vec![
+                Step::Pick("DONE"),
+                Step::Pick(""),
+                Step::Pick(""),
+                Step::Undo,
+                agent_state(""),
+                Step::Undo,
+                Step::Redo,
+            ],
         ),
         (
             "a pick of the present keyword is no step".into(),

@@ -240,8 +240,8 @@ async fn the_declared_ring_closes_on_the_empty_state() {
     }
     assert_eq!(
         prop(&engine, "block:c2", "task_state").await.as_deref(),
-        Some(""),
-        "four cycles over a three-keyword vocabulary return to the empty state"
+        None,
+        "four cycles over a three-keyword vocabulary return to no state"
     );
 }
 

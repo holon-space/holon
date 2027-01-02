@@ -230,6 +230,7 @@ crates/holon-integration-tests/tests/loro_suite/loro_unseeded_vault_split.rs	liv
 crates/holon-integration-tests/tests/loro_suite/loro_unseeded_vault_split.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/loro_suite/loro_writes_on_unheld_blocks.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/loro_suite/loro_writes_on_unheld_blocks.rs	liveness	std::time::Instant::now() < deadline,
+crates/holon-integration-tests/tests/org_suite/a_cleared_task_state_leaves_no_notice.rs	liveness	std::time::Instant::now() < deadline,
 crates/holon-integration-tests/tests/org_suite/bidirectional_sync.rs	harness	if tokio::time::Instant::now() > deadline {
 crates/holon-integration-tests/tests/org_suite/bidirectional_sync.rs	harness	if tokio::time::Instant::now() > deadline {
 crates/holon-integration-tests/tests/org_suite/bidirectional_sync.rs	harness	if tokio::time::Instant::now() > deadline {

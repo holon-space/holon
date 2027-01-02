@@ -50,15 +50,26 @@ async fn stored(app: &TestEnvironment, id: &str) -> Option<Doc> {
         (block.content.clone(), block.tags.to_vec())
     };
     match backend.get_block(id).await {
-        Ok(block) => Some(Doc::new(
-            block.parent_id.to_string(),
-            block.content.clone(),
-            block.collapsed,
-            block.widget_only,
-            block.block_type.map(|kind| kind.to_string()),
-            &block.properties,
-            [page(PAGES[0][0]).await, page(PAGES[1][0]).await],
-        )),
+        Ok(block) => {
+            // The state as the document holds it, not as a read gives it.
+            let mut properties = block.properties.clone();
+            let state = backend.stored_property(id, "task_state").await;
+            properties.remove("task_state");
+            properties.extend(
+                state
+                    .expect("read the state")
+                    .map(|s| ("task_state".into(), s)),
+            );
+            Some(Doc::new(
+                block.parent_id.to_string(),
+                block.content.clone(),
+                block.collapsed,
+                block.widget_only,
+                block.block_type.map(|kind| kind.to_string()),
+                &properties,
+                [page(PAGES[0][0]).await, page(PAGES[1][0]).await],
+            ))
+        }
         Err(ApiError::BlockNotFound { .. }) => None,
         Err(e) => panic!("read {id}: {e:#}"),
     }
@@ -71,7 +82,14 @@ fn run(steps: &[Step]) -> Result<(), TestCaseError> {
         app.start_app(true).await.expect("start_app");
         create_blocks(app.engine(), "block:journals").await;
         let read = async || stored(&app, BLOCK).await.expect("the block");
-        undo_takes_back_own_steps(app.engine(), read, steps).await
+        let block = async || {
+            backend(&app)
+                .await
+                .get_block(BLOCK)
+                .await
+                .expect("the block")
+        };
+        undo_takes_back_own_steps(app.engine(), read, block, steps).await
     })
 }
 

@@ -433,8 +433,6 @@ impl RefBlockTreeMut for ReferenceState {
         let prior = self.block_task_state(id).filter(|k| !k.is_empty());
         let (content, keyword) = match &parsed {
             Some(p) => (p.stripped.clone(), p.keyword.keyword.clone()),
-            // The empty keyword is how the store clears a task state — the same
-            // value the blank ring slot writes, not a removal path of its own.
             None => (source.to_string(), String::new()),
         };
         self.record_typed_step(
@@ -454,8 +452,10 @@ impl RefBlockTreeMut for ReferenceState {
         let Some(block) = state.blocks.get_mut(&uri) else {
             return;
         };
-        if parsed.is_some() && !block.properties.contains_key("task_state") {
-            state.typed_through_keyword.insert(uri);
+        if keyword.is_empty() {
+            block.properties.remove("task_state");
+            block.properties.remove("task_state_category");
+            return;
         }
         block.properties.insert(
             "task_state".to_string(),

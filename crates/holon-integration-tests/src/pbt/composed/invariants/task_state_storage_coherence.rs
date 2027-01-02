@@ -123,11 +123,11 @@ mod tests {
     }
 
     /// "TODOLIST" typed into a plain block, split into two typing steps at each
-    /// place. The stores may hold an empty state or none, but the same one, and
-    /// none only when no step ended on the keyword: there the block was a task
-    /// that the user saw. Every split is tried, so nothing is drawn.
+    /// place. A step that ends on the keyword makes a task and the next one
+    /// takes its state away, so both stores hold no state, never the empty one.
+    /// Every split is tried, so nothing is drawn.
     #[test]
-    fn a_missing_state_is_accepted_only_where_no_step_ended_on_a_keyword() {
+    fn typing_past_a_keyword_leaves_no_state_in_either_store() {
         use std::marker::PhantomData;
 
         use holon_pbt_core::TransitionRef;
@@ -179,13 +179,11 @@ mod tests {
                     rt.block_on(InvTaskStateStorageCoherence(PhantomData).check(&model, &sut));
                 matches!(verdict, InvariantResult::Ok)
             };
-            let was_a_task = split == "TODO".len();
-            assert_eq!(
-                accepts(None, None),
-                !was_a_task,
-                "no state, split at {split}"
+            assert!(accepts(None, None), "no state, split at {split}");
+            assert!(
+                !accepts(Some(""), Some("")),
+                "empty state, split at {split}"
             );
-            assert!(accepts(Some(""), Some("")), "empty state, split at {split}");
             assert!(!accepts(None, Some("")), "stores differ, split at {split}");
             assert!(
                 !accepts(Some("TODO"), Some("TODO")),

@@ -615,6 +615,15 @@ pub enum TaskStateWrite {
 }
 
 impl TaskStateWrite {
+    /// The write of `state`; the empty keyword is no state, so it clears.
+    pub fn of(state: TaskState) -> Self {
+        if state.keyword.is_empty() {
+            Self::Clear
+        } else {
+            Self::Set(state)
+        }
+    }
+
     pub fn to_value(&self) -> Value {
         match self {
             Self::Clear => Value::REMOVED,

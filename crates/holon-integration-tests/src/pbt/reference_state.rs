@@ -2587,12 +2587,6 @@ impl ReferenceState {
                 .block_documents
                 .insert(new_id.clone(), doc);
         }
-        if self.domain.block_state.typed_through_keyword.remove(old_id) {
-            self.domain
-                .block_state
-                .typed_through_keyword
-                .insert(new_id.clone());
-        }
         for child in self.domain.block_state.blocks.values_mut() {
             if child.parent_id == *old_id {
                 child.parent_id = new_id.clone();
@@ -3768,7 +3762,6 @@ impl ReferenceState {
             super::action_actor_state::note_left_text(&mut self.action.redo_stack, id, overwritten);
         }
         let now = self.domain.block_state.blocks[id].clone();
-        let typed_through = self.domain.block_state.typed_through_keyword.contains(id);
         for snapshot in self
             .action
             .undo_stack
@@ -3779,11 +3772,6 @@ impl ReferenceState {
             let Some(block) = snapshot.blocks.get_mut(id) else {
                 continue;
             };
-            if typed_through {
-                snapshot.typed_through_keyword.insert(id.clone());
-            } else {
-                snapshot.typed_through_keyword.remove(id);
-            }
             block.content = now.content.clone();
             block.marks = now.marks.clone();
             for key in TASK_KEYS {
@@ -4658,7 +4646,6 @@ mod remap_tests {
             blocks,
             block_documents,
             native_homed: Default::default(),
-            typed_through_keyword: Default::default(),
             next_id: 3,
         };
 
