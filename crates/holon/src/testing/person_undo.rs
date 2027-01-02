@@ -834,9 +834,11 @@ async fn new_row(engine: &BackendEngine, id: &str) -> String {
             if let Some(parent) = rows_of(engine, id).await.pop() {
                 return parent;
             }
+            // ALLOW(physical_time): a test waits for a real projection
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
+    // ALLOW(physical_time): a hang guard; a test clock may stand still
     tokio::time::timeout(Duration::from_secs(30), row)
         .await
         .unwrap_or_else(|_| panic!("no row of {id}"))
