@@ -5,6 +5,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -166,7 +167,7 @@ pub(super) struct Mount {
     pub(super) page: Option<EntityUri>,
 }
 
-/// What a read of every live node of a document shows.
+/// What the mounts of a document and its nodes without an id show.
 #[derive(Debug, Clone)]
 pub(super) struct Whole {
     /// A live node without its id: its create is not complete.
@@ -194,9 +195,17 @@ pub(super) struct Mounts {
     duplicated: Mutex<BTreeSet<String>>,
 }
 
-/// The node before each child of the parents that one view has read, in one
-/// document. A write makes it wrong.
-pub(super) type Before = HashMap<TreeID, Option<TreeID>>;
+/// The siblings below each parent that one view has asked for, in one document.
+/// A write makes it wrong.
+pub(super) type Before = HashMap<Option<TreeID>, Siblings>;
+
+/// The nodes below one block as the document lists them, also those that no
+/// file shows, and where each stands in the list.
+#[derive(Clone)]
+pub(super) struct Siblings {
+    all: Vec<TreeID>,
+    at: HashMap<TreeID, usize>,
+}
 
 pub(super) struct Reader<'a> {
     pub(super) name: StoreDoc,
@@ -285,7 +294,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The live mount that places the page `id`. The global document answers
-    /// from its mounts, each other document from every live node.
+    /// from its mount cache, each other document from [`Self::whole`].
     pub(super) fn mounted(&self, id: &EntityUri) -> anyhow::Result<Option<TreeID>> {
         if self.mounts.is_some() {
             let live = self.live()?;
@@ -386,21 +395,7 @@ impl<'a> Reader<'a> {
     /// live nodes of one id are one block with the children of all, as the rows
     /// of the app show it.
     pub(super) fn children(&self, node: Option<TreeID>) -> anyhow::Result<Vec<TreeID>> {
-        self.lists_read.fetch_add(1, Ordering::Relaxed);
-        let all = match node {
-            None => self.nodes_below(None),
-            Some(node) => {
-                let nodes = planted_faults::fault!(
-                    "holon-file-sync-ports::one-of-two-equal-pages-hides-the-other",
-                    self.all_of(node)?,
-                    vec![node]
-                );
-                nodes
-                    .into_iter()
-                    .flat_map(|n| self.nodes_below(Some(n)))
-                    .collect()
-            }
-        };
+        let all = self.all_below(node)?;
         let mut children = Vec::with_capacity(all.len());
         for child in all {
             let shown = self.shown(child)?;
@@ -420,6 +415,56 @@ impl<'a> Reader<'a> {
         }
         children.sort_by_key(|(rank, _)| *rank);
         Ok(children.into_iter().map(|(_, child)| child).collect())
+    }
+
+    /// The node before `node` in the order of [`Self::children`]: the nearest
+    /// shown one of its rank, else the last shown one of the next lower rank
+    /// that has one. Reads only the siblings on the way.
+    fn neighbour_before(
+        &self,
+        siblings: &Siblings,
+        node: TreeID,
+    ) -> anyhow::Result<Option<TreeID>> {
+        let is_shown = |n: TreeID| anyhow::Ok(self.shown(n)? == n);
+        let rank = self.order_rank(node)?;
+        for &n in siblings.all[..siblings.at[&node]].iter().rev() {
+            if self.order_rank(n)? == rank && is_shown(n)? {
+                return Ok(Some(n));
+            }
+        }
+        if rank == 0 {
+            return Ok(None);
+        }
+        let mut found: Option<(u8, TreeID)> = None;
+        for &n in siblings.all.iter().rev() {
+            let r = self.order_rank(n)?;
+            if r < rank && found.is_none_or(|(best, _)| r > best) && is_shown(n)? {
+                found = Some((r, n));
+                if r + 1 == rank {
+                    break;
+                }
+            }
+        }
+        Ok(found.map(|(_, n)| n))
+    }
+
+    /// The nodes below the block of `node`, below each live node of its id.
+    fn all_below(&self, node: Option<TreeID>) -> anyhow::Result<Vec<TreeID>> {
+        self.lists_read.fetch_add(1, Ordering::Relaxed);
+        Ok(match node {
+            None => self.nodes_below(None),
+            Some(node) => {
+                let nodes = planted_faults::fault!(
+                    "holon-file-sync-ports::one-of-two-equal-pages-hides-the-other",
+                    self.all_of(node)?,
+                    vec![node]
+                );
+                nodes
+                    .into_iter()
+                    .flat_map(|n| self.nodes_below(Some(n)))
+                    .collect()
+            }
+        })
     }
 
     pub(super) fn meta(&self, node: TreeID) -> anyhow::Result<LoroMap> {
@@ -481,8 +526,9 @@ impl<'a> Reader<'a> {
         self.place_in(node, &mut Before::new())
     }
 
-    /// [`Self::place`], reading the children of a parent only when `before`
-    /// does not have them.
+    /// [`Self::place`], listing what stands below a parent only when `before`
+    /// does not have it. A sibling that cannot be read stops it only when the
+    /// place needs that one.
     pub(super) fn place_in(
         &self,
         node: TreeID,
@@ -497,15 +543,17 @@ impl<'a> Reader<'a> {
                 None => return Ok(None),
             },
         };
-        if !before.contains_key(&node) {
-            let mut last = None;
-            for child in self.children(parent)? {
-                before.insert(child, last.replace(child));
+        // Two live nodes of one id are one block with one list.
+        let above = parent.map(|p| self.shown(p)).transpose()?;
+        let siblings = match before.entry(above) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                let all = self.all_below(above)?;
+                let at = all.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+                new.insert(Siblings { all, at })
             }
-        }
-        let neighbour = *before
-            .get(&node)
-            .expect("the first node of a block is a child of its parent");
+        };
+        let neighbour = self.neighbour_before(siblings, node)?;
         let after = match neighbour {
             None => None,
             Some(n) => match self.name_of(n)?.uri() {
@@ -779,7 +827,8 @@ impl<'a> Reader<'a> {
         Ok(Ok(None))
     }
 
-    /// Every live node, read once for each call of the port that needs it.
+    /// Each mount and each node without an id, read once for each call of the
+    /// port that needs them.
     pub(super) fn whole(&self) -> anyhow::Result<&Whole> {
         if let Some(whole) = self.whole.get() {
             return Ok(whole);
@@ -787,16 +836,13 @@ impl<'a> Reader<'a> {
         let mut unsettled = false;
         let mut unnamed_mount = false;
         let mut mounts = Vec::new();
-        for n in self.tree.get_nodes(false) {
-            if matches!(n.parent, TreeParentId::Deleted | TreeParentId::Unexist) {
-                continue;
-            }
+        for node in holon_loro::irregular_nodes(self.raw) {
             self.blocks_read.fetch_add(1, Ordering::Relaxed);
-            match holon_loro::shared_tree::read_mount_info(&self.tree, n.id) {
+            match holon_loro::shared_tree::read_mount_info(&self.tree, node) {
                 Err(_) => {
                     unnamed_mount = true;
                     mounts.push(Mount {
-                        node: n.id,
+                        node,
                         share: None,
                         page: None,
                     });
@@ -804,14 +850,14 @@ impl<'a> Reader<'a> {
                 Ok(Some(info)) => {
                     let named = matches!(info.kind, KindRecord::Recorded(_));
                     unnamed_mount |= !named;
-                    let page = self.name_of(n.id)?.uri().cloned();
+                    let page = self.name_of(node)?.uri().cloned();
                     mounts.push(Mount {
-                        node: n.id,
+                        node,
                         share: Some(info.shared_tree_id.to_string()),
                         page,
                     });
                 }
-                Ok(None) => unsettled |= self.stable_id(n.id)?.is_none(),
+                Ok(None) => unsettled |= self.stable_id(node)?.is_none(),
             }
         }
         Ok(self.whole.get_or_init(|| Whole {

@@ -93,9 +93,16 @@ mod tests {
             Arc::new(LoroDocument::from_existing(doc.clone(), "test")),
             std::sync::Arc::new(holon_api::SystemClock),
         )));
-        create_block_with_id(&doc, None, "a", "a");
+        let write = |id: &str| {
+            LoroDocument::from_existing(doc.clone(), "test")
+                .with_write(crate::WriteOrigin::BlockOps, |txn| {
+                    Ok(create_block_with_id(txn, None, id, id))
+                })
+                .unwrap()
+        };
+        write("a");
         let earlier = consolidator.head().await.unwrap();
-        create_block_with_id(&doc, None, "b", "b");
+        write("b");
         let later = consolidator.head().await.unwrap();
         assert_ne!(earlier, later, "a commit moves the head");
 

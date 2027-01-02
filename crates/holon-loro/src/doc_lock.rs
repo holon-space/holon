@@ -21,6 +21,7 @@
 //! documents under it, and that end takes it before the two guards.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -35,6 +36,7 @@ use anyhow::bail;
 use loro::LoroDoc;
 use parking_lot::RwLock;
 
+use crate::owner_index::Owners;
 use crate::stable_id_index::StableIds;
 
 /// A lock wait longer than this is a bug, not contention: writes are
@@ -82,6 +84,18 @@ pub(crate) struct DocLock {
     before_park: HookSlot,
 }
 
+/// The names of the root maps that a doc held once. Loro keeps a root it
+/// registered, also when its last key goes, so a name never leaves.
+pub(crate) type HeldRoots = Arc<Mutex<HashSet<String>>>;
+
+/// The indexes derived from one doc.
+#[derive(Clone, Default)]
+pub(crate) struct Indexes {
+    pub(crate) stable_ids: StableIds,
+    pub(crate) owners: Owners,
+    pub(crate) held_roots: HeldRoots,
+}
+
 /// What every lock over one doc shares.
 struct Entry {
     /// Proves the entry's doc is still alive.
@@ -89,7 +103,7 @@ struct Entry {
     lock: Arc<RwLock<()>>,
     waiting: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
-    stable_ids: StableIds,
+    indexes: Indexes,
     #[cfg(any(test, feature = "test-helpers"))]
     after_read: HookSlot,
     #[cfg(any(test, feature = "test-helpers"))]
@@ -104,16 +118,25 @@ fn registry() -> std::sync::MutexGuard<'static, HashMap<DocKey, Entry>> {
         .expect("doc-lock registry poisoned")
 }
 
-/// The stable-id index of `doc`, or `None` when no lock was made for it yet.
-/// Keyed like [`mutate_guarded`], so a `WriteTxn` reaches its doc's index.
-pub(crate) fn stable_ids_of(doc: &LoroDoc) -> Option<StableIds> {
-    registry()
-        .get(&doc_key(doc))
+/// The indexes of `doc`, or `None` when no lock was made for it yet. Keyed like
+/// [`mutate_guarded`], so a `WriteTxn` reaches its doc's indexes.
+///
+/// The caller holds the document lock: a commit reaches an index only at the
+/// end of the write that made it, so another reader can miss it.
+pub(crate) fn indexes_of(doc: &LoroDoc) -> Option<Indexes> {
+    let key = doc_key(doc);
+    let indexes = registry()
+        .get(&key)
         .filter(|entry| entry.doc.strong_count() > 0)
-        .map(|entry| entry.stable_ids.clone())
+        .map(|entry| entry.indexes.clone())?;
+    debug_assert!(
+        held(key).reads + held(key).writes > 0,
+        "an index of a document is asked without the lock of the document"
+    );
+    Some(indexes)
 }
 
-/// Drops `doc`'s entry, and with it the doc's stable-id index. For the last
+/// Drops `doc`'s entry, and with it the doc's indexes. For the last
 /// holder of `doc`, which is about to free it.
 pub(crate) fn forget(doc: &Arc<LoroDoc>) {
     let entry = registry().remove(&doc_key(doc));
@@ -141,7 +164,7 @@ impl DocLock {
             lock: Arc::new(RwLock::new(())),
             waiting: Arc::new(AtomicUsize::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
-            stable_ids: StableIds::default(),
+            indexes: Indexes::default(),
             #[cfg(any(test, feature = "test-helpers"))]
             after_read: HookSlot::default(),
             #[cfg(any(test, feature = "test-helpers"))]
@@ -448,6 +471,27 @@ mod tests {
             dead_entries(),
             0,
             "the dropped doc's index stays in the registry"
+        );
+    }
+
+    /// One case for each arm of the assertion; there is nothing to draw.
+    #[test]
+    fn an_index_is_handed_out_only_under_the_lock_of_its_doc() {
+        let d = doc();
+        assert!(indexes_of(&d).is_none(), "a doc without a lock");
+        let lock = DocLock::for_doc(&d);
+        let asks = || Ok(indexes_of(&d).is_some());
+        assert!(lock.read("t", asks).unwrap());
+        assert!(lock.write("t", asks).unwrap());
+        let other = doc();
+        let beside = DocLock::for_doc(&other).read("other", || {
+            Ok(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || indexes_of(&d).is_some(),
+            )))
+        });
+        assert!(
+            beside.unwrap().is_err(),
+            "the lock of another doc is no lock of this one"
         );
     }
 

@@ -39,6 +39,7 @@ use loro::ValueOrContainer;
 use crate::loro_backend::encode_property_value;
 use crate::loro_backend::parse_property_json;
 use crate::loro_document::LoroDocument;
+use crate::owner_index::rows_of_owner;
 use crate::write_origin::WriteOrigin;
 
 /// The prefix of a type's root map in the Global doc.
@@ -301,36 +302,36 @@ impl LoroEntityOperations {
     fn replace_scope(&self, params: &StorageEntity) -> Result<OperationResult> {
         let scope = ScopeReplacement::parse(params)?;
         let root = self.store();
-        let live: HashMap<String, StorageEntity> =
-            tracing::info_span!("loro.replace_scope.read_hold").in_scope(|| {
-                self.doc.with_read(|doc| {
-                    let Some(store) = held_root(doc, &root) else {
-                        return Ok(HashMap::new());
-                    };
-                    let mut live = HashMap::new();
-                    for key in store.keys() {
-                        if let Some(StoredEntity { live: true, fields }) =
-                            read_entity_in(&store, &root, &self.entity, &key)?
-                        {
-                            live.insert(key.to_string(), fields);
-                        }
-                    }
-                    Ok(live)
-                })
-            })?;
         let mut writes = Vec::with_capacity(scope.rows.len());
         for row in &scope.rows {
             let id = ScopeReplacement::id_of(row)?;
             let key = self.key_of(ScopeReplacement::OP, id)?;
-            if let Some(held) = live.get(key).filter(|held| !scope.holds(held)) {
-                self.recognize(id, held, row)?;
-            }
             writes.push((key.to_string(), self.partition(row)?));
         }
-        let stale: Vec<&String> = live
+        let (owned, named) =
+            tracing::info_span!("loro.replace_scope.read_hold").in_scope(|| {
+                self.doc.with_read(|doc| {
+                    let owned =
+                        rows_of_owner(doc, &self.entity, &scope.owner_column, &scope.owner_value)?;
+                    let store = held_root(doc, &root);
+                    let named = writes
+                        .iter()
+                        .map(|(key, _)| match &store {
+                            Some(store) => read_entity_in(store, &root, &self.entity, key),
+                            None => Ok(None),
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    Ok((owned, named))
+                })
+            })?;
+        for (row, held) in scope.rows.iter().zip(named) {
+            if let Some(held) = held.filter(|held| held.live && !scope.holds(&held.fields)) {
+                self.recognize(ScopeReplacement::id_of(row)?, &held.fields, row)?;
+            }
+        }
+        let stale: Vec<&String> = owned
             .iter()
-            .filter(|(key, held)| scope.holds(held) && !writes.iter().any(|(k, _)| k == *key))
-            .map(|(key, _)| key)
+            .filter(|key| !writes.iter().any(|(named, _)| named == *key))
             .collect();
         if writes.is_empty() && stale.is_empty() {
             return Ok(OperationResult::irreversible(Vec::new()));
@@ -470,11 +471,28 @@ impl LoroEntityOperations {
     }
 }
 
+/// The root map `root` once the doc holds it. The look-up of a name costs Loro
+/// a copy of the whole root, so a name that was found is taken by its typed id.
+pub(crate) fn held_root(doc: &LoroDoc, root: &str) -> Option<LoroMap> {
+    let Some(indexes) = crate::doc_lock::indexes_of(doc) else {
+        return look_up_root(doc, root);
+    };
+    let held_once = indexes.held_roots.lock().unwrap().contains(root);
+    if held_once {
+        return Some(doc.get_map(ContainerID::new_root(root, ContainerType::Map)));
+    }
+    let found = look_up_root(doc, root);
+    if found.is_some() {
+        indexes.held_roots.lock().unwrap().insert(root.to_string());
+    }
+    found
+}
+
 /// The root map `root` once the doc holds it. `LoroDoc::get_map` would
 /// register an empty root that shows in this peer's state alone, so only a
 /// non-empty root of another kind, which wins the name, makes the read take
 /// the map by its typed id.
-fn held_root(doc: &LoroDoc, root: &str) -> Option<LoroMap> {
+fn look_up_root(doc: &LoroDoc, root: &str) -> Option<LoroMap> {
     match doc.get_by_path(&[loro::Index::Key(root.into())]) {
         None => None,
         Some(ValueOrContainer::Container(loro::Container::Map(m))) => Some(m),
@@ -532,6 +550,15 @@ pub fn read_entity(
     }
 }
 
+thread_local! {
+    static ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many typed rows this thread has read from a document.
+pub fn rows_read() -> u64 {
+    ROWS_READ.get()
+}
+
 /// [`read_entity`] against the already-resolved root map `store`. An entity of
 /// a shape that this version does not write is an error, which names the place
 /// and tells no content: it reaches the log and the person's notices.
@@ -541,6 +568,7 @@ pub fn read_entity_in(
     entity: &EntityName,
     key: &str,
 ) -> anyhow::Result<Option<StoredEntity>> {
+    ROWS_READ.set(ROWS_READ.get() + 1);
     let map = match store.get(key) {
         None => return Ok(None),
         Some(ValueOrContainer::Container(loro::Container::Map(m))) => m,

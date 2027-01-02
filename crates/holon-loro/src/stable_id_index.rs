@@ -1,4 +1,5 @@
-//! `stable id -> TreeID` for every live, settled node of one doc's block tree.
+//! `stable id -> TreeID` for every live, settled node of one doc's block tree,
+//! and the irregular nodes: each live node that is a mount or carries no id.
 //!
 //! Complete: a miss means no live node carries the id. The index lives in the
 //! doc's registry entry beside its boundary lock, so every wrapper of one
@@ -13,6 +14,7 @@
 //! may still name a larger duplicate than the revived node.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -25,6 +27,8 @@ use crate::loro_backend::STABLE_ID;
 use crate::loro_backend::TREE_NAME;
 use crate::settled_read::LiveNode;
 use crate::settled_read::classify;
+use crate::shared_tree::MOUNT_KIND;
+use crate::shared_tree::is_mount_node;
 use crate::tree_watch::Drained;
 use crate::tree_watch::TreeWatch;
 
@@ -39,7 +43,8 @@ pub struct StableIdIndexStats {
     /// Nodes read by full builds, drains of touched subtrees and open-batch
     /// scans.
     pub nodes_visited: u64,
-    /// Tree scans of a lookup that missed while the doc had uncommitted ops.
+    /// Tree scans while the doc had uncommitted ops: of a lookup that missed,
+    /// and of each question for the irregular nodes.
     pub open_batch_scans: u64,
 }
 
@@ -48,6 +53,7 @@ pub(crate) struct StableIdIndex {
     /// Every live carrier of an id, ascending; the first is canonical.
     live: HashMap<String, Vec<TreeID>>,
     by_node: HashMap<TreeID, String>,
+    irregular: BTreeSet<TreeID>,
     watch: TreeWatch,
     stats: StableIdIndexStats,
     /// The doc version the index was last checked against; `None` after a
@@ -62,7 +68,8 @@ impl Default for StableIdIndex {
             built: false,
             live: HashMap::new(),
             by_node: HashMap::new(),
-            watch: TreeWatch::new(&[], &[STABLE_ID]),
+            irregular: BTreeSet::new(),
+            watch: TreeWatch::new(&[], &[STABLE_ID, MOUNT_KIND]),
             stats: StableIdIndexStats::default(),
             #[cfg(debug_assertions)]
             checked: None,
@@ -79,8 +86,8 @@ pub fn write_stable_id(doc: &LoroDoc, node: TreeID, stable_id: &str) -> anyhow::
         .insert(STABLE_ID, stable_id)?;
     // A doc no lock was ever made for has no index yet; its first lookup
     // builds from the tree.
-    if let Some(index) = crate::doc_lock::stable_ids_of(doc) {
-        index.lock().unwrap().watch.note(node);
+    if let Some(indexes) = crate::doc_lock::indexes_of(doc) {
+        indexes.stable_ids.lock().unwrap().watch.note(node);
     }
     Ok(())
 }
@@ -89,8 +96,8 @@ pub fn write_stable_id(doc: &LoroDoc, node: TreeID, stable_id: &str) -> anyhow::
 /// re-create any node, so the doc's index rebuilds at its next lookup.
 pub(crate) fn revert_to(doc: &LoroDoc, version: &loro::Frontiers) -> loro::LoroResult<()> {
     doc.revert_to(version)?;
-    if let Some(index) = crate::doc_lock::stable_ids_of(doc) {
-        index.lock().unwrap().watch.rescan();
+    if let Some(indexes) = crate::doc_lock::indexes_of(doc) {
+        indexes.stable_ids.lock().unwrap().watch.rescan();
     }
     Ok(())
 }
@@ -118,6 +125,26 @@ pub fn live_carriers(doc: &LoroDoc, stable_id: &str) -> Vec<TreeID> {
         .collect()
 }
 
+/// Every live node of `doc` that is a mount or carries no id, also those of an
+/// open write batch.
+pub fn irregular_nodes(doc: &LoroDoc) -> BTreeSet<TreeID> {
+    let index = index_of(doc);
+    let mut index = index.lock().unwrap();
+    let tree = doc.get_tree(TREE_NAME);
+    if doc.get_pending_txn_len() == 0 {
+        index.refresh(doc, &tree);
+        return index.irregular.clone();
+    }
+    let nodes = tree.get_nodes(false);
+    index.stats.open_batch_scans += 1;
+    index.stats.nodes_visited += nodes.len() as u64;
+    nodes
+        .into_iter()
+        .map(|node| node.id)
+        .filter(|&node| is_irregular(&tree, node))
+        .collect()
+}
+
 pub(crate) fn snapshot(doc: &LoroDoc) -> BTreeMap<String, Vec<TreeID>> {
     let index = index_of(doc);
     let mut index = index.lock().unwrap();
@@ -134,8 +161,9 @@ pub(crate) fn stats(doc: &LoroDoc) -> StableIdIndexStats {
 }
 
 fn index_of(doc: &LoroDoc) -> StableIds {
-    crate::doc_lock::stable_ids_of(doc)
+    crate::doc_lock::indexes_of(doc)
         .expect("a stable-id lookup on a LoroDoc no LoroDocument wraps: wrap it first")
+        .stable_ids
 }
 
 impl StableIdIndex {
@@ -182,7 +210,9 @@ impl StableIdIndex {
                 merged_delete,
             } if self.built => {
                 if merged_delete {
-                    let indexed = |node: &TreeID| self.by_node.contains_key(node);
+                    let indexed = |node: &TreeID| {
+                        self.by_node.contains_key(node) || self.irregular.contains(node)
+                    };
                     touched.extend(dead_nodes(tree).into_iter().filter(indexed));
                 }
                 self.apply(tree, touched);
@@ -225,6 +255,12 @@ impl StableIdIndex {
                 "the stable-id index holds {indexed:?} for {node:?}, but the tree holds \
                  {carried:?}: a committed change to the tree did not reach the index"
             );
+            assert_eq!(
+                self.irregular.contains(&node),
+                is_irregular(tree, node),
+                "{node:?} is a mount or carries no id in the index (left) or the tree (right) \
+                 only: a committed change to the tree did not reach the index"
+            );
         }
         if self.checked.is_none() {
             let carriers = nodes
@@ -236,6 +272,12 @@ impl StableIdIndex {
                 carriers,
                 "the stable-id index holds nodes the tree does not carry an id at"
             );
+            let irregular = nodes.iter().filter(|&&n| is_irregular(tree, n)).count();
+            assert_eq!(
+                self.irregular.len(),
+                irregular,
+                "the index holds irregular nodes that the tree does not hold"
+            );
         }
         self.checked = Some(now);
     }
@@ -243,17 +285,10 @@ impl StableIdIndex {
     fn build(&mut self, tree: &loro::LoroTree) {
         self.live.clear();
         self.by_node.clear();
+        self.irregular.clear();
         for node in tree.get_nodes(false) {
             self.stats.nodes_visited += 1;
-            if matches!(
-                node.parent,
-                loro::TreeParentId::Deleted | loro::TreeParentId::Unexist
-            ) {
-                continue;
-            }
-            if let LiveNode::Settled(sid) = classify(tree, node.id) {
-                self.insert(sid, node.id);
-            }
+            self.take_in(tree, node.id);
         }
         self.built = true;
         self.stats.full_builds += 1;
@@ -274,10 +309,17 @@ impl StableIdIndex {
             }
             self.stats.nodes_visited += 1;
             self.forget(node);
-            if let Some(sid) = carried(tree, node) {
-                self.insert(sid, node);
-            }
+            self.take_in(tree, node);
             queue.extend(tree.children(node).into_iter().flatten());
+        }
+    }
+
+    fn take_in(&mut self, tree: &loro::LoroTree, node: TreeID) {
+        if let Some(sid) = carried(tree, node) {
+            self.insert(sid, node);
+        }
+        if is_irregular(tree, node) {
+            self.irregular.insert(node);
         }
     }
 
@@ -290,6 +332,7 @@ impl StableIdIndex {
     }
 
     fn forget(&mut self, node: TreeID) {
+        self.irregular.remove(&node);
         let Some(sid) = self.by_node.remove(&node) else {
             return;
         };
@@ -322,9 +365,17 @@ fn carries(tree: &loro::LoroTree, node: TreeID, stable_id: &str) -> bool {
     carried(tree, node).is_some_and(|sid| sid == stable_id)
 }
 
+fn is_live(tree: &loro::LoroTree, node: TreeID) -> bool {
+    !tree.is_node_deleted(&node).unwrap_or(true)
+}
+
+fn is_irregular(tree: &loro::LoroTree, node: TreeID) -> bool {
+    is_live(tree, node) && (is_mount_node(tree, node) || carried(tree, node).is_none())
+}
+
 /// The id `node` carries while it is live and settled.
 fn carried(tree: &loro::LoroTree, node: TreeID) -> Option<String> {
-    if tree.is_node_deleted(&node).unwrap_or(true) {
+    if !is_live(tree, node) {
         return None;
     }
     match classify(tree, node) {
@@ -348,8 +399,8 @@ fn subtrees(tree: &loro::LoroTree, roots: Vec<TreeID>) -> Vec<TreeID> {
     nodes
 }
 
-/// The targets of the tree ops and the owners of the `STABLE_ID` meta writes
-/// between `from` and `to`, in either direction.
+/// The targets of the tree ops and the owners of the `STABLE_ID` and
+/// `MOUNT_KIND` meta writes between `from` and `to`, in either direction.
 #[cfg(debug_assertions)]
 fn changed_nodes(
     doc: &LoroDoc,
@@ -378,7 +429,7 @@ fn changed_nodes(
                 | JsonTreeOp::Delete { target },
             ) if op.container == tree_container => Some(target),
             JsonOpContent::Map(JsonMapOp::Insert { key, .. } | JsonMapOp::Delete { key })
-                if key == STABLE_ID =>
+                if key == STABLE_ID || key == MOUNT_KIND =>
             {
                 meta_owner(&op.container)
             }

@@ -458,8 +458,7 @@ enum Missing {
 /// Why the page or line `id` that no document holds is not there. A live mount
 /// that places it, or one of `doubtful` that no document holds, is a proof
 /// against `Gone`. A mount of
-/// a share that is not loaded counts when `can_hold` says so. Reads every live
-/// node of each document, so only for what is not found.
+/// a share that is not loaded counts when `can_hold` says so.
 fn missing(
     readers: &[Reader],
     id: &EntityUri,

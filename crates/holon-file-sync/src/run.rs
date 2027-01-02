@@ -2950,7 +2950,25 @@ impl<'p> JobRun<'p> {
         }
         // After the exchange this read is no longer what the file shows.
         let read_before = self.end.seen.take();
-        let mut ended = self.ports.files.change(&change, &slot).await;
+        let mut ended = match &change {
+            FileChange::Exchange { expect, text, .. }
+                if planted_faults::fault!(
+                    "holon-file-sync::an-exchange-is-told-as-done-without-a-write",
+                    false,
+                    true
+                ) =>
+            {
+                let text = text.clone();
+                FileEnd::Changed {
+                    came_off: Some(expect.clone()),
+                    now: Some(DiskSeen::Text(Shown {
+                        text,
+                        ..expect.clone()
+                    })),
+                }
+            }
+            _ => self.ports.files.change(&change, &slot).await,
+        };
         match &ended {
             FileEnd::Changed { came_off, now } => {
                 self.it_came_off(came_off.as_ref());

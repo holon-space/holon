@@ -1096,6 +1096,83 @@ fn the_port_reads_one_page_not_the_document() {
         .unwrap();
 }
 
+/// What a view of a page that the store does not hold reads, after one new
+/// line: the blocks of the port and the nodes of the id index.
+async fn cost_of_a_new_page(pages: &[usize], share: Share) -> (usize, u64) {
+    let dir = TempDir::new().unwrap();
+    let device = open_store(dir.path());
+    let model = Model::new(pages);
+    let global = device.global().await;
+    seed(&global, &model.seed());
+    let last = format!("p{}", pages.len() - 1);
+    if share != Share::None {
+        device.share_page(&last).await;
+    }
+    if share == Share::WithoutMount {
+        raw(&global, |doc, tree, _| {
+            for mount in holon_loro::shared_tree::live_mounts(doc) {
+                tree.delete(mount)?;
+            }
+            Ok(())
+        });
+    }
+    let new = ["new".to_string()];
+    view(&device, &new, &[], None).await;
+    let applied = create(&device, "line", "p0").await;
+    assert!(matches!(applied, Applied::Done(_)), "{applied:?}");
+    let blocks = device.store.blocks_read();
+    let nodes = global.stable_id_index_stats().unwrap().nodes_visited;
+    let seen = view(&device, &new, &[], None).await;
+    assert!(
+        !matches!(seen.pages[0], PageView::Loaded { .. }),
+        "{:?}",
+        seen.pages[0]
+    );
+    (
+        device.store.blocks_read() - blocks,
+        global.stable_id_index_stats().unwrap().nodes_visited - nodes,
+    )
+}
+
+#[test]
+fn a_new_page_costs_the_same_in_a_larger_document() {
+    let rt = runtime();
+    let mut runner = TestRunner::new(Config {
+        cases: 16,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let share = prop_oneof![
+        Just(Share::None),
+        Just(Share::Mounted),
+        Just(Share::WithoutMount)
+    ];
+    let pages = |n| prop::collection::vec(1usize..6, n);
+    runner
+        .run(
+            &(pages(2..5), pages(1..30), share),
+            |(small, more, share)| {
+                let large = [more, small.clone()].concat();
+                let (few, many) = rt.block_on(async {
+                    (
+                        cost_of_a_new_page(&small, share).await,
+                        cost_of_a_new_page(&large, share).await,
+                    )
+                });
+                prop_assert_eq!(
+                    few,
+                    many,
+                    "(blocks, nodes) read among {} and {} pages, {:?}",
+                    small.len(),
+                    large.len(),
+                    share
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+}
+
 /// What is shared of the last page of [`ManyLines`].
 #[derive(Clone, Copy, Debug)]
 enum Shared {
@@ -3255,5 +3332,267 @@ fn a_block_below_a_node_with_its_own_id_ends_the_call() {
             .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap_or_else(|e| panic!("hang guard: {name} does not end: {e}"));
         assert_eq!(end, (Applied::Stale(vec![uri("l0x0")]), 0), "{name}");
+    }
+}
+
+// ---- the place of a page among damaged neighbours ----
+
+/// What stands below a folder, in the order of the document.
+#[derive(Clone, Debug)]
+enum Neighbour {
+    Page,
+    Line(&'static str),
+    /// A node without an id.
+    Nameless,
+}
+
+#[derive(Clone, Debug)]
+struct Folder {
+    neighbours: Vec<Neighbour>,
+    /// A second node of one of the named neighbours: which, and its place.
+    twins: Vec<(Index, Index)>,
+    /// The place of a page with two nodes, one below the other.
+    damaged: Vec<Index>,
+    /// The folder has two nodes, and the second holds the neighbours from here.
+    split: Option<Index>,
+}
+
+fn folder() -> impl Strategy<Value = Folder> {
+    let neighbour = prop_oneof![
+        8 => Just(Neighbour::Page),
+        6 => prop::sample::select(vec!["text", "image", "source"]).prop_map(Neighbour::Line),
+        1 => Just(Neighbour::Nameless),
+    ];
+    (
+        prop::collection::vec(neighbour, 1..10),
+        prop::collection::vec(any::<(Index, Index)>(), 0..3),
+        prop::collection::vec(any::<Index>(), 0..4),
+        any::<Option<Index>>(),
+    )
+        .prop_map(|(neighbours, twins, damaged, split)| Folder {
+            neighbours,
+            twins,
+            damaged,
+            split,
+        })
+}
+
+/// A node below the folder, as the test wrote it.
+#[derive(Clone, Debug)]
+struct Stands {
+    node: loro::TreeID,
+    id: Option<String>,
+    rank: u8,
+    shown: bool,
+}
+
+async fn look_below_a_folder(drawn: Folder) {
+    let dir = TempDir::new().unwrap();
+    let device = open_store(dir.path());
+    let global = device.global().await;
+    seed(&global, &[("folder".into(), None, "wfolder".into(), true)]);
+    let mut stand: Vec<Stands> = Vec::new();
+    let (mut pages, mut lines, mut damaged) = (vec![], vec![], vec![]);
+    raw(&global, |doc, tree, node| {
+        let folder = node("folder");
+        let tag = |n: loro::TreeID| tree.get_meta(n)?.insert("tags", "[\"Page\"]");
+        for (i, neighbour) in drawn.neighbours.iter().enumerate() {
+            let id = format!("n{i}");
+            let mut rank = 2;
+            match neighbour {
+                Neighbour::Nameless => {
+                    tree.create_at(folder, i)?;
+                }
+                Neighbour::Page => {
+                    raw_node(doc, tree, folder, i, &id)?;
+                    pages.push(id.clone());
+                }
+                Neighbour::Line(kind) => {
+                    raw_node(doc, tree, folder, i, &id)?;
+                    lines.push(id.clone());
+                    rank = ["source", "image", "text"]
+                        .iter()
+                        .position(|k| k == kind)
+                        .unwrap() as u8;
+                }
+            }
+            let new = tree.children(folder).unwrap()[i];
+            match neighbour {
+                Neighbour::Page => tag(new)?,
+                Neighbour::Line(kind) => tree.get_meta(new)?.insert("content_type", *kind)?,
+                Neighbour::Nameless => {}
+            }
+            let id = (!matches!(neighbour, Neighbour::Nameless)).then_some(id);
+            stand.push(Stands {
+                node: new,
+                id,
+                rank,
+                shown: true,
+            });
+        }
+        let named: Vec<Stands> = stand.iter().filter(|s| s.id.is_some()).cloned().collect();
+        for (of, at) in &drawn.twins {
+            if named.is_empty() {
+                continue;
+            }
+            let of = of.get(&named);
+            let at = at.index(stand.len() + 1);
+            raw_node(doc, tree, folder, at, of.id.as_ref().unwrap())?;
+            let node = tree.children(folder).unwrap()[at];
+            stand.insert(
+                at,
+                Stands {
+                    node,
+                    id: None,
+                    rank: 2,
+                    shown: false,
+                },
+            );
+        }
+        for (i, at) in drawn.damaged.iter().enumerate() {
+            let id = format!("damaged{i}");
+            let end = stand.len();
+            raw_node(doc, tree, folder, end, &id)?;
+            let inner = tree.children(folder).unwrap()[end];
+            let at = at.index(end + 1);
+            raw_node(doc, tree, folder, at, &id)?;
+            let outer = tree.children(folder).unwrap()[at];
+            tag(inner)?;
+            tag(outer)?;
+            tree.mov(inner, outer)?;
+            stand.insert(
+                at,
+                Stands {
+                    node: outer,
+                    id: None,
+                    rank: 2,
+                    shown: false,
+                },
+            );
+            damaged.push(id);
+        }
+        if let Some(from) = drawn.split {
+            raw_node(doc, tree, folder, 0, "folder")?;
+            let second = tree.children(folder).unwrap()[0];
+            tree.mov(second, None::<loro::TreeID>)?;
+            tag(second)?;
+            let from = from.index(stand.len());
+            for (i, s) in stand[from..].iter().enumerate() {
+                tree.mov_to(s.node, second, i)?;
+            }
+        }
+        Ok(())
+    });
+    // The full walk: every shown node, sorted by its rank.
+    let mut order: Vec<&Stands> = stand.iter().filter(|s| s.shown).collect();
+    order.sort_by_key(|s| s.rank);
+    let expected = |id: &str| -> Option<Place> {
+        let at = order
+            .iter()
+            .position(|s| s.id.as_deref() == Some(id))
+            .unwrap();
+        let after = match at.checked_sub(1).map(|i| order[i]) {
+            None => None,
+            Some(before) => Some(uri(before.id.as_ref()?)),
+        };
+        Some(Place {
+            parent: uri("folder"),
+            after,
+        })
+    };
+    for page in &pages {
+        let start = device.store.lists_read();
+        let seen = view(&device, std::slice::from_ref(page), &[], None).await;
+        let read = device.store.lists_read() - start;
+        assert!(
+            read <= 2,
+            "the look at {page} read {read} lists, its own and its folder's are enough"
+        );
+        match (&seen.pages[0], expected(page)) {
+            (PageView::Loaded { blocks, .. }, Some(place)) => {
+                assert_eq!(blocks[0].place, place, "the place of {page} in {drawn:?}");
+                count(format!(
+                    "folder: told beside a damaged page {}",
+                    !damaged.is_empty()
+                ));
+            }
+            (PageView::OrderNotKnown, None) => count("folder: behind a node without a name".into()),
+            (seen, place) => panic!("{page} is {seen:?}, not at {place:?}, in {drawn:?}"),
+        }
+    }
+    let start = device.store.lists_read();
+    let wanted: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let seen = view(&device, &[], &wanted, None).await;
+    let read = device.store.lists_read() - start;
+    assert!(
+        read <= 1,
+        "{} lines below one block read {read} lists",
+        lines.len()
+    );
+    for line in &lines {
+        match (&seen.lines[&uri(line)], expected(line)) {
+            (LineNow::Elsewhere { block, .. }, Some(place)) => {
+                assert_eq!(block.place, place, "the place of {line} in {drawn:?}");
+            }
+            (LineNow::NotHeld, None) => {}
+            (seen, place) => panic!("{line} is {seen:?}, not at {place:?}, in {drawn:?}"),
+        }
+    }
+    // Nobody looks at a neighbour, and the refusal names the page itself.
+    for page in &damaged {
+        let seen = view(&device, std::slice::from_ref(page), &[page], None).await;
+        assert!(
+            matches!(&seen.pages[0], PageView::Damaged { block, .. } if *block == uri(page)),
+            "{page} is {:?} in {drawn:?}",
+            seen.pages[0]
+        );
+        assert_eq!(
+            seen.lines[&uri(page)],
+            LineNow::NotLoaded,
+            "{page} in {drawn:?}"
+        );
+        count("folder: damaged page refused".into());
+    }
+    if drawn.split.is_some() {
+        count("folder: two nodes".into());
+    }
+}
+
+/// What no other test assures: a page with a damaged neighbour is told at the
+/// place that a walk of the whole folder gives, and the damaged page is refused
+/// also when nobody looks at a neighbour.
+#[test]
+fn a_damaged_page_holds_back_only_itself_in_its_folder() {
+    let rt = runtime();
+    for n in [10, 100] {
+        rt.block_on(look_below_a_folder(Folder {
+            neighbours: vec![Neighbour::Line("text"); n],
+            twins: vec![],
+            damaged: vec![],
+            split: None,
+        }));
+    }
+    let mut runner = TestRunner::new(Config {
+        cases: 256,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    runner
+        .run(&folder(), |drawn| {
+            rt.block_on(look_below_a_folder(drawn));
+            Ok(())
+        })
+        .unwrap();
+    let seen = counts().lock().unwrap();
+    for case in [
+        "told beside a damaged page true",
+        "told beside a damaged page false",
+        "behind a node without a name",
+        "damaged page refused",
+        "two nodes",
+    ] {
+        let n = seen.get(&format!("folder: {case}")).copied();
+        println!("folder: {case}: {n:?}");
+        assert!(n.is_some(), "never drawn: {case}");
     }
 }

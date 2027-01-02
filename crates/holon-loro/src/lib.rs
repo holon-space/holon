@@ -107,6 +107,7 @@ pub mod multi_peer;
 /// authority objects (rosters, the crossing log) even without the iroh
 /// transport, so `holon-sharing` can back its `SigningAuthority` with it.
 pub mod owner_identity;
+mod owner_index;
 /// The names and records on the disk of a whole-store join.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pairing_swap;
@@ -230,9 +231,11 @@ pub use loro_sync_controller::LoroSyncControllerHandle;
 pub use loro_sync_controller::SinkReader;
 pub use loro_sync_controller::block_to_params;
 pub use loro_sync_controller::projection_stats;
+pub use owner_index::rows_of_owner;
 pub use settled_read::LiveNode;
 pub use settled_read::classify;
 pub use stable_id_index::StableIdIndexStats;
+pub use stable_id_index::irregular_nodes;
 pub use stable_id_index::live_carriers;
 pub use stable_id_index::write_stable_id;
 pub use text_merge_provider::TextHandle;

@@ -820,7 +820,7 @@ const DOC_ESCAPES: &[(&str, usize)] = &[
     // +2: tests planting a mount in the global doc, the way an accept does.
     // +1: a test planting a page's `#+TODO` vocabulary, as org ingest stores
     // it.
-    ("crates/holon-loro/src/loro_share_backend.rs", 21),
+    ("crates/holon-loro/src/loro_share_backend.rs", 17),
     // The tests that arm a hold at the lookup of the shares: the hold keeps a
     // `Weak` of the document, and one test also names the document's lock.
     (
