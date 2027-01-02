@@ -458,4 +458,66 @@ mod slot_typing_tests {
             );
         }
     }
+
+    const LEGS: [&str; 3] = [
+        r#"{"storage_adapters": ["Loro", "Org", "Turso"], "sync_adapters": [], "actors": ["UI"]}"#,
+        r#"{"storage_adapters": ["Loro", "Org", "Turso"], "sync_adapters": [], "actors": ["UI"], "editor_leg": "Dispatch"}"#,
+        r#"{"storage_adapters": ["Turso"], "sync_adapters": [], "actors": ["UI"]}"#,
+    ];
+
+    /// Whether the slot typing counts as an undoable step of its transition;
+    /// then, after one undo, whether the step before it stands and how many
+    /// blocks the typed page has.
+    fn one_undo_after_slot_typing(leg: &str, text: &str) -> (bool, bool, usize) {
+        let mut state = wide_e2e_ref_for(&serde_json::from_str(leg).expect("a valid wiring"));
+        let page_of = |state: &mut ReferenceState, name: &str| {
+            let before: BTreeSet<EntityUri> =
+                state.domain.block_state.blocks.keys().cloned().collect();
+            state.insert_document(name);
+            let blocks = &state.domain.block_state.blocks;
+            blocks
+                .keys()
+                .find(|id| !before.contains(*id))
+                .cloned()
+                .expect("a page")
+        };
+        let other = page_of(&mut state, "earlier.org");
+        let page = page_of(&mut state, "typed_slot.org");
+        let earlier = EntityUri::block("earlier-step");
+        state.create_block_under_with_id(&other, "earlier", earlier.clone());
+        state.ui.tab.focused_block = Some(state.caret_seat_for_navigation(&page));
+        type_chars_apply_to_ref(text, &mut state);
+        state.end_transition("TypeChars");
+        let undoable = state.undo_pushed_by_last_transition();
+        state.undo_last_and_reset_cursors();
+        (
+            undoable,
+            state.domain.block_state.blocks.contains_key(&earlier),
+            state.sorted_children_of(&page).len(),
+        )
+    }
+
+    #[test]
+    fn one_undo_after_slot_typing_leaves_the_earlier_step_fixed() {
+        for leg in LEGS {
+            assert_eq!(
+                one_undo_after_slot_typing(leg, "ab"),
+                (true, true, 1),
+                "leg {leg}"
+            );
+        }
+    }
+
+    proptest! {
+        /// One undo after typing into the slot takes back typed text only:
+        /// the step before the gesture and the newborn stand.
+        #[test]
+        fn one_undo_after_slot_typing_leaves_the_earlier_step(
+            leg in proptest::sample::select(LEGS.to_vec()),
+            text in typing_text_strategy().prop_filter("prints", |t| !t.trim().is_empty()),
+        ) {
+            let outcome = one_undo_after_slot_typing(leg, &text);
+            prop_assert_eq!(outcome, (true, true, 1), "leg {} text {:?}", leg, text);
+        }
+    }
 }

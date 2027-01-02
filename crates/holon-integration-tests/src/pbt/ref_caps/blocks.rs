@@ -316,6 +316,11 @@ impl RefBlockTreeMut for ReferenceState {
             "no creation slot is offered under {parent}, which the write tier refuses"
         );
         let newborn = ReferenceState::birth_empty_block_under_slot(self, parent);
+        // `record_typed_step` records nothing on the text cell, so the text is
+        // one step here.
+        if self.harness.wiring.editor_leg == holon_pbt_core::EditorLeg::Cell {
+            ReferenceState::push_undo_snapshot(self);
+        }
         self.ui.tab.active_editor = Some(crate::pbt::ui_types::ActiveEditor {
             block_id: newborn,
             in_memory_content: String::new(),
