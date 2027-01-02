@@ -2725,19 +2725,14 @@ impl ReferenceState {
     /// explicit id means the caller dispatched `block.create` directly, with no
     /// affordance and no gesture, so it stays one user-origin create.
     pub fn birth_block_under_slot(&mut self, parent: &EntityUri, content: &str) -> EntityUri {
-        let new_id = EntityUri::block(&format!(":create-{}", self.domain.block_state.next_id));
+        let new_id = self.birth_empty_block_under_slot(parent);
 
-        // The birth: undo-INVISIBLE, so no snapshot. Canonicalize before the
-        // snapshot so undo restores a canonical state.
-        self.insert_block_under_no_snapshot(parent, "", new_id.clone());
-        self.recanon_and_rebuild();
-
-        // The user's first keystroke: one undo-visible content write,
-        // snapshotted over a state that ALREADY contains the empty block. The
-        // second pass must NOT mint: the gesture creates exactly one block, so
-        // exactly one synthetic id is burned — a second `recanon_and_rebuild`
-        // here would advance the allocator twice and shift every later
-        // `create-N` / `split-N` id out from under the pinned cases.
+        // The user's text: one undo-visible content write, snapshotted over a
+        // state that ALREADY contains the empty block. The second pass must NOT
+        // mint: the gesture creates exactly one block, so exactly one synthetic
+        // id is burned — a second `recanon_and_rebuild` here would advance the
+        // allocator twice and shift every later `create-N` / `split-N` id out
+        // from under the pinned cases.
         self.push_undo_snapshot();
         let (content, marks) = super::types::normalize_content_for_org_roundtrip_with(
             content,
@@ -2753,7 +2748,19 @@ impl ReferenceState {
         block.content = content;
         block.marks = marks;
         self.recanon_without_minting();
+        new_id
+    }
 
+    /// The birth half of the creation-slot gesture: an EMPTY block under
+    /// `parent`, undo-invisible, with focus seated in it and no ref editor
+    /// open. The text is the caller's to write.
+    pub fn birth_empty_block_under_slot(&mut self, parent: &EntityUri) -> EntityUri {
+        let new_id = EntityUri::block(&format!(":create-{}", self.domain.block_state.next_id));
+
+        // Undo-INVISIBLE, so no snapshot. Canonicalize before any later
+        // snapshot so undo restores a canonical state.
+        self.insert_block_under_no_snapshot(parent, "", new_id.clone());
+        self.recanon_and_rebuild();
         // The gesture MOVES the caret: focus reaching the affordance is what
         // births the block, and the birth seats focus + caret in it (end of
         // the text typed so far).

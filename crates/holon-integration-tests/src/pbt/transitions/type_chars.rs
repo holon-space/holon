@@ -146,17 +146,19 @@ pub fn type_chars_apply_to_ref<R>(text: &str, state: &mut R)
 where
     R: RefEditorMirrorMut + RefBlockTreeMut + RefFocus + RefLifecycle + RefGlobalFocus,
 {
-    // Typing into a seated creation affordance is the SLOT GESTURE, not an
-    // editor edit: the first keystroke births an empty block under the
-    // affordance's parent and the text lands in it as one undo-visible write
-    // (`birth_block_under_slot`, the same two-op shape `CreateBlockUnderFocus`
-    // predicts). Prod reaches it through `edit_target_id`, which resolves the
-    // caret through the birth chokepoint before naming an edit target.
     if let Some(parent) = caret_creation_slot_parent(state) {
-        state.note_draw_promoted(false);
-        state.birth_block_via_creation_slot(&parent, text);
+        state.type_into_creation_slot(&parent, text);
         return;
     }
+    type_keystrokes_to_ref(text, state);
+}
+
+/// `text` as keystrokes into the active editor, noting whether the draw
+/// turned an untasked block into a task.
+pub(crate) fn type_keystrokes_to_ref<R>(text: &str, state: &mut R)
+where
+    R: RefEditorMirrorMut + RefBlockTreeMut + RefFocus + RefLifecycle,
+{
     let tasked = |state: &R| {
         state
             .active_editor_block()
@@ -300,6 +302,160 @@ crate::cap_transition! {
                 },
             ddl: 0,
             tolerance: 5,
+        }
+    }
+}
+#[cfg(test)]
+mod slot_typing_tests {
+    use std::collections::BTreeSet;
+
+    use holon_org_format::OrgDocumentExt;
+    use holon_pbt_core::capabilities::RefBlockTree;
+    use holon_pbt_core::capabilities::RefDocumentsMut;
+    use holon_pbt_core::capabilities::RefFocusMut;
+    use holon_pbt_core::capabilities::RefSqlCardinality;
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::pbt::composed::wide_e2e::wide_e2e_ref_for;
+    use crate::pbt::generators::TodoKeywordSet;
+    use crate::pbt::generators::todo_keyword_set_strategy;
+    use crate::pbt::generators::typing_text_strategy;
+    use crate::pbt::reference_state::ReferenceState;
+
+    /// A text to type, with its state word named by position in the page's
+    /// declared vocabulary so the word is read from the page, not from here.
+    #[derive(Debug, Clone)]
+    enum Typed {
+        Free(String),
+        StateWord { index: usize, tail: String },
+    }
+
+    fn typed_strategy() -> impl Strategy<Value = Typed> {
+        let tail = prop_oneof![
+            Just(String::new()),
+            Just(" ".to_string()),
+            "[a-z]{1,5}".prop_map(|w| format!(" {w}")),
+        ];
+        prop_oneof![
+            2 => typing_text_strategy().prop_map(Typed::Free),
+            3 => (any::<usize>(), tail).prop_map(|(index, tail)| Typed::StateWord { index, tail }),
+        ]
+    }
+
+    /// A fresh reference with the caret on the creation slot of an empty page
+    /// that declares `keywords`, or no `#+TODO:` line when `None`.
+    fn seated_on_empty_page(keywords: &Option<TodoKeywordSet>) -> (ReferenceState, EntityUri) {
+        let wiring = serde_json::from_str(
+            r#"{"storage_adapters": ["Turso"], "sync_adapters": [], "actors": ["UI"]}"#,
+        )
+        .expect("a valid wiring manifest");
+        let mut state = wide_e2e_ref_for(&wiring);
+        let before: BTreeSet<EntityUri> = state.domain.block_state.blocks.keys().cloned().collect();
+        state.insert_document("typed_slot.org");
+        let page = state
+            .domain
+            .block_state
+            .blocks
+            .keys()
+            .find(|id| !before.contains(*id))
+            .cloned()
+            .expect("insert_document adds the page block");
+        if let Some(declared) = keywords {
+            state
+                .domain
+                .block_state
+                .blocks
+                .get_mut(&page)
+                .expect("the page just inserted")
+                .set_todo_keywords(Some(declared.0.clone()));
+        }
+        state.ui.tab.focused_block = Some(state.caret_seat_for_navigation(&page));
+        assert!(caret_creation_slot_parent(&state).is_some());
+        (state, page)
+    }
+
+    fn resolve(
+        typed: &Typed,
+        state: &ReferenceState,
+        page: &EntityUri,
+    ) -> (String, Option<String>) {
+        match typed {
+            Typed::Free(text) => (text.clone(), None),
+            Typed::StateWord { index, tail } => {
+                let words = state.block_task_vocabulary(page).all_keywords();
+                let word = words[index % words.len()].clone();
+                (format!("{word}{tail}"), Some(word))
+            }
+        }
+    }
+
+    /// The newborn's stored text, task state and marks.
+    fn newborn(state: &ReferenceState, page: &EntityUri) -> (String, Option<String>, String) {
+        let children = state.sorted_children_of(page);
+        assert_eq!(children.len(), 1, "the slot births exactly one block");
+        let block = &children[0];
+        (
+            block.content.clone(),
+            state.block_task_state(&block.id).filter(|k| !k.is_empty()),
+            format!("{:?}", block.marks),
+        )
+    }
+
+    proptest! {
+        /// Typing a text into the slot in one draw leaves the block that typing
+        /// its first letter into the slot, then the rest into the newborn's
+        /// editor, leaves: the first keystroke births the block and every
+        /// keystroke commits as ordinary typing.
+        #[test]
+        fn slot_typing_equals_a_birth_by_the_first_letter_then_ordinary_typing(
+            keywords in proptest::option::of(todo_keyword_set_strategy()),
+            typed in typed_strategy(),
+        ) {
+            let (mut whole, page) = seated_on_empty_page(&keywords);
+            let (text, _) = resolve(&typed, &whole, &page);
+            type_chars_apply_to_ref(&text, &mut whole);
+
+            let (mut split, _) = seated_on_empty_page(&keywords);
+            let mut chars = text.chars();
+            let first = chars.next().expect("typed texts are never empty").to_string();
+            let rest: String = chars.collect();
+            type_chars_apply_to_ref(&first, &mut split);
+            if !rest.is_empty() {
+                let id = split.sorted_children_of(&page)[0].id.clone();
+                let surface = split.editor_surface_text(&id);
+                let caret = surface.len();
+                split.open_active_editor(id, surface, caret);
+                type_chars_apply_to_ref(&rest, &mut split);
+            }
+
+            prop_assert_eq!(newborn(&whole, &page), newborn(&split, &page), "text {:?}", text);
+        }
+
+        /// A state word of the page, then a space and a word, typed into the
+        /// slot, is the task state and leaves the word as the text.
+        #[test]
+        fn a_state_word_typed_into_the_slot_becomes_the_task_state(
+            keywords in proptest::option::of(todo_keyword_set_strategy()),
+            index in any::<usize>(),
+            word in "[a-z]{1,5}",
+        ) {
+            let (mut state, page) = seated_on_empty_page(&keywords);
+            let typed = Typed::StateWord { index, tail: format!(" {word}") };
+            let (text, state_word) = resolve(&typed, &state, &page);
+            type_chars_apply_to_ref(&text, &mut state);
+            let (content, task_state, _) = newborn(&state, &page);
+            prop_assert_eq!(task_state, state_word, "text {:?}", text);
+            prop_assert_eq!(content, word);
+            prop_assert!(state.last_draw_promoted(), "a promoting slot draw is charged as one");
+            prop_assert!(
+                state.last_keystroke_created_its_target(),
+                "a slot draw is charged the newborn's first write"
+            );
+            prop_assert!(
+                state.active_editor_block().is_none(),
+                "the slot birth leaves no ref editor open"
+            );
         }
     }
 }

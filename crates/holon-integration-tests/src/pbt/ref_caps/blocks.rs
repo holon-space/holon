@@ -310,6 +310,27 @@ impl RefBlockTreeMut for ReferenceState {
         ReferenceState::birth_block_under_slot(self, parent, content);
     }
 
+    fn type_into_creation_slot(&mut self, parent: &EntityUri, text: &str) {
+        assert!(
+            self.read_only.refusing_file(parent).is_none(),
+            "no creation slot is offered under {parent}, which the write tier refuses"
+        );
+        let newborn = ReferenceState::birth_empty_block_under_slot(self, parent);
+        self.ui.tab.active_editor = Some(crate::pbt::ui_types::ActiveEditor {
+            block_id: newborn,
+            in_memory_content: String::new(),
+            cursor_byte: 0,
+        });
+        crate::pbt::transitions::type_chars::type_keystrokes_to_ref(text, self);
+        // The birth mounts no ref editor over the newborn
+        // (`birth_empty_block_under_slot`), so the one the keystrokes ran in
+        // closes with them.
+        self.ui.tab.active_editor = None;
+        // Set after the keystrokes, which clear it, for the same reason
+        // `birth_block_via_creation_slot` sets it.
+        self.ui.tab.last_keystroke_created_its_target = true;
+    }
+
     fn push_undo_snapshot(&mut self) {
         ReferenceState::push_undo_snapshot(self);
     }
