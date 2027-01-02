@@ -17,7 +17,6 @@ use gpui::*;
 use gpui_component::FocusTrapElement;
 use gpui_component::input::Copy;
 use gpui_component::input::Cut;
-use gpui_component::input::Input;
 use gpui_component::input::InputEvent;
 use gpui_component::input::InputState;
 use holon_api::EntityName;
@@ -35,6 +34,8 @@ use crate::share_ui::LocalToastKind;
 use crate::share_ui::NotifyShareUi;
 use crate::share_ui::ShareUiState;
 use crate::share_ui::ToastKind;
+use crate::text_field::TextField;
+use crate::text_field::TextFieldKind;
 
 pub const DEVICES_SECTION: &str = "devices-section";
 pub const PAIRING_OFFER: &str = "pairing-offer";
@@ -96,7 +97,7 @@ pub struct PairingUiState {
     share_ui: Entity<ShareUiState>,
     /// The invite of this session's live offer.
     invite: Option<String>,
-    field: Entity<InputState>,
+    field: TextField,
     /// The trimmed invite a Confirm adopt dispatches; set by Paste or Join.
     asked: Option<String>,
     status: Option<String>,
@@ -120,11 +121,16 @@ impl PairingUiState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let field =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Invite from the other device"));
+        let field = TextField::new(
+            TextFieldKind::Invite,
+            "invite",
+            window,
+            cx,
+            |state, _, _| state.placeholder("Invite from the other device"),
+        );
         // An edit after Paste or Join withdraws the ask: Confirm adopt must
         // dispatch exactly what the field holds.
-        let field_changes = cx.subscribe(&field, |this, field, event, cx| {
+        let field_changes = cx.subscribe(field.state(), |this, field, event, cx| {
             if let InputEvent::Change = event {
                 let now = field.read(cx).value().trim().to_string();
                 if this.asked.as_deref() != Some(now.as_str()) {
@@ -438,7 +444,7 @@ fn toast(kind: LocalToastKind, detail: String, cx: &mut App) {
 
 /// The field, whose own copy and cut would put the invite on the clipboard as a
 /// text that the system may show.
-fn invite_field(field: &Entity<InputState>) -> Div {
+fn invite_field(field: &TextField) -> Div {
     fn copy(field: &Entity<InputState>, cx: &mut App) -> bool {
         cx.stop_propagation();
         let selected = field.read(cx).selected_value().to_string();
@@ -452,8 +458,9 @@ fn invite_field(field: &Entity<InputState>) -> Div {
         }
         done
     }
-    let (copied, cut) = (field.clone(), field.clone());
-    div()
+    let (copied, cut) = (field.state().clone(), field.state().clone());
+    field
+        .element()
         .capture_action(move |_: &Copy, _, cx| {
             copy(&copied, cx);
         })
@@ -462,7 +469,6 @@ fn invite_field(field: &Entity<InputState>) -> Div {
                 cut.update(cx, |field, cx| field.replace("", window, cx));
             }
         })
-        .child(Input::new(field))
 }
 
 /// The section, for the Settings modal.

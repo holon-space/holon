@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // A second line beside the one under test, not a field of the app.
 //! What an open, focused line shows while an undo or redo comes back from the
 //! store in pieces, and what a person's typing in between keeps.
 //!

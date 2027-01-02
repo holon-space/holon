@@ -29,13 +29,14 @@ use gpui::Window;
 use gpui::div;
 use gpui::prelude::*;
 use gpui::px;
-use gpui_component::input::Input;
-use gpui_component::input::InputState;
 use holon_api::EntityUri;
 use holon_api::Value;
 use holon_frontend::FrontendSession;
 use holon_frontend::operations::OperationIntent;
 use holon_frontend::reactive::BuilderServices;
+
+use crate::text_field::TextField;
+use crate::text_field::TextFieldKind;
 
 /// One search hit — a typed target the modal can navigate to.
 #[derive(Debug, Clone)]
@@ -94,7 +95,7 @@ impl SearchTheme {
 /// reactive engine — same pattern as `ShareUiState`.
 pub struct SearchUiState {
     pub open: bool,
-    pub input: Entity<InputState>,
+    pub input: TextField,
     pub pages: Vec<Hit>,
     pub content: Vec<Hit>,
     pub error: Option<String>,
@@ -110,18 +111,6 @@ pub struct SearchUiState {
     /// Bumped on every keystroke; async responses carrying an older value are
     /// dropped so a slow query can't overwrite a newer one.
     pub generation: u64,
-    /// Soft-keyboard focus generation this modal claimed on its last open (0 if
-    /// never opened). The search box is a `gpui_component` text input just like
-    /// an editor block, so on mobile it must join the SAME keyboard-generation
-    /// protocol (`crate::soft_keyboard::editor_focus_gained`/
-    /// `editor_focus_lost`):
-    ///   * On open it claims a generation and raises the keyboard — without
-    ///     this the search box shows a caret but no keyboard.
-    ///   * Claiming a generation also CANCELS the deferred-hide the
-    ///     just-blurred editor scheduled (its `my_generation` is now stale), so
-    ///     opening search over a focused block keeps the keyboard up instead of
-    ///     letting it drop ~150ms later.
-    focus_gen: u64,
 }
 
 /// Emitted whenever the search state changes so `HolonApp` re-renders.
@@ -130,8 +119,13 @@ impl EventEmitter<NotifySearchUi> for SearchUiState {}
 
 impl SearchUiState {
     pub fn new(window: &mut Window, cx: &mut gpui::Context<Self>) -> Self {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search pages and content…"));
+        let input = TextField::new(
+            TextFieldKind::Search,
+            "search",
+            window,
+            cx,
+            |state, _, _| state.placeholder("Search pages and content…"),
+        );
         Self {
             open: false,
             input,
@@ -142,7 +136,6 @@ impl SearchUiState {
             hovered: None,
             query: String::new(),
             generation: 0,
-            focus_gen: 0,
         }
     }
 
@@ -174,23 +167,12 @@ impl SearchUiState {
             input.set_value("", window, cx);
             input.focus(window, cx);
         });
-        // Mobile: focusing the input renders a caret but does NOT raise the
-        // platform keyboard on its own (the fork only shows it via
-        // `show_keyboard`). Claim a keyboard generation and show it — this both
-        // pops the keyboard for the search box and supersedes any deferred-hide
-        // the editor we just blurred scheduled. See `focus_gen`.
-        self.focus_gen = crate::soft_keyboard::editor_focus_gained();
     }
 
     /// Close the modal. What had the focus before gets it back with the next
     /// frame (`crate::follow_layers`).
-    pub fn close(&mut self, cx: &mut gpui::Context<Self>) {
+    pub fn close(&mut self) {
         self.open = false;
-        // Dismiss the soft keyboard (generation-guarded, so it is a no-op if
-        // focus has since moved to another text input). An explicit dismissal,
-        // not a focus-out event — the modal is going away — so it goes
-        // straight to `editor_focus_lost`.
-        crate::soft_keyboard::editor_focus_lost(cx, self.focus_gen);
     }
 
     pub fn move_selection(&mut self, delta: isize) {
@@ -379,7 +361,7 @@ pub fn render_search_overlay(
     }
 
     let overlay_bg = gpui::rgba(0x00000088);
-    let input = state_read.input.clone();
+    let field = state_read.input.element();
     let selected = state_read.selected;
     let hovered = state_read.hovered;
 
@@ -482,7 +464,7 @@ pub fn render_search_overlay(
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 navigate_to(&services, &target);
                                 state_entity.update(cx, |s, cx| {
-                                    s.close(cx);
+                                    s.close();
                                     cx.emit(NotifySearchUi);
                                     cx.notify();
                                 });
@@ -546,7 +528,7 @@ pub fn render_search_overlay(
             match key {
                 "escape" => {
                     key_state.update(cx, |s, cx| {
-                        s.close(cx);
+                        s.close();
                         cx.emit(NotifySearchUi);
                         cx.notify();
                     });
@@ -557,7 +539,7 @@ pub fn render_search_overlay(
                     if let Some(target) = target {
                         navigate_to(&key_services, &target);
                         key_state.update(cx, |s, cx| {
-                            s.close(cx);
+                            s.close();
                             cx.emit(NotifySearchUi);
                             cx.notify();
                         });
@@ -593,7 +575,7 @@ pub fn render_search_overlay(
                     let state_entity = state_entity.clone();
                     move |_, _, cx| {
                         state_entity.update(cx, |s, cx| {
-                            s.close(cx);
+                            s.close();
                             cx.emit(NotifySearchUi);
                             cx.notify();
                         });
@@ -614,11 +596,7 @@ pub fn render_search_overlay(
                         .p(px(12.0))
                         .border_b_1()
                         .border_color(theme.border)
-                        .child(
-                            div()
-                                .capture_any_mouse_down(crate::soft_keyboard::input_tapped)
-                                .child(Input::new(&input)),
-                        ),
+                        .child(field),
                 )
                 .child(
                     div()

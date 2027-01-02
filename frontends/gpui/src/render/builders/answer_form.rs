@@ -2,19 +2,19 @@ use std::time::Duration;
 
 use gpui::Entity;
 use gpui::Window;
-use gpui_component::input::Input;
-use gpui_component::input::InputState;
 use holon_api::Value;
-use holon_transition_contract::AskRow;
 use holon_frontend::answer::AnswerForm;
 use holon_frontend::answer::Answering;
 use holon_frontend::answer::FormPhase;
 use holon_frontend::answer::hash_hex;
 use holon_frontend::param_collection::CollectStep;
+use holon_transition_contract::AskRow;
 
 use super::prelude::*;
 use crate::geometry::BoundsRegistry;
 use crate::geometry::TransparentTracker;
+use crate::text_field::TextField;
+use crate::text_field::TextFieldKind;
 
 /// The answering port the `answer_form` builder uses. Absent, the form uses
 /// [`Answering::unwired`], whose every call fails loud with `NotImplemented`.
@@ -30,7 +30,7 @@ const POLL_EVERY: Duration = Duration::from_millis(100);
 pub struct AnswerFormView {
     form: AnswerForm,
     answering: Answering,
-    input: Option<Entity<InputState>>,
+    input: Option<TextField>,
     bounds: BoundsRegistry,
 }
 
@@ -43,8 +43,9 @@ impl AnswerFormView {
         cx: &mut gpui::Context<Self>,
     ) -> Self {
         let form = AnswerForm::open(ask, &*answering.transitions);
+        let key = format!("answer-{}", cx.entity_id());
         let input = matches!(form.step(), CollectStep::Enter { .. })
-            .then(|| cx.new(|cx| InputState::new(window, cx)));
+            .then(|| TextField::new(TextFieldKind::Answer, key, window, cx, |state, _, _| state));
         Self {
             form,
             answering,
@@ -159,7 +160,7 @@ impl AnswerFormView {
                     "answer-input",
                     "answer_input",
                     input.read(cx).value().to_string(),
-                    div().w_full().child(Input::new(input)),
+                    input.element(),
                 ));
                 out.push(
                     self.button("answer-submit", "Answer".into(), cx, |this, cx| {
