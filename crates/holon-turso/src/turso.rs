@@ -416,6 +416,9 @@ struct ActorState {
     next_op_id: OperationId,
     /// Lifetime of every `watch_view_*` the actor owns.
     views: HashMap<String, ViewState>,
+    /// The relations each owned view reads. A view that one of them reads is
+    /// held while it is owned, also while its `CREATE` waits.
+    reads: HashMap<String, Vec<String>>,
     /// Bumped by `ResetWatchViews`; grants from earlier generations are inert.
     generation: u64,
     next_lease_id: u64,
@@ -445,6 +448,7 @@ impl ActorState {
             available_resources: HashSet::new(),
             next_op_id: 1,
             views: HashMap::new(),
+            reads: HashMap::new(),
             generation: 0,
             next_lease_id: 1,
             matview_stats,
@@ -477,11 +481,26 @@ impl ActorState {
 
     /// True while `view_name` is owned AND still has a reason to stay alive.
     fn is_held(&self, view_name: &str) -> bool {
-        match self.views.get(view_name) {
+        let own = match self.views.get(view_name) {
             Some(ViewState::Creating { .. }) => true,
             Some(ViewState::Live { leases, pinned }) => *leases > 0 || *pinned,
-            None => false,
-        }
+            None => return false,
+        };
+        own || planted_faults::fault!(
+            "holon-turso::a-waiting-view-does-not-hold-the-view-it-reads",
+            self.is_read_by_an_owned_view(view_name),
+            false
+        )
+    }
+
+    fn is_read_by_an_owned_view(&self, view_name: &str) -> bool {
+        self.views.keys().any(|reader| {
+            reader != view_name
+                && self
+                    .reads
+                    .get(reader)
+                    .is_some_and(|read| read.iter().any(|name| name == view_name))
+        })
     }
 }
 
@@ -1067,9 +1086,20 @@ struct LeaseReply<'a> {
 
 impl Drop for LeaseReply<'_> {
     fn drop(&mut self) {
-        self.response_rx.close();
+        let planted = planted_faults::fault!(
+            "holon-turso::a-grant-sent-during-the-drop-of-its-caller-is-lost",
+            false,
+            true
+        );
+        if !planted {
+            self.response_rx.close();
+        }
         if let Ok(Ok(grant)) = self.response_rx.try_recv() {
             self.db.release_view_lease(self.view_name, grant);
+        }
+        if planted {
+            // ALLOW(physical_time): holds the window of the planted fault open.
+            std::thread::sleep(std::time::Duration::from_micros(200));
         }
     }
 }
@@ -1719,7 +1749,7 @@ impl DbHandle {
 
     /// Give back a lease. Fire-and-forget by design: the reap it may trigger
     /// happens inside the actor, so a releasing `Drop` never blocks and never
-    /// needs a runtime.
+    /// needs a runtime, also when the actor's queue is full.
     pub fn release_view_lease(&self, view_name: &str, grant: LeaseGrant) {
         let cmd = DbCommand::ReleaseViewLease {
             view_name: view_name.to_string(),
@@ -1728,18 +1758,20 @@ impl DbHandle {
         };
         match self.tx.try_send(cmd) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(cmd)) => {
-                // Dropping the release would pin the view forever. Hand it to a
-                // task that can wait for queue space instead.
+            Err(mpsc::error::TrySendError::Full(_)) => {
                 tracing::warn!(
                     view = %view_name,
-                    "[DbHandle] actor queue full on matview lease release; deferring the release \
-                     to a spawned sender"
+                    "[DbHandle] actor queue full on matview lease release; the actor takes it \
+                     before its next command"
                 );
-                let tx = self.tx.clone();
-                crate::util::spawn_actor(async move {
-                    let _ = tx.send(cmd).await;
-                });
+                if !planted_faults::fault!(
+                    "holon-turso::a-release-into-a-full-queue-is-lost",
+                    false,
+                    true
+                ) {
+                    self.matview_stats
+                        .overflow_release(view_name.to_string(), grant);
+                }
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 tracing::debug!(
@@ -3287,6 +3319,21 @@ impl TursoBackend {
             let processed: std::result::Result<_, Box<dyn std::any::Any + Send>> =
                 AssertUnwindSafe(async {
                     let _watching = watch.watching(&envelope);
+                    for (view_name, grant) in state.matview_stats.take_overflowed_releases() {
+                        let release = DbCommand::ReleaseViewLease {
+                            view_name,
+                            lease_id: grant.lease_id,
+                            generation: grant.generation,
+                        };
+                        Self::process_on_clean_connection(
+                            release,
+                            &conn,
+                            &core_conn,
+                            &mut state,
+                            &cdc_broadcast,
+                        )
+                        .await;
+                    }
                     Self::process_on_clean_connection(
                         envelope.cmd,
                         &conn,
@@ -3572,7 +3619,7 @@ impl TursoBackend {
                 // Ready first: parking is legitimate while SchemaInit is open,
                 // so the sweep is a no-op until the phase has flipped.
                 state.phase = DatabasePhase::Ready;
-                Self::sweep_unpromised_pending_ddl(state);
+                Self::sweep_unpromised_pending_ddl(conn, state).await;
                 tracing::info!("[TursoBackend::Actor] Transitioned to Ready phase");
                 let _ = response.send(Ok(()));
             }
@@ -4337,7 +4384,12 @@ impl TursoBackend {
 
     /// Answer `op`'s waiter with `MissingDependencies` instead of letting it
     /// wait out the dependency timeout.
-    fn fail_unpromised_ddl(state: &mut ActorState, op: PendingDdl, unpromised: Vec<String>) {
+    async fn fail_unpromised_ddl(
+        conn: &turso::Connection,
+        state: &mut ActorState,
+        op: PendingDdl,
+        unpromised: Vec<String>,
+    ) {
         let sql_preview: String = redact_sql_for_logs(&op.sql);
         tracing::warn!(
             missing = ?unpromised,
@@ -4354,7 +4406,7 @@ impl TursoBackend {
                 let _ = response.send(Err(err));
             }
             DdlCompletion::ViewCreate { view_name } => {
-                Self::fail_view_creation(state, &view_name, err);
+                Self::fail_view_creation(conn, state, &view_name, err).await;
             }
         }
     }
@@ -4363,7 +4415,7 @@ impl TursoBackend {
     ///
     /// Called once registration has closed. Failing one op can strip the last
     /// promise from another, so this runs to a fixpoint.
-    fn sweep_unpromised_pending_ddl(state: &mut ActorState) {
+    async fn sweep_unpromised_pending_ddl(conn: &turso::Connection, state: &mut ActorState) {
         while let Some(index) = state
             .pending_ddl
             .iter()
@@ -4372,7 +4424,7 @@ impl TursoBackend {
             let op = state.pending_ddl.remove(index).expect("index just found");
             let unpromised =
                 Self::unpromised_requirements(state, &op).expect("op selected as unpromised");
-            Self::fail_unpromised_ddl(state, op, unpromised);
+            Self::fail_unpromised_ddl(conn, state, op, unpromised).await;
         }
     }
 
@@ -4406,7 +4458,7 @@ impl TursoBackend {
                 Self::process_pending_ddl(conn, state).await;
             }
         } else if let Some(unpromised) = Self::unpromised_requirements(state, &op) {
-            Self::fail_unpromised_ddl(state, op, unpromised);
+            Self::fail_unpromised_ddl(conn, state, op, unpromised).await;
         } else {
             tracing::debug!(
                 "[TursoBackend::Actor] DDL op {} queued, waiting for: {:?}",
@@ -4444,7 +4496,7 @@ impl TursoBackend {
             }
             DdlCompletion::ViewCreate { view_name } => match result {
                 Ok(()) => Self::finish_view_creation(conn, state, &view_name).await,
-                Err(e) => Self::fail_view_creation(state, &view_name, e),
+                Err(e) => Self::fail_view_creation(conn, state, &view_name, e).await,
             },
         }
     }
@@ -4517,19 +4569,25 @@ impl TursoBackend {
                 waiters: vec![waiter],
             },
         );
+        state.reads.insert(
+            view_name.clone(),
+            requires.iter().map(|r| r.name().to_string()).collect(),
+        );
         state.publish_matview_stats();
 
         if let Err(e) =
             crate::matview_manager::cleanup_orphaned_dbsp_state_on_conn(conn, &view_name).await
         {
             Self::fail_view_creation(
+                conn,
                 state,
                 &view_name,
                 StorageError::DatabaseError(format!(
                     "matview '{view_name}': could not inspect residual DBSP state before its \
                      CREATE: {e}"
                 )),
-            );
+            )
+            .await;
             return;
         }
 
@@ -4581,12 +4639,22 @@ impl TursoBackend {
     }
 
     /// Answer everyone parked on a view whose `CREATE` failed or never ran.
-    fn fail_view_creation(state: &mut ActorState, view_name: &str, error: StorageError) {
+    async fn fail_view_creation(
+        conn: &turso::Connection,
+        state: &mut ActorState,
+        view_name: &str,
+        error: StorageError,
+    ) {
         let Some(waiters) = Self::take_creating(state, view_name) else {
             return;
         };
         let message = format!("matview '{view_name}' could not be created: {error}");
         tracing::error!("[TursoBackend::Actor] {message}");
+        let read = state
+            .reads
+            .remove(view_name)
+            .expect("a view in creation has its reads");
+        Self::reap_unheld(conn, state, read).await;
         state.publish_matview_stats();
         for waiter in waiters {
             waiter.fail(message.clone());
@@ -4653,8 +4721,8 @@ impl TursoBackend {
             return;
         }
 
-        let reap = match state.views.get_mut(view_name) {
-            Some(ViewState::Live { leases, pinned }) => {
+        match state.views.get_mut(view_name) {
+            Some(ViewState::Live { leases, .. }) => {
                 if *leases == 0 {
                     tracing::error!(
                         view = %view_name,
@@ -4665,7 +4733,6 @@ impl TursoBackend {
                     return;
                 }
                 *leases -= 1;
-                *leases == 0 && !*pinned
             }
             Some(ViewState::Creating { .. }) => {
                 tracing::error!(
@@ -4685,9 +4752,9 @@ impl TursoBackend {
                 );
                 return;
             }
-        };
+        }
 
-        if reap {
+        if !state.is_held(view_name) {
             Self::reap_view(conn, state, view_name).await;
         }
         state.publish_matview_stats();
@@ -4746,6 +4813,7 @@ impl TursoBackend {
         let mut doomed = dependents;
         doomed.push(view_name.to_string());
         state.matview_stats.note_dropped(doomed.iter().cloned());
+        let mut read = Vec::new();
         for name in &doomed {
             if let Err(e) =
                 Self::handle_ddl(conn, state, &format!("DROP VIEW IF EXISTS {name}")).await
@@ -4767,11 +4835,25 @@ impl TursoBackend {
                 );
             }
             state.views.remove(name);
+            read.extend(state.reads.remove(name).into_iter().flatten());
             state
                 .available_resources
                 .remove(&Resource::schema(name.clone()));
         }
         tracing::debug!(view = %view_name, "[TursoBackend::Actor] reaped unleased matview");
+        Box::pin(Self::reap_unheld(conn, state, read)).await;
+    }
+
+    /// Reap each of `names` that is a live view nobody holds any more: the
+    /// view that read it last has just gone.
+    async fn reap_unheld(conn: &turso::Connection, state: &mut ActorState, names: Vec<String>) {
+        for name in names {
+            if matches!(state.views.get(&name), Some(ViewState::Live { .. }))
+                && !state.is_held(&name)
+            {
+                Self::reap_view(conn, state, &name).await;
+            }
+        }
     }
 
     async fn handle_rebuild_watch_view(
@@ -4940,6 +5022,7 @@ impl TursoBackend {
         // Everything parked belongs to the epoch we are ending; a waiter left
         // hanging would block its caller for the full dependency timeout.
         let ended = std::mem::take(&mut state.views);
+        state.reads.clear();
         state.generation += 1;
         state.publish_matview_stats();
         for (name, view_state) in ended {

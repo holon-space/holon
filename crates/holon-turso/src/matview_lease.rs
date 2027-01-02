@@ -36,14 +36,20 @@ pub struct MatviewStats {
     leased_views: AtomicU64,
     active_leases: AtomicU64,
     pinned: AtomicU64,
+    /// Releases that found the actor's queue full. The actor gives them back
+    /// before the next command it takes, so a release never waits and never
+    /// needs a runtime.
+    overflowed_releases: std::sync::Mutex<Vec<(String, LeaseGrant)>>,
     /// Every view dropped out from under its users, each with every view that
     /// depends on it, in drop order. Append-only: a reader remembers how far it
     /// has read — see `MatviewManager`'s cache of known views.
     drop_log: std::sync::Mutex<Vec<String>>,
 }
 
-/// Sample of [`MatviewStats`]. Coherent as a whole: the actor publishes all
-/// three fields from one map walk, between commands.
+/// Sample of [`MatviewStats`]. The actor stores the three fields one after the
+/// other, inside the command that changed them and before its answer. So a
+/// sample taken after an answer shows that command, and one taken while the
+/// actor works can mix two states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatviewStatsSnapshot {
     /// Views the actor owns, whether `Creating` or `Live`.
@@ -71,6 +77,22 @@ impl MatviewStats {
     pub(crate) fn drops_since(&self, from: usize) -> (Vec<String>, usize) {
         let log = self.drop_log.lock().expect("drop-log mutex");
         (log[from..].to_vec(), log.len())
+    }
+
+    pub(crate) fn overflow_release(&self, view_name: String, grant: LeaseGrant) {
+        self.overflowed_releases
+            .lock()
+            .expect("overflowed-releases mutex")
+            .push((view_name, grant));
+    }
+
+    pub(crate) fn take_overflowed_releases(&self) -> Vec<(String, LeaseGrant)> {
+        std::mem::take(
+            &mut *self
+                .overflowed_releases
+                .lock()
+                .expect("overflowed-releases mutex"),
+        )
     }
 
     pub fn snapshot(&self) -> MatviewStatsSnapshot {
@@ -131,6 +153,7 @@ pub(crate) enum ViewState {
     /// when it completes.
     Creating { waiters: Vec<ViewWaiter> },
     /// The view exists. It is reaped when `leases` reaches zero, unless
-    /// `pinned` — a pin outlives any number of later lease cycles.
+    /// `pinned` — a pin outlives any number of later lease cycles — or an
+    /// owned view reads it.
     Live { leases: u32, pinned: bool },
 }

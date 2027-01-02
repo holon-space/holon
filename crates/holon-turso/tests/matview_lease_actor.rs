@@ -248,7 +248,8 @@ async fn an_unparseable_select_fails_before_it_reaches_the_actor() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum View {
     Probe,
-    /// Reads `Probe`: its CREATE waits for it, and holding it keeps `Probe`.
+    /// Reads `Probe`: its CREATE waits for it, and while it is owned it keeps
+    /// `Probe`.
     Over,
     /// Its CREATE waits for `Op::CreateBase`.
     Deferred,
@@ -283,13 +284,20 @@ impl View {
 enum Until {
     /// It reads the answer.
     Read,
-    /// It is gone when the answer comes, and never reads it.
+    /// It is gone when the answer comes, and never reads it: a later
+    /// `Op::DropUnread` drops it.
     Answered,
     /// It is gone before the actor takes its request.
     Sent,
 }
 
-const UNTIL: [Until; 3] = [Until::Read, Until::Answered, Until::Sent];
+/// Where the callers with an unread answer are dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Where {
+    Runtime,
+    /// A thread without a runtime.
+    Thread,
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Op {
@@ -298,20 +306,45 @@ enum Op {
     /// Give back one of the grants answered in earlier rounds, by index modulo
     /// their number; without one, nothing.
     Release(usize),
+    /// Drop every caller whose answer came in an earlier round and was not
+    /// read.
+    DropUnread(Where),
+    /// Fill the actor's queue. Only releases and drops follow it in its round:
+    /// any other caller would wait for room in the queue.
+    FillQueue,
     CreateBase,
     Reset,
 }
 
+fn until() -> impl Strategy<Value = Until> {
+    prop_oneof![3 => Just(Until::Read), 1 => Just(Until::Answered), 1 => Just(Until::Sent)]
+}
+
 fn op() -> impl Strategy<Value = Op> {
     let view = || prop::sample::select(VIEWS.to_vec());
-    let until = || prop_oneof![4 => Just(Until::Read), 1 => prop::sample::select(UNTIL.to_vec())];
     prop_oneof![
         5 => (view(), until()).prop_map(|(view, until)| Op::Lease(view, until)),
         2 => (view(), until()).prop_map(|(view, until)| Op::Pin(view, until)),
         5 => (0..8usize).prop_map(Op::Release),
+        3 => prop::sample::select(vec![Where::Runtime, Where::Thread]).prop_map(Op::DropUnread),
+        2 => Just(Op::FillQueue),
         1 => Just(Op::CreateBase),
         1 => Just(Op::Reset),
     ]
+}
+
+/// `Over` is asked for, then `Probe` by a caller that is gone. Where `Probe`
+/// is not live yet, only the waiting `Over` keeps it.
+fn hand_over() -> impl Strategy<Value = Vec<Op>> {
+    (until(), any::<bool>()).prop_map(|(until, pin)| {
+        let over = if pin { Op::Pin } else { Op::Lease };
+        vec![over(View::Over, until), Op::Lease(View::Probe, Until::Sent)]
+    })
+}
+
+fn round() -> impl Strategy<Value = Vec<Op>> {
+    let step = prop_oneof![8 => op().prop_map(|op| vec![op]), 1 => hand_over()];
+    prop::collection::vec(step, 1..6).prop_map(|steps| steps.concat())
 }
 
 /// A caller, and whether it is still there for the answer to its lease or pin.
@@ -327,6 +360,33 @@ enum Owned {
     Live { leases: u64, pinned: bool },
 }
 
+/// How often the property met each case that a caller alone cannot show.
+#[derive(Debug, Default, Clone, Copy)]
+struct Drawn {
+    /// `Probe` without a lease stayed because a waiting `Over` reads it.
+    kept_by_a_waiting_view: usize,
+    /// A caller was gone before the actor took its request.
+    gone_before_the_actor: usize,
+    /// Callers with an unread grant were dropped.
+    unread_dropped: usize,
+    /// A lease was given back while the actor's queue was full.
+    given_back_into_a_full_queue: usize,
+    /// Callers with an unread grant were dropped on a thread without a
+    /// runtime.
+    unread_dropped_outside_a_runtime: usize,
+}
+
+impl Drawn {
+    /// Count, for each field, the cases that met it.
+    fn add_case(&mut self, case: Drawn) {
+        self.kept_by_a_waiting_view += case.kept_by_a_waiting_view.min(1);
+        self.gone_before_the_actor += case.gone_before_the_actor.min(1);
+        self.unread_dropped += case.unread_dropped.min(1);
+        self.given_back_into_a_full_queue += case.given_back_into_a_full_queue.min(1);
+        self.unread_dropped_outside_a_runtime += case.unread_dropped_outside_a_runtime.min(1);
+    }
+}
+
 /// What the actor owns after each command, and what each answer must show.
 #[derive(Default)]
 struct Model {
@@ -338,6 +398,7 @@ struct Model {
     answers: BTreeMap<usize, (bool, MatviewStatsSnapshot)>,
     /// By caller: the lease generation in which it was answered.
     generation_of: BTreeMap<usize, u64>,
+    kept_by_a_waiting_view: usize,
 }
 
 impl Model {
@@ -404,11 +465,23 @@ impl Model {
         self.reap_unheld(view);
     }
 
+    /// A view without a lease or a pin goes, unless an owned view reads it.
+    /// The last reader that goes takes it along.
     fn reap_unheld(&mut self, view: View) {
-        let kept_by_over = view == View::Probe && self.is_live(View::Over);
-        let (leases, pinned) = self.live(view);
-        if *leases == 0 && !*pinned && !kept_by_over {
-            self.views.remove(&view);
+        let unheld = {
+            let (leases, pinned) = self.live(view);
+            *leases == 0 && !*pinned
+        };
+        if !unheld {
+            return;
+        }
+        if view == View::Probe && self.views.contains_key(&View::Over) {
+            self.kept_by_a_waiting_view += usize::from(!self.is_live(View::Over));
+            return;
+        }
+        self.views.remove(&view);
+        if view == View::Over && self.is_live(View::Probe) {
+            self.reap_unheld(View::Probe);
         }
     }
 
@@ -495,7 +568,9 @@ fn request(db: &DbHandle, op: Op) -> BoxFuture<'static, Answer> {
                 .await
                 .map(|()| None),
             Op::Reset => db.reset_watch_views().await.map(|_| None),
-            Op::Release(_) => unreachable!("a release has no answer"),
+            Op::Release(_) | Op::DropUnread(_) | Op::FillQueue => {
+                unreachable!("{op:?} has no answer")
+            }
         }
     }
     .boxed()
@@ -532,9 +607,59 @@ impl Caller {
     }
 }
 
+/// A caller whose grant came and was never read, with the generation of the
+/// grant.
+struct Unread {
+    view: View,
+    generation: u64,
+    caller: Caller,
+}
+
+/// The actor's queue holds 256 commands. Each of these releases names a
+/// generation the actor never has, so it gives nothing back.
+fn fill_queue(db: &DbHandle) {
+    for lease_id in 0..512 {
+        db.release_view_lease(
+            PROBE_VIEW,
+            LeaseGrant {
+                lease_id,
+                generation: u64::MAX,
+            },
+        );
+    }
+}
+
+fn drop_unread(unread: Vec<Unread>, at: Where) {
+    match at {
+        Where::Runtime => drop(unread),
+        Where::Thread => std::thread::scope(|scope| {
+            scope.spawn(move || drop(unread));
+        }),
+    }
+}
+
+/// Take the unread callers out, and give their leases back in the model.
+fn give_back(model: &mut Model, unread: &mut Vec<Unread>, drawn: &mut Drawn) -> Vec<Unread> {
+    let gone = std::mem::take(unread);
+    for Unread {
+        view, generation, ..
+    } in &gone
+    {
+        model.release(*view, *generation);
+    }
+    drawn.unread_dropped += usize::from(!gone.is_empty());
+    gone
+}
+
+/// A lease that an op after `Op::FillQueue` gives back.
+enum Back {
+    Grant(View, LeaseGrant),
+    Unread(Vec<Unread>, Where),
+}
+
 /// One thread: all commands of a round are in the queue before the actor takes
 /// the first, and each caller waits when its answer comes.
-fn counters_follow_every_answer(rounds: &[Vec<Op>]) {
+fn counters_follow_every_answer(rounds: &[Vec<Op>], drawn: &mut Drawn) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -544,22 +669,56 @@ fn counters_follow_every_answer(rounds: &[Vec<Op>]) {
         let mut model = Model::default();
         let mut waiting: BTreeMap<usize, (Op, Caller)> = BTreeMap::new();
         let mut held: Vec<(View, LeaseGrant)> = Vec::new();
+        let mut unread: Vec<Unread> = Vec::new();
         let mut callers = 0usize..;
 
-        // The empty round shows what the last unread answers gave back.
-        for (round, ops) in rounds.iter().chain([&Vec::new()]).enumerate() {
-            for op in ops {
-                if let Op::Release(index) = op {
-                    if !held.is_empty() {
+        // The last round shows what the last unread answers gave back.
+        let last = vec![Op::DropUnread(Where::Runtime)];
+        for (round, ops) in rounds.iter().chain([&last]).enumerate() {
+            let fill = ops.iter().position(|op| matches!(op, Op::FillQueue));
+            let (ops, after_fill) =
+                fill.map_or((&ops[..], &[][..]), |at| (&ops[..at], &ops[at + 1..]));
+
+            // What gives a lease back into a full queue overtakes the commands
+            // in it, so the model takes it first.
+            let mut back = Vec::new();
+            for op in after_fill {
+                match *op {
+                    Op::Release(index) if !held.is_empty() => {
                         let (view, grant) = held.remove(index % held.len());
-                        db.release_view_lease(view.name(), grant);
                         model.release(view, grant.generation);
+                        back.push(Back::Grant(view, grant));
+                        drawn.given_back_into_a_full_queue += 1;
                     }
-                    continue;
+                    Op::DropUnread(at) if !unread.is_empty() => {
+                        let gone = give_back(&mut model, &mut unread, drawn);
+                        drawn.given_back_into_a_full_queue += 1;
+                        drawn.unread_dropped_outside_a_runtime += usize::from(at == Where::Thread);
+                        back.push(Back::Unread(gone, at));
+                    }
+                    _ => {}
                 }
-                // The reset fails when a view that it drops has a live reader.
-                if matches!(op, Op::Reset) && model.is_live(View::Over) {
-                    continue;
+            }
+
+            for op in ops {
+                match *op {
+                    Op::Release(index) => {
+                        if !held.is_empty() {
+                            let (view, grant) = held.remove(index % held.len());
+                            db.release_view_lease(view.name(), grant);
+                            model.release(view, grant.generation);
+                        }
+                        continue;
+                    }
+                    Op::DropUnread(at) => {
+                        drawn.unread_dropped_outside_a_runtime +=
+                            usize::from(at == Where::Thread && !unread.is_empty());
+                        drop_unread(give_back(&mut model, &mut unread, drawn), at);
+                        continue;
+                    }
+                    // A reset fails while a view it drops has a live reader.
+                    Op::Reset if model.is_live(View::Over) => continue,
+                    _ => {}
                 }
                 let id = callers.next().expect("endless");
                 let mut caller = Caller::new(&db, *op);
@@ -578,10 +737,24 @@ fn counters_follow_every_answer(rounds: &[Vec<Op>]) {
                         model.answer(id, true);
                     }
                     Op::Reset => model.reset(id),
-                    Op::Release(_) => unreachable!("sent above"),
+                    Op::Release(_) | Op::DropUnread(_) | Op::FillQueue => {
+                        unreachable!("sent above")
+                    }
                 }
-                if !matches!(op, Op::Lease(_, Until::Sent) | Op::Pin(_, Until::Sent)) {
+                if matches!(op, Op::Lease(_, Until::Sent) | Op::Pin(_, Until::Sent)) {
+                    drawn.gone_before_the_actor += 1;
+                } else {
                     waiting.insert(id, (*op, caller));
+                }
+            }
+
+            if fill.is_some() {
+                fill_queue(&db);
+                for back in back {
+                    match back {
+                        Back::Grant(view, grant) => db.release_view_lease(view.name(), grant),
+                        Back::Unread(gone, at) => drop_unread(gone, at),
+                    }
                 }
             }
 
@@ -589,29 +762,34 @@ fn counters_follow_every_answer(rounds: &[Vec<Op>]) {
             let settled = db.matview_stats();
             let expected = std::mem::take(&mut model.answers);
             let mut answers = BTreeMap::new();
-            let mut unread = Vec::new();
-            waiting.retain(|id, (op, caller)| {
-                if let Op::Lease(view, Until::Answered) = *op {
+            for (id, (op, mut caller)) in std::mem::take(&mut waiting) {
+                if let Op::Lease(view, Until::Answered) = op {
                     let Some(stats) = *caller.read.lock().expect("read") else {
-                        return true;
+                        waiting.insert(id, (op, caller));
+                        continue;
                     };
-                    let ok = expected.get(id).is_some_and(|(ok, _)| *ok);
-                    answers.insert(*id, (ok, stats));
+                    let ok = expected.get(&id).is_some_and(|(ok, _)| *ok);
+                    answers.insert(id, (ok, stats));
                     if ok {
-                        unread.push((view, model.generation_of[id]));
+                        unread.push(Unread {
+                            view,
+                            generation: model.generation_of[&id],
+                            caller,
+                        });
                     }
-                    return false;
+                    continue;
                 }
                 let Some((answer, stats)) = caller.poll() else {
-                    return true;
+                    waiting.insert(id, (op, caller));
+                    continue;
                 };
                 if let Err(e) = &answer {
                     eprintln!("caller {id}, {op:?}: {e}");
                 }
-                answers.insert(*id, (answer.is_ok(), stats));
+                answers.insert(id, (answer.is_ok(), stats));
+                // ALLOW(ok): printed above, and a failure is in `answers`.
                 held.extend(answer.ok().flatten());
-                false
-            });
+            }
 
             let at = format!("round {round} of {rounds:?}");
             assert_eq!(
@@ -620,10 +798,8 @@ fn counters_follow_every_answer(rounds: &[Vec<Op>]) {
             );
             assert_eq!(settled, model.stats(), "the counters after {at}");
             assert_eq!(live, model.live_names(), "the views after {at}");
-            for (view, generation) in unread {
-                model.release(view, generation);
-            }
         }
+        drawn.kept_by_a_waiting_view += model.kept_by_a_waiting_view;
     });
 }
 
@@ -633,6 +809,7 @@ fn fixed_rounds() -> Vec<Vec<Vec<Op>>> {
     use Op::*;
     use Until::*;
     use View::*;
+    use Where::*;
     vec![
         // The CREATE runs at once.
         vec![vec![Lease(Probe, Read)], vec![Release(0)]],
@@ -646,8 +823,12 @@ fn fixed_rounds() -> Vec<Vec<Vec<Op>>> {
         vec![vec![Lease(Broken, Read)], vec![Pin(Broken, Read), Lease(Broken, Read)]],
         // A reset ends live views and waiting callers, and a grant from before it is inert.
         vec![vec![Lease(Probe, Read), Lease(Deferred, Read), Pin(Deferred, Read)], vec![Reset, Lease(Probe, Read)], vec![Release(0)], vec![Release(0)]],
-        // A view without a lease stays while a view that reads it is held.
+        // A view without a lease stays while a view that reads it is held, and goes with it.
         vec![vec![Lease(Probe, Read), Lease(Over, Read)], vec![Release(0)], vec![Release(0)]],
+        // A waiting view keeps the view that it reads, also when nobody else holds it.
+        vec![vec![Lease(Over, Read), Lease(Probe, Sent)], vec![Release(0)]],
+        vec![vec![Lease(Over, Read)], vec![Lease(Probe, Answered)], vec![DropUnread(Runtime)], vec![Release(0)]],
+        vec![vec![Lease(Over, Sent), Lease(Probe, Sent)]],
         // The caller is gone: the CREATE runs at once, the view is live, the CREATE waits.
         vec![vec![Lease(Probe, Sent)], vec![Lease(Probe, Answered)], vec![Pin(Probe, Sent)]],
         vec![vec![Lease(Probe, Read)], vec![Lease(Probe, Sent), Lease(Probe, Answered), Pin(Probe, Answered)], vec![Release(0)]],
@@ -656,21 +837,119 @@ fn fixed_rounds() -> Vec<Vec<Vec<Op>>> {
         vec![vec![Lease(Broken, Sent), Lease(Broken, Answered)]],
         // The reset runs after the answer that nobody read.
         vec![vec![Lease(Probe, Answered), Reset, Lease(Probe, Read)]],
+        vec![vec![Lease(Probe, Answered)], vec![Reset], vec![DropUnread(Runtime)]],
+        // An unread answer is dropped on a thread without a runtime.
+        vec![vec![Lease(Probe, Answered)], vec![DropUnread(Thread)]],
+        // A lease is given back while the queue is full, also by a drop without a runtime.
+        vec![vec![Lease(Probe, Answered)], vec![FillQueue, DropUnread(Thread)]],
+        vec![vec![Lease(Probe, Answered)], vec![FillQueue, DropUnread(Runtime)]],
+        vec![vec![Lease(Probe, Read), Lease(Probe, Read)], vec![Lease(Probe, Read), FillQueue, Release(0), Release(1)]],
     ]
 }
 
+const RANDOM_CASES: u32 = 64;
+
 #[test]
 fn the_counters_show_a_command_as_soon_as_it_is_answered() {
-    for rounds in fixed_rounds() {
-        counters_follow_every_answer(&rounds);
-    }
-    TestRunner::new(ProptestConfig::with_cases(64))
-        .run(
-            &prop::collection::vec(prop::collection::vec(op(), 1..6), 1..8),
-            |rounds| {
-                counters_follow_every_answer(&rounds);
-                Ok(())
-            },
-        )
+    let mut fixed = Drawn::default();
+    let failed: Vec<String> = fixed_rounds()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, rounds)| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut case = Drawn::default();
+                counters_follow_every_answer(rounds, &mut case);
+                fixed.add_case(case);
+            }))
+            .err()
+            .map(|panic| {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                format!("fixed case {index}: {message}")
+            })
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+
+    let drawn = std::cell::RefCell::new(Drawn::default());
+    TestRunner::new(ProptestConfig::with_cases(RANDOM_CASES))
+        .run(&prop::collection::vec(round(), 1..8), |rounds| {
+            let mut case = Drawn::default();
+            counters_follow_every_answer(&rounds, &mut case);
+            drawn.borrow_mut().add_case(case);
+            Ok(())
+        })
         .unwrap_or_else(|e| panic!("{e}"));
+    eprintln!("cases with each, drawn in the fixed cases: {fixed:?}");
+    eprintln!(
+        "cases with each, drawn in the {RANDOM_CASES} random cases: {:?}",
+        drawn.borrow()
+    );
+}
+
+/// Callers go away at any moment on many threads, beside the running actor: a
+/// property on one thread cannot see the time between the actor's answer and
+/// the drop of its caller. No held view is dropped, and no lease is left.
+#[test]
+fn callers_that_go_away_beside_the_actor_leave_no_lease() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(6)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let db = booted().await;
+        let (mut gone, mut granted) = (0u32, 0u32);
+        for round in 0..400u64 {
+            let callers: Vec<_> = (0..10u64)
+                .map(|caller| {
+                    let db = db.clone();
+                    let patience = (round * 7919 + caller * 104_729) % 300;
+                    tokio::spawn(async move {
+                        let grant = tokio::select! {
+                            biased;
+                            () = async {
+                                for _ in 0..patience {
+                                    tokio::task::yield_now().await;
+                                }
+                            } => None,
+                            grant = db.acquire_view_lease(PROBE_VIEW, PROBE_SELECT) => {
+                                Some(grant.expect("lease"))
+                            }
+                        };
+                        if grant.is_some() {
+                            assert!(view_exists(&db, PROBE_VIEW).await, "a held view is gone");
+                        }
+                        grant
+                    })
+                })
+                .collect();
+            let mut held = Vec::new();
+            for caller in callers {
+                match caller.await.expect("caller") {
+                    Some(grant) => held.push(grant),
+                    None => gone += 1,
+                }
+            }
+            granted += held.len() as u32;
+            // The query is a round trip through the actor, so the releases of
+            // the callers that went away are counted before the sample.
+            let exists = view_exists(&db, PROBE_VIEW).await;
+            assert_eq!(
+                (db.matview_stats().active_leases, exists),
+                (held.len() as u64, !held.is_empty()),
+                "the leases and the view after round {round}"
+            );
+            for grant in held {
+                db.release_view_lease(PROBE_VIEW, grant);
+            }
+            assert!(!view_exists(&db, PROBE_VIEW).await);
+            assert_eq!(db.matview_stats().leased_views, 0);
+        }
+        eprintln!("callers: {granted} read their grant, {gone} were gone before it");
+        assert!(granted > 0 && gone > 0, "both ends of the race are drawn");
+    });
 }
