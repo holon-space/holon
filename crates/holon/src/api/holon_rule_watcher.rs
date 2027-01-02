@@ -739,6 +739,10 @@ emit:
         let mut parent = StorageEntity::new();
         parent.insert("id".into(), Value::String("block:journals".to_string()));
         parent.insert("content".into(), Value::String("Journals".to_string()));
+        parent.insert(
+            "tags".into(),
+            Value::Array(vec![Value::String("Page".to_string())]),
+        );
         engine
             .execute_operation(
                 &EntityName::new("block"),

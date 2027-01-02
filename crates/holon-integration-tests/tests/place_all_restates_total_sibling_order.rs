@@ -210,7 +210,7 @@ fn place_all_refuses_ids_without_a_row_and_writes_nothing() {
                 .collect();
                 env.execute_operation("block", "create", params)
             };
-            create(&parent, &EntityUri::no_parent())
+            create(&parent, &EntityUri::block("journals"))
                 .await
                 .expect("create the parent");
             for c in 0..case.children {

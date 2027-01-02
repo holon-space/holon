@@ -419,7 +419,7 @@ mod tests {
                 &EntityName::new("block"),
                 "create",
                 parent,
-                holon_api::OpOrigin::User,
+                holon_api::OpOrigin::Sync,
             )
             .await
             .unwrap();
@@ -596,7 +596,7 @@ mod tests {
                     &EntityName::new("block"),
                     "create",
                     params,
-                    holon_api::OpOrigin::User,
+                    holon_api::OpOrigin::Sync,
                 )
                 .await
                 .unwrap();
@@ -741,7 +741,7 @@ mod tests {
                     &EntityName::new("block"),
                     "create",
                     params,
-                    holon_api::OpOrigin::User,
+                    holon_api::OpOrigin::Sync,
                 )
                 .await
                 .unwrap();

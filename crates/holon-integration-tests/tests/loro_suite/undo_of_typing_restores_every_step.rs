@@ -228,6 +228,9 @@ struct LoroSide {
     _dir: tempfile::TempDir,
 }
 
+/// The page that holds every typed block.
+const HOME: &str = "block:typed-home";
+
 struct Rig {
     engine: Arc<BackendEngine>,
     sql: Arc<SqlOperationProvider>,
@@ -307,12 +310,24 @@ impl Rig {
                 })
             }
         };
-        Self {
+        let rig = Self {
             engine,
             sql,
             loro,
             blocks: AtomicUsize::new(0),
-        }
+        };
+        let mut home = params(&[
+            ("id", HOME),
+            ("parent_id", "sentinel:no_parent"),
+            ("content", "Home"),
+        ]);
+        home.insert("tags".into(), Value::Array(vec!["Page".into()]));
+        rig.engine
+            .execute_operation(&block(), "create", home, OpOrigin::Sync)
+            .await
+            .expect("the page of the typed blocks");
+        rig.project().await;
+        rig
     }
 
     async fn project(&self) {
@@ -404,7 +419,7 @@ impl Rig {
                 "create",
                 params(&[
                     ("id", &id),
-                    ("parent_id", "sentinel:no_parent"),
+                    ("parent_id", HOME),
                     ("content", base),
                     ("content_type", kind),
                 ]),

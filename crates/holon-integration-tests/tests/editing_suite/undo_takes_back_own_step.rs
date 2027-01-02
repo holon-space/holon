@@ -32,6 +32,9 @@ use holon_loro::TREE_NAME;
 use holon_loro::loro_backend::LoroBackend;
 use proptest::prelude::*;
 
+/// Where the lines stand: below nothing, or in a page.
+const ROOTS: [&str; 2] = ["sentinel:no_parent", "block:journals"];
+
 async fn backend(app: &TestEnvironment) -> LoroBackend {
     let store = app.loro_doc_store().expect("a Loro session");
     let doc = store
@@ -49,6 +52,10 @@ async fn stored(app: &TestEnvironment, id: &str) -> Option<Doc> {
         let block = backend.get_block(id).await.expect("the page");
         (block.content.clone(), block.tags.to_vec())
     };
+    let parent = async |id: &str| {
+        let block = backend.get_block(id).await.expect("the block");
+        block.parent_id.to_string()
+    };
     match backend.get_block(id).await {
         Ok(block) => Some(Doc::new(
             block.parent_id.to_string(),
@@ -57,19 +64,27 @@ async fn stored(app: &TestEnvironment, id: &str) -> Option<Doc> {
             block.widget_only,
             block.block_type.map(|kind| kind.to_string()),
             &block.properties,
-            [page(PAGES[0][0]).await, page(PAGES[1][0]).await],
+            Beside {
+                pages: [page(PAGES[0][0]).await, page(PAGES[1][0]).await],
+                places: [
+                    parent(PAGES[1][0]).await,
+                    parent("block:p1").await,
+                    parent("block:p2").await,
+                ],
+            },
         )),
         Err(ApiError::BlockNotFound { .. }) => None,
         Err(e) => panic!("read {id}: {e:#}"),
     }
 }
 
-fn run(steps: &[Step]) -> Result<(), TestCaseError> {
+/// Runs `steps` on lines below `root`.
+fn run(root: &str, steps: &[Step]) -> Result<(), TestCaseError> {
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     runtime.clone().block_on(async {
         let app = TestEnvironment::new(runtime.clone()).expect("environment");
         app.start_app(true).await.expect("start_app");
-        create_blocks(app.engine(), "block:journals").await;
+        create_blocks(app.engine(), root).await;
         let read = async || stored(&app, BLOCK).await.expect("the block");
         undo_takes_back_own_steps(app.engine(), read, steps).await
     })
@@ -79,7 +94,7 @@ fn run(steps: &[Step]) -> Result<(), TestCaseError> {
 fn one_undo_takes_back_the_last_step_of_the_person_with_loro() {
     let red: Vec<String> = examples()
         .iter()
-        .filter_map(|(name, steps)| Some(format!("{name}: {}", run(steps).err()?)))
+        .filter_map(|(name, steps)| Some(format!("{name}: {}", run(ROOTS[0], steps).err()?)))
         .collect();
     assert!(red.is_empty(), "{}", red.join("\n"));
     let config = ProptestConfig {
@@ -87,8 +102,21 @@ fn one_undo_takes_back_the_last_step_of_the_person_with_loro() {
         failure_persistence: None,
         ..ProptestConfig::default()
     };
-    proptest!(config, |(steps in steps())| {
-        run(&steps)?;
+    proptest!(config, |(root in proptest::sample::select(&ROOTS[..]), steps in steps())| {
+        run(root, &steps)?;
+    });
+}
+
+#[test]
+fn an_undone_delete_puts_a_line_back_below_nothing_with_loro() {
+    let (runtime, app) = session();
+    runtime.block_on(async {
+        let read = async |id: &str| match backend(&app).await.get_block(id).await {
+            Ok(block) => Some((block.parent_id.to_string(), block.content.clone())),
+            Err(ApiError::BlockNotFound { .. }) => None,
+            Err(e) => panic!("read {id}: {e:#}"),
+        };
+        a_deleted_line_goes_back_below_nothing(app.engine(), read).await;
     });
 }
 

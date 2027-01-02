@@ -151,7 +151,11 @@ async fn seed(
             &holon_api::EntityName::new("block"),
             "create",
             p,
-            holon_api::operation_engine::OpOrigin::User,
+            if is_page {
+                holon_api::operation_engine::OpOrigin::Sync
+            } else {
+                holon_api::operation_engine::OpOrigin::User
+            },
         )
         .await
         .unwrap_or_else(|e| panic!("seed {id}: {e:#}"));

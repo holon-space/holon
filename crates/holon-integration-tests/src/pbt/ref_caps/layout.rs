@@ -317,10 +317,7 @@ impl RefLayoutMutate for ReferenceState {
         // document, so writing the sentinel here restores the exclusion the
         // definition blocks have always had, while `parent_id` stays truthful.
         let tree = &mut self.domain.block_state;
-        tree.block_documents
-            .insert(id.clone(), EntityUri::no_parent());
-        // Without this the layout's `index.org` would count as its file.
-        tree.native_homed.insert(id);
+        tree.block_documents.insert(id, EntityUri::no_parent());
     }
 
     fn apply_instantiate_template(

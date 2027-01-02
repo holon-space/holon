@@ -15,15 +15,20 @@
 //! leaves `Page` out is refused on a page and changes nothing; `remove_tag`
 //! makes the lower page a line. A step on tags is undone whatever another
 //! writer did to them since.
+//!
+//! A move or a create leaves no line without `Page` below nothing, except an
+//! undo that gives a line its old place back.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::time::Duration;
 
 use holon_api::EntityName;
 use holon_api::OpOrigin;
 use holon_api::PAGE_TAG;
 use holon_api::UndoOutcome;
 use holon_api::Value;
+use holon_api::own_places::OWN_PLACES;
 use holon_core::storage::types::StorageEntity;
 use proptest::prelude::*;
 
@@ -43,15 +48,41 @@ pub const PAGES: [[&str; 3]; 2] = [
 ];
 const TOP: usize = 0;
 const SUB: usize = 1;
+const NO_PARENT: &str = "sentinel:no_parent";
+/// The blocks beside [`BLOCK`] that a step gives a new parent: the lower page
+/// and the two parents.
+const PLACED: [&str; 3] = [PAGES[SUB][0], PARENTS[0], PARENTS[1]];
 const LISTS: [&[&str]; 4] = [&[], &["work"], &[PAGE_TAG], &[PAGE_TAG, "work"]];
+
+/// How a `create` gives the parent of its block.
+#[derive(Clone, Copy, Debug)]
+pub enum ParentParam {
+    Named,
+    Null,
+    LeftOut,
+}
+
+impl ParentParam {
+    fn of(self, parent: &str) -> Option<(&'static str, Value)> {
+        match self {
+            Self::Named => Some(("parent_id", parent.into())),
+            Self::Null => Some(("parent_id", Value::Null)),
+            Self::LeftOut => None,
+        }
+    }
+}
 
 /// A write of the tags of one of the [`PAGES`].
 #[derive(Clone, Debug)]
 pub enum TagWrite {
     /// `set_field` of the whole list; `None` writes null.
     List(Option<&'static [&'static str]>),
-    /// `create` with the id of the block that is there; `None` names no tags.
-    Create(Option<&'static [&'static str]>),
+    /// `create` with the id of the block that is there; `tags: None` names no
+    /// tags.
+    Create {
+        tags: Option<&'static [&'static str]>,
+        parent_param: ParentParam,
+    },
     /// `update` with a new title and this list.
     Update(&'static [&'static str]),
     /// `add_tag` or `remove_tag` of `Page`.
@@ -87,6 +118,24 @@ pub enum Step {
         note: Option<Value>,
         fold: Option<bool>,
     },
+    /// The person (by `move_block`) or an agent gives [`BLOCK`] (`None`) or
+    /// the block with this place in [`PLACED`] a parent, `None` for below
+    /// nothing.
+    Place {
+        line: Option<usize>,
+        parent: Option<&'static str>,
+        to_position: bool,
+        person: bool,
+    },
+    /// An agent creates a block below `parent`, or below nothing, with a new
+    /// id or with the id `own_place` of one of Holon's own places. Only a
+    /// create below nothing may leave its parent out.
+    Create {
+        parent: Option<&'static str>,
+        parent_param: ParentParam,
+        page: bool,
+        own_place: Option<&'static str>,
+    },
     /// The person or an agent writes the tags of the page with this place in
     /// [`PAGES`].
     Tags {
@@ -98,6 +147,11 @@ pub enum Step {
     Redo,
 }
 
+fn parent_param() -> impl Strategy<Value = ParentParam> {
+    use ParentParam::*;
+    prop_oneof![2 => Just(Named), 1 => Just(Null), 1 => Just(LeftOut)]
+}
+
 fn tags() -> impl Strategy<Value = Step> {
     let list = || proptest::sample::select(&LISTS[..]);
     let page = 0..PAGES.len();
@@ -106,8 +160,10 @@ fn tags() -> impl Strategy<Value = Step> {
             .prop_map(|(page, list, person)| (page, TagWrite::List(list), person)),
         3 => (page.clone(), any::<bool>(), any::<bool>())
             .prop_map(|(page, on, person)| (page, TagWrite::Mark(on), person)),
-        3 => (page, proptest::option::weighted(0.7, list()))
-            .prop_map(|(page, list)| (page, TagWrite::Create(list), false)),
+        3 => (page, proptest::option::weighted(0.7, list()), parent_param())
+            .prop_map(|(page, tags, parent_param)| {
+                (page, TagWrite::Create { tags, parent_param }, false)
+            }),
         // The Loro store takes no `update` of tags, so only refused ones are drawn.
         1 => proptest::sample::select(&LISTS[..2])
             .prop_map(|list| (TOP, TagWrite::Update(list), false)),
@@ -116,6 +172,66 @@ fn tags() -> impl Strategy<Value = Step> {
         page,
         write,
         person,
+    })
+}
+
+fn place() -> impl Strategy<Value = Step> {
+    let top = PAGES[TOP][0];
+    let block = proptest::sample::select(vec![None, Some(PARENTS[0]), Some(PARENTS[1]), Some(top)]);
+    let other = (
+        0..PLACED.len(),
+        proptest::sample::select(vec![None, Some(top)]),
+    );
+    prop_oneof![
+        block.prop_map(|parent| (None, parent)),
+        other.prop_map(|(line, parent)| (Some(line), parent)),
+    ]
+    .prop_flat_map(|(line, parent)| {
+        // The person moves by `move_block` only: `move_to_position` is not
+        // undone, and its move of BLOCK leaves no history row.
+        let by_agent = line.is_some() || parent.is_none();
+        let person = if line == Some(0) {
+            Just(false).boxed()
+        } else {
+            any::<bool>().boxed()
+        };
+        (Just(line), Just(parent), person).prop_flat_map(move |(line, parent, person)| {
+            let to_position = if by_agent && !person {
+                any::<bool>().boxed()
+            } else {
+                Just(false).boxed()
+            };
+            to_position.prop_map(move |to_position| Step::Place {
+                line,
+                parent,
+                to_position,
+                person,
+            })
+        })
+    })
+}
+
+fn create() -> impl Strategy<Value = Step> {
+    let top = PAGES[TOP][0];
+    let place = proptest::sample::select(vec![
+        (None, ParentParam::Named, true),
+        (None, ParentParam::Named, false),
+        (None, ParentParam::Null, true),
+        (None, ParentParam::Null, false),
+        (None, ParentParam::LeftOut, true),
+        (None, ParentParam::LeftOut, false),
+        (Some(top), ParentParam::Named, false),
+        (Some(PARENTS[0]), ParentParam::Named, false),
+    ]);
+    let own_place = prop_oneof![
+        3 => Just(None),
+        1 => proptest::sample::select(OWN_PLACES.to_vec()).prop_map(Some),
+    ];
+    (place, own_place).prop_map(|((parent, parent_param, page), own_place)| Step::Create {
+        parent,
+        parent_param,
+        page,
+        own_place,
     })
 }
 
@@ -196,6 +312,8 @@ fn step() -> impl Strategy<Value = Step> {
                 fold,
             }),
         5 => tags(),
+        4 => place(),
+        2 => create(),
         5 => Just(Step::Undo),
         2 => Just(Step::Redo),
     ]
@@ -212,6 +330,8 @@ enum Field {
     BlockType,
     /// The tags of the page with this place in [`PAGES`].
     Tags(usize),
+    /// The parent of the block with this place in [`PLACED`].
+    Place(usize),
 }
 
 impl Field {
@@ -225,8 +345,17 @@ impl Field {
             Field::WidgetOnly => "widget_only",
             Field::BlockType => "block_type",
             Field::Tags(_) => "tags",
+            Field::Place(_) => "parent_id",
         }
     }
+}
+
+/// What the steps change beside [`BLOCK`].
+pub struct Beside {
+    /// The title and the tags of each of the [`PAGES`].
+    pub pages: [(String, Vec<String>); 2],
+    /// The parent of each block of [`PLACED`].
+    pub places: [String; 3],
 }
 
 /// `Value::REMOVED` stands for a property that the block does not have.
@@ -241,6 +370,7 @@ pub struct Doc {
     block_type: Value,
     titles: [String; 2],
     tags: [Value; 2],
+    places: [Value; 3],
 }
 
 impl Doc {
@@ -251,8 +381,9 @@ impl Doc {
         widget_only: bool,
         block_type: Option<String>,
         properties: &HashMap<String, Value>,
-        pages: [(String, Vec<String>); 2],
+        beside: Beside,
     ) -> Self {
+        let Beside { pages, places } = beside;
         let titles = pages.each_ref().map(|(title, _)| title.clone());
         let property = |field: Field| {
             let value = properties.get(field.name()).cloned();
@@ -268,6 +399,7 @@ impl Doc {
             block_type: block_type.map_or(Value::Null, Value::String),
             titles,
             tags: pages.map(|(_, tags)| tag_list(tags)),
+            places: places.map(Value::String),
         }
     }
 
@@ -281,6 +413,7 @@ impl Doc {
             Field::WidgetOnly => &mut self.widget_only,
             Field::BlockType => &mut self.block_type,
             Field::Tags(page) => &mut self.tags[page],
+            Field::Place(line) => &mut self.places[line],
         }
     }
 
@@ -330,7 +463,11 @@ impl Model {
     /// Writes the field and gives the value before it.
     fn write(&mut self, field: Field, after: Value) -> Value {
         let before = self.doc.put(field, after.clone());
-        if before != after && !matches!(field, Field::State | Field::Note | Field::Tags(_)) {
+        let own_column = !matches!(
+            field,
+            Field::State | Field::Note | Field::Tags(_) | Field::Place(_)
+        );
+        if before != after && own_column {
             let text = |value: &Value| match value {
                 Value::Boolean(flag) => flag.to_string(),
                 Value::Null => "null".into(),
@@ -364,22 +501,38 @@ impl Model {
         self.word_open = letter;
     }
 
+    fn is_page(&self, page: usize) -> bool {
+        matches!(&self.doc.tags[page], Value::Array(tags) if tags.contains(&PAGE_TAG.into()))
+    }
+
+    /// The parent the page with this place in [`PAGES`] has now.
+    fn page_parent(&self, page: usize) -> &str {
+        match page {
+            TOP => PAGES[TOP][1],
+            _ => self.doc.places[0].as_string().expect("a parent"),
+        }
+    }
+
     /// Writes the tags, or gives the words that refuse it.
     fn write_tags(&mut self, page: usize, write: &TagWrite, person: bool) -> Option<String> {
         let title = PAGES[page][2];
-        let is_page =
-            matches!(&self.doc.tags[page], Value::Array(tags) if tags.contains(&PAGE_TAG.into()));
+        let is_page = self.is_page(page);
+        let below_nothing = self.page_parent(page) == NO_PARENT;
         let after = match write {
-            TagWrite::Create(None) => return None,
-            TagWrite::Mark(false) if page == TOP => {
+            TagWrite::Create { tags: None, .. } => return None,
+            TagWrite::Mark(false) if below_nothing && is_page => {
                 return Some(format!("{title} is a page below nothing"));
             }
             TagWrite::Mark(on) => Value::Boolean(*on),
-            TagWrite::List(None) if is_page => return Some(keep_the_mark(page)),
+            TagWrite::List(None) if is_page => return Some(keep_the_mark(page, below_nothing)),
             TagWrite::List(None) => tag_list([]),
-            TagWrite::List(Some(list)) | TagWrite::Create(Some(list)) | TagWrite::Update(list) => {
+            TagWrite::List(Some(list))
+            | TagWrite::Create {
+                tags: Some(list), ..
+            }
+            | TagWrite::Update(list) => {
                 if is_page && !list.contains(&PAGE_TAG) {
-                    return Some(keep_the_mark(page));
+                    return Some(keep_the_mark(page, below_nothing));
                 }
                 tag_list(list.iter().map(|tag| tag.to_string()))
             }
@@ -440,14 +593,28 @@ impl Model {
 }
 
 /// The way out by `remove_tag` is named only where it is open.
-fn keep_the_mark(page: usize) -> String {
+fn keep_the_mark(page: usize, below_nothing: bool) -> String {
     let title = PAGES[page][2];
-    match page {
-        TOP => format!("{title} is a page; keep 'Page' in its tags."),
-        _ => format!(
+    match below_nothing {
+        true => format!("{title} is a page; keep 'Page' in its tags."),
+        false => format!(
             "{title} is a page; keep 'Page' in its tags, or use remove_tag to make it a line."
         ),
     }
+}
+
+/// The words that refuse a line without the page mark below nothing name the
+/// line and the ways out that `op` has.
+fn refused_below_nothing(op: &str, id: &str, error: &str) -> bool {
+    let way = if op == "create" {
+        "or put the page mark into this same create (`tags`: [\"Page\"])."
+    } else {
+        "because only a page can stand there."
+    };
+    error.contains(&format!(
+        "({id}) would stand below nothing, where no file holds it: give a parent in `parent_id`, \
+         {way}"
+    ))
 }
 
 fn agent() -> OpOrigin {
@@ -524,20 +691,22 @@ async fn attempt(
 async fn write_tags(
     engine: &BackendEngine,
     page: usize,
+    parent: &str,
     write: &TagWrite,
     person: bool,
 ) -> anyhow::Result<()> {
-    let [id, parent, title] = PAGES[page];
+    let [id, _, title] = PAGES[page];
     let list = |list: &[&str]| Value::Array(list.iter().map(|tag| (*tag).into()).collect());
     let (op, extra) = match write {
         TagWrite::List(tags) => {
             let tags = tags.map_or(Value::Null, list);
             ("set_field", vec![("field", "tags".into()), ("value", tags)])
         }
-        TagWrite::Create(tags) => {
-            let there = [("parent_id", parent.into()), ("content", title.into())];
+        TagWrite::Create { tags, parent_param } => {
+            let parent = parent_param.of(parent);
             let tags = tags.map(|tags| ("tags", list(tags)));
-            ("create", there.into_iter().chain(tags).collect())
+            let there = [("content", title.into())].into_iter();
+            ("create", there.chain(parent).chain(tags).collect())
         }
         TagWrite::Update(tags) => (
             "update",
@@ -629,11 +798,77 @@ pub async fn projected(engine: &BackendEngine) -> Option<Doc> {
         flag("widget_only"),
         text("block_type"),
         properties,
-        [
-            projected_page(engine, PAGES[TOP][0]).await,
-            projected_page(engine, PAGES[SUB][0]).await,
-        ],
+        Beside {
+            pages: [
+                projected_page(engine, PAGES[TOP][0]).await,
+                projected_page(engine, PAGES[SUB][0]).await,
+            ],
+            places: [
+                projected_parent(engine, PLACED[0]).await,
+                projected_parent(engine, PLACED[1]).await,
+                projected_parent(engine, PLACED[2]).await,
+            ],
+        },
     ))
+}
+
+async fn rows_of(engine: &BackendEngine, id: &str) -> Vec<String> {
+    let sql = format!("SELECT parent_id AS v FROM {BLOCK_WRITE_TABLE} WHERE id = '{id}'");
+    let rows = engine.db_handle().query(&sql, HashMap::new()).await;
+    rows.expect("read the parent")
+        .iter()
+        .map(|row| {
+            let parent = &row["v"];
+            parent
+                .as_string_owned()
+                .unwrap_or_else(|| format!("{parent:?}"))
+        })
+        .collect()
+}
+
+/// The parent in the row of a block that was just created, once the row is
+/// there: a document store projects it after the write.
+async fn new_row(engine: &BackendEngine, id: &str) -> String {
+    let row = async {
+        loop {
+            if let Some(parent) = rows_of(engine, id).await.pop() {
+                return parent;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), row)
+        .await
+        .unwrap_or_else(|_| panic!("no row of {id}"))
+}
+
+async fn projected_parent(engine: &BackendEngine, id: &str) -> String {
+    let [parent] = <[String; 1]>::try_from(rows_of(engine, id).await).expect("one row");
+    parent
+}
+
+/// The person deletes a line that stands below nothing, and an undo puts it
+/// back there, below the line before it. `read` gives the parent and the text
+/// of a block in its store. A fixed case, because [`Step`] has no delete.
+pub async fn a_deleted_line_goes_back_below_nothing(
+    engine: &BackendEngine,
+    read: impl AsyncFn(&str) -> Option<(String, String)>,
+) {
+    let id = "block:old";
+    let params = [("parent_id", NO_PARENT.into()), ("content", "above".into())];
+    write_to(engine, "block:above", "create", &params, OpOrigin::Sync).await;
+    let params = [
+        ("parent_id", NO_PARENT.into()),
+        ("content", "old".into()),
+        ("after_block_id", "block:above".into()),
+    ];
+    write_to(engine, id, "create", &params, OpOrigin::Sync).await;
+    let there = Some((NO_PARENT.to_string(), "old".to_string()));
+    assert_eq!(read(id).await, there);
+    write_to(engine, id, "delete", &[], OpOrigin::User).await;
+    assert_eq!(read(id).await, None);
+    assert_eq!(engine.undo().await.expect("undo"), UndoOutcome::Applied);
+    assert_eq!(read(id).await, there);
 }
 
 /// Field, old and new value of each history row of [`BLOCK`], without its
@@ -745,8 +980,9 @@ pub async fn undo_takes_back_own_steps(
                 write,
                 person,
             } => {
+                let parent = model.page_parent(*page).to_string();
                 let refusal = model.write_tags(*page, write, *person);
-                let answer = write_tags(engine, *page, write, *person).await;
+                let answer = write_tags(engine, *page, &parent, write, *person).await;
                 let error = answer.err().map(|e| format!("{e:#}"));
                 let agrees = match (&error, &refusal) {
                     (None, None) => true,
@@ -757,6 +993,76 @@ pub async fn undo_takes_back_own_steps(
                     agrees,
                     "step {k} {step:?} from {before:?}: expected refusal {refusal:?}, got {error:?}"
                 );
+                None
+            }
+            Step::Place {
+                line,
+                parent,
+                to_position,
+                person,
+            } => {
+                let (id, field) = match line {
+                    None => (BLOCK, Field::Parent),
+                    Some(line) => (PLACED[*line], Field::Place(*line)),
+                };
+                let page = *line == Some(0) && model.is_page(SUB);
+                let to = parent.unwrap_or(NO_PARENT);
+                let op = if *to_position {
+                    "move_to_position"
+                } else {
+                    "move_block"
+                };
+                let origin = if *person { OpOrigin::User } else { agent() };
+                let answer = attempt(engine, id, op, &[("parent_id", to.into())], origin).await;
+                let error = answer.err().map(|e| format!("{e:#}"));
+                let agrees = match (parent, page, *to_position, &error) {
+                    (None, false, _, Some(error)) => refused_below_nothing(op, id, error),
+                    (None, true, false, Some(error)) => {
+                        error.contains("pages under non-pages are prohibited")
+                    }
+                    (None, false, _, None) | (None, true, false, None) => false,
+                    (_, _, _, error) => error.is_none(),
+                };
+                prop_assert!(agrees, "step {k} {step:?} from {before:?}: got {error:?}");
+                if error.is_none() {
+                    if *person {
+                        model.person_writes(field, to.into(), None);
+                    } else {
+                        model.write(field, to.into());
+                    }
+                }
+                None
+            }
+            Step::Create {
+                parent,
+                parent_param,
+                page,
+                own_place,
+            } => {
+                let id = match own_place {
+                    Some(place) => format!("block:{place}"),
+                    None => format!("block:made-{k}"),
+                };
+                let tags = Value::Array(page.then(|| PAGE_TAG.into()).into_iter().collect());
+                let place = parent.unwrap_or(NO_PARENT);
+                let mut extra = vec![("content", "new line".into()), ("tags", tags)];
+                extra.extend(parent_param.of(place));
+                let answer = attempt(engine, &id, "create", &extra, agent()).await;
+                let error = answer.err().map(|e| format!("{e:#}"));
+                let agrees = match (own_place, parent, page, &error) {
+                    (Some(_), _, _, error) => error.as_ref().is_some_and(|error| {
+                        error.contains(&id) && error.contains("one of Holon's own places")
+                    }),
+                    (None, None, false, Some(error)) => refused_below_nothing("create", &id, error),
+                    (None, None, false, None) => false,
+                    (None, _, _, error) => error.is_none(),
+                };
+                prop_assert!(agrees, "step {k} {step:?}: got {error:?}");
+                if error.is_some() {
+                    prop_assert_eq!(rows_of(engine, &id).await, Vec::<String>::new());
+                } else {
+                    prop_assert_eq!(new_row(engine, &id).await, place, "step {} {:?}", k, step);
+                }
                 None
             }
             Step::Undo => Some((engine.undo().await.expect("undo"), model.undo())),
@@ -803,7 +1109,118 @@ pub fn examples() -> Vec<(String, Vec<Step>)> {
         write,
         person,
     };
+    let place = |line, parent, to_position, person| Step::Place {
+        line,
+        parent,
+        to_position,
+        person,
+    };
+    let create_again = |page, list, parent_param| {
+        let write = TagWrite::Create {
+            tags: list,
+            parent_param,
+        };
+        tags(page, write, false)
+    };
+    let create_at_the_top = |parent_param, page| Step::Create {
+        parent: None,
+        parent_param,
+        page,
+        own_place: None,
+    };
+    let top = Some(PAGES[TOP][0]);
     let mut examples = vec![
+        (
+            "an agent's move_block puts no line below nothing".into(),
+            vec![place(None, None, false, false), Step::Undo],
+        ),
+        (
+            "an agent's move_to_position puts no line below nothing".into(),
+            vec![place(None, None, true, false), Step::Undo],
+        ),
+        (
+            "the person's move_block puts no line below nothing".into(),
+            vec![place(None, None, false, true), Step::Undo],
+        ),
+        (
+            "an agent's create puts no line below nothing".into(),
+            vec![create_at_the_top(ParentParam::Named, false)],
+        ),
+        (
+            "an agent's create without a parent puts no line below nothing".into(),
+            [ParentParam::LeftOut, ParentParam::Null]
+                .map(|parent| create_at_the_top(parent, false))
+                .to_vec(),
+        ),
+        (
+            "a page created without a parent goes below nothing".into(),
+            [ParentParam::LeftOut, ParentParam::Null]
+                .map(|parent| create_at_the_top(parent, true))
+                .to_vec(),
+        ),
+        (
+            "a create without a parent leaves a page that is there where it stands".into(),
+            [TOP, SUB]
+                .into_iter()
+                .flat_map(|page| {
+                    [None, Some(LISTS[3])]
+                        .map(|tags| create_again(page, tags, ParentParam::LeftOut))
+                })
+                .collect(),
+        ),
+        (
+            "a create without a parent leaves a line that is there where it stands".into(),
+            vec![
+                tags(SUB, TagWrite::Mark(false), false),
+                create_again(SUB, None, ParentParam::LeftOut),
+                create_again(SUB, None, ParentParam::Null),
+            ],
+        ),
+        (
+            "an agent creates no page below nothing with the id of Holon's own place".into(),
+            vec![Step::Create {
+                parent: None,
+                parent_param: ParentParam::Named,
+                page: true,
+                own_place: Some(OWN_PLACES[0]),
+            }],
+        ),
+        (
+            "an agent creates no line in a page with the id of Holon's own place".into(),
+            vec![Step::Create {
+                parent: top,
+                parent_param: ParentParam::Named,
+                page: false,
+                own_place: Some(OWN_PLACES[0]),
+            }],
+        ),
+        (
+            "a line with a child that stood below nothing does not go back there".into(),
+            vec![
+                place(Some(1), top, false, false),
+                place(Some(1), None, true, false),
+            ],
+        ),
+        (
+            "an undo gives a line its place below nothing back, and a redo takes it again".into(),
+            vec![
+                place(Some(1), top, false, true),
+                Step::Undo,
+                Step::Redo,
+                Step::Undo,
+            ],
+        ),
+        (
+            "a page goes below nothing by move_to_position, and a line without the mark not".into(),
+            vec![
+                place(Some(0), None, true, false),
+                tags(SUB, TagWrite::Mark(false), false),
+                place(Some(0), top, false, false),
+                tags(SUB, TagWrite::Mark(false), true),
+                place(Some(0), None, true, false),
+                create_at_the_top(ParentParam::Named, true),
+            ],
+        ),
         (
             "a whole list without Page is no step, on both pages and by each writer".into(),
             std::iter::once(Step::Type('a'))
@@ -824,7 +1241,7 @@ pub fn examples() -> Vec<(String, Vec<Step>)> {
                 .into_iter()
                 .flat_map(|page| {
                     [None, Some(LISTS[3]), Some(LISTS[1])]
-                        .map(|list| tags(page, TagWrite::Create(list), false))
+                        .map(|list| create_again(page, list, ParentParam::Named))
                 })
                 .collect(),
         ),

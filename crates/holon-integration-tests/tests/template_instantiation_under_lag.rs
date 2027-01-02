@@ -16,7 +16,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use holon_api::EntityUri;
 use holon_api::Value;
 use holon_integration_tests::TestEnvironmentBuilder;
 use holon_integration_tests::template_fixture;
@@ -75,10 +74,7 @@ fn instantiate_template_finds_a_template_the_projection_has_not_reached() {
                 "create",
                 params(vec![
                     ("id", Value::String(template_fixture::TPL_ROOT.to_string())),
-                    (
-                        "parent_id",
-                        Value::String(EntityUri::no_parent().to_string()),
-                    ),
+                    ("parent_id", Value::String("block:journals".to_string())),
                     (
                         "content",
                         Value::String(template_fixture::TPL_ROOT_CONTENT.to_string()),

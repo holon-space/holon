@@ -282,12 +282,13 @@ async fn create_undo_removes_block_redo_recreates() {
     let engine = block_engine().await;
     create_block(
         &engine,
-        "block:new",
+        "block:home",
         "sentinel:no_parent",
-        "Fresh",
-        OpOrigin::User,
+        "Home",
+        OpOrigin::Sync,
     )
     .await;
+    create_block(&engine, "block:new", "block:home", "Fresh", OpOrigin::User).await;
     assert!(row_exists(&engine, "block:new").await);
     assert!(engine.can_undo().await, "create must push an undo entry");
 
@@ -311,13 +312,18 @@ async fn create_undo_removes_block_redo_recreates() {
 #[tokio::test(flavor = "multi_thread")]
 async fn rule_fired_create_never_enters_user_stack() {
     let engine = block_engine().await;
+    create_block(
+        &engine,
+        "block:home",
+        "sentinel:no_parent",
+        "Home",
+        OpOrigin::Sync,
+    )
+    .await;
     let mut params: StorageEntity = HashMap::new();
     params.insert("id".into(), Value::String("block:auto".to_string()));
     params.insert("content".into(), Value::String("Journal".to_string()));
-    params.insert(
-        "parent_id".into(),
-        Value::String("sentinel:no_parent".to_string()),
-    );
+    params.insert("parent_id".into(), Value::String("block:home".to_string()));
     engine
         .execute_operation(
             &EntityName::new("block"),

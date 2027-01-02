@@ -544,6 +544,14 @@ invariant 16.
   profile whose widget names a private field as its write target (`board`'s
   `lane_field`, `state_toggle`'s or `editable_text`'s `field`) is refused at
   load (`crates/holon-profiles/src/profile_write_targets.rs`).
+- **Nothing but a page stands below nothing.** No file holds a line without
+  the `Page` tag there. `OperationEngine::rehomed_root` refuses a create or a
+  move that puts one there, and names the ways out. An undo that gives a line
+  its old place back and a write from a peer or a file pass. Holon alone creates its own places
+  (`crates/holon-api/src/own_places.rs`).
+- **A `create` may leave `parent_id` out.** `OperationEngine::name_parent`
+  names it before a store sees the op: a block that is there keeps its parent,
+  a new one goes below nothing.
 - **Not yet refused in the store.** `SqlOperationProvider`'s `update` /
   `set_field` arms, batch `update`, and a recognized re-create (`create` of an
   existing id) still write the columns for an internal caller. The ingest,

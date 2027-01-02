@@ -390,17 +390,17 @@ impl SutTemplateInstantiate for DirectUserDriver {
         context_key: &str,
         bindings: &[(String, String)],
     ) {
-        // Seed the template blocks idempotent (UPSERT).
+        // Idempotent: the page, then the template blocks in it.
+        holon_pbt_core::capabilities::SutPageIdentity::create_page_from_link(
+            self,
+            template_fixture::TPL_PAGE,
+        )
+        .await;
         let mut root_params: HashMap<String, Value> = HashMap::new();
         root_params.insert("id".to_string(), Value::String(template_id.to_string()));
-        // The template DEFINITION root is a top-level (parentless) block.
-        // Supply the canonical root sentinel explicitly so BOTH engines accept
-        // the seed as a root — the frontend Loro engine fails loud when
-        // `parent_id` is absent. `sentinel:no_parent` is the same parent
-        // pages/journals boot under.
         root_params.insert(
             "parent_id".to_string(),
-            Value::String(EntityUri::no_parent().to_string()),
+            Value::String(template_fixture::tpl_page_id().to_string()),
         );
         root_params.insert(
             "content".to_string(),

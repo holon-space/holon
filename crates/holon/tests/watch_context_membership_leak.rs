@@ -112,6 +112,12 @@ async fn create_block(ctx: &E2ETestContext, id: &str, parent: &str) -> Result<()
     params.insert("id".into(), Value::String(format!("block:{id}")));
     params.insert("content".into(), Value::String(format!("{id} content")));
     params.insert("parent_id".into(), Value::String(parent.to_string()));
+    if parent == ROOT_PARENT {
+        params.insert(
+            "tags".into(),
+            Value::Array(vec![Value::String("Page".into())]),
+        );
+    }
     ctx.execute_op("block", "create", params).await
 }
 

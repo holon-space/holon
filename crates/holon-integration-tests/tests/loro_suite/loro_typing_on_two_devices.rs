@@ -313,13 +313,17 @@ async fn two_devices(kind: Kind, content: &str) -> [Device; 2] {
     let first = open_store().await;
     let no_parent = EntityUri::no_parent().to_string();
     let engine = first.engine.as_ref();
-    run_op(
-        engine,
-        "create",
-        &[("id", PAGE), ("parent_id", &no_parent), ("content", "Page")],
-    )
-    .await;
-    run_op(engine, "add_tag", &[("id", PAGE), ("tag", "Page")]).await;
+    let page = [
+        ("id", Value::String(PAGE.into())),
+        ("parent_id", Value::String(no_parent)),
+        ("content", Value::String("Page".into())),
+        ("tags", Value::Array(vec![Value::String("Page".into())])),
+    ]
+    .map(|(k, v)| (Arc::from(k), v));
+    engine
+        .execute_operation(&EntityName::new("block"), "create", page.into(), agent())
+        .await
+        .unwrap_or_else(|e| panic!("create the page: {e:#}"));
     run_op(
         engine,
         "create",

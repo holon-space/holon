@@ -216,11 +216,15 @@ async fn split_block_partitions_link_marks_over_turso() {
         let root = "block:mk-root";
         let child = "block:mk-child";
 
-        // Parent (a plain block, not a Page — split refuses Pages).
+        // The page; the line below it is split.
         let mut rp: StorageEntity = StorageEntity::new();
         rp.insert("id".into(), Value::String(root.into()));
         rp.insert("parent_id".into(), Value::Null);
         rp.insert("content".into(), Value::String("Root".into()));
+        rp.insert(
+            "tags".into(),
+            Value::Array(vec![Value::String("Page".into())]),
+        );
         rp.insert("content_type".into(), holon_api::ContentType::Text.into());
         op(&engine, "create", rp).await;
 

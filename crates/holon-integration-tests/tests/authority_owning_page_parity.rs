@@ -17,11 +17,13 @@
 //! @pbt covers write-authority-owning-page-parity — both write authorities
 //!   name the same owning page, children, absence and no-owner answers
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use holon_api::EntityName;
 use holon_api::EntityUri;
+use holon_api::OpOrigin;
+use holon_api::StorageEntity;
 use holon_api::Value;
 use holon_core::OwningPage;
 use holon_core::WriteAuthorityReads;
@@ -62,7 +64,7 @@ async fn boot(rt: Arc<tokio::runtime::Runtime>, loro: bool) -> TestEnvironment {
     if loro {
         env.wait_for_loro_quiescence(Duration::from_secs(60)).await;
     }
-    let params: HashMap<String, Value> = [
+    let params: StorageEntity = [
         ("id", Value::String(ROOT_BLOCK.to_string())),
         (
             "parent_id",
@@ -71,9 +73,12 @@ async fn boot(rt: Arc<tokio::runtime::Runtime>, loro: bool) -> TestEnvironment {
         ("content", Value::String("unowned".to_string())),
     ]
     .into_iter()
-    .map(|(k, v)| (k.to_string(), v))
+    .map(|(k, v)| (k.into(), v))
     .collect();
-    env.execute_operation("block", "create", params)
+    // `Sync`: one case is a line below nothing, which a person's command is
+    // refused.
+    env.engine()
+        .execute_operation(&EntityName::new("block"), "create", params, OpOrigin::Sync)
         .await
         .expect("create a block under the root sentinel");
     env

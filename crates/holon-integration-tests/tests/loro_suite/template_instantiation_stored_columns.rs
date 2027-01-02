@@ -59,7 +59,7 @@ async fn boot(rt: Arc<tokio::runtime::Runtime>, loro: bool) -> TestEnvironment {
 async fn instantiate(env: &TestEnvironment) -> Vec<(EntityUri, String)> {
     for (index, (id, block_type)) in NODES.into_iter().enumerate() {
         let parent = if index == 0 {
-            EntityUri::no_parent().to_string()
+            TARGET.to_string()
         } else {
             ROOT.to_string()
         };

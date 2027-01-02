@@ -3077,7 +3077,12 @@ impl HolonMcpServer {
 
     #[tool(
         description = "Execute an operation on an entity. Use list_operations first to discover \
-                       available operations and their required parameters. Entity `ask`, \
+                       available operations and their required parameters. A `create` of a \
+                       `block` without a parent would stand below nothing, where no file holds \
+                       it: give a parent in `parent_id`, or put the page mark into this same \
+                       create (`tags`: [\"Page\"]). A `create` of a block that is there \
+                       already keeps its place when it leaves `parent_id` out; \
+                       `move_block` moves it. Entity `ask`, \
                        operation `answer` answers a question from `asks_list` (params \
                        `transition`, `subject`, `seen_hash`, plus `value` when the ask has an \
                        `input`); it returns `{\"answer_id\"}` once ACCEPTED, and \
@@ -11549,6 +11554,7 @@ mod task_category_authority_tests {
                     ("id", text(page)),
                     ("parent_id", text(EntityUri::no_parent().as_str())),
                     ("content", text(page)),
+                    ("tags", Value::Array(vec![text("Page")])),
                 ],
             )
             .await;
@@ -11563,12 +11569,6 @@ mod task_category_authority_tests {
                         text(&serde_json::to_string(&ring).expect("TaskState serializes")),
                     ),
                 ],
-            )
-            .await;
-            op(
-                &engine,
-                "add_tag",
-                &[("id", text(page)), ("tag", text("Page"))],
             )
             .await;
         }

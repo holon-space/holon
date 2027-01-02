@@ -159,7 +159,7 @@ async fn author_view_page(engine: &holon::api::BackendEngine, bare_id: &str) {
     );
     params.insert("sort_key".into(), Value::String("a0".to_string()));
     engine
-        .execute_operation(&EntityName::new("block"), "create", params, OpOrigin::User)
+        .execute_operation(&EntityName::new("block"), "create", params, OpOrigin::Sync)
         .await
         .unwrap_or_else(|e| panic!("authoring the view page `{bare_id}`: {e}"));
 }

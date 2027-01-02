@@ -115,6 +115,12 @@ fn prod_session_create_block_persists_to_block_raw() {
 
             let mut params: HashMap<std::sync::Arc<str>, Value> = HashMap::new();
             params.insert("id".into(), Value::String(new_id.to_string()));
+            if parent == "sentinel:no_parent" {
+                params.insert(
+                    "tags".into(),
+                    Value::Array(vec![Value::String("Page".to_string())]),
+                );
+            }
             params.insert("parent_id".into(), Value::String(parent));
             params.insert("content".into(), Value::String(format!("probe {label}")));
 

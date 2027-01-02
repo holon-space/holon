@@ -64,6 +64,24 @@ fn one_undo_takes_back_the_last_step_of_the_person() {
     });
 }
 
+#[test]
+fn an_undone_delete_puts_a_line_back_below_nothing() {
+    runtime().block_on(async {
+        let engine = block_engine().await;
+        let read = async |id: &str| {
+            let sql =
+                format!("SELECT parent_id, content FROM {BLOCK_WRITE_TABLE} WHERE id = '{id}'");
+            let rows = engine.db_handle().query(&sql, HashMap::new()).await;
+            let rows = rows.expect("read the line");
+            let row = rows.first()?;
+            let text = |column: &str| row[column].as_string_owned().expect("text");
+            Some((text("parent_id"), text("content")))
+        };
+        a_deleted_line_goes_back_below_nothing(&engine, read).await;
+        close(&engine).await;
+    });
+}
+
 async fn block_op(engine: &BackendEngine, op: &str, params: &[(&str, &str)], origin: OpOrigin) {
     let params = params
         .iter()

@@ -282,6 +282,64 @@ impl DocumentChange {
     }
 }
 
+/// Whether a write may leave a line without the page mark below nothing, where
+/// no file holds it. `rehome_entity` moves a leaf there through the dispatcher,
+/// so its inner move never meets this judgment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BelowNothing {
+    Refused,
+    /// Nobody puts the line there now: an undo gives its place back, or the
+    /// write comes from a peer or a file, whose text may not be dropped.
+    StoodThere,
+    /// Holon creates one of its [`holon_api::own_places`].
+    OwnPlace,
+}
+
+impl BelowNothing {
+    fn of(origin: &OpOrigin) -> Self {
+        let judged = match origin {
+            OpOrigin::Sync | OpOrigin::Ingest => Self::StoodThere,
+            _ => Self::Refused,
+        };
+        planted_faults::fault!(
+            "holon::every-origin-leaves-lines-below-nothing",
+            judged,
+            Self::StoodThere
+        )
+    }
+
+    fn of_leg(leg: HistoryLeg) -> Self {
+        match leg {
+            HistoryLeg::Undo => {
+                planted_faults::fault!(
+                    "holon::an-undo-is-refused-below-nothing",
+                    Self::StoodThere,
+                    Self::Refused
+                )
+            }
+            HistoryLeg::Redo => Self::Refused,
+        }
+    }
+
+    fn judge(self, op: &str, content: &str, id: &str) -> Result<()> {
+        match self {
+            Self::StoodThere => Ok(()),
+            Self::Refused | Self::OwnPlace => {
+                let way = if op == "create" {
+                    "or put the page mark into this same create (`tags`: [\"Page\"])"
+                } else {
+                    "because only a page can stand there"
+                };
+                bail!(
+                    "{op}: '{}' ({id}) would stand below nothing, where no file holds it: give a \
+                     parent in `parent_id`, {way}.",
+                    holon_api::block::title_of(content)
+                )
+            }
+        }
+    }
+}
+
 /// The block's stored task keyword; `None` for a block that is no task.
 fn stored_keyword(block: &holon_api::block::Block) -> Option<String> {
     block
@@ -1384,6 +1442,7 @@ impl DispatchingOperationEngine {
     async fn replay(
         &self,
         op: &Operation,
+        leg: HistoryLeg,
         opposites: &mut Vec<Option<Operation>>,
     ) -> Result<Vec<FieldDelta>> {
         let params: StorageEntity = op
@@ -1406,7 +1465,12 @@ impl DispatchingOperationEngine {
             .classify_task_state(&op.entity_name, &op.op_name, params)
             .await?;
         let rehomed = self
-            .rehomed_root(&op.entity_name, &op.op_name, &params)
+            .rehomed_root(
+                &op.entity_name,
+                &op.op_name,
+                &params,
+                BelowNothing::of_leg(leg),
+            )
             .await?;
         self.claim_follow_ups(
             &op.entity_name,
@@ -1628,9 +1692,22 @@ impl DispatchingOperationEngine {
         params: StorageEntity,
         origin: &OpOrigin,
     ) -> Result<holon_core::OperationResult> {
+        self.dispatch_constituent_placed(op_name, params, origin, BelowNothing::of(origin))
+            .await
+    }
+
+    async fn dispatch_constituent_placed(
+        &self,
+        op_name: &str,
+        params: StorageEntity,
+        origin: &OpOrigin,
+        below_nothing: BelowNothing,
+    ) -> Result<holon_core::OperationResult> {
         let block = EntityName::new("block");
         let params = self.classify_task_state(&block, op_name, params).await?;
-        let rehomed = self.rehomed_root(&block, op_name, &params).await?;
+        let rehomed = self
+            .rehomed_root(&block, op_name, &params, below_nothing)
+            .await?;
         self.claim_follow_ups(&block, op_name, &params, rehomed.as_ref(), origin)
             .await?;
         let result = self
@@ -2248,6 +2325,46 @@ impl DispatchingOperationEngine {
         Ok((block.content, keyword))
     }
 
+    /// `params` of a `create` with the parent it leaves out: a block that is
+    /// there keeps its own, a new one goes below nothing. A null parent counts
+    /// as left out. An engine that cannot read blocks passes a create from a
+    /// peer or a file on as it came.
+    async fn name_parent(
+        &self,
+        entity_name: &EntityName,
+        op: &str,
+        mut params: StorageEntity,
+        origin: &OpOrigin,
+    ) -> Result<StorageEntity> {
+        let arrives_unread = self.write_authority.is_none()
+            && planted_faults::fault!(
+                "holon::a-synced-create-needs-the-authority",
+                matches!(origin, OpOrigin::Sync | OpOrigin::Ingest),
+                false
+            );
+        if entity_name.as_str() != "block"
+            || op != "create"
+            || arrives_unread
+            || params.get("parent_id").is_some_and(|p| !p.is_null())
+            || planted_faults::fault!("holon::a-create-may-leave-its-parent-out", false, true)
+        {
+            return Ok(params);
+        }
+        let stored = match params.get("id").and_then(|v| v.as_string()) {
+            Some(id) => self
+                .block_authority(op)?
+                // ALLOW(entity_uri_from_raw): the operation's own block id.
+                .block(&EntityUri::from_raw(id))
+                .await
+                .map_err(|e| anyhow::anyhow!("{op}: reading {id}: {e}"))?,
+            None => None,
+        };
+        let stored = planted_faults::fault!("holon::a-re-create-loses-its-parent", stored, None);
+        let parent = stored.map_or_else(EntityUri::no_parent, |block| block.parent_id);
+        params.insert("parent_id".into(), Value::String(parent.to_string()));
+        Ok(params)
+    }
+
     /// `params` with the category the block's own document ring gives the
     /// `task_state` keyword they write. The category is derived here and never
     /// taken from a caller: a `set_field` carries the pair as a
@@ -2338,13 +2455,37 @@ impl DispatchingOperationEngine {
         entity_name: &EntityName,
         op: &str,
         params: &StorageEntity,
+        below_nothing: BelowNothing,
     ) -> Result<Option<EntityUri>> {
         if entity_name.as_str() != "block" {
             return Ok(None);
         }
         let text = |key: &str| params.get(key).and_then(|v| v.as_string());
         let change = match op {
+            "create"
+                if planted_faults::fault!("holon::a-create-skips-the-root-door", true, false) =>
+            {
+                if self.creates_own_place(params, below_nothing)? {
+                    return Ok(None);
+                }
+                // ALLOW(entity_uri_from_raw): the operation's own `parent_id`.
+                let parent = text("parent_id").map(EntityUri::from_raw);
+                if parent.is_none_or(|p| p.is_no_parent()) {
+                    self.refuse_new_line_below_nothing(params, below_nothing)
+                        .await?;
+                }
+                return Ok(None);
+            }
             "move_block" => text("parent_id").map(|p| DocumentChange::Parent(p.to_string())),
+            "move_to_position"
+                if planted_faults::fault!(
+                    "holon::a-move-to-position-skips-the-door",
+                    true,
+                    false
+                ) =>
+            {
+                text("parent_id").map(|p| DocumentChange::Parent(p.to_string()))
+            }
             "indent" => Some(DocumentChange::Indent),
             "outdent" => Some(DocumentChange::Outdent),
             "add_tag" | "remove_tag" if text("tag") == Some(holon_api::PAGE_TAG) => {
@@ -2389,6 +2530,13 @@ impl DispatchingOperationEngine {
             return Ok(None);
         };
         let is_page = stored.is_page();
+        if let DocumentChange::Parent(parent) = &change
+            // ALLOW(entity_uri_from_raw): the operation's own `parent_id` param.
+            && EntityUri::from_raw(parent).is_no_parent()
+            && planted_faults::fault!("holon::the-door-refuses-pages-too", !is_page, true)
+        {
+            below_nothing.judge(op, &stored.content, root.as_str())?;
+        }
         let parent = stored.parent_id.clone();
         let destination = match change {
             DocumentChange::Parent(parent) if !is_page => {
@@ -2453,6 +2601,73 @@ impl DispatchingOperationEngine {
         self.refuse_undeclared_keywords(op, &root, document.as_ref(), &ring)
             .await?;
         Ok(Some(root))
+    }
+
+    /// Whether a `create` carries the id of one of Holon's own places; an
+    /// error when neither Holon nor a sync merge creates it.
+    fn creates_own_place(
+        &self,
+        params: &StorageEntity,
+        below_nothing: BelowNothing,
+    ) -> Result<bool> {
+        let Some(id) = params
+            .get("id")
+            .and_then(|v| v.as_string())
+            // ALLOW(entity_uri_from_raw): the operation's own block id.
+            .map(EntityUri::from_raw)
+            .filter(holon_api::own_places::is_own_place)
+        else {
+            return Ok(false);
+        };
+        let refused = planted_faults::fault!(
+            "holon::a-command-creates-holons-own-place",
+            below_nothing == BelowNothing::Refused,
+            false
+        );
+        if refused {
+            bail!(
+                "create: the id {id} belongs to one of Holon's own places, which Holon alone \
+                 creates; give the new block another id."
+            );
+        }
+        Ok(true)
+    }
+
+    /// [`BelowNothing::judge`] for a `create` below nothing. A create without
+    /// `tags` keeps those of the block that holds its id already.
+    async fn refuse_new_line_below_nothing(
+        &self,
+        params: &StorageEntity,
+        below_nothing: BelowNothing,
+    ) -> Result<()> {
+        if below_nothing == BelowNothing::StoodThere {
+            return Ok(());
+        }
+        let op = "create";
+        let text = |key: &str| params.get(key).and_then(|v| v.as_string());
+        let id = text("id");
+        let is_page = match (params.get("tags"), id) {
+            (Some(tags), _) => matches!(
+                DocumentChange::of_field("tags", tags)?,
+                Some(DocumentChange::Page(true))
+            ),
+            (None, Some(id)) => self
+                .block_authority(op)?
+                // ALLOW(entity_uri_from_raw): the operation's own block id.
+                .block(&EntityUri::from_raw(id))
+                .await
+                .map_err(|e| anyhow::anyhow!("{op}: reading {id}: {e}"))?
+                .is_some_and(|stored| stored.is_page()),
+            (None, None) => false,
+        };
+        if is_page {
+            return Ok(());
+        }
+        below_nothing.judge(
+            op,
+            text("content").unwrap_or(""),
+            id.unwrap_or("a new block"),
+        )
     }
 
     /// Refuse, naming every offender, when a task block the write hands to
@@ -4340,7 +4555,7 @@ impl DispatchingOperationEngine {
         );
         create.insert("content".into(), Value::String("Proposals".to_string()));
         let create = self.stamp_provenance("create", create, origin)?;
-        self.dispatch_constituent_op("create", create, origin)
+        self.dispatch_constituent_placed("create", create, origin, BelowNothing::OwnPlace)
             .await
             .map_err(|e| anyhow::anyhow!("trust gate: creating proposals root failed: {e}"))?;
         Ok(())
@@ -4494,7 +4709,7 @@ impl DispatchingOperationEngine {
         let count = ops.len();
         let replay_all = async {
             for (idx, op) in ops.iter().enumerate() {
-                let replayed = self.replay(op, &mut opposites).await.map_err(|e| {
+                let replayed = self.replay(op, leg, &mut opposites).await.map_err(|e| {
                     if idx == 0 && e.is::<holon_core::LinesBelowRefused>() {
                         return e.into_boxed_dyn_error();
                     }
@@ -5090,6 +5305,9 @@ impl DispatchingOperationEngine {
             .converge_block_write(entity_name, op_name, params)
             .await?;
         let params = self
+            .name_parent(entity_name, op_name, params, &origin)
+            .await?;
+        let params = self
             .classify_task_state(entity_name, op_name, params)
             .await?;
 
@@ -5133,7 +5351,9 @@ impl DispatchingOperationEngine {
                     anyhow::anyhow!("Operation '{op_name}' on entity '{entity_name}' failed: {e}")
                 })?;
         }
-        let rehomed = self.rehomed_root(entity_name, op_name, &params).await?;
+        let rehomed = self
+            .rehomed_root(entity_name, op_name, &params, BelowNothing::of(&origin))
+            .await?;
         self.claim_follow_ups(entity_name, op_name, &params, rehomed.as_ref(), &origin)
             .await?;
         let mut result = self
@@ -5500,7 +5720,7 @@ mod instantiate_template_tests {
             .entry(Arc::from("parent_id"))
             .or_insert_with(|| Value::String(EntityUri::no_parent().to_string()));
         engine
-            .execute_operation(&EntityName::new("block"), "create", params, OpOrigin::User)
+            .execute_operation(&EntityName::new("block"), "create", params, OpOrigin::Sync)
             .await
             .unwrap();
     }
@@ -5803,7 +6023,7 @@ mod instantiate_template_tests {
                 .map(|(k, v)| (Arc::from(*k), v.clone()))
                 .collect()
         };
-        // Seed the target + template under RULE origin so the SEED itself
+        // Seed the target + template under a non-User origin so the SEED itself
         // journals nothing (ruling #1) — this isolates the instantiate's own
         // journaling. `can_undo` is then a clean signal for the op under test.
         engine
@@ -5814,7 +6034,7 @@ mod instantiate_template_tests {
                     ("id", Value::String("block:target".into())),
                     ("content", Value::String("Target".into())),
                 ]),
-                rule(),
+                OpOrigin::Sync,
             )
             .await
             .unwrap();
@@ -5832,7 +6052,7 @@ mod instantiate_template_tests {
                     ("template", Value::String("daily".into())),
                     ("template_vars", Value::String("date, mood=neutral".into())),
                 ]),
-                rule(),
+                OpOrigin::Sync,
             )
             .await
             .unwrap();
@@ -5877,6 +6097,43 @@ mod instantiate_template_tests {
         );
     }
 
+    /// A create from a peer or a file is not refused for the parent it leaves
+    /// out, also where the engine cannot read blocks. Fixed cases, because
+    /// these are all of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_create_from_outside_without_a_parent_arrives() {
+        let reading = block_engine().await;
+        let unread = DispatchingOperationEngine::new(
+            reading.get_dispatcher(),
+            Arc::new(holon_api::SystemClock),
+        );
+        let mut wrong = Vec::new();
+        for (i, (reads, origin, null)) in [true, false]
+            .into_iter()
+            .flat_map(|reads| [OpOrigin::Sync, OpOrigin::Ingest].map(|origin| (reads, origin)))
+            .flat_map(|(reads, origin)| [false, true].map(|null| (reads, origin.clone(), null)))
+            .enumerate()
+        {
+            let id = format!("block:outside-{i}");
+            let case = format!("reads {reads}, {origin:?}, null {null}");
+            let mut params: StorageEntity = StorageEntity::new();
+            params.insert("id".into(), Value::String(id.clone()));
+            params.insert("content".into(), Value::String("kept text".into()));
+            if null {
+                params.insert("parent_id".into(), Value::Null);
+            }
+            let engine: &dyn OperationEngine = if reads { &*reading } else { &unread };
+            let answer = engine
+                .execute_operation(&EntityName::new("block"), "create", params, origin)
+                .await;
+            let there = ids_present(&reading, &[&id]).await;
+            if answer.is_err() || there != 1 {
+                wrong.push(format!("{case}: {there} there, {:?}", answer.err()));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// How many of `ids` currently exist in `block_raw`.
     async fn ids_present(engine: &BackendEngine, ids: &[&str]) -> usize {
         let quoted = ids
@@ -5914,8 +6171,17 @@ mod instantiate_template_tests {
             let mut p = StorageEntity::new();
             p.insert("id".into(), Value::String(id.to_string()));
             p.insert("content".into(), Value::String(content.to_string()));
+            p.insert("parent_id".into(), Value::String("block:home".into()));
             p
         };
+        create_block(
+            &engine,
+            &[
+                ("id", Value::String("block:home".into())),
+                ("content", Value::String("Home".into())),
+            ],
+        )
+        .await;
 
         engine.begin_undo_group().await;
         engine
@@ -6024,12 +6290,35 @@ mod instantiate_template_tests {
         proptest::collection::vec(step, 1..=4)
     }
 
+    /// The page the drawn steps create their blocks in.
+    const HOME: &str = "block:home";
+
+    async fn seed_home(engine: &BackendEngine) {
+        let params: StorageEntity = [
+            ("id", Value::String(HOME.to_string())),
+            ("content", Value::String("Home".to_string())),
+            (
+                "parent_id",
+                Value::String(EntityUri::no_parent().to_string()),
+            ),
+            ("tags", Value::Array(vec![holon_api::PAGE_TAG.into()])),
+        ]
+        .into_iter()
+        .map(|(k, v)| (Arc::from(k), v))
+        .collect();
+        engine
+            .execute_operation(&EntityName::new("block"), "create", params, OpOrigin::Sync)
+            .await
+            .expect("create the home page");
+    }
+
     /// Presses undo (or redo) through `steps` and once more. Each step fails
     /// as drawn, leaves its list with a notice of both halves, and the press
     /// after it takes the next step. A restart then counts the steps of the
     /// last saved list, and no press replays one of them.
     async fn press_through(leg: HistoryLeg, steps: &[DrawnStep]) {
         let engine = block_engine().await;
+        seed_home(&engine).await;
         let store = Arc::new(KeepingStore {
             refusing: RefusingStore(false.into()),
             kept: Default::default(),
@@ -6050,10 +6339,7 @@ mod instantiate_template_tests {
             let params = [
                 ("id".to_string(), Value::String(id.clone())),
                 ("content".to_string(), Value::String(id)),
-                (
-                    "parent_id".to_string(),
-                    EntityUri::no_parent().to_string().into(),
-                ),
+                ("parent_id".to_string(), Value::String(HOME.to_string())),
             ];
             Operation::from_params(EntityName::new("block"), "create", "create", params)
         };
@@ -6297,15 +6583,13 @@ mod instantiate_template_tests {
         )
         .await
         .expect("engine");
+        seed_home(&engine).await;
         let id = |i: usize| format!("block:v{i}");
         let create = |i: usize| {
             let params = [
                 ("id".to_string(), Value::String(id(i))),
                 ("content".to_string(), Value::String(id(i))),
-                (
-                    "parent_id".to_string(),
-                    EntityUri::no_parent().to_string().into(),
-                ),
+                ("parent_id".to_string(), Value::String(HOME.to_string())),
             ];
             Operation::from_params(EntityName::new("block"), "create", "create", params)
         };

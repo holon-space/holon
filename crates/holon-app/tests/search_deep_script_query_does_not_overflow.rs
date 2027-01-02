@@ -80,7 +80,7 @@ async fn create_block(engine: &holon::api::BackendEngine, local: &str, content: 
     p.insert("id".into(), Value::String(format!("block:{local}")));
     p.insert("content".into(), Value::String(content.to_string()));
     engine
-        .execute_operation(&block_entity, "create", p, OpOrigin::User)
+        .execute_operation(&block_entity, "create", p, OpOrigin::Sync)
         .await
         .expect("create block");
 }

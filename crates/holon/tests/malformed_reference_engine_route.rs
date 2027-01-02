@@ -225,7 +225,7 @@ async fn a_malformed_edge_target_is_refused_by_name_under_both_authorities() {
             params(&[
                 ("id", text("block:c")),
                 ("content", text("c")),
-                ("parent_id", text("sentinel:no_parent")),
+                ("parent_id", text("block:a")),
                 ("requires", targets),
             ]),
             OpOrigin::User,

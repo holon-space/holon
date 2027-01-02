@@ -630,15 +630,7 @@ mod tests {
             ("block:closing", "TODO|CANCELLED", "block:x"),
             ("block:shipping", "NEXT|SHIPPED", "block:s"),
         ] {
-            run(
-                "create",
-                vec![
-                    ("id", page.into()),
-                    ("parent_id", EntityUri::no_parent().to_string()),
-                    ("content", page.into()),
-                ],
-            )
-            .await;
+            create_page(&engine, page).await;
             run(
                 "set_field",
                 vec![
@@ -648,7 +640,6 @@ mod tests {
                 ],
             )
             .await;
-            run("add_tag", vec![("id", page.into()), ("tag", "Page".into())]).await;
             run(
                 "create",
                 vec![
@@ -678,6 +669,26 @@ mod tests {
                 .map(str::to_string)
         };
         (prop("task_state"), prop("task_state_category"))
+    }
+
+    async fn create_page(engine: &Arc<dyn OperationEngine>, id: &str) {
+        use holon_api::Value;
+
+        let params = [
+            ("id", Value::String(id.into())),
+            ("parent_id", EntityUri::no_parent().into()),
+            ("content", Value::String(id.into())),
+            ("tags", Value::Array(vec![Value::String("Page".into())])),
+        ];
+        engine
+            .execute_operation(
+                &holon_api::EntityName::new("block"),
+                "create",
+                params.map(|(k, v)| (Arc::from(k), v)).into(),
+                holon_api::OpOrigin::User,
+            )
+            .await
+            .unwrap();
     }
 
     async fn try_op(
@@ -814,13 +825,7 @@ mod tests {
                 let (injector, dir) = no_turso_root(Some(clock));
                 let store = register_engine(&injector, dir.path()).await;
                 let engine = injector.resolve::<dyn OperationEngine>();
-                try_op(
-                    &engine,
-                    "create",
-                    &[("id", "block:stamped"), ("parent_id", &EntityUri::no_parent().to_string()), ("content", "x")],
-                )
-                .await
-                .unwrap();
+                create_page(&engine, "block:stamped").await;
                 let ops = LoroBlockOperations::new(store, Arc::new(holon_api::TestClock::new(at)));
                 use holon_core::WriteAuthorityReads;
                 // ALLOW(entity_uri_from_raw): test-fixture literal

@@ -8,14 +8,25 @@
 //! mark that crosses or follows a `{{var}}` slot is modelled instead of
 //! accidentally agreeing with prod.
 
+use holon_api::EntityUri;
 use holon_api::InlineMark;
 use holon_api::MarkSpan;
+use holon_api::link_parser::PageId;
 
+/// The page that holds the definition, as the shipped `Templates.org` does.
+pub const TPL_PAGE: &str = "Templates";
 pub const TPL_ROOT: &str = "block:tpl";
 pub const TPL_CHILD: &str = "block:tpl-c1";
 pub const TPL_ROOT_CONTENT: &str = "{{date}}";
 pub const TPL_CHILD_CONTENT: &str = "see {{date}} now";
 pub const TPL_VARS: &str = "date, mood=neutral";
+
+/// The id of [`TPL_PAGE`].
+pub fn tpl_page_id() -> EntityUri {
+    PageId::for_path(TPL_PAGE)
+        .expect("a single-segment page path")
+        .into_entity_uri()
+}
 
 /// The definition child's rich text. `Bold` sits entirely before the
 /// `{{date}}` slot (identity under remapping) while `Italic` starts at the

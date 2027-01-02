@@ -112,7 +112,7 @@ async fn observe(
             ("id", Value::String(id.clone())),
             (
                 "parent_id",
-                Value::String(EntityUri::no_parent().to_string()),
+                Value::String("block:shapes-anchor".to_string()),
             ),
             ("content", Value::String(name.to_string())),
         ]

@@ -141,6 +141,10 @@ fn wakes_on_every_change(steps: &[Step]) {
                     "parent_id".into(),
                     Value::String("sentinel:no_parent".into()),
                 ),
+                (
+                    "tags".into(),
+                    Value::Array(vec![Value::String("Page".into())]),
+                ),
             ]);
             ctx.execute_op("block", "create", params)
                 .await

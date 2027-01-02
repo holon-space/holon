@@ -15,6 +15,7 @@ use holon::storage::BLOCK_WRITE_TABLE;
 use holon_api::EntityName;
 use holon_api::EntityUri;
 use holon_api::OpOrigin;
+use holon_api::PAGE_TAG;
 use holon_api::UndoOutcome;
 use holon_api::Value;
 use holon_api::block::Block;
@@ -26,6 +27,7 @@ use holon_turso::schema_module::SchemaModule;
 use holon_turso::schema_modules::BlockSchemaModule;
 
 const ROOT: &str = "sentinel:no_parent";
+const PAGES: [&str; 2] = ["block:p", "block:r"];
 
 /// The SqlOnly block wiring: the CRUD authority plus the structural provider.
 async fn block_engine() -> Arc<BackendEngine> {
@@ -82,7 +84,8 @@ fn id(value: &str) -> Value {
     Value::String(value.to_string())
 }
 
-/// Three top-level blocks `a`, `b`, `c` in that order, and `d` under `c`.
+/// Three top-level lines `a`, `b`, `c` and the page `p` in that order, the line
+/// `d` under `c`, and the page `r` under `p`.
 async fn seed(engine: &BackendEngine) {
     let mut after: Option<&str> = None;
     for (block, parent) in [
@@ -90,12 +93,17 @@ async fn seed(engine: &BackendEngine) {
         ("block:b", ROOT),
         ("block:c", ROOT),
         ("block:d", "block:c"),
+        ("block:p", ROOT),
+        ("block:r", "block:p"),
     ] {
         let mut fields = params(&[
             ("id", id(block)),
             ("parent_id", id(parent)),
             ("content", id(&block[6..].repeat(2))),
         ]);
+        if PAGES.contains(&block) {
+            fields.insert("tags".into(), Value::Array(vec![PAGE_TAG.into()]));
+        }
         if parent == ROOT
             && let Some(prev) = after
         {
@@ -122,7 +130,21 @@ enum Expect {
     Refused(&'static str),
 }
 
-/// What `op` did on a fresh seeded engine.
+/// The top-level blocks in their order.
+async fn top_level(engine: &BackendEngine) -> Vec<String> {
+    let sql = format!(
+        "SELECT id FROM {BLOCK_WRITE_TABLE} WHERE parent_id = '{ROOT}' AND id <> '{ROOT}' \
+         ORDER BY sort_key"
+    );
+    let rows = engine.db_handle().query(&sql, Default::default()).await;
+    rows.expect("read the top level")
+        .iter()
+        .map(|row| row["id"].as_string_owned().expect("an id"))
+        .collect()
+}
+
+/// What `op` did on a fresh seeded engine. A move to the top level must put its
+/// block there, directly after the anchor it names.
 async fn observe(op: &str, pairs: &[(&str, Value)]) -> Result<Expect, String> {
     let engine = block_engine().await;
     seed(&engine).await;
@@ -131,6 +153,18 @@ async fn observe(op: &str, pairs: &[(&str, Value)]) -> Result<Expect, String> {
         .await
     {
         return Err(format!("{e:#}"));
+    }
+    let named = params(pairs);
+    if named.get("parent_id") == Some(&id(ROOT)) {
+        let now = top_level(&engine).await;
+        let place = |block: &Value| now.iter().position(|stored| id(stored) == *block);
+        let at = place(&named["id"]);
+        let after = named
+            .get("after_block_id")
+            .map(|anchor| place(anchor).map(|at| at + 1));
+        if at.is_none() || after.is_some_and(|after| after != at) {
+            return Err(format!("the top level after the move: {now:?}"));
+        }
     }
     match engine.undo().await {
         Ok(UndoOutcome::Applied) => {}
@@ -146,9 +180,31 @@ async fn observe(op: &str, pairs: &[(&str, Value)]) -> Result<Expect, String> {
 /// One case: the operation's name, the params it takes, and what it must do.
 type Case = (&'static str, Vec<(&'static str, Value)>, Expect);
 
+/// Both moves of each line and each page to each place at the top level. Fixed
+/// cases, because these are all of them.
+fn moves_to_the_top_level() -> Vec<Case> {
+    let line = Expect::Refused("would stand below nothing");
+    let page_by_move_block = Expect::Refused("pages under non-pages are prohibited");
+    let mut cases = Vec::new();
+    for block in ["block:b", "block:d", "block:p", "block:r"] {
+        for after in [None, Some("block:a"), Some("block:c")] {
+            for (op, page) in [
+                ("move_block", page_by_move_block),
+                ("move_to_position", Expect::Irreversible),
+            ] {
+                let mut pairs = vec![("id", id(block)), ("parent_id", id(ROOT))];
+                pairs.extend(after.map(|after| ("after_block_id", id(after))));
+                let expected = if PAGES.contains(&block) { page } else { line };
+                cases.push((op, pairs, expected));
+            }
+        }
+    }
+    cases
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_block_operation_undoes_and_redoes_at_the_top_level() {
-    let cases: Vec<Case> = vec![
+    let mut cases: Vec<Case> = vec![
         (
             "indent",
             vec![("id", id("block:b"))],
@@ -173,11 +229,6 @@ async fn every_block_operation_undoes_and_redoes_at_the_top_level() {
             "move_block",
             vec![("id", id("block:b")), ("parent_id", id("block:c"))],
             Expect::RoundTrip,
-        ),
-        (
-            "move_to_position",
-            vec![("id", id("block:b")), ("parent_id", id(ROOT))],
-            Expect::Irreversible,
         ),
         (
             "split_block",
@@ -234,6 +285,7 @@ async fn every_block_operation_undoes_and_redoes_at_the_top_level() {
             Expect::RoundTrip,
         ),
     ];
+    cases.extend(moves_to_the_top_level());
 
     let covered: BTreeSet<&str> = cases.iter().map(|(op, _, _)| *op).collect();
     let declared: Vec<String> = holon_core::__operations_block_operations::block_operations(
@@ -250,11 +302,14 @@ async fn every_block_operation_undoes_and_redoes_at_the_top_level() {
 
     let mut runs = tokio::task::JoinSet::new();
     for (op, pairs, expected) in cases {
-        runs.spawn(async move { (op, expected, observe(op, &pairs).await) });
+        runs.spawn(async move {
+            let observed = observe(op, &pairs).await;
+            (op, pairs, expected, observed)
+        });
     }
     let mut wrong = Vec::new();
     while let Some(joined) = runs.join_next().await {
-        let (op, expected, observed) = joined.expect("case task panicked");
+        let (op, pairs, expected, observed) = joined.expect("case task panicked");
         let as_expected = match (&observed, expected) {
             (Ok(got), want) => got == &want,
             (Err(e), Expect::Refused(said)) => {
@@ -263,7 +318,9 @@ async fn every_block_operation_undoes_and_redoes_at_the_top_level() {
             (Err(_), _) => false,
         };
         if !as_expected {
-            wrong.push(format!("{op}: expected {expected:?}, got {observed:?}"));
+            wrong.push(format!(
+                "{op} {pairs:?}: expected {expected:?}, got {observed:?}"
+            ));
         }
     }
     wrong.sort();

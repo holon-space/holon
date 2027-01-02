@@ -64,7 +64,7 @@ fn block_uri(id: &str) -> String {
     format!("block:{id}")
 }
 
-const ROOT_PARENT: &str = "sentinel:no_parent";
+const HOME_PAGE: &str = "block:certify-home";
 
 struct HolonNative {
     profile: CapabilityProfile,
@@ -96,6 +96,19 @@ impl HolonNative {
                 std::sync::Arc::new(holon_api::SystemClock),
             )),
         };
+        // The page every probe block goes under.
+        let mut home: holon_api::StorageEntity = HashMap::new();
+        home.insert("id".into(), Value::String(HOME_PAGE.to_string()));
+        home.insert("content".into(), Value::String("Home".to_string()));
+        home.insert(
+            "tags".into(),
+            Value::Array(vec![Value::String("Page".to_string())]),
+        );
+        native
+            .ctx
+            .execute_op("block", "create", home)
+            .await
+            .context("the probes' page must be creatable")?;
         // CONTROL, and it is load-bearing: without it a broken WRITE PATH
         // reaches the report as `Readback::Refused` and reads exactly like a
         // format boundary rejecting the value. The first run of this harness
@@ -155,7 +168,7 @@ impl HolonNative {
         let mut params: holon_api::StorageEntity = HashMap::new();
         params.insert("id".into(), Value::String(block_uri(id)));
         params.insert("content".into(), Value::String("certify".to_string()));
-        params.insert("parent_id".into(), Value::String(ROOT_PARENT.to_string()));
+        params.insert("parent_id".into(), Value::String(HOME_PAGE.to_string()));
         // An ARRAY, not a CSV string: `tags` is an edge field and the provider
         // panics by name on any other shape (sql_operation_provider.rs:532).
         params.insert(
@@ -235,7 +248,7 @@ impl HolonNative {
         let mut params: holon_api::StorageEntity = HashMap::new();
         params.insert("id".into(), Value::String(block_uri(id)));
         params.insert("content".into(), Value::String("certify".to_string()));
-        params.insert("parent_id".into(), Value::String(ROOT_PARENT.to_string()));
+        params.insert("parent_id".into(), Value::String(HOME_PAGE.to_string()));
         params.insert(key.into(), value.clone());
 
         if let Err(e) = self.ctx.execute_op("block", "create", params).await {
@@ -264,7 +277,7 @@ impl HolonNative {
         let mut anchor: holon_api::StorageEntity = HashMap::new();
         anchor.insert("id".into(), Value::String(block_uri(id)));
         anchor.insert("content".into(), Value::String("certify".to_string()));
-        anchor.insert("parent_id".into(), Value::String(ROOT_PARENT.to_string()));
+        anchor.insert("parent_id".into(), Value::String(HOME_PAGE.to_string()));
         self.ctx
             .execute_op("block", "create", anchor)
             .await
@@ -298,7 +311,7 @@ impl HolonNative {
         let mut anchor: holon_api::StorageEntity = HashMap::new();
         anchor.insert("id".into(), Value::String(block_uri(id)));
         anchor.insert("content".into(), Value::String("certify".to_string()));
-        anchor.insert("parent_id".into(), Value::String(ROOT_PARENT.to_string()));
+        anchor.insert("parent_id".into(), Value::String(HOME_PAGE.to_string()));
         self.ctx
             .execute_op("block", "create", anchor)
             .await
@@ -767,7 +780,7 @@ async fn an_authored_engine_owned_key_is_refused_at_the_write_boundary() -> anyh
             let mut params: holon_api::StorageEntity = HashMap::new();
             params.insert("id".into(), Value::String(format!("d5a-{op}")).clone());
             params.insert("content".into(), Value::String("authored".to_string()));
-            params.insert("parent_id".into(), Value::String(ROOT_PARENT.to_string()));
+            params.insert("parent_id".into(), Value::String(HOME_PAGE.to_string()));
             params.insert((*key).into(), Value::String("authored-by-hand".to_string()));
 
             let err = native

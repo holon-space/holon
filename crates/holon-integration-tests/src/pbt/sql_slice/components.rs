@@ -78,7 +78,8 @@ impl SqlProjectionComponent {
 
     /// Create a block with an explicit id through the production
     /// `block`/`create` operation. Returns the supplied id so callers can
-    /// build their reference from exactly the id the store holds.
+    /// build their reference from exactly the id the store holds. A block below
+    /// nothing is a page.
     pub async fn create_block(
         &self,
         id: &EntityUri,
@@ -90,6 +91,12 @@ impl SqlProjectionComponent {
         params.insert("parent_id".into(), Value::String(parent.to_string()));
         params.insert("content".into(), Value::String(content.to_string()));
         params.insert("content_type".into(), ContentType::Text.into());
+        if parent.is_no_parent() {
+            params.insert(
+                "tags".into(),
+                Value::Array(vec![Value::String("Page".into())]),
+            );
+        }
         self.execute_op("create", params).await;
         id.clone()
     }

@@ -184,7 +184,7 @@ async fn create_linking_block(
         Value::String(id_link_marks(target_local, label, 0, label.len())),
     );
     engine
-        .execute_operation(&block_entity, "create", p, OpOrigin::User)
+        .execute_operation(&block_entity, "create", p, OpOrigin::Sync)
         .await
         .expect("create linking block");
 }

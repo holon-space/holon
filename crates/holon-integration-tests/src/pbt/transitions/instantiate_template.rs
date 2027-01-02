@@ -19,6 +19,7 @@ use holon_pbt_core::capabilities::RefBlockTree;
 use holon_pbt_core::capabilities::RefBlockTreeMut;
 use holon_pbt_core::capabilities::RefLayoutMutate;
 use holon_pbt_core::capabilities::RefLifecycle;
+use holon_pbt_core::capabilities::RefPageIdentity;
 use holon_pbt_core::capabilities::RefReadOnlyHomes;
 use holon_pbt_core::validation::Reason;
 use holon_pbt_core::validation::check;
@@ -120,8 +121,14 @@ impl<R: RefLifecycle + RefBlockTree + RefLayoutMutate + RefReadOnlyHomes> Transi
     }
 }
 
-impl<R: RefLifecycle + RefBlockTree + RefBlockTreeMut + RefLayoutMutate + RefReadOnlyHomes>
-    TransitionRef<R> for InstantiateTemplate
+impl<
+    R: RefLifecycle
+        + RefBlockTree
+        + RefBlockTreeMut
+        + RefLayoutMutate
+        + RefPageIdentity
+        + RefReadOnlyHomes,
+> TransitionRef<R> for InstantiateTemplate
 {
     type Reason = Reason;
 
@@ -157,11 +164,12 @@ impl<R: RefLifecycle + RefBlockTree + RefBlockTreeMut + RefLayoutMutate + RefRea
         // existence (a shared root-only guard skips re-seeding the child when
         // only the child's create was undone). Each create snapshots
         // to stay 1:1 with the driver's separate User-origin create ops.
+        state.apply_create_page_at_path(template_fixture::TPL_PAGE);
         let tpl_root = EntityUri::from_raw(TPL_ROOT);
         let tpl_child = EntityUri::from_raw(TPL_CHILD);
         if state.block_content(&tpl_root).is_none() {
             state.seed_template_definition(
-                &EntityUri::no_parent(),
+                &template_fixture::tpl_page_id(),
                 template_fixture::TPL_ROOT_CONTENT,
                 None,
                 tpl_root.clone(),
@@ -224,8 +232,8 @@ crate::cap_transition! {
     sql_budget: |_me, state| {
         let blocks = state.block_count();
         ExpectedSql {
-            reads: blocks + 10,
-            writes: 6,
+            reads: blocks + 22,
+            writes: 10,
             ddl: 0,
             tolerance: 2,
         }

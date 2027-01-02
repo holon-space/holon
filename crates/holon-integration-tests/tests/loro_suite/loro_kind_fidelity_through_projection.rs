@@ -58,7 +58,7 @@ fn ambiguous_kinds_survive_the_loro_to_sql_projection() {
         params.insert("id".into(), Value::String(BLOCK_ID.to_string()));
         params.insert(
             "parent_id".into(),
-            Value::String("sentinel:no_parent".to_string()),
+            Value::String("block:journals".to_string()),
         );
         params.insert("content".into(), Value::String("s2 probe".to_string()));
         params.insert("when".into(), Value::DateTime(WHEN.to_string()));

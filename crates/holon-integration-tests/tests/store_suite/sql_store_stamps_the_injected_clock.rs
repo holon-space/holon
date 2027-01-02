@@ -16,7 +16,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use holon_api::EntityUri;
 use holon_api::Value;
 use holon_integration_tests::TestEnvironmentBuilder;
 
@@ -43,10 +42,7 @@ fn stamps_of_a_created_block(at: i64, content: String, loro: bool) -> Vec<HashMa
         env.settle().await;
         let mut params: HashMap<String, Value> = HashMap::new();
         params.insert("id".into(), Value::String("block:stamped".into()));
-        params.insert(
-            "parent_id".into(),
-            Value::String(EntityUri::no_parent().to_string()),
-        );
+        params.insert("parent_id".into(), Value::String("block:journals".into()));
         params.insert("content".into(), Value::String(content));
         env.execute_operation("block", "create", params)
             .await

@@ -252,8 +252,12 @@ async fn surfaces(env: &TestEnvironment) -> Surfaces {
     }
 }
 
-/// The MCP `list_operations` tool over an in-process transport.
-async fn mcp_list_operations(env: &TestEnvironment) -> BTreeSet<String> {
+/// The text that the MCP tool `name` answers over an in-process transport.
+pub(crate) async fn call_mcp_tool(
+    env: &TestEnvironment,
+    name: &'static str,
+    arguments: serde_json::Value,
+) -> Result<String, rmcp::ServiceError> {
     use rmcp::ServiceExt;
 
     let server = holon_mcp::server::HolonMcpServer::with_type_registry(
@@ -278,13 +282,10 @@ async fn mcp_list_operations(env: &TestEnvironment) -> BTreeSet<String> {
     let result = client_running
         .peer()
         .call_tool(rmcp::model::CallToolRequestParam {
-            name: "list_operations".into(),
-            arguments: serde_json::json!({ "entity_name": WRITTEN_ENTITY })
-                .as_object()
-                .cloned(),
+            name: name.into(),
+            arguments: arguments.as_object().cloned(),
         })
-        .await
-        .expect("list_operations over MCP");
+        .await;
     client_running
         .cancel()
         .await
@@ -293,11 +294,18 @@ async fn mcp_list_operations(env: &TestEnvironment) -> BTreeSet<String> {
         .cancel()
         .await
         .expect("MCP server shuts down");
-    let text = result
+    let text = result?
         .content
         .iter()
-        .find_map(|c| c.as_text().map(|t| t.text.clone()))
-        .expect("list_operations answers with text");
+        .find_map(|c| c.as_text().map(|t| t.text.clone()));
+    Ok(text.expect("the tool answers with text"))
+}
+
+async fn mcp_list_operations(env: &TestEnvironment) -> BTreeSet<String> {
+    let arguments = serde_json::json!({ "entity_name": WRITTEN_ENTITY });
+    let text = call_mcp_tool(env, "list_operations", arguments)
+        .await
+        .expect("list_operations over MCP");
     let ops: Vec<serde_json::Value> =
         serde_json::from_str(&text).expect("list_operations answers a JSON array");
     ops.iter()

@@ -27,7 +27,7 @@ fn create_params(id: &str, content: &str) -> HashMap<Arc<str>, Value> {
     params.insert("id".into(), Value::String(id.to_string()));
     params.insert(
         "parent_id".into(),
-        Value::String("sentinel:no_parent".to_string()),
+        Value::String("block:journals".to_string()),
     );
     params.insert("content".into(), Value::String(content.to_string()));
     params

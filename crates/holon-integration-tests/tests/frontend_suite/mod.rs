@@ -1,5 +1,6 @@
 //! Frontend surface: panels, sidebar, perspectives, integrations rows, layout.
 
+mod a_refused_create_tells_an_agent_the_way;
 mod fire_and_forget_dispatch_disclosure;
 mod integration_configure_button_visibility;
 mod integration_connect_stall_blocks_boot;

@@ -57,7 +57,7 @@ const SENTINEL_CONTENT: &str = "ZqSentinelBlockBodyZq";
 const SENTINEL_PROPERTY: &str = "ZqSentinelPropertyValueZq";
 const SENTINEL_NUMBER: &str = "88150377";
 
-const ROOT_PARENT: &str = "sentinel:no_parent";
+const HOME_PAGE: &str = "block:home";
 
 /// Everything a reader of this process could see: the formatted trace output
 /// plus every error string the workload received back.
@@ -169,12 +169,23 @@ async fn no_user_value_reaches_a_log_span_or_error() -> Result<()> {
     let ctx = E2ETestContext::from_engine(block_engine().await?);
     let engine = ctx.service().engine().clone();
 
+    let mut home = StorageEntity::new();
+    home.insert("id".into(), Value::String(HOME_PAGE.into()));
+    home.insert("content".into(), Value::String("Home".into()));
+    home.insert(
+        "tags".into(),
+        Value::Array(vec![Value::String("Page".into())]),
+    );
+    ctx.execute_op("block", "create", home)
+        .await
+        .context("the page the write goes under")?;
+
     // 1. A write carrying a user value in content AND in a property, with a
     //    number among the property values.
     let mut params = StorageEntity::new();
     params.insert("id".into(), Value::String("block:sentinel-1".into()));
     params.insert("content".into(), Value::String(SENTINEL_CONTENT.into()));
-    params.insert("parent_id".into(), Value::String(ROOT_PARENT.into()));
+    params.insert("parent_id".into(), Value::String(HOME_PAGE.into()));
     params.insert(
         "properties".into(),
         Value::Object(HashMap::from([
