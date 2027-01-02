@@ -1759,39 +1759,81 @@ fn rows_from_before_the_document() -> Life {
     }
 }
 
-#[test]
-fn each_start_shows_the_typed_rows_of_the_document() {
-    let config = proptest::test_runner::Config {
-        failure_persistence: None,
-        max_shrink_iters: 12,
-        ..proptest::test_runner::Config::with_cases(12)
-    };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    for foreign in Foreign::ALL {
-        runtime.block_on(check_life(a_row_made_again_with_less(foreign)));
-    }
-    runtime.block_on(check_life(each_kind_of_alteration()));
-    runtime.block_on(check_life(rows_from_before_the_document()));
-    runtime.block_on(check_life(Life {
+fn fixed_lives() -> Vec<Life> {
+    let mut lives = Vec::from(Foreign::ALL.map(a_row_made_again_with_less));
+    lives.push(each_kind_of_alteration());
+    lives.push(rows_from_before_the_document());
+    lives.push(Life {
         persons: false,
         types: Vec::new(),
         altered: Vec::new(),
         database: Database::Lost,
         foreign: Foreign::NoRow,
-    }));
-    runtime.block_on(check_life(Life {
+    });
+    lives.push(Life {
         altered: Vec::new(),
         ..each_kind_of_alteration()
-    }));
-    let result = proptest::test_runner::TestRunner::new(config).run(&life(), |life| {
-        runtime.block_on(check_life(life));
-        Ok(())
     });
-    if let Err(red) = result {
-        panic!("{red}");
+    lives
+}
+
+/// One life starts a device three or four times, so each test has four lives.
+mod each_start_shows_the_typed_rows_of_the_document {
+    use super::check_life;
+    use super::fixed_lives;
+    use super::life;
+
+    const LIVES: usize = 4;
+
+    fn fixed(part: usize) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let lives = fixed_lives();
+        assert_eq!(lives.len(), 2 * LIVES, "each fixed life is in a part");
+        for life in lives.into_iter().skip(part * LIVES).take(LIVES) {
+            runtime.block_on(check_life(life));
+        }
+    }
+
+    /// Each call has a random seed of its own.
+    fn drawn() {
+        let config = proptest::test_runner::Config {
+            failure_persistence: None,
+            max_shrink_iters: 12,
+            ..proptest::test_runner::Config::with_cases(LIVES as u32)
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = proptest::test_runner::TestRunner::new(config).run(&life(), |life| {
+            runtime.block_on(check_life(life));
+            Ok(())
+        });
+        if let Err(red) = result {
+            panic!("{red}");
+        }
+    }
+
+    #[test]
+    fn fixed_1() {
+        fixed(0);
+    }
+
+    #[test]
+    fn fixed_2() {
+        fixed(1);
+    }
+
+    #[test]
+    fn drawn_1() {
+        drawn();
+    }
+
+    #[test]
+    fn drawn_2() {
+        drawn();
+    }
+
+    #[test]
+    fn drawn_3() {
+        drawn();
     }
 }
 
