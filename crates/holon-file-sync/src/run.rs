@@ -187,11 +187,15 @@ pub async fn carry_out(effect: Effect, ports: Ports<'_>) -> Ended {
             End::LookSlot(ports.files.look_at_slot(&slot).await)
         }
         Work::LookSlot { slot, text: true } => End::SlotText(ports.files.read_slot(&slot).await),
-        Work::RemoveSlot(slot) => {
+        Work::RemoveSlot(slot, without_answer) => {
             let row = given
                 .and_then(|g| g.slot)
                 .expect("the net gives the row of a slot it removes");
-            End::RemoveSlot(ports.files.remove_slot(&slot, &row.decided).await)
+            let end = ports
+                .files
+                .remove_slot(&slot, &row.decided, without_answer)
+                .await;
+            End::RemoveSlot(end)
         }
         Work::SaveStore(doc) => End::SaveStore(ports.store.save(&doc).await),
         Work::SaveRecords(changes) => End::SaveRecords(ports.records.save(&changes).await),
@@ -3299,6 +3303,7 @@ mod tests {
     use crate::file_port::Scope;
     use crate::file_port::SlotEnd;
     use crate::file_port::SlotName;
+    use crate::file_port::WithoutAnswer;
     use crate::format::Follows;
     use crate::format::FormatVersion;
     use crate::format::Parsed;
@@ -4056,7 +4061,12 @@ mod tests {
             DiskSeen::Text(shown)
         }
 
-        async fn remove_slot(&self, _: &SlotName, _: &(Stamp, TextHash)) -> SlotEnd {
+        async fn remove_slot(
+            &self,
+            _: &SlotName,
+            _: &(Stamp, TextHash),
+            _: WithoutAnswer,
+        ) -> SlotEnd {
             self.changes_something("remove");
             SlotEnd::Removed
         }

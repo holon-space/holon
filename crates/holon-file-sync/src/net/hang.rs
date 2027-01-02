@@ -38,7 +38,7 @@ pub(super) fn limit_ms(work: &Work) -> i64 {
         Work::Look(_)
         | Work::LookSlot { .. }
         | Work::Job(_)
-        | Work::RemoveSlot(_)
+        | Work::RemoveSlot(..)
         | Work::Follow(..) => JOB_MS,
     }
 }

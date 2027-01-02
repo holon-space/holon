@@ -49,13 +49,15 @@ pub const SLOT_LATEST_MS: i64 = 5_000;
 pub const SLOT_TOLD_MS: i64 = SLOT_LATEST_MS + 5_000;
 /// A slot that held its decided text this long is removed.
 pub const SLOT_KEPT_MS: i64 = 600_000;
-/// A page with more slots than this loses the ones that were the page for the
-/// shortest time.
+/// A page with more slots than this, without those that a program can still
+/// write into, loses the ones that were the page for the shortest time.
 pub const SLOTS_OF_PAGE: usize = 60;
 /// A page with this many slots waits between two writes.
 pub const SLOTS_BEFORE_PAUSE: usize = 30;
 pub const WRITE_PAUSE_MS: i64 = 1_000;
-/// At a start: a slot that came off longer ago than this goes at once.
+/// At a start: a slot that came off longer ago than this goes at once. When
+/// nobody can say if a program still writes into a slot, it goes after its text
+/// stood still this long. And a program that has a slot open this long is told.
 pub const SLOT_OLD_WALL_MS: i64 = 86_400_000;
 
 /// A program can rename a file in two steps, so only a listing that starts more
@@ -1221,7 +1223,17 @@ fn remove_slot(r: &mut Reader<'_>, s: &Subject) -> Option<Content> {
         }
     );
     let old = text(r, SLOT, slot, "old")? == "1";
-    (held || old || over(r, slot)).then(Content::new)
+    let over = over(r, slot);
+    let wall = text(r, CLOCK, slot, "wall").map_or(0, |wall| num(&wall));
+    let still = wall - num(&text(r, SLOT, slot, "last_text")?);
+    let unasked = still >= SLOT_OLD_WALL_MS
+        || over
+            && planted_faults::fault!(
+                "holon-file-sync::an-old-file-over-the-limit-goes-unasked-before-ten-minutes",
+                held,
+                true
+            );
+    (held || old || over).then(|| content([("unasked", flag(unasked))]))
 }
 
 /// The page of the slot has too many, and this one goes.

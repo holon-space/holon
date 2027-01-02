@@ -12,7 +12,9 @@ use super::FileSync;
 use super::Running;
 use super::def::FREE_LOOK;
 use super::def::PROVE_SCAN;
+use super::def::SLOT_OLD_WALL_MS;
 use super::def::SLOT_TOLD_MS;
+use super::def::SLOTS_OF_PAGE;
 use super::def::TAKE_IN;
 use super::def::TAKE_SLOT;
 use super::def::loss_look;
@@ -965,7 +967,7 @@ impl FileSync {
                 Work::LookSlot { slot, .. } => {
                     tell(self.about_slot(slot), What::CannotRead(reason))
                 }
-                Work::Look(_) | Work::Job(_) | Work::RemoveSlot(_) | Work::Follow(..) => {
+                Work::Look(_) | Work::Job(_) | Work::RemoveSlot(..) | Work::Follow(..) => {
                     tell(self.about_hung(run), What::WriteWaits(reason))
                 }
                 // The next good call of the same kind ends the fault.
@@ -1195,6 +1197,24 @@ impl FileSync {
         }
         for (slot, reason) in self.told.slot_unreadable.iter().filter(|_| own_cause) {
             tell(self.about_slot(slot), What::CannotRead(reason.clone()));
+        }
+        let mut held: BTreeMap<&PageId, Vec<(&crate::record::SlotRow, &Vec<String>)>> =
+            BTreeMap::new();
+        for (slot, programs) in &self.held_slots {
+            let row = &self.slots[slot];
+            held.entry(&row.page).or_default().push((row, programs));
+        }
+        for (page, slots) in held {
+            let since_a_day = slots
+                .iter()
+                .any(|(row, _)| self.now.wall.0 - row.came_off.0 >= SLOT_OLD_WALL_MS);
+            if since_a_day || slots.len() >= SLOTS_OF_PAGE {
+                let programs = slots.iter().flat_map(|(_, programs)| *programs).cloned();
+                tell(
+                    About::Page(page.clone()),
+                    What::OldFileInUse(programs.collect()),
+                );
+            }
         }
         for row in self.slots.values() {
             let name = row.name.0.as_str();

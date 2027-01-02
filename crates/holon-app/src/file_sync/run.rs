@@ -475,7 +475,7 @@ impl Loop<'_> {
                 _ => (tracing::Span::none(), None),
             };
             let numbers = self.numbers.clone();
-            let removal = matches!(effect.work, Work::RemoveSlot(_));
+            let removal = matches!(effect.work, Work::RemoveSlot(..));
             let at = (removal && self.stopping.is_some()).then(|| self.clock.now() + REMOVAL_WAITS);
             self.removal_at = at.or(self.removal_at);
             let wait = OptionFuture::from(at.map(|at| self.clock.sleep_until(at)));

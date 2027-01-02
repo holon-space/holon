@@ -49,6 +49,7 @@ use holon_file_sync::file_port::Scope;
 use holon_file_sync::file_port::SlotEnd;
 use holon_file_sync::file_port::SlotName;
 use holon_file_sync::file_port::SlotSeen;
+use holon_file_sync::file_port::WithoutAnswer;
 use holon_file_sync::listing;
 use holon_file_sync::listing::FolderLook;
 use holon_file_sync::listing::FolderSeen;
@@ -63,6 +64,9 @@ use holon_file_sync::types::WallTime;
 use holon_filesystem::state_dir::VAULT_STATE_DIR;
 use holon_filesystem::vault_filter::VaultFilter;
 use holon_filesystem::vault_filter::VaultRefusal;
+
+use crate::open_files::OpenFiles;
+use crate::open_files::Writers;
 
 /// The folder of the slots of a page on another disk than the vault, in the
 /// folder of the page.
@@ -97,6 +101,8 @@ pub enum Step {
     MarkSeen,
     /// The slot or the folder was looked at, the mark not yet a second time.
     Looked,
+    /// The slot is there. Nobody was asked yet if a program has it open.
+    Asks,
     /// The slot that is removed has its second name.
     Aside,
 }
@@ -123,6 +129,7 @@ struct Inner {
     /// an error of the moment.
     disks: Mutex<HashMap<u64, Result<Method, Reason>>>,
     clock: Mutex<Clock>,
+    open_files: OpenFiles,
     #[cfg(feature = "test-helpers")]
     seams: Seams,
 }
@@ -176,6 +183,8 @@ pub struct Seams {
     pub stage_error: bool,
     /// The disk has no space from the moment when the spare file went.
     pub full_later: bool,
+    /// The system does not say if a program can write into a slot.
+    pub no_answer: bool,
 }
 
 impl DiskFiles {
@@ -222,6 +231,7 @@ impl DiskFiles {
                     last_ns: i128::MIN,
                     step_ns: None,
                 }),
+                open_files: OpenFiles::default(),
                 #[cfg(feature = "test-helpers")]
                 seams,
             }),
@@ -275,8 +285,12 @@ impl FilePort for DiskFiles {
 
     async fn change(&self, change: &FileChange, slot: &SlotName) -> FileEnd {
         let (change, slot) = (change.clone(), slot.clone());
-        self.blocking(move |inner| inner.change(&change, &slot))
-            .await
+        self.blocking(move |inner| {
+            let end = inner.change(&change, &slot);
+            inner.open_files.file_came_off();
+            end
+        })
+        .await
     }
 
     async fn free_slot(&self, file: &FileKey) -> Result<SlotName, Failure> {
@@ -294,9 +308,14 @@ impl FilePort for DiskFiles {
         self.blocking(move |inner| read_slot(inner, &path)).await
     }
 
-    async fn remove_slot(&self, slot: &SlotName, decided: &(Stamp, TextHash)) -> SlotEnd {
+    async fn remove_slot(
+        &self,
+        slot: &SlotName,
+        decided: &(Stamp, TextHash),
+        without_answer: WithoutAnswer,
+    ) -> SlotEnd {
         let (path, decided) = (self.slot_path(slot), *decided);
-        self.blocking(move |inner| inner.remove_slot(&path, decided))
+        self.blocking(move |inner| inner.remove_slot(&path, decided, without_answer))
             .await
     }
 
@@ -1079,7 +1098,49 @@ impl Inner {
         }
     }
 
-    fn remove_slot(&self, path: &Path, decided: (Stamp, TextHash)) -> SlotEnd {
+    fn writers(&self, path: &Path) -> std::io::Result<Writers> {
+        #[cfg(feature = "test-helpers")]
+        if self.seams.no_answer {
+            return Ok(Writers::NotKnown);
+        }
+        self.open_files.writers(path)
+    }
+
+    /// `Some`: the slot stays, as a program can still write into it or nobody
+    /// knows.
+    fn stays_open(&self, path: &Path, without_answer: WithoutAnswer) -> Option<SlotEnd> {
+        let asks = planted_faults::fault!(
+            "holon-file-sync-ports::a-removal-at-a-limit-asks-nobody",
+            true,
+            without_answer == WithoutAnswer::Stays
+        );
+        if !asks {
+            return None;
+        }
+        self.step(Step::Asks);
+        match self.writers(path) {
+            Ok(Writers::Nobody) => None,
+            Ok(Writers::Programs(names)) => Some(SlotEnd::InUse(names)),
+            Ok(Writers::NotKnown) => {
+                let stays = planted_faults::fault!(
+                    "holon-file-sync-ports::no-answer-counts-as-nobody",
+                    without_answer == WithoutAnswer::Stays,
+                    false
+                );
+                stays.then_some(SlotEnd::NoAnswer)
+            }
+            // The read says what it means.
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => Some(SlotEnd::Failed(why("ask who has open", path, &e))),
+        }
+    }
+
+    fn remove_slot(
+        &self,
+        path: &Path,
+        decided: (Stamp, TextHash),
+        without_answer: WithoutAnswer,
+    ) -> SlotEnd {
         match planted_faults::fault!(
             "holon-file-sync-ports::remove-slot-without-the-vault",
             marked(&self.root),
@@ -1090,7 +1151,7 @@ impl Inner {
             Err(e) => return SlotEnd::Failed(why("look at the mark of", &self.root, &e)),
         }
         self.step(Step::MarkSeen);
-        if let Some(end) = remove_slot(self, path, decided) {
+        if let Some(end) = remove_slot(self, path, decided, Some(without_answer)) {
             return end;
         }
         let vault_there = planted_faults::fault!(
@@ -1462,7 +1523,8 @@ fn unmoved(
         Some(decided) => {
             let end = planted_faults::fault!(
                 "holon-file-sync-ports::unmoved-without-look",
-                remove_slot(inner, slot, decided),
+                // No program ever saw the staged text.
+                remove_slot(inner, slot, decided, None),
                 match std::fs::remove_file(slot) {
                     Ok(()) => Some(SlotEnd::Removed),
                     Err(rm) => Some(SlotEnd::Failed(why("remove", slot, &rm))),
@@ -1478,6 +1540,9 @@ fn unmoved(
                     ));
                 }
                 Some(SlotEnd::Failed(reason)) => return not_known(reason.0),
+                Some(SlotEnd::InUse(_) | SlotEnd::NoAnswer) => {
+                    unreachable!("the removal of a staged text asks nobody")
+                }
             }
         }
         None => match std::fs::symlink_metadata(slot) {
@@ -1716,7 +1781,7 @@ fn open_page(path: &Path) -> std::io::Result<File> {
 }
 
 /// Holon puts only regular files into its slots; anything else is refused.
-fn open_slot(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_slot(path: &Path) -> std::io::Result<File> {
     let flags = planted_faults::fault!(
         "holon-file-sync-ports::a-slot-is-opened-as-a-page",
         libc::O_NOFOLLOW,
@@ -1923,8 +1988,15 @@ fn second_name(slot: &Path) -> PathBuf {
 /// last read, so a program that still writes into it reaches the file that
 /// comes back.
 ///
-/// Limit: a write between the last read and the removal is lost.
-fn remove_slot(inner: &Inner, path: &Path, decided: (Stamp, TextHash)) -> Option<SlotEnd> {
+/// `without_answer`: a program can have the slot open. The question comes
+/// before the last read: a program can write and close between the two, and
+/// after the answer "nobody" none can open the slot anew.
+fn remove_slot(
+    inner: &Inner,
+    path: &Path,
+    decided: (Stamp, TextHash),
+    without_answer: Option<WithoutAnswer>,
+) -> Option<SlotEnd> {
     let failed = |what: &str, e: &std::io::Error| Some(SlotEnd::Failed(why(what, path, e)));
     let read_again = planted_faults::fault!(
         "holon-file-sync-ports::remove-slot-without-read",
@@ -1939,6 +2011,15 @@ fn remove_slot(inner: &Inner, path: &Path, decided: (Stamp, TextHash)) -> Option
     }
     if let Err(reason) = inner.put_back(path) {
         return Some(SlotEnd::Failed(reason));
+    }
+    let asks_first = planted_faults::fault!(
+        "holon-file-sync-ports::a-slot-is-read-before-the-question",
+        true,
+        false
+    );
+    let stays_open = |at: &Path| without_answer.and_then(|w| inner.stays_open(at, w));
+    if asks_first && let Some(end) = stays_open(path) {
+        return Some(end);
     }
     let held = match read_slot_file(path) {
         Ok(held) => held,
@@ -1969,10 +2050,16 @@ fn remove_slot(inner: &Inner, path: &Path, decided: (Stamp, TextHash)) -> Option
         Err(e) => return failed("give a second name to the slot", &e),
     }
     let stays = match read_slot_file(&going) {
-        Ok(now) if now == held => match std::fs::remove_file(&going) {
-            Ok(()) => return Some(SlotEnd::Removed),
-            Err(e) => SlotEnd::Failed(why("remove the slot", &going, &e)),
-        },
+        Ok(now) if now == held => {
+            if !asks_first && let Some(end) = stays_open(&going) {
+                end
+            } else {
+                match std::fs::remove_file(&going) {
+                    Ok(()) => return Some(SlotEnd::Removed),
+                    Err(e) => SlotEnd::Failed(why("remove the slot", &going, &e)),
+                }
+            }
+        }
         Ok(now) => SlotEnd::Changed(now.1),
         Err(e) => SlotEnd::Failed(why("read the slot again at", &going, &e)),
     };
@@ -2175,7 +2262,7 @@ fn is_refusal(e: &std::io::Error) -> bool {
     })
 }
 
-fn path_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
+pub(crate) fn path_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| {
         std::io::Error::new(

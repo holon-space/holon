@@ -784,7 +784,7 @@ impl<'a> World<'a> {
             inbox: Vec::new(),
             now: Now {
                 awake: Duration::ZERO,
-                wall: WallTime(1_800_000_000_000),
+                wall: WallTime(super::disk::WALL_START_MS),
             },
             counts: Counts::default(),
             jobs: 0,
@@ -2100,9 +2100,9 @@ impl<'a> World<'a> {
                 }
             }
         }
-        if let Call::RemoveSlot(slot, decided) = &call
+        if let Call::RemoveSlot(slot, decided, without_answer) = &call
             && fault == Fault::None
-            && self.disk.slot_goes(slot, decided)
+            && self.disk.slot_goes(slot, decided, *without_answer)
         {
             self.hub.put_back(id, call);
             return;

@@ -510,7 +510,7 @@ impl World {
                     ..JobEnd::default()
                 }))
             }
-            Work::RemoveSlot(slot) => {
+            Work::RemoveSlot(slot, _) => {
                 self.slots.remove(slot).expect("a slot of this vault");
                 End::RemoveSlot(SlotEnd::Removed)
             }

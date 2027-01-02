@@ -3509,7 +3509,13 @@ impl FileSync {
             SlotEnd::Removed => self.slot_ends(slot),
             // Only a read of the text tells what changed when the stamp is the
             // decided one.
-            SlotEnd::Changed(stamp) => self.slot_now(slot, stamp_only(&stamp)),
+            SlotEnd::Changed(stamp) => {
+                let mut rows = Vec::from_iter(self.slot_held(slot, None));
+                rows.extend(self.slot_now(slot, stamp_only(&stamp)));
+                rows
+            }
+            SlotEnd::InUse(programs) => self.slot_stays(slot, Some(programs)),
+            SlotEnd::NoAnswer => self.slot_stays(slot, None),
             SlotEnd::Failed(reason) => {
                 let c = self
                     .token(SLOT, slot)
@@ -3523,6 +3529,33 @@ impl FileSync {
                 )]
             }
         }
+    }
+
+    /// The next removal asks again. Each other look at the slot goes on.
+    fn slot_stays(&mut self, slot: &str, programs: Option<Vec<String>>) -> Vec<Row> {
+        self.told.failed.remove(slot);
+        let c = self
+            .token(SLOT, slot)
+            .expect("a slot to remove has its row");
+        let retry_at = self.at(planted_faults::fault!(
+            "holon-file-sync::a-held-file-is-asked-about-every-two-seconds",
+            SLOT_KEPT_MS,
+            2_000
+        ));
+        let mut rows = vec![(SLOT, slot.to_string(), with(c, [("retry_at", retry_at)]))];
+        rows.extend(self.slot_held(slot, programs));
+        rows
+    }
+
+    /// `None`: no program is known that can write into the slot.
+    fn slot_held(&mut self, slot: &str, programs: Option<Vec<String>>) -> Option<Row> {
+        let name = SlotName(slot.to_string());
+        let page = self.slots.get(&name)?.page.clone();
+        match programs {
+            Some(programs) => self.held_slots.insert(name, programs),
+            None => self.held_slots.remove(&name),
+        };
+        Some(self.page_slots_row(&page))
     }
 
     /// Gives each write that the disk refused for good its next try.

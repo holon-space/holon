@@ -24,6 +24,7 @@ use holon_file_sync::file_port::Scope;
 use holon_file_sync::file_port::SlotEnd;
 use holon_file_sync::file_port::SlotName;
 use holon_file_sync::file_port::SlotSeen;
+use holon_file_sync::file_port::WithoutAnswer;
 use holon_file_sync::listing::Known;
 use holon_file_sync::types::FileKey;
 use holon_file_sync::types::Reason;
@@ -480,8 +481,13 @@ impl FilePort for VaultPort {
         self.disk.read_slot(slot).await
     }
 
-    async fn remove_slot(&self, slot: &SlotName, decided: &(Stamp, TextHash)) -> SlotEnd {
-        self.disk.remove_slot(slot, decided).await
+    async fn remove_slot(
+        &self,
+        slot: &SlotName,
+        decided: &(Stamp, TextHash),
+        without_answer: WithoutAnswer,
+    ) -> SlotEnd {
+        self.disk.remove_slot(slot, decided, without_answer).await
     }
 
     async fn keep(&self, copy: &KeptCopy, at: WallTime) -> Result<FileKey, Reason> {

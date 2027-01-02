@@ -129,7 +129,20 @@ pub enum SlotEnd {
     Removed,
     /// The slot holds another text than the decided one. It stays.
     Changed(Stamp),
+    /// Programs can still write into it: their names, as far as the system says
+    /// them. It stays.
+    InUse(Vec<String>),
+    /// The system cannot say if a program can still write into it. It stays.
+    NoAnswer,
     Failed(Reason),
+}
+
+/// What a removal does when the system cannot say if a program can still write
+/// into the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WithoutAnswer {
+    Stays,
+    Goes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,10 +263,16 @@ pub trait FilePort: Send + Sync {
     /// read. Else `Unreadable`.
     async fn read_slot(&self, slot: &SlotName) -> DiskSeen;
 
-    /// Reads the slot one more time and removes it only when it still holds
-    /// the decided text. `Failed` when the folder `.holon` is not there before
+    /// Asks if a program can still write into the slot, and only then reads it
+    /// one more time: it goes only when it still holds the decided text.
+    /// `Failed` when the folder `.holon` is not there before
     /// or after: an absent slot is then no proof of a removal.
-    async fn remove_slot(&self, slot: &SlotName, decided: &(Stamp, TextHash)) -> SlotEnd;
+    async fn remove_slot(
+        &self,
+        slot: &SlotName,
+        decided: &(Stamp, TextHash),
+        without_answer: WithoutAnswer,
+    ) -> SlotEnd;
 
     /// Returns when the copy is on the disk, with its path. The same text for
     /// the same page makes no second copy.

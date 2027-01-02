@@ -237,7 +237,7 @@ fn a_slot_stays_until_the_page_of_its_text_has_a_file() {
         let end = |_: &Hand, work: &Work, _: u64| match work {
             Work::LookSlot { text: true, .. } => Some(End::SlotText(DiskSeen::Text(shown("B", 2)))),
             Work::LookSlot { .. } => Some(End::LookSlot(SlotSeen::Stamp(decided))),
-            Work::RemoveSlot(_) => Some(End::RemoveSlot(SlotEnd::Removed)),
+            Work::RemoveSlot(..) => Some(End::RemoveSlot(SlotEnd::Removed)),
             _ => with_the_second_file(work, case == HasItsFile).or_else(|| Some(waits())),
         };
         goes_on(&mut hand, 590, end);

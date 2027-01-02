@@ -107,6 +107,7 @@ file_sync_kinds! {
     OrderNotKnown "file-sync-order-not-known" waits "The order of lines is not known",
     RecordNotSaved "file-sync-record-not-saved" blocked "Holon cannot save its file records",
     TextWaitsInSlot "file-sync-text-waits-in-slot" blocked "A text of yours waits outside its file",
+    OldFileInUse "file-sync-old-file-in-use" waits "A program still uses an old file",
     NotReachable "file-sync-not-reachable" waits "A line is below no page",
     CannotStart "file-sync-cannot-start" blocked "The file sync cannot start yet",
     Stopped "file-sync-stopped" blocked "The file sync has stopped",

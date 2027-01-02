@@ -22,6 +22,7 @@ use holon_file_sync::file_port::Scope;
 use holon_file_sync::file_port::SlotEnd;
 use holon_file_sync::file_port::SlotName;
 use holon_file_sync::file_port::SlotSeen;
+use holon_file_sync::file_port::WithoutAnswer;
 use holon_file_sync::listing::Known;
 use holon_file_sync::listing::Walk;
 use holon_file_sync::record::FollowPort;
@@ -55,7 +56,7 @@ pub enum Call {
     FreeSlot(FileKey),
     LookAtSlot(SlotName),
     ReadSlot(SlotName),
-    RemoveSlot(SlotName, (Stamp, TextHash)),
+    RemoveSlot(SlotName, (Stamp, TextHash), WithoutAnswer),
     Keep(KeptCopy, WallTime),
     View(Wants),
     Apply(StoreChange),
@@ -98,7 +99,7 @@ impl Call {
     pub fn holds(&self) -> Holds {
         match self {
             Call::List(..) => Holds::Listing,
-            Call::LookAtSlot(slot) | Call::ReadSlot(slot) | Call::RemoveSlot(slot, _) => {
+            Call::LookAtSlot(slot) | Call::ReadSlot(slot) | Call::RemoveSlot(slot, ..) => {
                 Holds::Slot(slot.clone())
             }
             Call::Read(_)
@@ -326,10 +327,15 @@ impl FilePort for SimPorts {
         expect_reply!(self.hub.call(Call::ReadSlot(slot.clone())).await, ReadSlot)
     }
 
-    async fn remove_slot(&self, slot: &SlotName, decided: &(Stamp, TextHash)) -> SlotEnd {
+    async fn remove_slot(
+        &self,
+        slot: &SlotName,
+        decided: &(Stamp, TextHash),
+        without_answer: WithoutAnswer,
+    ) -> SlotEnd {
         expect_reply!(
             self.hub
-                .call(Call::RemoveSlot(slot.clone(), *decided))
+                .call(Call::RemoveSlot(slot.clone(), *decided, without_answer))
                 .await,
             RemoveSlot
         )

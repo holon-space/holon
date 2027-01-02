@@ -26,6 +26,7 @@ use holon_file_sync::file_port::Scope;
 use holon_file_sync::file_port::SlotEnd;
 use holon_file_sync::file_port::SlotName;
 use holon_file_sync::file_port::SlotSeen;
+use holon_file_sync::file_port::WithoutAnswer;
 use holon_file_sync::listing::Known;
 use holon_file_sync::types::FileKey;
 use holon_file_sync::types::Reason;
@@ -1174,7 +1175,7 @@ fn a_slot_with_news_is_never_removed() {
                 }
             }
             let held = std::fs::read(&path).unwrap();
-            let end = rt.block_on(port.remove_slot(&slot, &decided));
+            let end = rt.block_on(port.remove_slot(&slot, &decided, WithoutAnswer::Stays));
             match (late, &end) {
                 (Late::Nothing | Late::SecondName, SlotEnd::Removed) => {
                     prop_assert!(!path.exists());
@@ -1277,6 +1278,8 @@ fn a_removal_loses_no_save() {
                 ENDINGS,
                 Seams {
                     no_rename: back == Back::Refused,
+                    // Else the open file of the program keeps the slot.
+                    no_answer: true,
                     at_step: Some(Box::new(move |step| {
                         if step != Step::Aside {
                             return;
@@ -1294,7 +1297,7 @@ fn a_removal_loses_no_save() {
             );
             let slot = SlotName(name.into());
             let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                rt().block_on(port.remove_slot(&slot, &decided))
+                rt().block_on(port.remove_slot(&slot, &decided, WithoutAnswer::Goes))
             }));
             let text = if saves {
                 program.write_all(second.as_bytes()).unwrap();
@@ -1324,6 +1327,7 @@ fn a_removal_loses_no_save() {
             let text_is_at = |at: &Path| text_at(at).as_deref() == Some(&*text);
             prop_assert!(text_is_at(if aside { &going } else { &path }), "{text:?}");
 
+            drop((port, program));
             let port = folder.open(&root);
             let rt = rt();
             let blocked = back == Back::Taken;
@@ -1349,20 +1353,22 @@ fn a_removal_loses_no_save() {
                         "{seen:?}"
                     );
                 }
-                Ask::RemoveSlot => match rt.block_on(port.remove_slot(&slot, &decided)) {
-                    SlotEnd::Removed if !blocked && !saves => {
-                        prop_assert!(!path.exists() && !going.exists());
-                        counts.add("removed at the next try");
-                        return Ok(());
+                Ask::RemoveSlot => {
+                    match rt.block_on(port.remove_slot(&slot, &decided, WithoutAnswer::Stays)) {
+                        SlotEnd::Removed if !blocked && !saves => {
+                            prop_assert!(!path.exists() && !going.exists());
+                            counts.add("removed at the next try");
+                            return Ok(());
+                        }
+                        SlotEnd::Changed(stamp) if !blocked && saves => {
+                            prop_assert_eq!(stamp, shown(&path).stamp)
+                        }
+                        SlotEnd::Failed(reason) if blocked => {
+                            prop_assert!(names_the_path(&reason), "{reason:?}")
+                        }
+                        other => return Err(TestCaseError::fail(format!("{other:?}"))),
                     }
-                    SlotEnd::Changed(stamp) if !blocked && saves => {
-                        prop_assert_eq!(stamp, shown(&path).stamp)
-                    }
-                    SlotEnd::Failed(reason) if blocked => {
-                        prop_assert!(names_the_path(&reason), "{reason:?}")
-                    }
-                    other => return Err(TestCaseError::fail(format!("{other:?}"))),
-                },
+                }
                 Ask::Read => unreachable!("not drawn"),
             }
             if blocked {
@@ -1392,6 +1398,388 @@ fn a_removal_loses_no_save() {
                 "Refused RemoveSlot saves true stops false",
             ],
         );
+    }
+}
+
+/// How a program opens a page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Opens {
+    Appends,
+    ReadsAndWrites,
+    Reads,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Does {
+    Writes,
+    Closes,
+    /// It is killed, and the system closes its files.
+    Ends,
+}
+
+/// Another program that has the page open.
+struct OtherProgram {
+    child: std::process::Child,
+    answers: std::io::BufReader<std::process::ChildStdout>,
+    writes: bool,
+}
+
+impl OtherProgram {
+    fn start(page: &Path, opens: Opens) -> Self {
+        let how = match opens {
+            Opens::Appends => ">>",
+            Opens::ReadsAndWrites => "<>",
+            Opens::Reads => "<",
+        };
+        let script = format!(
+            r#"exec 3{how}"$1"; echo open
+            while read -r what; do
+                case "$what" in
+                    close) exec 3>&- ;;
+                    *) while read -r _ <&3; do :; done 2>/dev/null; printf %s "$what" >&3 ;;
+                esac
+                echo done
+            done"#
+        );
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", &script, "sh"])
+            .arg(page)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let answers = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut program = Self {
+            child,
+            answers,
+            writes: opens != Opens::Reads,
+        };
+        program.answers("open");
+        program
+    }
+
+    fn answers(&mut self, want: &str) {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut self.answers, &mut line).unwrap();
+        assert_eq!(line.trim_end(), want);
+    }
+
+    fn asked(&mut self, what: &str) {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{what}").unwrap();
+        self.answers("done");
+    }
+
+    /// What it added to the end of its file.
+    fn does(&mut self, does: Does, word: &str) -> String {
+        match does {
+            Does::Writes if self.writes => {
+                self.asked(word);
+                return word.to_string();
+            }
+            Does::Writes => {}
+            Does::Closes if self.child.stdin.is_some() => {
+                self.asked("close");
+                self.writes = false;
+            }
+            Does::Closes => {}
+            Does::Ends => {
+                self.child.kill().unwrap();
+                self.child.wait().unwrap();
+                self.child.stdin = None;
+                self.writes = false;
+            }
+        }
+        String::new()
+    }
+}
+
+impl Drop for OtherProgram {
+    fn drop(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+}
+
+/// Assures with other processes: an old file stays while one of them can write
+/// into it, and each of its later texts reaches it; one that only reads, that
+/// closed or that ended does not keep it; what a program wrote just before the
+/// question is not removed; and without an answer the file goes only when the
+/// caller says so.
+#[test]
+fn an_old_file_stays_while_a_program_can_write_into_it() {
+    use Does::*;
+    use Opens::*;
+    for folder in grounds() {
+        let counts = Counts::new();
+        let case = |opens: &[Opens], first: &[(usize, Does)], asked: &[(usize, Does)]| {
+            let knows = |knows| (opens.to_vec(), first.to_vec(), asked.to_vec(), knows);
+            [
+                knows((true, WithoutAnswer::Stays)),
+                knows((true, WithoutAnswer::Goes)),
+                knows((false, WithoutAnswer::Stays)),
+                knows((false, WithoutAnswer::Goes)),
+            ]
+        };
+        let fixed = vec![
+            case(&[Appends], &[], &[]),
+            case(&[ReadsAndWrites], &[(0, Writes)], &[]),
+            case(&[Reads], &[], &[]),
+            case(&[Appends], &[(0, Closes)], &[]),
+            case(&[Appends], &[(0, Ends)], &[]),
+            case(&[Appends], &[], &[(0, Writes), (0, Closes)]),
+            case(&[Appends], &[], &[(0, Writes), (0, Ends)]),
+            case(&[Appends, Appends], &[(0, Closes)], &[]),
+            case(&[Reads, Appends], &[], &[(1, Closes)]),
+        ]
+        .into_iter()
+        .flatten();
+        let opens = prop::sample::select(vec![Appends, ReadsAndWrites, Reads]);
+        let acts = || {
+            let does = prop::sample::select(vec![Writes, Closes, Ends]);
+            prop::collection::vec((0..2_usize, does), 0..3)
+        };
+        let knows = (
+            prop::bool::weighted(0.75),
+            prop::sample::select(vec![WithoutAnswer::Stays, WithoutAnswer::Goes]),
+        );
+        let drawn = (prop::collection::vec(opens, 1..=2), acts(), acts(), knows);
+        let result = fixed_then_random(fixed, 32, drawn, |(opens, first, asked, knows)| {
+            let (answers, without_answer) = knows;
+            let (_dir, root) = vault(&folder);
+            let page = root.join("page.org");
+            std::fs::write(&page, "old").unwrap();
+            let programs = opens.iter().map(|opens| OtherProgram::start(&page, *opens));
+            let programs = Arc::new(Mutex::new(Vec::from_iter(programs)));
+            let text = Arc::new(Mutex::new("old".to_string()));
+            let act = {
+                let (programs, text) = (programs.clone(), text.clone());
+                move |acts: &[(usize, Does)], word: &str| {
+                    for (n, does) in acts {
+                        if let Some(program) = programs.lock().unwrap().get_mut(*n) {
+                            *text.lock().unwrap() += &program.does(*does, word);
+                        }
+                    }
+                }
+            };
+            let in_question = act.clone();
+            let port = DiskFiles::with_seams(
+                &root,
+                ENDINGS,
+                Seams {
+                    no_answer: !answers,
+                    at_step: Some(Box::new(move |step| {
+                        if step == Step::Asks {
+                            in_question(&asked, "-asked");
+                        }
+                    })),
+                    ..folder.seams()
+                },
+            );
+            let rt = rt();
+            let slot = rt.block_on(port.free_slot(&key("page.org"))).unwrap();
+            let end = rt.block_on(port.change(
+                &FileChange::Exchange {
+                    path: key("page.org"),
+                    expect: shown(&page),
+                    text: "new".into(),
+                },
+                &slot,
+            ));
+            prop_assert!(matches!(end, FileEnd::Changed { .. }), "{end:?}");
+            let path = root.join(&slot.0);
+            act(&first, "-first");
+            let was = shown(&path);
+            let decided = (was.stamp, TextHash::of(&was.text));
+            let end = rt.block_on(port.remove_slot(&slot, &decided, without_answer));
+            let writes = programs.lock().unwrap().iter().any(|p| p.writes);
+            let news = *text.lock().unwrap() != *was.text;
+            let may_go = without_answer == WithoutAnswer::Goes;
+            match (&end, answers) {
+                (SlotEnd::NoAnswer, false) if !may_go => counts.add("no answer, stays"),
+                (SlotEnd::Changed(_), false) if may_go && news => {}
+                (SlotEnd::Removed, false) if may_go && !news => {
+                    counts.add("no answer, goes");
+                    prop_assert!(!path.exists());
+                    return Ok(());
+                }
+                (SlotEnd::InUse(names), true) if writes => {
+                    prop_assert!(
+                        matches!(&names[..], [name] if name.ends_with("sh")),
+                        "{names:?}"
+                    );
+                    counts.add("in use");
+                }
+                (SlotEnd::Changed(_), true) if !writes && news => counts.add("wrote and closed"),
+                (SlotEnd::Removed, true) if !writes && !news => {
+                    counts.add(match opens.contains(&Reads) {
+                        true => "only read",
+                        false => "closed",
+                    });
+                    prop_assert!(!path.exists());
+                    return Ok(());
+                }
+                _ => return Err(TestCaseError::fail(format!("writes {writes}: {end:?}"))),
+            }
+            act(&[(0, Writes), (1, Writes)], "-later");
+            prop_assert_eq!(&text_at(&path), &Some(text.lock().unwrap().clone()));
+            act(&[(0, Closes), (1, Closes)], "");
+            let now = shown(&path);
+            let decided = (now.stamp, TextHash::of(&now.text));
+            let port = folder.open(&root);
+            let end = rt.block_on(port.remove_slot(&slot, &decided, WithoutAnswer::Stays));
+            prop_assert_eq!(end, SlotEnd::Removed);
+            Ok(())
+        });
+        result.unwrap_or_else(|e| panic!("{folder:?}: {e}"));
+        counts.check(
+            "an_old_file_stays_while_a_program_can_write_into_it",
+            &[
+                "in use",
+                "only read",
+                "closed",
+                "wrote and closed",
+                "no answer, stays",
+                "no answer, goes",
+            ],
+        );
+    }
+}
+
+/// Assures on macOS, where the programs of other users are in no list: an old
+/// file into which another user may write goes only when the caller says so.
+/// The five rights are the whole input, so none is drawn.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_old_file_that_others_may_write_has_no_answer() {
+    let rights = [
+        (["600"].as_slice(), false),
+        (&["620"], true),
+        (&["602"], true),
+        (&["+a", "everyone allow read"], false),
+        (&["+a", "everyone allow append"], true),
+    ];
+    for (change, others_write) in rights {
+        let (_dir, root) = vault(&grounds()[0]);
+        let page = root.join("page.org");
+        std::fs::write(&page, "old").unwrap();
+        let chmod = std::process::Command::new("/bin/chmod")
+            .args(change)
+            .arg(&page)
+            .status();
+        assert!(chmod.unwrap().success(), "{change:?}");
+        let port = grounds()[0].open(&root);
+        let rt = rt();
+        let slot = rt.block_on(port.free_slot(&key("page.org"))).unwrap();
+        let exchange = FileChange::Exchange {
+            path: key("page.org"),
+            expect: shown(&page),
+            text: "new".into(),
+        };
+        let end = rt.block_on(port.change(&exchange, &slot));
+        assert!(matches!(end, FileEnd::Changed { .. }), "{end:?}");
+        let was = shown(&root.join(&slot.0));
+        let decided = (was.stamp, TextHash::of(&was.text));
+        let remove = |without| rt.block_on(port.remove_slot(&slot, &decided, without));
+        let end = remove(WithoutAnswer::Stays);
+        if others_write {
+            assert_eq!(end, SlotEnd::NoAnswer, "{change:?}");
+            assert_eq!(remove(WithoutAnswer::Goes), SlotEnd::Removed, "{change:?}");
+        } else {
+            assert_eq!(end, SlotEnd::Removed, "{change:?}");
+        }
+    }
+}
+
+/// From here on the system refuses this process the metadata of `path`.
+#[cfg(target_os = "macos")]
+fn hide_from_this_process(path: &Path) {
+    unsafe extern "C" {
+        fn sandbox_init(
+            profile: *const libc::c_char,
+            flags: u64,
+            error: *mut *mut libc::c_char,
+        ) -> libc::c_int;
+    }
+    let profile = format!("(version 1)(allow default)(deny file-read-metadata (literal {path:?}))");
+    let profile = std::ffi::CString::new(profile).unwrap();
+    let mut error = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated text and a place for the error.
+    assert_eq!(unsafe { sandbox_init(profile.as_ptr(), 0, &mut error) }, 0);
+}
+
+/// Assures on macOS: an open file that the system hides from Holon takes the
+/// answer only from itself. When it is the old file, there is no answer; when
+/// it is another one, a writer of the old file is found and without one it
+/// goes. A program that shows only pipes is not known. The five cases are
+/// the whole input, so none is drawn. Each has its own process, as nothing
+/// takes the hiding back.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_hidden_open_file_takes_the_answer_only_from_itself() {
+    const CASE: &str = "HOLON_TEST_HIDDEN_FILE";
+    let Ok(case) = std::env::var(CASE) else {
+        for case in [
+            "old",
+            "old written",
+            "other",
+            "other written",
+            "other alone",
+        ] {
+            // The other programs have it open too, and it is not hidden.
+            let errors = tempfile::NamedTempFile::new().unwrap();
+            let name = "the_disk_port::a_hidden_open_file_takes_the_answer_only_from_itself";
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CASE, case)
+                .stderr(match case {
+                    "other alone" => std::process::Stdio::piped(),
+                    _ => errors.reopen().unwrap().into(),
+                })
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success() && said.contains("1 passed"),
+                "{case}: {said}{}{}",
+                String::from_utf8_lossy(&run.stderr),
+                std::fs::read_to_string(errors.path()).unwrap()
+            );
+        }
+        return;
+    };
+    let (_dir, root) = vault(&grounds()[0]);
+    let (page, other) = (root.join("page.org"), root.join("other.txt"));
+    std::fs::write(&page, "old").unwrap();
+    std::fs::write(&other, "other").unwrap();
+    let _holds_other = OtherProgram::start(&other, Opens::Appends);
+    let _holds_page =
+        (case.ends_with("written")).then(|| OtherProgram::start(&page, Opens::Appends));
+    let port = grounds()[0].open(&root);
+    let rt = rt();
+    let slot = rt.block_on(port.free_slot(&key("page.org"))).unwrap();
+    let exchange = FileChange::Exchange {
+        path: key("page.org"),
+        expect: shown(&page),
+        text: "new".into(),
+    };
+    let end = rt.block_on(port.change(&exchange, &slot));
+    assert!(matches!(end, FileEnd::Changed { .. }), "{end:?}");
+    let old = root.join(&slot.0);
+    let was = shown(&old);
+    let decided = (was.stamp, TextHash::of(&was.text));
+    let hidden = if case.starts_with("old") {
+        &old
+    } else {
+        &other
+    };
+    hide_from_this_process(hidden);
+    let refused = std::fs::metadata(hidden).unwrap_err();
+    assert_eq!(refused.raw_os_error(), Some(libc::EPERM));
+    let end = rt.block_on(port.remove_slot(&slot, &decided, WithoutAnswer::Stays));
+    match case.as_str() {
+        "other" => assert_eq!(end, SlotEnd::Removed),
+        "other written" => assert!(matches!(end, SlotEnd::InUse(_)), "{end:?}"),
+        _ => assert_eq!(end, SlotEnd::NoAnswer),
     }
 }
 
@@ -1460,7 +1848,7 @@ fn a_slot_that_is_no_regular_file_is_refused() {
             let read = rt.block_on(port.read_slot(&slot));
             let looked = rt.block_on(port.look_at_slot(&slot));
             let decided = (shown(&other).stamp, TextHash::of(&text));
-            let removed = rt.block_on(port.remove_slot(&slot, &decided));
+            let removed = rt.block_on(port.remove_slot(&slot, &decided, WithoutAnswer::Stays));
             if kind == AtSlot::File {
                 prop_assert!(is_text(&read, &shown(&path)), "{read:?}");
                 prop_assert_eq!(looked, SlotSeen::Stamp(shown(&path).stamp));
@@ -2944,10 +3332,10 @@ fn a_vault_without_its_mark_proves_nothing_gone() {
                     prop_assert_eq!(&read, &DiskSeen::FolderNotPresent);
                 }
                 let decided = (held.stamp, TextHash::of(&held.text));
-                let end = rt.block_on(port.remove_slot(slot, &decided));
+                let end = rt.block_on(port.remove_slot(slot, &decided, WithoutAnswer::Stays));
                 if state == Vault::Marked {
                     prop_assert_eq!(&end, &SlotEnd::Removed);
-                    let again = rt.block_on(port.remove_slot(slot, &decided));
+                    let again = rt.block_on(port.remove_slot(slot, &decided, WithoutAnswer::Stays));
                     prop_assert_eq!(&again, &SlotEnd::Removed, "nothing is there");
                 } else {
                     prop_assert!(matches!(end, SlotEnd::Failed(_)), "{slot:?}: {end:?}");
@@ -3128,7 +3516,11 @@ fn a_vault_that_moves_during_a_look_proves_nothing_gone() {
             }
             if let Some(held) = held {
                 let decided = (held.stamp, TextHash::of(&held.text));
-                let end = rt().block_on(port.remove_slot(&SlotName(name.into()), &decided));
+                let end = rt().block_on(port.remove_slot(
+                    &SlotName(name.into()),
+                    &decided,
+                    WithoutAnswer::Stays,
+                ));
                 assert!(
                     matches!(
                         (&end, is_there),

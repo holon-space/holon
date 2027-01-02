@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use holon_file_sync::file_port::DiskSeen;
 use holon_file_sync::file_port::Failure;
@@ -20,6 +21,7 @@ use holon_file_sync::file_port::SlotEnd;
 use holon_file_sync::file_port::SlotName;
 use holon_file_sync::file_port::SlotSeen;
 use holon_file_sync::file_port::UnreadableFolder;
+use holon_file_sync::file_port::WithoutAnswer;
 use holon_file_sync::listing::FolderLook;
 use holon_file_sync::listing::FolderSeen;
 use holon_file_sync::listing::Step;
@@ -54,6 +56,10 @@ const GOING: &str = ".going";
 pub struct Node {
     pub text: String,
     pub modified_ns: i128,
+    /// The moment of the last write, which a program cannot set back.
+    pub written_ns: i128,
+    /// The moment when the file came off its page.
+    pub came_off_ns: Option<i128>,
     /// The file ends in the middle of a letter; `text` goes up to the last
     /// whole one.
     pub cut: bool,
@@ -98,6 +104,9 @@ pub enum Stage {
     /// A renamed file is there under both names.
     Twice,
 }
+
+/// The wall clock of the worlds starts here.
+pub const WALL_START_MS: i64 = 1_800_000_000_000;
 
 /// The names of the disk. Each new, removed or replaced name changes the time
 /// of its folder; a write into a file does not.
@@ -177,6 +186,16 @@ impl Names {
     }
 }
 
+/// An old file at its removal, measured by the clock of the disk.
+#[derive(Debug, Clone, Copy)]
+pub struct Went {
+    /// The old files that were there.
+    pub among: usize,
+    /// Since the last write into it.
+    pub still: Duration,
+    pub off_for: Option<Duration>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SimDisk {
     pub inodes: BTreeMap<u64, Node>,
@@ -241,6 +260,19 @@ pub struct SimDisk {
     /// The file of [`super::second`]. It is no part of `names`, so no rule
     /// about the page of the case sees it.
     pub second: Option<(FileKey, Shown)>,
+    pub programs: Programs,
+    /// The inode of each slot that went: how many slots were there then, and
+    /// how long its text was still.
+    pub went_among: BTreeMap<u64, Went>,
+}
+
+/// What the system can say about the programs that have a file open.
+#[derive(Debug, Clone, Default)]
+pub struct Programs {
+    /// The files that a program can write into.
+    pub writers: BTreeSet<u64>,
+    /// The system does not say who has a file open.
+    pub no_answer: bool,
 }
 
 /// No disk of a Mac or of Linux takes a longer name.
@@ -348,6 +380,8 @@ impl SimDisk {
             Node {
                 text: text.to_string(),
                 modified_ns,
+                written_ns: modified_ns,
+                came_off_ns: None,
                 cut: false,
                 part: false,
                 whole: text.to_string(),
@@ -383,6 +417,7 @@ impl SimDisk {
         node.text = text.to_string();
         node.whole = text.to_string();
         node.modified_ns = modified_ns;
+        node.written_ns = modified_ns;
         node.cut = std::mem::take(&mut self.cut_next) && !text.is_empty();
         node.part = false;
         if node.cut {
@@ -416,8 +451,10 @@ impl SimDisk {
     /// The page goes to its slot.
     fn comes_off(&mut self, path: &str, slot: &SlotName) {
         if let Some(inode) = self.names.remove(path) {
+            let now_ns = self.names.clock_ns;
             let node = self.inodes.get_mut(&inode).unwrap();
             node.came_off = Some(node.text.clone());
+            node.came_off_ns = Some(now_ns);
             self.names.insert(slot.0.clone(), inode);
         }
     }
@@ -431,9 +468,57 @@ impl SimDisk {
         self.inodes.get_mut(&inode).unwrap().modified_ns = modified_ns;
     }
 
+    /// The answer to the question of a removal, when it keeps the slot.
+    pub fn stays_open(&self, slot: &SlotName, without_answer: WithoutAnswer) -> Option<SlotEnd> {
+        let inode = self.names.get(&slot.0)?;
+        if without_answer == WithoutAnswer::Goes
+            && planted_faults::fault!(
+                "holon-file-sync::world-a-removal-without-an-answer-asks-nobody",
+                false,
+                true
+            )
+        {
+            return None;
+        }
+        if self.programs.no_answer {
+            let stays = planted_faults::fault!(
+                "holon-file-sync::world-no-answer-counts-as-nobody",
+                without_answer == WithoutAnswer::Stays,
+                false
+            );
+            return stays.then_some(SlotEnd::NoAnswer);
+        }
+        let held = self.programs.writers.contains(inode);
+        held.then(|| SlotEnd::InUse(vec!["editor".into()]))
+    }
+
+    fn went(&mut self, slot: &SlotName) {
+        let inode = self.names[&slot.0];
+        let node = &self.inodes[&inode];
+        let since = |ns: i128| {
+            Duration::from_nanos(
+                u64::try_from(self.names.clock_ns - ns).expect("a time from the past"),
+            )
+        };
+        let went = Went {
+            among: self.slots().len(),
+            still: since(node.written_ns),
+            off_for: node.came_off_ns.map(since),
+        };
+        self.went_among.insert(inode, went);
+    }
+
     /// The first step of the removal of a slot: the decided text goes off its
     /// name. A program that has it open can still write into it.
-    pub fn slot_goes(&mut self, slot: &SlotName, decided: &(Stamp, TextHash)) -> bool {
+    pub fn slot_goes(
+        &mut self,
+        slot: &SlotName,
+        decided: &(Stamp, TextHash),
+        without_answer: WithoutAnswer,
+    ) -> bool {
+        if self.stays_open(slot, without_answer).is_some() {
+            return false;
+        }
         let as_decided = |s: &Shown| {
             s.stamp == decided.0
                 && planted_faults::fault!(
@@ -445,6 +530,7 @@ impl SimDisk {
         if self.folder_gone || !self.shown(&slot.0).as_ref().is_some_and(as_decided) {
             return false;
         }
+        self.went(slot);
         let inode = self.names.remove(&slot.0).unwrap();
         self.names
             .insert(format!("{}{GOING}", slot.0), inode)
@@ -1083,7 +1169,7 @@ impl SimDisk {
                 Fault::None => self.read(&slot.0, SLOT_FOLDER),
                 _ => DiskSeen::Unreadable(failed("the read of the slot")),
             }),
-            Call::RemoveSlot(slot, decided)
+            Call::RemoveSlot(slot, decided, _)
                 if self.names.contains_key(&format!("{}{GOING}", slot.0)) =>
             {
                 let going = format!("{}{GOING}", slot.0);
@@ -1108,12 +1194,13 @@ impl SimDisk {
                     )))
                 })
             }
-            Call::RemoveSlot(slot, decided) => {
+            Call::RemoveSlot(slot, decided, without_answer) => {
                 // The port compares with what a read of the slot gives.
                 let shown = match self.read(&slot.0, SLOT_FOLDER) {
                     DiskSeen::Text(shown) | DiskSeen::CutInLetter(shown) => Some(shown),
                     _ => None,
                 };
+                let stays = self.stays_open(slot, *without_answer);
                 let end = match (fault, shown) {
                     (fault, _)
                         if self.folder_gone || matches!(fault, Fault::Before | Fault::Never) =>
@@ -1123,9 +1210,11 @@ impl SimDisk {
                         )));
                     }
                     (_, None) => SlotEnd::Removed,
+                    _ if stays.is_some() => stays.expect("looked at just now"),
                     (_, Some(shown))
                         if shown.stamp == decided.0 && TextHash::of(&shown.text) == decided.1 =>
                     {
+                        self.went(slot);
                         self.remove(&slot.0);
                         SlotEnd::Removed
                     }

@@ -16,6 +16,7 @@ How model checking, the Petri-net executor and the tests fit together:
 | `FileSlot.tla` | The open write of one page file, and the files that came off their slots |
 | `FileSlotOrder.tla` | `FileSlot` with the order of a save in a slot and a later save in the page |
 | `FileSlotWins.tla` | `FileSlotOrder` with the text that stands when both sides changed a line |
+| `FileSlotGone.tla` | The end of one old file that programs can still have open: who is asked, and when it goes |
 | `FileSlotTime.tla`, `FileSlotLooks.tla` | Two slots with news: which goes in first, and looks that fail |
 | `FileMove.tla`, `FileMoveSeen.tla` | Lines that go from one page file to another |
 | `FileCopyBase.tla` | The text that a pasted line started from |

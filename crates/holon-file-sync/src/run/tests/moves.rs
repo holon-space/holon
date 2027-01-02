@@ -371,7 +371,12 @@ impl FilePort for Around<'_> {
         unimplemented!()
     }
 
-    async fn remove_slot(&self, _: &SlotName, _: &(Stamp, TextHash)) -> SlotEnd {
+    async fn remove_slot(
+        &self,
+        _: &SlotName,
+        _: &(Stamp, TextHash),
+        _: crate::file_port::WithoutAnswer,
+    ) -> SlotEnd {
         unimplemented!()
     }
 

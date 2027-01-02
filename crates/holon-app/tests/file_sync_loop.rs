@@ -89,6 +89,7 @@ use holon_file_sync::file_port::Scope;
 use holon_file_sync::file_port::SlotEnd;
 use holon_file_sync::file_port::SlotName;
 use holon_file_sync::file_port::SlotSeen;
+use holon_file_sync::file_port::WithoutAnswer;
 use holon_file_sync::listing::Known;
 use holon_file_sync::record::Loaded;
 use holon_file_sync::record::RecordChange;
@@ -611,10 +612,15 @@ impl FilePort for HeldFiles {
         seen
     }
 
-    async fn remove_slot(&self, slot: &SlotName, decided: &(Stamp, TextHash)) -> SlotEnd {
+    async fn remove_slot(
+        &self,
+        slot: &SlotName,
+        decided: &(Stamp, TextHash),
+        without_answer: WithoutAnswer,
+    ) -> SlotEnd {
         let turn = self.saves.removals.turns.acquire().await;
         turn.expect("nobody closes it").forget();
-        let end = self.inner.remove_slot(slot, decided).await;
+        let end = self.inner.remove_slot(slot, decided, without_answer).await;
         let mut ended = self.saves.removals.ended.lock().unwrap();
         ended.push(Turn::Removal);
         end

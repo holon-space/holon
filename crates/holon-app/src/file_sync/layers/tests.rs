@@ -54,7 +54,12 @@ impl FilePort for Scripted {
     async fn read_slot(&self, _: &SlotName) -> DiskSeen {
         unreachable!()
     }
-    async fn remove_slot(&self, _: &SlotName, _: &(Stamp, TextHash)) -> SlotEnd {
+    async fn remove_slot(
+        &self,
+        _: &SlotName,
+        _: &(Stamp, TextHash),
+        _: holon_file_sync::file_port::WithoutAnswer,
+    ) -> SlotEnd {
         unreachable!()
     }
     async fn keep(&self, _: &KeptCopy, _: WallTime) -> Result<FileKey, Reason> {

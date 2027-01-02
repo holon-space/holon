@@ -29,6 +29,7 @@ use holon_file_sync::file_port::Scope;
 use holon_file_sync::file_port::SlotEnd;
 use holon_file_sync::file_port::SlotName;
 use holon_file_sync::file_port::SlotSeen;
+use holon_file_sync::file_port::WithoutAnswer;
 use holon_file_sync::listing::Known;
 use holon_file_sync::store_port::Applied;
 use holon_file_sync::store_port::DecideUnderLock;
@@ -247,10 +248,15 @@ impl FilePort for MeteredPort<dyn FilePort> {
         self.calls.add("read_slot", &slot.0);
         self.inner.read_slot(slot).await
     }
-    async fn remove_slot(&self, slot: &SlotName, decided: &(Stamp, TextHash)) -> SlotEnd {
+    async fn remove_slot(
+        &self,
+        slot: &SlotName,
+        decided: &(Stamp, TextHash),
+        without_answer: WithoutAnswer,
+    ) -> SlotEnd {
         let _runs = self.calls.start();
         self.calls.add("remove_slot", &slot.0);
-        self.inner.remove_slot(slot, decided).await
+        self.inner.remove_slot(slot, decided, without_answer).await
     }
     async fn keep(&self, copy: &KeptCopy, at: WallTime) -> std::result::Result<FileKey, Reason> {
         let _runs = self.calls.start();

@@ -362,6 +362,7 @@ fn kind(what: &What) -> FileSyncKind {
         What::OrderNotKnown => FileSyncKind::OrderNotKnown,
         What::RecordNotSaved(_) => FileSyncKind::RecordNotSaved,
         What::TextWaitsInSlot(_) => FileSyncKind::TextWaitsInSlot,
+        What::OldFileInUse(_) => FileSyncKind::OldFileInUse,
         What::NotReachable => FileSyncKind::NotReachable,
     }
 }
@@ -632,6 +633,7 @@ fn in_short(notice: &Notice, titles: &Titles) -> String {
         What::ShareInFileOf(other) | What::OtherPageInFolderFile(other) => page(other),
         What::CanBeItsFile(other) => other.as_str().to_string(),
         What::TextWaitsInSlot(slot) => slot.0.clone(),
+        What::OldFileInUse(programs) => Vec::from_iter(programs.iter().cloned()).join(", "),
         What::NotOnThisDisk
         | What::PutBack
         | What::VaultNotThere
@@ -898,6 +900,14 @@ fn detail(notice: &Notice, titles: &Titles) -> ConditionDetail {
                  here:"
             ),
             vec![slot.0.clone()],
+        ),
+        What::OldFileInUse(programs) => (
+            format!(
+                "A program still has an old file of {of} open. Holon takes in what it saves \
+                 there, but the program does not show newer text. Close the file in this program \
+                 and open it again."
+            ),
+            programs.iter().cloned().collect(),
         ),
         What::NotReachable => (
             format!(

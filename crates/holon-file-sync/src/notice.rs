@@ -123,6 +123,9 @@ pub enum What {
     RecordNotSaved(Reason),
     /// A text of the user waits in a file that came off.
     TextWaitsInSlot(SlotName),
+    /// Since a day, or in too many old files of the page, these programs can
+    /// write into a file that came off. What they write is taken in.
+    OldFileInUse(BTreeSet<String>),
     /// The line is in Holon, but below no page. It stays in the file.
     NotReachable,
 }

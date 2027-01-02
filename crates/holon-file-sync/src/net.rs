@@ -54,6 +54,7 @@ use crate::file_port::FileChange;
 use crate::file_port::Scope;
 use crate::file_port::SlotName;
 use crate::file_port::UnreadableFolder;
+use crate::file_port::WithoutAnswer;
 use crate::format::Format;
 use crate::job::Carried;
 use crate::job::Given;
@@ -170,7 +171,7 @@ pub enum Work {
         text: bool,
     },
     Job(Job),
-    RemoveSlot(SlotName),
+    RemoveSlot(SlotName, WithoutAnswer),
     SaveStore(StoreDoc),
     /// One commit.
     SaveRecords(Vec<RecordChange>),
@@ -469,6 +470,9 @@ pub struct FileSync {
     slots_of_pages: SlotsOfPages,
     slots: BTreeMap<SlotName, SlotRow>,
     slots_of: BTreeMap<PageId, BTreeSet<SlotName>>,
+    /// The slots that programs can still write into, each with the names of
+    /// these programs.
+    held_slots: BTreeMap<SlotName, Vec<String>>,
     /// ms awake.
     started: i64,
     /// Each time that a row holds, with the subject whose guards wait for it.
@@ -882,6 +886,7 @@ impl FileSync {
             slots_of_pages: SlotsOfPages::default(),
             slots: BTreeMap::new(),
             slots_of: BTreeMap::new(),
+            held_slots: BTreeMap::new(),
             started: ms(now.awake),
             times: BTreeSet::new(),
             no_file: Arc::new(
@@ -2814,6 +2819,7 @@ impl FileSync {
 
     fn slot_out(&mut self, name: &SlotName) -> Option<SlotRow> {
         let row = self.slots.remove(name)?;
+        self.held_slots.remove(name);
         self.slot_texts.remove(name);
         self.names_lines(Holder::Slot(name.clone()), BTreeSet::new());
         self.slots_of
@@ -3121,6 +3127,12 @@ impl FileSync {
                 ("file", row.file.as_str().to_string()),
                 ("decided", decided(row)),
                 ("came_off", row.came_off.0.to_string()),
+                (
+                    "last_text",
+                    row.changed
+                        .map_or(row.came_off.0, |changed| changed.0.max(row.came_off.0))
+                        .to_string(),
+                ),
                 ("removed", removed),
                 ("compare", flag(compare)),
                 ("holds", holds(&row.holds)),
@@ -3174,11 +3186,23 @@ impl FileSync {
             let names: Vec<&str> = rows.iter().map(|row| row.name.0.as_str()).collect();
             names.join("\n")
         };
-        let over = rows.len().saturating_sub(SLOTS_OF_PAGE);
+        let all = names(&rows);
+        rows.retain(|row| {
+            planted_faults::fault!(
+                "holon-file-sync::held-files-count-for-the-limit-of-a-page",
+                !self.held_slots.contains_key(&row.name),
+                true
+            )
+        });
+        let over = rows.len().saturating_sub(planted_faults::fault!(
+            "holon-file-sync::a-page-with-60-old-files-is-over-the-limit",
+            SLOTS_OF_PAGE,
+            SLOTS_OF_PAGE - 1
+        ));
         (
             PAGE_SLOTS,
             page.as_str().to_string(),
-            content([("names", names(&rows)), ("over", names(&rows[..over]))]),
+            content([("names", all), ("over", names(&rows[..over]))]),
         )
     }
 
@@ -3350,7 +3374,11 @@ impl FileSync {
                 let slot = SlotName(subject.clone());
                 let row = self.slots[&slot].clone();
                 let given = self.given(Some(&self.file_of_slot(&row)), Some(row));
-                (Work::RemoveSlot(slot), Some(given))
+                let without_answer = match field(&request.input, "unasked").as_str() {
+                    "1" => WithoutAnswer::Goes,
+                    _ => WithoutAnswer::Stays,
+                };
+                (Work::RemoveSlot(slot, without_answer), Some(given))
             }
             SAVE_STORE => (Work::SaveStore(doc_of(&subject)), None),
             SAVE_RECORDS => {
@@ -3492,7 +3520,7 @@ impl FileSync {
             Work::Look(f)
             | Work::Follow(f, _)
             | Work::Job(Job::TakeIn(f) | Job::Answer(Asked::File(f), _)) => f.as_str().to_string(),
-            Work::Job(Job::TakeSlot(s)) | Work::RemoveSlot(s) => {
+            Work::Job(Job::TakeSlot(s)) | Work::RemoveSlot(s, _) => {
                 self.file_of_slot(&self.slots[s]).as_str().to_string()
             }
             Work::Job(Job::PageLost(page)) => self
@@ -6313,7 +6341,7 @@ mod tests {
         while hand
             .open
             .iter()
-            .any(|e| matches!(e.work, Work::RemoveSlot(_)))
+            .any(|e| matches!(e.work, Work::RemoveSlot(..)))
         {
             hand.end(REMOVE_SLOT, End::RemoveSlot(SlotEnd::Removed));
             hand.end(SAVE_RECORDS, End::SaveRecords(Ok(())));
@@ -10216,7 +10244,7 @@ mod tests {
                     Err(failure)
                 }),
                 Work::SaveRecords(_) => End::SaveRecords(Ok(())),
-                Work::RemoveSlot(_) => {
+                Work::RemoveSlot(..) => {
                     let table = hand.table();
                     assert!(page_has_text.get(), "only the store has the text\n{table}");
                     assert!(hand.clock >= 600, "before its ten minutes\n{table}");
@@ -10406,7 +10434,7 @@ mod tests {
             if hand
                 .open
                 .iter()
-                .any(|e| matches!(e.work, Work::RemoveSlot(_)))
+                .any(|e| matches!(e.work, Work::RemoveSlot(..)))
             {
                 assert_eq!(
                     hand.running(REMOVE_SLOT).subject,
@@ -12600,7 +12628,7 @@ mod tests {
                     Work::Job(Job::WriteOut(_)) => synced(&old),
                     // It reads the text itself; the last look comes after a
                     // removal that did not get to it.
-                    Work::RemoveSlot(_) => End::RemoveSlot(SlotEnd::Failed(Reason("no".into()))),
+                    Work::RemoveSlot(..) => End::RemoveSlot(SlotEnd::Failed(Reason("no".into()))),
                     work => panic!("{work:?} runs\n{}", hand.table()),
                 };
                 hand.end(&call, end);

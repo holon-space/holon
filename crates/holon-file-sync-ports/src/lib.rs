@@ -6,6 +6,8 @@ pub mod adapters;
 #[cfg(unix)]
 pub mod disk;
 pub mod loro_store;
+#[cfg(unix)]
+mod open_files;
 pub mod record_store;
 pub mod sql_store;
 

@@ -4032,7 +4032,7 @@ fn each_wait_of_a_page_that_lost_its_file_is_told_with_its_cause() {
                             ..JobEnd::default()
                         }))
                     }
-                    Work::RemoveSlot(_) => End::RemoveSlot(SlotEnd::Removed),
+                    Work::RemoveSlot(..) => End::RemoveSlot(SlotEnd::Removed),
                     Work::Job(Job::PageLost(_)) if why == DamagedPage => damaged(),
                     Work::Job(Job::PageLost(page)) if slot.get() == InSlot::Taken => {
                         loses(hand, page, 9)

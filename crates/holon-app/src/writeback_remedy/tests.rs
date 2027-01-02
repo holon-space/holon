@@ -197,6 +197,7 @@ fn what() -> impl Strategy<Value = What> {
         reason().prop_map(What::WriteWaits),
         reason().prop_map(What::RecordNotSaved),
         slot().prop_map(What::TextWaitsInSlot),
+        proptest::collection::btree_set("[A-Z][a-z]{2,6}", 0..3).prop_map(What::OldFileInUse),
         lost().prop_map(What::NotInFormat),
         why_no_file().prop_map(What::NoFile),
         (0..3u8).prop_map(|at| What::RefusedFileOver { at: file(at) }),
@@ -361,6 +362,7 @@ fn parts_of(what: &What) -> Vec<String> {
         What::Refused(Cause::SecondNameOfSlot { slot }) | What::TextWaitsInSlot(slot) => {
             vec![slot.0.clone()]
         }
+        What::OldFileInUse(programs) => programs.iter().cloned().collect(),
         What::KeptCopy { at, lost, page, .. } => {
             let of_line = match page {
                 Some(PageOfCopy::HasHolonsLine { page, line }) => {

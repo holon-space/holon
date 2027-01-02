@@ -21,6 +21,7 @@ mod git_back;
 mod gone;
 mod half_saves;
 mod harvest;
+mod held;
 mod judge;
 mod judged;
 mod ledger;
@@ -1063,6 +1064,9 @@ pub struct Files {
     order: Vec<usize>,
     picks: usize,
     pub trace: Vec<String>,
+    /// Each question who has an old file open that did not let it go, with the
+    /// text that Holon knew.
+    pub stayed: Vec<(Duration, SlotName, TextHash)>,
     /// Starts of each job over the same records, since the last news.
     same_starts: BTreeMap<(String, String), usize>,
     /// The steps that did something.
@@ -1371,7 +1375,7 @@ impl Files {
             told: Vec::new(),
             now: Now {
                 awake: Duration::ZERO,
-                wall: WallTime(1_800_000_000_000),
+                wall: WallTime(super::disk::WALL_START_MS),
             },
             starts: 0,
             pages: 0,
@@ -1487,6 +1491,7 @@ impl Files {
             order: order.to_vec(),
             picks: 0,
             trace: Vec::new(),
+            stayed: Vec::new(),
             same_starts: BTreeMap::new(),
             done: BTreeMap::new(),
         };
@@ -2866,8 +2871,13 @@ impl Files {
                 Some(_) => {}
             }
         }
-        if let Call::RemoveSlot(slot, decided) = &call
-            && self.disk.slot_goes(slot, decided)
+        if let Call::RemoveSlot(slot, decided, without_answer) = &call
+            && self.disk.stays_open(slot, *without_answer).is_some()
+        {
+            (self.stayed).push((self.now.awake, slot.clone(), decided.1));
+        }
+        if let Call::RemoveSlot(slot, decided, without_answer) = &call
+            && self.disk.slot_goes(slot, decided, *without_answer)
         {
             self.hub.put_back(id, call);
             return;
