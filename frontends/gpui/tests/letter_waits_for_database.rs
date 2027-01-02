@@ -68,6 +68,8 @@ use holon_gpui::di::GpuiModule;
 use holon_gpui::geometry::BoundsRegistry;
 use holon_gpui::navigation_state::NavigationState;
 use holon_mcp::server::DebugServices;
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::SubscriberExt;
 
 const INDEX_ORG: &str = include_str!("../../../assets/default/index.org");
 const JOURNALS_ORG: &str = include_str!("../../../assets/default/Journals.org");
@@ -296,53 +298,74 @@ struct Rig {
     letters: usize,
 }
 
+/// Starts the app without its window, on a vault that it makes when there is
+/// none.
+fn start_app(
+    rt: &tokio::runtime::Runtime,
+    root: &std::path::Path,
+    page: &str,
+    others: usize,
+) -> fluxdi::Application {
+    let (vault, config) = (root.join("vault"), root.join("config"));
+    if !vault.exists() {
+        std::fs::create_dir_all(&vault).expect("vault");
+        std::fs::create_dir_all(&config).expect("config");
+        let index = INDEX_ORG.replace(":home: journals", ":home: wpage");
+        assert_ne!(index, INDEX_ORG, "the seed index names its home page");
+        for (name, body) in [
+            ("index.org", index.as_str()),
+            ("Journals.org", JOURNALS_ORG),
+            ("wpage.org", page),
+        ] {
+            std::fs::write(vault.join(name), body).expect("seed");
+        }
+        for n in 0..others {
+            let lines: String = (0..10)
+                .map(|l| format!("* line {l}\n:PROPERTIES:\n:ID: other-{n}-{l}\n:END:\n"))
+                .collect();
+            std::fs::write(
+                vault.join(format!("other-{n}.org")),
+                format!("#+ID: other-{n}\n{lines}"),
+            )
+            .expect("seed");
+        }
+    }
+    let mut container = fluxdi::Application::new(GpuiModule::new(
+        HolonConfig {
+            db_path: Some(root.join("holon.db")),
+            vault: VaultConfig { root: Some(vault) },
+            mcp: McpConfig {
+                enabled: Some(false),
+            },
+            ..Default::default()
+        },
+        SessionConfig::new(
+            holon_api::UiInfo {
+                available_widgets: holon_gpui::render_supported_widgets(),
+                screen_size: None,
+            },
+            Arc::new(holon_api::SystemClock),
+        ),
+        config,
+        Default::default(),
+    ));
+    rt.block_on(container.bootstrap()).expect("bootstrap");
+    container
+}
+
 impl Rig {
     fn boot(root: &std::path::Path, page: &str, others: usize) -> Self {
-        let (vault, config) = (root.join("vault"), root.join("config"));
-        if !vault.exists() {
-            std::fs::create_dir_all(&vault).expect("vault");
-            std::fs::create_dir_all(&config).expect("config");
-            let index = INDEX_ORG.replace(":home: journals", ":home: wpage");
-            assert_ne!(index, INDEX_ORG, "the seed index names its home page");
-            for (name, body) in [
-                ("index.org", index.as_str()),
-                ("Journals.org", JOURNALS_ORG),
-                ("wpage.org", page),
-            ] {
-                std::fs::write(vault.join(name), body).expect("seed");
-            }
-            for n in 0..others {
-                let lines: String = (0..10)
-                    .map(|l| format!("* line {l}\n:PROPERTIES:\n:ID: other-{n}-{l}\n:END:\n"))
-                    .collect();
-                std::fs::write(
-                    vault.join(format!("other-{n}.org")),
-                    format!("#+ID: other-{n}\n{lines}"),
-                )
-                .expect("seed");
-            }
-        }
         let rt = tokio::runtime::Runtime::new().expect("runtime");
-        let mut container = fluxdi::Application::new(GpuiModule::new(
-            HolonConfig {
-                db_path: Some(root.join("holon.db")),
-                vault: VaultConfig { root: Some(vault) },
-                mcp: McpConfig {
-                    enabled: Some(false),
-                },
-                ..Default::default()
-            },
-            SessionConfig::new(
-                holon_api::UiInfo {
-                    available_widgets: holon_gpui::render_supported_widgets(),
-                    screen_size: None,
-                },
-                Arc::new(holon_api::SystemClock),
-            ),
-            config,
-            Default::default(),
-        ));
-        rt.block_on(container.bootstrap()).expect("bootstrap");
+        Self::boot_on(rt, root, page, others)
+    }
+
+    fn boot_on(
+        rt: tokio::runtime::Runtime,
+        root: &std::path::Path,
+        page: &str,
+        others: usize,
+    ) -> Self {
+        let container = start_app(&rt, root, page, others);
         let injector = container.injector();
         let session = injector.resolve::<FrontendSession>();
         let engine = injector.resolve::<ReactiveEngine>();
@@ -1112,5 +1135,242 @@ fn a_list_opened_after_a_page_moved_shows_its_lines() {
             rig.kept()
         );
     }
+    std::mem::forget(rig);
+}
+
+/// The database keeps this many views that nobody has open.
+const KEPT_IDLE: usize = 20;
+/// Views that an earlier session left, far more than are kept.
+const LEFT: usize = 60;
+/// A held drop goes on by itself after this time, so a window that waits for
+/// it comes back and the test can say so. Longer than [`LETTER_WAIT`].
+const DROP_HOLD_LIMIT: Duration = Duration::from_secs(20);
+
+struct DropHold {
+    begins: mpsc::Sender<()>,
+    let_go: mpsc::Receiver<()>,
+}
+
+/// Taken by the next drop of a view that the clean-up begins.
+static NEXT_DROP: Mutex<Option<DropHold>> = Mutex::new(None);
+static DROP_IS_HELD: AtomicBool = AtomicBool::new(false);
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+/// The database tells its trace of each statement before it runs it, on its
+/// own task. Waiting there holds the drop, and with it the database.
+struct HoldsDrops;
+
+struct Message(String);
+
+impl tracing::field::Visit for Message {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> Layer<S> for HoldsDrops {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        if !message
+            .0
+            .contains("actor_ddl: DROP VIEW IF EXISTS watch_view_")
+        {
+            return;
+        }
+        DROPS.fetch_add(1, Ordering::SeqCst);
+        let Some(hold) = NEXT_DROP.lock().unwrap().take() else {
+            return;
+        };
+        DROP_IS_HELD.store(true, Ordering::SeqCst);
+        hold.begins.send(()).expect("the test waits for the drop");
+        let end = hold.let_go.recv_timeout(DROP_HOLD_LIMIT);
+        DROP_IS_HELD.store(false, Ordering::SeqCst);
+        println!("DROP went on: {end:?}");
+    }
+}
+
+fn runtime_that_can_hold_drops() -> tokio::runtime::Runtime {
+    let filter = tracing_subscriber::filter::Targets::new()
+        .with_target("holon_turso", tracing::Level::TRACE);
+    let dispatch =
+        tracing::Dispatch::new(tracing_subscriber::registry().with(HoldsDrops.with_filter(filter)));
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        // Not the global subscriber: each test program has one already.
+        .on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&dispatch)))
+        .build()
+        .expect("runtime")
+}
+
+/// A session that opens [`LEFT`] queries and quits. Returns the watch views in
+/// its file.
+fn leave_views(root: &std::path::Path, page: &str) -> usize {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let container = start_app(&rt, root, page, 0);
+    let injector = container.injector();
+    let engine = injector.resolve::<ReactiveEngine>();
+    let db = injector.resolve::<dyn DbHandleProvider>();
+    for n in 0..LEFT {
+        let sql = format!("SELECT id FROM block WHERE content = 'left {n}'");
+        engine
+            .watch_query(&sql, QueryLanguage::HolonSql, None)
+            .expect("a query opens");
+    }
+    let left = views_in_file(&rt, &db);
+    drop((engine, db));
+    rt.block_on(holon_gpui::running_session::quit(container, injector))
+        .expect("the first session quits");
+    left
+}
+
+fn views_in_file(rt: &tokio::runtime::Runtime, db: &Arc<dyn DbHandleProvider>) -> usize {
+    let sql = "SELECT name FROM sqlite_schema WHERE type = 'view' AND name LIKE 'watch_view_%'";
+    rt.block_on(db.handle().query(sql, Default::default()))
+        .expect("the views in the file")
+        .len()
+}
+
+/// Types into the open `line` while the next drop of a view is held.
+/// `cause` brings the clean-up to that drop.
+fn letters_stand_while_a_drop_is_held(
+    rig: &mut Rig,
+    when: &str,
+    line: &str,
+    file: &std::path::Path,
+    cause: impl FnOnce(&mut Rig),
+) {
+    let (began, begins) = mpsc::channel();
+    let (let_go, waits) = mpsc::channel();
+    *NEXT_DROP.lock().unwrap() = Some(DropHold {
+        begins: began,
+        let_go: waits,
+    });
+    cause(rig);
+    assert!(
+        rig.pump_until(WAIT, |_| begins.try_recv().is_ok()),
+        "{when}: the clean-up drops a view"
+    );
+    let db = rig.db.handle();
+    let answer = rig.rt.spawn(async move {
+        db.query("SELECT id FROM block_raw LIMIT 1", Default::default())
+            .await
+    });
+    let mut want = rig.painted(line).expect("the line is on screen");
+    for n in 1..=3 {
+        want.push(rig.type_letter());
+        let shown = rig.pump_until(LETTER_WAIT, |rig| {
+            rig.painted(line).as_deref() == Some(&*want)
+        });
+        let held = DROP_IS_HELD.load(Ordering::SeqCst);
+        assert!(
+            shown && held,
+            "{when}: letter {n} is not on the screen while the drop of a view is held; \
+             painted {:?}, typed {want:?}, the drop is still held: {held}",
+            rig.painted(line)
+        );
+    }
+    assert!(
+        !answer.is_finished(),
+        "{when}: the database answers during the drop, so the test holds nothing"
+    );
+    let_go.send(()).expect("the drop is held");
+    let met = rig.pump_until(WAIT, |rig| {
+        rig.stored(line).as_deref() == Some(&*want)
+            && std::fs::read_to_string(file)
+                .expect("the page's file")
+                .contains(&want)
+    });
+    assert!(
+        met,
+        "{when}: {want:?} is not saved after the drop; stored {:?}",
+        rig.stored(line)
+    );
+    rig.rt
+        .block_on(answer)
+        .expect("the query ran")
+        .expect("the database answers after the drop");
+    println!("HELD {when}: three letters drawn, then saved");
+}
+
+/// One case for each of the two states that the clean-up can be in: a process
+/// has one window thread, and a start with left views takes seconds. The
+/// orders of opening, closing and dropping are drawn in `view_sweep_pbt.rs` of
+/// holon-turso.
+#[test]
+fn a_letter_is_drawn_while_a_view_that_nobody_has_open_is_dropped() {
+    watch_window_thread();
+    watch_guard();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(temp.path()).expect("canonical tempdir");
+    let page = page_org("block", 0);
+    let left = leave_views(&root, &page);
+    assert!(left >= LEFT, "the first session leaves its views: {left}");
+
+    let mut rig = Rig::boot_on(runtime_that_can_hold_drops(), &root, &page, 0);
+    // The clean-up waits for a pause between writes. It gets none until the
+    // line is open.
+    let no_pause = Arc::new(AtomicBool::new(true));
+    let (db, go_on) = (rig.db.handle(), no_pause.clone());
+    rig.rt.spawn(async move {
+        while go_on.load(Ordering::SeqCst) {
+            db.execute_ddl("CREATE TABLE IF NOT EXISTS no_pause (id TEXT)")
+                .await
+                .expect("a write");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    let line = LINES[0];
+    assert!(
+        rig.pump_until(WAIT, |rig| rig.painted(line).is_some()),
+        "the page is drawn"
+    );
+    rig.open_line(line);
+    let file = root.join("vault").join("wpage.org");
+
+    letters_stand_while_a_drop_is_held(&mut rig, "first clean-up", line, &file, |_| {
+        no_pause.store(false, Ordering::SeqCst);
+    });
+    let dropped = DROPS.load(Ordering::SeqCst);
+    println!("CLEAN-UP left={left} dropped until saved={dropped}");
+
+    let at_rest = |rig: &Rig| {
+        let in_use = rig.db.handle().matview_stats().leased_views as usize;
+        views_in_file(&rig.rt, &rig.db) <= in_use + KEPT_IDLE
+    };
+    assert!(rig.pump_until(WAIT, at_rest), "the first clean-up ends");
+    rig.pump_for(Duration::from_secs(3));
+    assert!(
+        DROPS.load(Ordering::SeqCst) > 1,
+        "the held drop was one of several"
+    );
+    letters_stand_while_a_drop_is_held(&mut rig, "normal state", line, &file, |rig| {
+        let before = rig.kept();
+        let view = rig.engine.watch_query_live(
+            "from descendants | filter content != \"closed again\"".into(),
+            QueryLanguage::HolonPrql,
+            RenderExpr::FunctionCall {
+                name: "table".into(),
+                args: vec![],
+            },
+            Some(WatchContext::Within(
+                EntityUri::try_from_raw("block:wpage").expect("a block id"),
+            )),
+            rig.engine.clone(),
+        );
+        assert!(
+            rig.pump_until(WAIT, |rig| rig.kept().0 > before.0),
+            "the view opens"
+        );
+        rig.pump_for(Duration::from_secs(1));
+        drop(view);
+    });
+
+    guard_stopped_nothing("drops", &rig.rt);
+    rig.app.update(|cx| cx.shutdown());
+    rig.app.run_until_parked();
+    // The end of the process ends the rest of the session.
     std::mem::forget(rig);
 }
