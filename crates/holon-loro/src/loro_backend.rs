@@ -593,7 +593,7 @@ pub fn read_block_noting(
     // `read_properties_from_meta` already strips edge-typed keys (`tags`,
     // `requires`) that legacy pollution may have flattened into the PROPERTIES
     // blob — they live in dedicated meta keys + typed `Block` slots instead.
-    let mut properties = read_properties_from_meta(&meta);
+    let mut properties = holon_api::block::read_stored_properties(read_properties_from_meta(&meta));
     let mut note = |field: &'static str, stored: &Value, reason: String| {
         unreadable.push(UnreadableField {
             block_id: id.to_string(),

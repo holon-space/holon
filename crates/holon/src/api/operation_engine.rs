@@ -2280,7 +2280,7 @@ impl DispatchingOperationEngine {
                 let state = self.task_state_in_document(op_name, &id, &keyword).await?;
                 params.insert(
                     "value".into(),
-                    holon_api::TaskStateWrite::Set(state).to_value(),
+                    holon_api::TaskStateWrite::of(state).to_value(),
                 );
             }
             "create" | "update" => {

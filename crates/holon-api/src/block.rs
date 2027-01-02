@@ -1032,6 +1032,16 @@ impl Block {
 /// ([`crate::BlockWriteField::parse_value`]).
 pub(crate) const LEGACY_UNTYPED_BLOCK_TYPE: &str = "text";
 
+/// The properties a store holds, as a [`Block`] carries them. Older versions,
+/// also on a paired device, stored the empty `task_state` for no state.
+pub fn read_stored_properties(mut properties: HashMap<String, Value>) -> HashMap<String, Value> {
+    if properties.get("task_state").and_then(Value::as_string) == Some("") {
+        properties.remove("task_state");
+        properties.remove("task_state_category");
+    }
+    properties
+}
+
 /// Parse a stored `block_type` value.
 pub fn parse_stored_block_type(raw: &str) -> Result<Option<EntityName>, String> {
     if raw == LEGACY_UNTYPED_BLOCK_TYPE {
@@ -1105,6 +1115,7 @@ impl TryFrom<crate::StorageEntity> for Block {
                 "block {id}: column 'properties' must be a JSON object, got {other:?}"
             ),
         };
+        let properties = read_stored_properties(properties);
         let collapsed = optional_bool(&row, "collapsed", &id)?;
         let widget_only = optional_bool(&row, "widget_only", &id)?;
         let block_type = match row.get("block_type") {

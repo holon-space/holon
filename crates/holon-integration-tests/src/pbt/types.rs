@@ -398,10 +398,10 @@ impl MutationApply for Mutation {
                             .or_else(|| fields.get("TODO"))
                             .and_then(|v| v.as_string())
                         {
-                            Some(kw) => {
+                            Some(kw) if !kw.is_empty() => {
                                 block.set_task_state(Some(holon_api::TaskState::from_keyword(kw)))
                             }
-                            None => block.set_task_state(None),
+                            _ => block.set_task_state(None),
                         }
                     }
                     apply_org_properties(block, fields, false);

@@ -2,6 +2,7 @@
 
 mod a_join_is_finished_at_the_start;
 mod a_listener_joins_during_an_event;
+mod an_empty_stored_state_is_no_state_pbt;
 mod batch_rollback_guard;
 mod block_source_boundaries;
 mod compacted_peer_receives_concurrent_edits;

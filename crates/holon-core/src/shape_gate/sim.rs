@@ -707,11 +707,7 @@ impl TaskOperations<Block> for SimStore {
     }
 
     async fn set_state(&self, id: &str, state: String) -> Result<OperationResult> {
-        let write = if state.is_empty() {
-            holon_api::TaskStateWrite::Clear
-        } else {
-            holon_api::TaskStateWrite::Set(holon_api::TaskState::from_keyword(&state))
-        };
+        let write = holon_api::TaskStateWrite::of(holon_api::TaskState::from_keyword(&state));
         self.set_field(id, "task_state", write.to_value()).await
     }
 

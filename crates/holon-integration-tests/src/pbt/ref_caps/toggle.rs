@@ -94,11 +94,7 @@ impl RefTaskState for ReferenceState {
     }
 
     fn accepts_task_state(&self, id: &EntityUri, stored: Option<&str>) -> bool {
-        let state = self.task_state_of(id);
-        let typed_through = parse_id(id)
-            .is_some_and(|uri| self.domain.block_state.typed_through_keyword.contains(&uri));
-        state.as_deref() == stored
-            || (typed_through && state.as_deref() == Some("") && stored.is_none())
+        self.task_state_of(id).as_deref() == stored
     }
 }
 

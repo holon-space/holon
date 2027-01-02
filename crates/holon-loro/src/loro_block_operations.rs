@@ -1505,7 +1505,7 @@ impl TaskOperations<Block> for LoroBlockOperations {
         self.set_field(
             id,
             "task_state",
-            holon_api::TaskStateWrite::Set(holon_api::TaskState::from_keyword(&state)).to_value(),
+            holon_api::TaskStateWrite::of(holon_api::TaskState::from_keyword(&state)).to_value(),
         )
         .await
     }

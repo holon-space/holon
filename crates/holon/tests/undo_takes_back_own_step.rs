@@ -40,9 +40,15 @@ fn run(runtime: &Runtime, steps: &[Step]) -> Result<(), TestCaseError> {
     runtime.block_on(async {
         let engine = block_engine().await;
         create_blocks(&engine, "sentinel:no_parent").await;
+        let reads = SqlWriteAuthority::new(engine.db_handle().clone());
+        let block = async || {
+            let block = reads.block(&EntityUri::parse(BLOCK).expect("an id")).await;
+            block.expect("read the block").expect("the block")
+        };
         let result = undo_takes_back_own_steps(
             &engine,
             async || projected(&engine).await.expect("the row"),
+            block,
             steps,
         )
         .await;

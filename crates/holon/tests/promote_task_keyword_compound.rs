@@ -433,9 +433,9 @@ async fn deleting_the_keyword_from_the_source_demotes_the_block() {
 
     assert_eq!(
         prop(&engine, "block:demote", "task_state").await.as_deref(),
-        Some(""),
-        "the source carries no keyword, so the block is no longer a task — cleared with the \
-         empty keyword, the same way `cycle_task_state` clears it"
+        None,
+        "the source carries no keyword, so the block is no longer a task: the state is \
+         taken away, the same way `cycle_task_state` takes it away"
     );
     assert_eq!(
         col(&engine, "block:demote", "content").await.as_deref(),

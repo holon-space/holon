@@ -4144,7 +4144,7 @@ impl OriginTaggedWrites for SqlOperationProvider {
                 set_params.insert("field".into(), Value::String("task_state".into()));
                 set_params.insert(
                     "value".into(),
-                    holon_api::TaskStateWrite::Set(holon_api::TaskState::from_keyword(&next))
+                    holon_api::TaskStateWrite::of(holon_api::TaskState::from_keyword(&next))
                         .to_value(),
                 );
                 self.execute_operation_with_origin(entity_name, "set_field", set_params, origin)
