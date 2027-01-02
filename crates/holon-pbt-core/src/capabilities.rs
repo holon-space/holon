@@ -485,8 +485,7 @@ pub trait RefBlockTreeMut: RefBlockTree {
     /// as a non-user (undo-invisible) op, and the text the user types is a
     /// separate undo-visible content write — so an undo after this gesture
     /// reverts the text and leaves the empty block. Driven by
-    /// `CreateBlockUnderFocus{id: None}` (the user clicks the slot) and by
-    /// `TypeChars` (D97.a seated the caret on the slot of an empty page).
+    /// `CreateBlockUnderFocus{id: None}` (the user clicks the slot).
     /// See `ReferenceState::birth_block_under_slot` for the spec citation.
     ///
     /// A reference that models no creation affordance never reaches this: its
@@ -495,6 +494,18 @@ pub trait RefBlockTreeMut: RefBlockTree {
     fn birth_block_via_creation_slot(&mut self, _: &EntityUri, _: &str) {
         unimplemented!(
             "birth_block_via_creation_slot: this reference models no creation affordance, so \
+             nothing should have seated a caret on one"
+        )
+    }
+
+    /// `text` typed with the caret on the creation slot under `parent`
+    /// (`TypeChars` after D97.a seated it on an empty page): the first
+    /// keystroke births an empty block undo-invisibly, then every keystroke,
+    /// the first included, commits as an ordinary keystroke into it (ADR 0032,
+    /// "Typing into a creation slot is a text edit").
+    fn type_into_creation_slot(&mut self, _: &EntityUri, _: &str) {
+        unimplemented!(
+            "type_into_creation_slot: this reference models no creation affordance, so \
              nothing should have seated a caret on one"
         )
     }
