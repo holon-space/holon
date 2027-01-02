@@ -77,18 +77,18 @@ fn settle_frame(
 /// `block_focus_keeps_outline_windowed`).
 pub(crate) const PHONE_WINDOW: &str = "393x852";
 /// A desktop window — above both breakpoints, so no dock branch at all.
-const DESKTOP_WINDOW: &str = "1200x900";
+pub(crate) const DESKTOP_WINDOW: &str = "1200x900";
 /// [`PHONE_WINDOW`]'s width — the edge past which a bar button has scrolled out
 /// of the first screenful and can no longer be tapped without a swipe.
 const PHONE_WIDTH_PX: f32 = 393.0;
 
 /// The soft keyboard's own height, in logical px — measured off Martin's
 /// DN2103 (792 physical at ~2.75x).
-const KEYBOARD_HEIGHT_PX: f32 = 288.0;
+pub(crate) const KEYBOARD_HEIGHT_PX: f32 = 288.0;
 /// The bottom inset a phone has with the keyboard DOWN: the home indicator or
 /// gesture area. Non-zero on every real device, which is the whole reason the
 /// bar cannot be gated on the inset.
-const RESTING_INSET_PX: f32 = 34.0;
+pub(crate) const RESTING_INSET_PX: f32 = 34.0;
 
 /// The row `graft_displayed_text_tree` puts the caret in. A child, not the page
 /// title, so the tap is the gesture that focuses an ordinary outline row.

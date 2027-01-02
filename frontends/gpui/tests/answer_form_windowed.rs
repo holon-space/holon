@@ -1,6 +1,7 @@
 //! Windowed rung for the `answer_form` widget (#167 lane U): an `Enum` ask
 //! renders one radio row per variant and answers with the clicked one; a text
-//! ask that fails to parse shows the refusal inline and fires nothing.
+//! ask that fails to parse shows the refusal inline and fires nothing; a tap
+//! into the text of an ask asks for the soft keyboard.
 //!
 //! Run: cargo nextest run -p holon-gpui --test main answer_form_windowed::
 
@@ -27,6 +28,7 @@ use holon_gpui::navigation_state::NavigationState;
 use holon_gpui::render::builders::AnswerPort;
 use holon_gpui::render::builders::GpuiRenderContext;
 use holon_gpui::render::builders::{self};
+use holon_gpui::soft_keyboard;
 use holon_transition_contract::AnswerCall;
 use holon_transition_contract::AnswerId;
 use holon_transition_contract::AnswerSettlement;
@@ -240,5 +242,20 @@ fn a_parse_error_renders_inline_and_fires_nothing(cx: &mut TestAppContext) {
     assert!(
         port.answered.lock().unwrap().is_empty(),
         "a parse error fired an answer"
+    );
+}
+
+#[gpui::test]
+fn a_tap_into_the_text_of_an_ask_asks_for_the_keyboard(cx: &mut TestAppContext) {
+    let (_port, bounds, vcx) = mount(cx, ask(TypeHint::String));
+    assert!(
+        bounds.element_info("answer-input").is_some(),
+        "a text ask paints no text field"
+    );
+    let before = soft_keyboard::keyboard_show_requests();
+    click(vcx, &bounds, "answer-input");
+    assert!(
+        soft_keyboard::keyboard_show_requests() > before,
+        "a tap into the text of an ask asked for no keyboard"
     );
 }
