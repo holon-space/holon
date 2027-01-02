@@ -86,11 +86,18 @@ pub async fn left_behind_in(handle: &DbHandle) -> Vec<String> {
         .filter(|(_, view)| views.iter().any(|v| v == view))
         .map(|(version, view)| (view.to_string(), version))
         .collect();
-    left_behind(&named("table", DBSP_TABLE_PREFIX), &live_views)
+    planted_faults::fault!(
+        "holon-turso::left-behind-finds-nothing",
+        left_behind(&named("table", DBSP_TABLE_PREFIX), &live_views),
+        Vec::new()
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
     use proptest::prelude::*;
 
     use super::*;
@@ -146,24 +153,96 @@ mod tests {
          SELECT id, parent FROM down",
     ];
 
+    /// What happened to a view that was made before the check.
+    #[derive(Debug, Clone, Copy)]
+    enum Fate {
+        Lives,
+        /// Dropped by the engine, which takes the state along.
+        Dropped,
+        /// Its row in the schema is gone, its state is not.
+        Lost,
+        /// It lives beside a state table of another circuit version.
+        OtherVersion,
+    }
+
+    fn fate() -> impl Strategy<Value = Fate> {
+        prop_oneof![
+            Just(Fate::Lives),
+            Just(Fate::Dropped),
+            Just(Fate::Lost),
+            Just(Fate::OtherVersion),
+        ]
+    }
+
     async fn make(handle: &DbHandle, name: &str, query: usize) {
         let sql = format!("CREATE MATERIALIZED VIEW {name} AS {}", QUERIES[query]);
         handle.execute_ddl(&sql).await.expect("make a view");
     }
 
-    /// Makes `during` while the check runs: each view, by its index in
-    /// [`QUERIES`], after that many other queries.
-    async fn live_views_leave_nothing_behind(
-        before: &[usize],
+    async fn state_tables(handle: &DbHandle) -> BTreeSet<String> {
+        let sql = format!(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND \
+             substr(name, 1, {}) = '{DBSP_TABLE_PREFIX}'",
+            DBSP_TABLE_PREFIX.len()
+        );
+        let rows = handle.query(&sql, HashMap::new()).await.expect("tables");
+        rows.iter()
+            .map(|row| match row.get("name") {
+                Some(Value::String(name)) => name.clone(),
+                other => panic!("a table is named {other:?}"),
+            })
+            .collect()
+    }
+
+    /// The engine refuses such a statement outside of its own nested ones.
+    fn edit_as_the_engine(db: &Arc<turso_core::Database>, sql: &str) {
+        let conn = db.connect(turso_core::ConnectOpts::new()).expect("connect");
+        conn.start_nested();
+        conn.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        conn.end_nested();
+    }
+
+    /// Checks a database with the views `before`, each by its index in
+    /// [`QUERIES`], and again at rest. Makes `during` while the first check
+    /// runs, each view after that many other queries. Returns what it found.
+    async fn finds_exactly_the_leftovers(
+        before: &[(usize, Fate)],
         during: &[(usize, usize)],
-    ) -> Result<(), TestCaseError> {
-        let (_backend, handle) = TursoBackend::new_in_memory().await.expect("a database");
+    ) -> Result<BTreeSet<String>, TestCaseError> {
+        let db = TursoBackend::open_database(":memory:").expect("a database");
+        let (cdc, _) = tokio::sync::broadcast::channel(1024);
+        let (_backend, handle) = TursoBackend::new(db.clone(), cdc).expect("the actor");
         handle
             .execute_ddl("CREATE TABLE item (id TEXT PRIMARY KEY, parent TEXT)")
             .await
             .expect("make the table");
-        for (i, query) in before.iter().enumerate() {
-            make(&handle, &format!("before_{i}"), *query).await;
+        let mut left = BTreeSet::new();
+        for (i, (query, fate)) in before.iter().enumerate() {
+            let name = format!("before_{i}");
+            let others = state_tables(&handle).await;
+            make(&handle, &name, *query).await;
+            match fate {
+                Fate::Lives => {}
+                Fate::Dropped => {
+                    let drop = format!("DROP VIEW {name}");
+                    handle.execute_ddl(&drop).await.expect("drop a view");
+                }
+                Fate::Lost => {
+                    let all = state_tables(&handle).await;
+                    left.extend(all.difference(&others).cloned());
+                    edit_as_the_engine(
+                        &db,
+                        &format!(
+                            "DELETE FROM sqlite_schema WHERE type = 'view' AND name = '{name}'"
+                        ),
+                    );
+                }
+                Fate::OtherVersion => {
+                    let table = format!("{DBSP_TABLE_PREFIX}999_{name}");
+                    edit_as_the_engine(&db, &format!("CREATE TABLE {table} (k INTEGER)"));
+                    left.insert(table);
+                }
+            }
         }
         let (found, ()) = tokio::join!(left_behind_in(&handle), async {
             for (i, (query, others)) in during.iter().enumerate() {
@@ -174,27 +253,36 @@ mod tests {
                 make(&handle, &format!("during_{i}"), *query).await;
             }
         });
-        prop_assert_eq!(found, Vec::<String>::new(), "while views are made");
-        prop_assert_eq!(
-            left_behind_in(&handle).await,
-            Vec::<String>::new(),
-            "at rest"
-        );
-        Ok(())
+        for (found, when) in [
+            (found, "while views are made"),
+            (left_behind_in(&handle).await, "at rest"),
+        ] {
+            prop_assert_eq!(
+                found.into_iter().collect::<BTreeSet<_>>(),
+                left.clone(),
+                "the state that no live view owns, {}",
+                when
+            );
+        }
+        Ok(left)
     }
 
     proptest! {
         #![proptest_config(ProptestConfig { cases: 32, failure_persistence: None, ..ProptestConfig::default() })]
 
         #[test]
-        fn a_view_that_is_made_during_the_check_is_not_left_behind(
-            before in proptest::collection::vec(0..QUERIES.len(), 0..3),
+        fn the_check_finds_each_leftover_and_no_view_that_is_made_meanwhile(
+            before in proptest::collection::vec((0..QUERIES.len(), fate()), 0..4),
             during in proptest::collection::vec((0..QUERIES.len(), 0usize..4), 1..4),
         ) {
             let runtime = tokio::runtime::Runtime::new().expect("runtime");
             // The recursive view, made right after the first read.
-            runtime.block_on(live_views_leave_nothing_behind(&[], &[(2, 0)]))?;
-            runtime.block_on(live_views_leave_nothing_behind(&before, &during))?;
+            runtime.block_on(finds_exactly_the_leftovers(&[], &[(2, 0)]))?;
+            for (query, fate) in [(1, Fate::Lost), (2, Fate::Lost), (0, Fate::OtherVersion)] {
+                let left = runtime.block_on(finds_exactly_the_leftovers(&[(query, fate)], &[]))?;
+                prop_assert!(!left.is_empty(), "query {} leaves state behind: {:?}", query, fate);
+            }
+            runtime.block_on(finds_exactly_the_leftovers(&before, &during))?;
         }
     }
 
