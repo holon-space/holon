@@ -748,9 +748,11 @@ struct Around {
 }
 
 const OTHER_VALUE: &str = "a value only the old table has";
+const CAN_DIE: bool = cfg!(all(unix, feature = "crash-injection"));
 const REMEDY_DIR: &str = "HOLON_TEST_REMEDY_THAT_DIES";
 
 /// Not a check of its own: a session that runs the remedy and dies in it.
+#[cfg(all(unix, feature = "crash-injection"))]
 #[test]
 fn a_remedy_that_dies() {
     let Ok(dir) = std::env::var(REMEDY_DIR) else {
@@ -1075,7 +1077,7 @@ fn the_remedy_loses_and_hides_no_entry() {
             ..Around::default()
         },
         Around {
-            dies: true,
+            dies: CAN_DIE,
             ..Around::default()
         },
         Around {
@@ -1105,7 +1107,7 @@ fn the_remedy_loses_and_hides_no_entry() {
         |[document_after, other_value, dies, twice]| Around {
             document_after,
             other_value,
-            dies,
+            dies: dies && CAN_DIE,
             twice,
         },
     );
