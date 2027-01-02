@@ -5,4 +5,6 @@ await-holding-invalid-types = [
 disallowed-methods = [
   { path = "loro::LoroText::update", reason = "it compares letters, so a typed word loses the letters that another device deletes from the old word. Use holon_loro::block_text_write::write_block_text" },
   { path = "loro::LoroText::update_by_line", reason = "it compares lines, so a line with one changed word brings back the words that another device deletes from it. Use holon_loro::block_text_write::write_block_text" },
+  { path = "gpui_component::input::InputState::new", reason = "a field made so opens no soft keyboard on a phone. Use holon_gpui::text_field::TextField" },
+  { path = "gpui_component::input::Input::new", reason = "a field drawn so opens no soft keyboard on a phone. Use holon_gpui::text_field::TextField::element" },
 ]

@@ -3,7 +3,6 @@ use std::sync::Arc;
 use futures::StreamExt;
 use futures_signals::signal::Mutable;
 use futures_signals::signal::SignalExt;
-use gpui::Entity;
 use gpui::ScrollHandle;
 use gpui::Subscription;
 use gpui::Task;
@@ -11,9 +10,7 @@ use gpui::Window;
 use gpui_component::Sizable;
 use gpui_component::button::Button;
 use gpui_component::input::Enter;
-use gpui_component::input::Input;
 use gpui_component::input::InputEvent;
-use gpui_component::input::InputState;
 use holon_api::Value;
 use holon_api::effect_id::ComposeId;
 use holon_api::render_types::OperationWiring;
@@ -29,6 +26,8 @@ use holon_frontend::reactive_view_model::SendStripKind;
 use holon_frontend::reactive_view_model::Unconfirmed;
 
 use super::prelude::*;
+use crate::text_field::TextField;
+use crate::text_field::TextFieldKind;
 
 /// The compose box. The `InputState` is the platform text surface; the node's
 /// `draft` follows it, and seeds it whenever this view is (re)created. Submit
@@ -36,7 +35,7 @@ use super::prelude::*;
 /// node's single `OperationWiring` with the text bound to `modified_param`. The
 /// answer goes to the `Outbox`, which outlives this view.
 pub struct InputBoxView {
-    input: Entity<InputState>,
+    input: TextField,
     /// So many layouts of the input are still to be followed by a scroll to its
     /// caret, see `NEW_TEXT_LAYOUTS`.
     caret_unseen: u8,
@@ -73,8 +72,9 @@ impl InputBoxView {
         cx: &mut gpui::Context<Self>,
     ) -> Self {
         let seed = draft.get_cloned();
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
+        let key = format!("compose-{}", cx.entity_id());
+        let input = TextField::new(TextFieldKind::Compose, key, window, cx, |state, _, _| {
+            state
                 // Auto-grow (a multi-line mode) even for a single-line compose
                 // box: the box grows with the message, and the single-line
                 // shaper cannot represent a wrapped draft at all.
@@ -85,7 +85,7 @@ impl InputBoxView {
 
         // Not `InputEvent::Change`: a composition (dead key, input method)
         // notifies without that event, and its text is in the box too.
-        let follow = cx.observe(&input, |this, input, cx| {
+        let follow = cx.observe(input.state(), |this, input, cx| {
             let text = input.read(cx).value().to_string();
             if *this.draft.lock_ref() != text {
                 this.draft.set(text);
@@ -96,7 +96,7 @@ impl InputBoxView {
         // Reached only in `multiline` mode — the plain-Enter gesture is
         // captured before `InputState` sees it (see `render`). There, Enter has
         // already opened a new paragraph and only the secondary chord sends.
-        let press_enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+        let press_enter = cx.subscribe_in(input.state(), window, |this, _, event, window, cx| {
             if let InputEvent::PressEnter { secondary: true } = event {
                 this.submit(window, cx);
             }
@@ -404,7 +404,7 @@ impl gpui::Render for InputBoxView {
             .map(|strip| self.status_strip(strip, window, cx))
             .collect();
         let view = cx.entity_id().to_string();
-        let text = self.tracked("input_box_text", &view, Input::new(&self.input));
+        let text = self.tracked("input_box_text", &view, self.input.element());
         let submit = Button::new("input-box-submit")
             .label(self.submit_label.clone())
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));

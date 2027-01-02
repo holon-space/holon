@@ -96,30 +96,8 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
                 let view = entity.read(cx);
                 let input = view.input_entity().clone();
                 let is_focused = input.focus_handle(cx).is_focused(window);
-                // `just_focused` is the false→true window-focus edge (e.g.
-                // click-to-edit); `just_blurred` is the true→false edge.
-                let (just_focused, just_blurred) = view.focus_transition(is_focused);
-                // On iOS/Android the platform focus-change events never reach
-                // the editor's `InputEvent::Focus`/`Blur` subscription
-                // (confirmed via MCP-driven clicks: the field focuses — caret
-                // renders — but no `InputEvent` fires), so the soft keyboard
-                // was never raised on focus. Drive it from the render-path
-                // focus edge, which is the reliable mobile focus signal.
-                // `just_blurred` here is derived from `window.focus` itself, so
-                // it is already the authoritative signal `editor_focus_lost`
-                // expects — no `editor_blur_event` re-check needed.
-                {
-                    // Re-borrow via short-lived `entity.read(cx)` temporaries
-                    // rather than the outer `view` binding: `editor_focus_lost`
-                    // needs `&mut cx`, which cannot coexist with a live
-                    // `entity.read(cx)` borrow (`view` is such a borrow).
-                    if just_focused {
-                        entity.read(cx).note_focus_gained();
-                    } else if just_blurred {
-                        let my_gen = entity.read(cx).focus_gen();
-                        crate::soft_keyboard::editor_focus_lost(cx, my_gen);
-                    }
-                }
+                // The false→true window-focus edge, e.g. click-to-edit.
+                let just_focused = view.focus_transition(is_focused);
                 (input, is_focused, just_focused)
             };
             // Reconcile a stale `InputState` to the authority when the user
