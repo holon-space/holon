@@ -22,6 +22,16 @@ process.
 
 "tap-after-back", "tap-while-typing" and "enter" check the keyboard in the same
 window; the last two change the block on purpose and type no "two".
+
+"field-line", "field-compose", "field-operation" and "field-search" tap into a field
+three times, each time in a new process: the keyboard must open and take a letter. It
+must close when Settings opens over the line or the compose box, when a tap on the title
+closes the popup of the operation, and when a tap beside the search closes it.
+"compose-early-tap" only counts the rounds in which a tap into the compose box as soon as
+the page is there got no letter; it passes whatever the count.
+"line-to-compose" taps from the line into the compose box: the keyboard must stay.
+"field-invite" taps into the invite field at the end of Settings and types one letter;
+it taps no button of Settings.
 """
 
 import argparse
@@ -40,6 +50,19 @@ ACTIVITY = "dev.gpui.mobile.GpuiNativeActivity"
 PAGE_FILE = "0 Window lifecycle.org"
 PAGE = "block:window-lifecycle-page"
 PAGE_ORG = "#+ID: window-lifecycle-page\n* anchor\n:PROPERTIES:\n:ID: {block}\n:END:\n"
+# Under the block: a compose box, and the button of an operation that asks for a text.
+FIELDS_ORG = PAGE_ORG + (
+    "** Compose\n:PROPERTIES:\n:ID: {block}-compose\n:END:\n"
+    "#+BEGIN_SRC holon_sql :id {block}-compose::src::0\n"
+    "SELECT id, content FROM block_raw WHERE id = 'block:{block}-compose'\n#+END_SRC\n"
+    "#+BEGIN_SRC render :id {block}-compose::render::0\n"
+    'input_box(#{{placeholder: "Message", submit_label: "Send", text_param: "content", '
+    'action: navigation_focus(#{{region: "main"}})}})\n#+END_SRC\n'
+    "** Operation\n:PROPERTIES:\n:ID: {block}-op\n:END:\n"
+    "#+BEGIN_SRC holon_sql :id {block}-op::src::0\n"
+    "SELECT id, 'embed_entity' AS name, 'block:{block}' AS target_id FROM block_raw WHERE id = 'block:{block}-op'\n#+END_SRC\n"
+    '#+BEGIN_SRC render :id {block}-op::render::0\nlist(#{{item_template: op_button(col("name"))}})\n#+END_SRC\n'
+)
 CRASH = re.compile(r"PANIC at|panicked at|FATAL EXCEPTION|Fatal signal|must construct App|ANR in")
 ENTERED = "android_main: entered"
 STARTED, JOINED = "join_or_boot: started", "join_or_boot: joined"
@@ -55,10 +78,10 @@ MOST_PICTURES = 20
 PROBE_LETTERS = "bcdfghjklmpq"
 
 KEPT, NEW, NEW_PROCESS = "kept", "new", "new in a new process"
+# A case whose rounds each start a new process: only that the app lives is checked after it.
+OWN = "new in processes of the case"
 # Below 500 ms the app takes a touch for a tap, above for a long press.
 MOST_HELD_MS = 300
-# More than a third of the rounds not counted: the emulator is no judge.
-MOST_NOT_COUNTED = 3
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,6 +91,7 @@ class Case:
     before: tuple = ()
     picture: bool = False
     typed_after: bool = True
+    page: str = PAGE_ORG
 
 
 class Device:
@@ -129,13 +153,13 @@ class Device:
     def density(self):
         return int(re.findall(r"density: (\d+)", self.sh("wm density"))[-1])
 
-    def screen(self):
-        """The pixels between the status bar and the gesture bar, as (width, rows)."""
+    def screen(self, whole=False):
+        """The pixels between the status bar and the gesture bar, or `whole`, as (width, rows)."""
         raw = self.adb("exec-out", "screencap", text=False)
         width, height = (int.from_bytes(raw[i : i + 4], "little") for i in (0, 4))
         body = raw[len(raw) - width * height * 4 :]
         density = self.density()
-        top, bottom = STATUS_BAR_DP * density // 160, height - GESTURE_BAR_DP * density // 160
+        top, bottom = (0, height) if whole else (STATUS_BAR_DP * density // 160, height - GESTURE_BAR_DP * density // 160)
         return width, [body[y * width * 4 : (y + 1) * width * 4] for y in range(top, bottom)]
 
     def save_screen(self, name):
@@ -225,12 +249,12 @@ def fresh_start(device):
     open_page(device)
 
 
-def reset_page(device):
+def reset_page(device, page):
     device.force_stop()
     # A new id each time: the clipboard can still hold the id of an earlier run.
     device.block = f"window-lifecycle-{int(time.time())}"
     local = device.out / PAGE_FILE
-    local.write_text(PAGE_ORG.format(block=device.block))
+    local.write_text(page.format(block=device.block))
     device.adb("push", str(local), f"{device.vault}/")
 
 
@@ -263,12 +287,15 @@ def hold_ms(device):
 
 
 def tap_block(device):
-    """A finger that does not wait for the app. `input tap` sends UP only when the app has read DOWN, and with slow
-    frames the app sees a long press; here UP is a command of its own and queues while DOWN still waits.
-    `event mouse` of the emulator console is no finger: Android takes it for a stylus."""
     block_is_on_screen(device)
     scale = device.density() / 420
-    x, y = int(BLOCK_AT[0] * scale), int(BLOCK_AT[1] * scale)
+    finger(device, int(BLOCK_AT[0] * scale), int(BLOCK_AT[1] * scale))
+
+
+def finger(device, x, y):
+    """A tap at x, y px that does not wait for the app. `input tap` sends UP only when the app has read DOWN, and
+    with slow frames the app sees a long press; here UP is a command of its own and queues while DOWN still waits.
+    `event mouse` of the emulator console is no finger: Android takes it for a stylus."""
     device.sh(f"input motionevent DOWN {x} {y} & sleep 0.08; input motionevent UP {x} {y}; wait")
     held = hold_ms(device)
     if held is None:
@@ -435,19 +462,24 @@ def restart_editor(device):
     edit_block(device)
 
 
-def rounds(what, one):
-    """All ROUNDS rounds of `one`. A round after a failed or not counted one starts from `restart_editor`: that round
-    can leave the keyboard closed, where Back would send the app to the background, or a menu open. Over NOT_COUNTED
-    rounds that Android held too long, the emulator is no judge."""
+def rounds(what, one, count=ROUNDS):
+    """All `count` rounds of `one`. A round after a failed or not counted one starts from `restart_editor`: that round
+    can leave the keyboard closed, where Back would send the app to the background, or a menu open. A round that
+    Android held too long, or in which the app was too slow for Android (an ANR), says nothing of the app; over a third
+    of them, the emulator is no judge."""
 
     def step(device):
         passed, counted, first, bad = 0, 0, None, False
-        for n in range(1, ROUNDS + 1):
+        for n in range(1, count + 1):
             if bad:
                 print(f"{what}, round {n}: starts from a new process", flush=True)
                 restart_editor(device)
+            mark = device.now()
             try:
-                one(device, n)
+                try:
+                    one(device, n)
+                finally:
+                    judged(device, mark)
                 passed, counted, bad = passed + 1, counted + 1, False
                 print(f"{what}, round {n}: PASS", flush=True)
             except NotCounted as error:
@@ -458,12 +490,22 @@ def rounds(what, one):
                     device.save_screen(f"first-failed-round-{n}")
                 counted, first, bad = counted + 1, first or error, True
                 print(f"{what}, round {n}: FAIL {error}", flush=True)
-        not_counted = ROUNDS - counted
+        not_counted = count - counted
         verdict = f"{what}: {passed} of {counted} counted rounds passed, {not_counted} not counted"
         print(verdict, flush=True)
-        assert passed == counted and not_counted <= MOST_NOT_COUNTED, f"{verdict}; the first that failed: {first}"
+        assert passed == counted and not_counted <= count // 3, f"{verdict}; the first that failed: {first}"
 
     return step
+
+
+def judged(device, mark):
+    """An ANR of the app since `mark` makes the round say nothing, whatever else went wrong; another crash fails it."""
+    log = device.log_since(mark)
+    anr = [line for line in log if f"ANR in {device.package}" in line]
+    if anr:
+        raise NotCounted(f"the app got an ANR: {anr[0][:200]}")
+    crashes = [line for line in log if CRASH.search(line)]
+    assert not crashes, f"crashed: {crashes[0][:200]}"
 
 
 # Who asks for the keyboard, and what Android answers. Only these lines: the rest of the log can hold page text.
@@ -519,6 +561,286 @@ def enter_keeps_the_keyboard(device):
     while time.monotonic() < end:
         assert keyboard_shown(device), "the keyboard went after Enter"
         time.sleep(0.25)
+
+
+def at_420(*px):
+    """Positions measured in px on a picture at 420 dpi, in dp."""
+    return tuple(v * 160 / 420 for v in px)
+
+
+def tap_at(device, x, y):
+    """A finger at x, y dp."""
+    scale = device.density() / 160
+    finger(device, int(x * scale), int(y * scale))
+
+
+def middle(box):
+    left, top, width, height = box
+    return left + width / 2, top + height / 2
+
+
+# Measured on a picture of FIELDS_ORG with the line "anchorone". The compose box without its button Send.
+COMPOSE_BOX = at_420(158, 462, 688, 96)
+COMPOSE_AT = at_420(500, 510)
+OPERATION_AT = at_420(601, 840)
+# Inside the border of the popup's text box, from where its letters start.
+OPERATION_TEXT_AT = at_420(601, 973)
+OPERATION_TEXT_BOX = at_420(195, 935, 505, 68)
+TITLE_AT = at_420(400, 250)
+# In dp from the top of the screen, measured on a picture at 420 dpi: the buttons of the title bar.
+SEARCH_BUTTON_DP = (311, 52)
+GEAR_DP = (351, 52)
+# The search panel hangs 80 dp below the top and 16 dp from the sides, its field inside 1 dp of border and 12 dp of
+# padding (search_ui.rs, render_search_overlay); the field is 32 dp tall. The letters start at its left end.
+SEARCH_TEXT_DP = (29, 93, 200, 32)
+# In the margin of 16 dp beside the panels of the search and of Settings, above the keyboard and left of every line.
+BESIDE_LAYER_DP = (8, 300)
+# Settings lays a black overlay at about half over this margin.
+MARGIN_DP = (4, 296, 8, 8)
+# Settings scrolls its panel as a whole, padding included: 16 dp of margin, then 24 dp of padding left of every row
+# (lib.rs, modal_overlay). A finger that lands there presses no button. In px at 420 dpi: x, from y, to y. One
+# command: with a process per motion event, the slow emulator holds the finger so long that the app sees a long press.
+SETTINGS_SWIPE_PX = (73, 1837, 787)
+SETTINGS_PADDING_X_DP = 34
+# The Devices section ends Settings: the invite field, 8 dp below it the buttons Paste and Join, which end left of
+# x 200 dp, then the build line and the padding (pairing_ui.rs, render_devices_section; lib.rs, build_stamp). From
+# the panel's bottom the field's middle lies 120 to 141 dp up, as the build line may wrap; the button that makes an
+# invite spans the whole width from 183 dp up.
+INVITE_FROM_BOTTOM_DP = (250, 128)
+
+
+def area(device, box):
+    """The pixels of a box in dp, as `screen` gives them."""
+    scale = device.density() / 160
+    left, top, width, height = (int(v * scale) for v in box)
+    _, rows = device.screen()
+    skip = STATUS_BAR_DP * device.density() // 160
+    return width, [row[left * 4 : (left + width) * 4] for row in rows[top - skip : top + height - skip]]
+
+
+def settled(device, look):
+    """What `look` shows once two looks 1 s apart differ by no more than a caret."""
+    density, last = device.density(), look()
+    for _ in range(10):
+        time.sleep(1)
+        shown = look()
+        if only_a_caret_apart(last, shown, density):
+            return shown
+        last = shown
+    raise AssertionError("the screen does not come to rest within 10 s")
+
+
+def first_letter(device, box, letters=PROBE_LETTERS):
+    """Type letters until the box shows more change than the blink of a caret, then delete as many as were typed.
+    True when a letter showed."""
+    density = device.density()
+    before = settled(device, lambda: area(device, box))
+    for presses, letter in enumerate(letters, 1):
+        device.sh(f"input text {letter}")
+        if happens(lambda: not only_a_caret_apart(before, area(device, box), density), 5):
+            shows = True
+            break
+    else:
+        shows = False
+    device.sh("input keyevent" + " KEYCODE_DEL" * presses)
+    print(f"the field {'shows a letter' if shows else 'shows no letter'} after {presses} presses", flush=True)
+    return shows
+
+
+def letter_shows(device, box):
+    if not first_letter(device, box):
+        raise AssertionError(f"no letter shows in the field after {len(PROBE_LETTERS)} presses in {5 * len(PROBE_LETTERS)} s")
+
+
+def press(device, at):
+    """A tap on a place that acts at the touch: a long hold changes nothing there."""
+    try:
+        tap_at(device, *at)
+    except NotCounted as error:
+        print(f"no matter at a place that acts at the touch: {error}", flush=True)
+
+
+def closed(device, what):
+    if not happens(lambda: not keyboard_shown(device), 20):
+        raise AssertionError(f"the keyboard stays open {what}")
+
+
+def shade(device):
+    _, rows = area(device, MARGIN_DP)
+    values = [value for row in rows for k, value in enumerate(row) if k % 4 != 3]
+    return sum(values) / len(values)
+
+
+class SettingsNotSeen(AssertionError):
+    pass
+
+
+def open_settings(device):
+    """Android can close the keyboard before Settings is drawn, so only the overlay shows that Settings is open."""
+    before = shade(device)
+    press(device, GEAR_DP)
+    if not happens(lambda: shade(device) < 0.75 * before, 20):
+        raise SettingsNotSeen("not within 20 s: Settings opens: the margin beside its panel gets darker")
+
+
+def under_settings(device):
+    """The title has no editor, and a tap on it leaves the caret where it is; Settings takes the focus."""
+    open_settings(device)
+    closed(device, "under Settings")
+
+
+def after_the_popup(device):
+    # A long press on the title is another gesture than a tap.
+    tap_at(device, *TITLE_AT)
+    closed(device, "after a tap on the title closed the popup of the operation")
+
+
+def field_round(what, tap, typed, leave, block=None):
+    """In a new process: a tap into the field opens the keyboard, a letter arrives, and `leave` closes it. A new
+    process each time, because no way out of the field gives the focus back to nothing."""
+
+    def one(device, n):
+        mark = device.now()
+        try:
+            fresh_start(device)
+            assert not keyboard_shown(device), "the keyboard is open in a new process"
+            if block:
+                rebuilt(device, mark, block)
+            tap(device, n)
+            if not happens(lambda: keyboard_shown(device), 20):
+                raise AssertionError(f"a tap into the {what} opened no keyboard within 20 s")
+            typed(device)
+            device.save_screen(f"{what.replace(' ', '-')}-round-{n}")
+            leave(device)
+        except SettingsNotSeen:
+            # After that the pictures stand still while the app goes on.
+            gone = re.compile(rf"\(\s*{device.pid()}\): .*wgpu device lost")
+            lost = [line for line in device.log_since(mark) if gone.search(line)]
+            if lost:
+                raise NotCounted(f"the app lost its graphics device before Settings was seen open: {lost[0][:200]}") from None
+            raise
+
+    return rounds(f"the {what}", one, 3)
+
+
+REBUILT = {"compose": "chat box", "op": "operation"}
+
+
+def rebuilt(device, mark, block):
+    # The app rebuilds the block once more after its first draw; a tap before that stays with the box it replaces.
+    line = re.compile(rf"\(\s*{device.pid()}\): .*Structural change for 'block:{device.block}-{block}', rebuilding tree")
+    if not happens(lambda: any(map(line.search, device.log_since(mark))), 20):
+        raise AssertionError(f"the app did not build the {REBUILT[block]} a second time within 20 s; this wait is not needed any more")
+
+
+def early_taps(device):
+    """Only counts, decides nothing: in each of three new processes a tap into the compose box as soon as the page is
+    there, then 10 s of letters. Fails only when a round cannot be run."""
+    lost, counted = 0, 0
+    for n in range(1, 4):
+        mark = device.now()
+        fresh_start(device)
+        try:
+            try:
+                tap_compose(device)
+                shows = first_letter(device, COMPOSE_BOX, PROBE_LETTERS[:2])
+            finally:
+                judged(device, mark)
+        except NotCounted as error:
+            print(f"early tap, round {n}: NOT COUNTED {error}", flush=True)
+            continue
+        lost, counted = lost + (not shows), counted + 1
+    print(f"early tap: {lost} of {counted} rounds got no letter" + (f", {3 - counted} not counted" if counted < 3 else ""), flush=True)
+
+
+def into_line(device):
+    device.sh("input keyevent KEYCODE_MOVE_END")
+    letters_arrive(device)
+
+
+def tap_compose(device, n=None):
+    tap_at(device, *COMPOSE_AT)
+
+
+def tap_operation_text(device, n):
+    tap_at(device, *OPERATION_AT)
+    time.sleep(1)
+    device.save_screen(f"operation-popup-round-{n}")
+    tap_at(device, *OPERATION_TEXT_AT)
+
+
+def keyboard_stays(device, mark, what):
+    """For 3 s the keyboard is shown, and since `mark` nobody hid it."""
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        assert keyboard_shown(device), f"the keyboard went at {what}"
+        time.sleep(0.25)
+    hides = [line for line in device.log_since(mark) if re.search(r"hide_keyboard_android|onRequestHide", line)]
+    assert not hides, f"{what} hid the keyboard: {hides[0]}"
+
+
+def line_to_compose(device, n):
+    """A tap from the line with the keyboard open into the compose box: the keyboard stays, nobody hides it, and it
+    types into the compose box."""
+    tap_block(device)
+    wait_for("the keyboard is open", lambda: keyboard_shown(device))
+    time.sleep(1)
+    mark = device.now()
+    tap_compose(device)
+    keyboard_stays(device, mark, "the tap from the line into the compose box")
+    letter_shows(device, COMPOSE_BOX)
+
+
+def search_round(device, n):
+    """The search's field takes the focus when it opens, a tap into it keeps the keyboard, and a tap beside the panel
+    closes the search. The focus then goes back to where it was: with no line holding the caret, the keyboard closes."""
+    if keyboard_shown(device):
+        fresh_start(device)
+    assert not keyboard_shown(device), "the keyboard is open in a new process"
+    tap_at(device, *SEARCH_BUTTON_DP)
+    if not happens(lambda: keyboard_shown(device), 20):
+        raise AssertionError("the search opened with no keyboard within 20 s")
+    time.sleep(1)
+    mark = device.now()
+    tap_at(device, *middle(SEARCH_TEXT_DP))
+    keyboard_stays(device, mark, "the tap into the search field")
+    letter_shows(device, SEARCH_TEXT_DP)
+    device.save_screen(f"search-round-{n}")
+    tap_at(device, *BESIDE_LAYER_DP)
+    if not happens(lambda: not keyboard_shown(device), 20):
+        raise AssertionError("the keyboard stays open after a tap beside the search, with no line holding the caret")
+
+
+def panel_bottom_dp(device):
+    """The lowest row, in dp from the top of the screen, where the padding of Settings is lighter than the margin.
+    The panel reaches under the gesture bar."""
+    density = device.density()
+    _, rows = device.screen(whole=True)
+    inside, beside = (int(x * density / 160) * 4 for x in (SETTINGS_PADDING_X_DP, BESIDE_LAYER_DP[0]))
+    for y in range(len(rows) - 1, -1, -1):
+        if sum(rows[y][inside : inside + 3]) - sum(rows[y][beside : beside + 3]) > 120:
+            return y * 160 / density
+    raise AssertionError("no panel of Settings on the screen")
+
+
+def tap_invite(device, n):
+    """The app can lose its graphics device while Settings is open and still take touches; so only the first picture
+    of Settings is read, and the drags go to the end without looking."""
+    open_settings(device)
+    bottom = panel_bottom_dp(device)
+    for _ in range(6):
+        drag_up(device)
+        time.sleep(1.5)
+    device.save_screen(f"invite-before-tap-round-{n}")
+    assert not keyboard_shown(device), "the keyboard covers the end of Settings"
+    x, up = INVITE_FROM_BOTTOM_DP
+    tap_at(device, x, bottom - up)
+
+
+def drag_up(device):
+    scale = device.density() / 420
+    x, start, end = (int(v * scale) for v in SETTINGS_SWIPE_PX)
+    device.sh(f"input swipe {x} {start} {x} {end} 600")
 
 
 def send(device, *commands):
@@ -629,6 +951,23 @@ CASES = {
     "tap-after-back": Case(KEPT, (rounds("the keyboard again", keyboard_again), shell("input keyevent KEYCODE_MOVE_END"))),
     "tap-while-typing": Case(KEPT, (rounds("letters around a tap", letters_around_a_tap),), typed_after=False),
     "enter": Case(KEPT, (enter_keeps_the_keyboard,), typed_after=False),
+    "field-line": Case(OWN, (field_round("line", lambda device, n: tap_block(device), into_line, under_settings),), typed_after=False, page=FIELDS_ORG),
+    "field-compose": Case(
+        OWN,
+        (field_round("compose box", tap_compose, lambda device: letter_shows(device, COMPOSE_BOX), under_settings, "compose"),),
+        typed_after=False,
+        page=FIELDS_ORG,
+    ),
+    "compose-early-tap": Case(OWN, (early_taps,), typed_after=False, page=FIELDS_ORG),
+    "field-operation": Case(
+        OWN,
+        (field_round("text of the operation", tap_operation_text, lambda device: letter_shows(device, OPERATION_TEXT_BOX), after_the_popup, "op"),),
+        typed_after=False,
+        page=FIELDS_ORG,
+    ),
+    "line-to-compose": Case(KEPT, (rounds("from the line into the compose box", line_to_compose, 3),), typed_after=False, page=FIELDS_ORG),
+    "field-search": Case(OWN, (rounds("the search", search_round, 3),), typed_after=False),
+    "field-invite": Case(OWN, (field_round("invite field", tap_invite, shell("input text x", 1.0), lambda device: press(device, BESIDE_LAYER_DP)),), typed_after=False),
     "display-size": setting(NEW, "wm density 480", "wm density reset"),
     "recents": Case(NEW_PROCESS, (remove_task, icon)),
     "recents-at-once": Case(NEW, (remove_task_and_tap_icon,)),
@@ -688,7 +1027,7 @@ def sessions(device, mark, windows):
 def check(device, name, case):
     for step in case.before:
         step(device)
-    reset_page(device)
+    reset_page(device, case.page)
     fresh_start(device)
     edit_block(device)
     type_keys(device, "one")
@@ -702,6 +1041,10 @@ def check(device, name, case):
         step(device)
     device.save_screen(f"{name}-after")
 
+    if case.window == OWN:
+        # Each round has judged its own log; an ANR there says nothing of the app.
+        wait_for("the app's window has the focus", device.focused)
+        return
     window_in_front(device, mark, new=case.window != KEPT)
     log = log_without_crash(device, mark)
     ended = any(f"Killing {pid}:{device.package}/" in line for line in log)

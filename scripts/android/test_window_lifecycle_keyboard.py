@@ -20,6 +20,7 @@ class TapPhone:
     `long_press`, for a long press: no request, the caret stays."""
 
     block = "window-lifecycle-1"
+    package = "space.holon.gpui"
 
     def __init__(self, monkeypatch, asks_again, delay, lost, enter_closes, readable, hold=lambda phone: 80.0, long_press=False, queue="ns"):
         self.asks_again, self.delay, self.lost, self.enter_closes, self.readable = asks_again, delay, lost, enter_closes, readable
@@ -87,6 +88,7 @@ class TapPhone:
             x, y = command.split()[3:5]
             assert command == f"input motionevent DOWN {x} {y} & sleep 0.08; input motionevent UP {x} {y}; wait", command
             self.taps += 1
+            self.at = (int(x), int(y))
             held = self.hold(self)
             down = int(self.clock * 1e9) + 1_000_000_000
             self.times = (down, down + int(held * 1e6))
@@ -203,7 +205,7 @@ def test_a_round_that_android_held_too_long_does_not_count(monkeypatch, capsys, 
     phone.round, phone.round_taps = 0, 0
     counted = rig.ROUNDS - len(slow_rounds)
     verdict = f"{counted} of {counted} counted rounds passed, {len(slow_rounds)} not counted"
-    with pytest.raises(AssertionError, match=verdict) if len(slow_rounds) > rig.MOST_NOT_COUNTED else contextlib.nullcontext():
+    with pytest.raises(AssertionError, match=verdict) if len(slow_rounds) > rig.ROUNDS // 3 else contextlib.nullcontext():
         rig.rounds("the case", numbered)(phone)
     out = capsys.readouterr().out.splitlines()
     rounds = [line.split(": ", 1)[1] for line in out if re.search(r", round \d+: (PASS|FAIL|NOT COUNTED)", line)]
