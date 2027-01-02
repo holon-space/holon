@@ -26,6 +26,7 @@ mod entity_index_spike;
 mod failed_statement_change_events;
 mod formatted_columns;
 mod group_by_matview_spike;
+mod idle_views;
 mod integration_state_presentation_columns;
 mod json_extract_matview_spike;
 mod matview_cache_forgets_only_dropped_views;

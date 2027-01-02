@@ -7,13 +7,16 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
+use futures::FutureExt;
 use futures::StreamExt;
 use holon_api::Change;
 use holon_api::SystemClock;
 use holon_api::Timings;
 use holon_api::Value;
+use holon_turso::matview_lease::LeaseGrant;
 use holon_turso::matview_manager::MatviewManager;
 use holon_turso::turso::DbHandle;
 use holon_turso::turso::RowChangeStream;
@@ -22,10 +25,14 @@ use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 use tokio::sync::broadcast;
 
-/// The idle views that the database keeps.
-const KEEP: usize = 20;
+use crate::idle_views::KEPT as KEEP;
+
 const QUIET: Duration = Duration::from_millis(20);
 const QUERIES: usize = 27;
+/// The DROP of this name is a syntax error, so the engine refuses it. It sorts
+/// before each other watch view, so it is the oldest idle one at a start.
+const REFUSED: &str = "watch_view_0-refused";
+const REFUSAL: &str = "the database refused to drop an idle view";
 const PRELOAD_SQL: &str = "SELECT id FROM items";
 const WAIT: Duration = Duration::from_secs(20);
 /// The clean-up dropped nothing for this long.
@@ -66,9 +73,15 @@ enum Op {
     Want(usize),
     Write(usize, String),
     Delete(usize),
+    /// This many writes in a row, each a few ms after the one before.
+    Type(usize),
     Rest,
     /// Quit after this many ms and start again on the same file.
     Quit(u64),
+    /// Leave a view in the file whose drop the engine refuses, then `Quit(0)`.
+    QuitWithRefused,
+    /// Somebody else makes a view over the base view, past the actor's leases.
+    ReadFromOutside,
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -79,8 +92,11 @@ fn op() -> impl Strategy<Value = Op> {
         2 => (0..QUERIES).prop_map(Op::Want),
         3 => ((0usize..4), "[0-5]{1,3}").prop_map(|(id, c)| Op::Write(id, c)),
         1 => (0usize..4).prop_map(Op::Delete),
+        2 => (1usize..6).prop_map(Op::Type),
         2 => Just(Op::Rest),
         2 => (0u64..60).prop_map(Op::Quit),
+        1 => Just(Op::QuitWithRefused),
+        1 => Just(Op::ReadFromOutside),
     ]
 }
 
@@ -104,6 +120,40 @@ struct Drawn {
     untaken: usize,
     /// At a rest only the view that reads it holds the base view.
     base_held_by_its_reader: usize,
+    /// The same, and the reader is not one of the watch views.
+    base_held_from_outside: usize,
+    /// A rest over the limit whose oldest idle view cannot be dropped.
+    refused_over_the_limit: usize,
+    /// Two looks at the file, with more idle views than may stay, that both
+    /// ended before the quiet time after a write was over.
+    looks_beside_typing: usize,
+}
+
+/// The log of the clean-up.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    /// The lines that tell a refused drop.
+    fn refusals(&self) -> Vec<String> {
+        String::from_utf8(self.0.lock().expect("log").clone())
+            .expect("utf-8 log")
+            .lines()
+            .filter(|line| line.contains(REFUSAL))
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 struct Page {
@@ -111,6 +161,7 @@ struct Page {
     view: String,
     rows: BTreeMap<String, String>,
     stream: RowChangeStream,
+    lease: LeaseGrant,
 }
 
 fn text(row: &holon_core::storage::StorageEntity, column: &str) -> String {
@@ -121,7 +172,11 @@ fn text(row: &holon_core::storage::StorageEntity, column: &str) -> String {
 }
 
 impl Page {
-    async fn open(manager: &MatviewManager, q: usize) -> Self {
+    async fn open(handle: &DbHandle, manager: &MatviewManager, q: usize) -> Self {
+        let lease = handle
+            .acquire_view_lease(&MatviewManager::compute_view_name(&sql(q)), &sql(q))
+            .await
+            .unwrap_or_else(|e| panic!("lease query {q}: {e:#}"));
         let (view, stream) = manager
             .ensure_and_subscribe(&sql(q), None)
             .await
@@ -138,6 +193,7 @@ impl Page {
             view,
             rows,
             stream,
+            lease,
         }
     }
 
@@ -187,6 +243,13 @@ struct Session {
     closed: Vec<Closed>,
     /// The views of earlier sessions that nobody asked for in this one.
     left: BTreeSet<String>,
+    /// [`REFUSED`] is in the file.
+    refused: bool,
+    /// A view that is not a watch view reads the base view.
+    outside: bool,
+    log: Log,
+    /// The refusals told before this session.
+    told_before: usize,
 }
 
 fn base() -> String {
@@ -198,7 +261,7 @@ fn dependent() -> String {
 }
 
 impl Session {
-    async fn start(path: &Path) -> Self {
+    async fn start(path: &Path, log: &Log) -> Self {
         let db = TursoBackend::open_database(path).expect("open the database file");
         let timings = Timings {
             idle_view_quiet: QUIET,
@@ -218,9 +281,24 @@ impl Session {
             .await
             .expect("create items");
         let manager = MatviewManager::new(handle.clone(), Arc::new(tokio::sync::Mutex::new(())));
-        let preload = manager.preload(PRELOAD_SQL).await.expect("preload");
+        let preload = MatviewManager::compute_view_name(PRELOAD_SQL);
+        let told_before = log.refusals().len();
+        handle
+            .ensure_pinned_view(&preload, PRELOAD_SQL)
+            .await
+            .expect("pin the preload");
+        manager.preload(PRELOAD_SQL).await.expect("preload");
         let mut left = views_in_file(&handle).await;
         left.remove(&preload);
+        let refused = left.remove(REFUSED);
+        let outside = !handle
+            .query(
+                "SELECT name FROM sqlite_schema WHERE name = 'outside_reader'",
+                HashMap::new(),
+            )
+            .await
+            .expect("look for the reader from outside")
+            .is_empty();
         Self {
             _backend: backend,
             handle,
@@ -229,6 +307,10 @@ impl Session {
             preload,
             closed: Vec::new(),
             left,
+            refused,
+            outside,
+            log: log.clone(),
+            told_before,
         }
     }
 
@@ -258,12 +340,21 @@ impl Session {
         }
     }
 
+    /// The caller goes after the actor answered it, mostly without having read
+    /// the answer.
     async fn ask(&mut self, q: usize) {
-        let view = self
-            .manager
-            .ensure_view(&sql(q))
-            .await
-            .unwrap_or_else(|e| panic!("ask for query {q}: {e:#}"));
+        let (view, sql) = (MatviewManager::compute_view_name(&sql(q)), sql(q));
+        let mut request = Box::pin(self.handle.acquire_view_lease(&view, &sql));
+        let read = request.as_mut().now_or_never();
+        assert!(
+            views_in_file(&self.handle).await.contains(&view),
+            "the view of query {q} was not made"
+        );
+        drop(request);
+        if let Some(grant) = read {
+            self.handle
+                .release_view_lease(&view, grant.expect("lease a view"));
+        }
         self.given_back(view);
     }
 
@@ -278,7 +369,7 @@ impl Session {
         if q == QUERIES - 1 {
             self.ask(0).await;
         }
-        let mut page = Page::open(&self.manager, q).await;
+        let mut page = Page::open(&self.handle, &self.manager, q).await;
         page.reach(&expected(items, q)).await;
         if let Some(closed) = self.closed.iter().find(|c| c.view == page.view) {
             if closed.must_stay {
@@ -297,11 +388,16 @@ impl Session {
     fn close(&mut self, n: usize) {
         let page = self.pages.remove(n);
         let view = page.view.clone();
+        self.handle.release_view_lease(&view, page.lease);
         drop(page);
         self.given_back(view);
     }
 
-    /// What holds at every moment; returns the idle views.
+    fn base_is_read(&self, views: &BTreeSet<String>) -> bool {
+        self.outside || views.contains(&dependent())
+    }
+
+    /// What holds at every moment; returns the idle views that can go.
     fn check(&self, views: &BTreeSet<String>) -> Result<Vec<String>, TestCaseError> {
         for page in &self.pages {
             prop_assert!(
@@ -311,8 +407,24 @@ impl Session {
             );
         }
         prop_assert!(views.contains(&self.preload), "the preload view is gone");
+        prop_assert!(
+            !self.refused || views.contains(REFUSED),
+            "{REFUSED} is gone, so its drop was not refused"
+        );
+        let told = self.log.refusals().split_off(self.told_before);
+        if let Some(other) = told.iter().find(|line| !line.contains(REFUSED)) {
+            prop_assert!(
+                false,
+                "a drop that the engine must refuse was tried: {other}"
+            );
+        }
+        prop_assert!(
+            told.len() <= 1,
+            "the refused drop is told {} times in one session",
+            told.len()
+        );
         let base = base();
-        let base_is_read = views.contains(&dependent());
+        let base_is_read = self.base_is_read(views);
         prop_assert!(
             !base_is_read || views.contains(&base),
             "the base view is gone while a view reads it"
@@ -349,7 +461,8 @@ impl Session {
         }
         Ok(views
             .iter()
-            .filter(|v| **v != self.preload && !(**v == base && base_is_read))
+            .filter(|v| **v != self.preload && **v != REFUSED)
+            .filter(|v| !(**v == base && base_is_read))
             .filter(|v| self.pages.iter().all(|p| p.view != **v))
             .cloned()
             .collect())
@@ -358,6 +471,7 @@ impl Session {
     async fn rest(&self, drawn: &mut Drawn) -> Result<(), TestCaseError> {
         drawn.rests += 1;
         let mut fewest = usize::MAX;
+        let mut refusal_due = false;
         let mut since = tokio::time::Instant::now();
         loop {
             let views = views_in_file(&self.handle).await;
@@ -366,11 +480,19 @@ impl Session {
                 let over = idle.len() > KEEP;
                 drawn.rest_over_the_limit += usize::from(over);
                 drawn.open_page_beside_the_clean_up += usize::from(over && !self.pages.is_empty());
-                drawn.base_held_by_its_reader += usize::from(
-                    views.contains(&dependent()) && self.pages.iter().all(|p| p.view != base()),
-                );
+                let unleased = self.pages.iter().all(|p| p.view != base());
+                drawn.base_held_by_its_reader +=
+                    usize::from(views.contains(&dependent()) && unleased);
+                drawn.base_held_from_outside +=
+                    usize::from(over && self.outside && unleased && !views.contains(&dependent()));
+                refusal_due = over && self.refused;
+                drawn.refused_over_the_limit += usize::from(refusal_due);
             }
             if idle.len() <= KEEP {
+                prop_assert!(
+                    !refusal_due || self.log.refusals().len() == self.told_before + 1,
+                    "nothing tells that {REFUSED} stays"
+                );
                 return Ok(());
             }
             if idle.len() < fewest {
@@ -392,6 +514,45 @@ impl Session {
     }
 }
 
+/// Write an item, and hold the clean-up to its quiet time: a view that is there
+/// after the write is there in each look that ends before that time is over.
+async fn type_one(
+    session: &Session,
+    content: &str,
+    drawn: &mut Drawn,
+) -> Result<(), TestCaseError> {
+    let sent = std::time::Instant::now();
+    write(&session.handle, "i0", content).await;
+    let before = views_in_file(&session.handle).await;
+    let idle = session.check(&before)?;
+    tokio::time::sleep(QUIET / 4).await;
+    let after = views_in_file(&session.handle).await;
+    if sent.elapsed() < QUIET && idle.len() > KEEP {
+        drawn.looks_beside_typing += 1;
+        prop_assert!(
+            before.is_subset(&after),
+            "{:?} went {:?} after a write, and the clean-up waits {QUIET:?}",
+            before.difference(&after).collect::<Vec<_>>(),
+            sent.elapsed()
+        );
+    }
+    Ok(())
+}
+
+async fn write(handle: &DbHandle, id: &str, content: &str) {
+    handle
+        .execute(
+            "INSERT INTO items (id, content) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET content \
+             = excluded.content",
+            vec![
+                turso::Value::Text(id.to_string()),
+                turso::Value::Text(content.to_string()),
+            ],
+        )
+        .await
+        .expect("write an item");
+}
+
 async fn views_in_file(handle: &DbHandle) -> BTreeSet<String> {
     handle
         .query(
@@ -405,11 +566,11 @@ async fn views_in_file(handle: &DbHandle) -> BTreeSet<String> {
         .collect()
 }
 
-async fn run(ops: Vec<Op>, drawn: &mut Drawn) -> Result<(), TestCaseError> {
+async fn run(ops: Vec<Op>, log: &Log, drawn: &mut Drawn) -> Result<(), TestCaseError> {
     drawn.cases += 1;
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("sweep.db");
-    let mut session = Session::start(&path).await;
+    let mut session = Session::start(&path, log).await;
     let mut items: BTreeMap<String, String> = BTreeMap::new();
     for op in ops {
         match op {
@@ -429,18 +590,7 @@ async fn run(ops: Vec<Op>, drawn: &mut Drawn) -> Result<(), TestCaseError> {
             Op::Write(id, content) => {
                 drawn.write_over_the_limit += usize::from(session.over_the_limit());
                 let id = format!("i{id}");
-                session
-                    .handle
-                    .execute(
-                        "INSERT INTO items (id, content) VALUES (?, ?) ON CONFLICT(id) DO UPDATE \
-                         SET content = excluded.content",
-                        vec![
-                            turso::Value::Text(id.clone()),
-                            turso::Value::Text(content.clone()),
-                        ],
-                    )
-                    .await
-                    .expect("write an item");
+                write(&session.handle, &id, &content).await;
                 items.insert(id, content);
             }
             Op::Delete(id) => {
@@ -455,12 +605,46 @@ async fn run(ops: Vec<Op>, drawn: &mut Drawn) -> Result<(), TestCaseError> {
                     .expect("delete an item");
                 items.remove(&id);
             }
+            Op::Type(n) => {
+                for n in 0..n {
+                    let content = (n % 6).to_string();
+                    type_one(&session, &content, drawn).await?;
+                    items.insert("i0".to_string(), content);
+                }
+            }
+            Op::ReadFromOutside if session.outside => {}
+            Op::ReadFromOutside => {
+                session.ask(0).await;
+                let base = base();
+                session
+                    .handle
+                    .execute_ddl(&format!(
+                        "CREATE MATERIALIZED VIEW outside_reader AS SELECT id FROM {base}"
+                    ))
+                    .await
+                    .expect("make a view over the base view");
+                session.outside = true;
+            }
+            Op::QuitWithRefused => {
+                if !session.refused {
+                    session
+                        .handle
+                        .execute_ddl(&format!(
+                            "CREATE MATERIALIZED VIEW \"{REFUSED}\" AS SELECT id FROM items"
+                        ))
+                        .await
+                        .expect("make a view that cannot be dropped");
+                }
+                session.quit().await;
+                session = Session::start(&path, log).await;
+                assert!(session.refused, "{REFUSED} is not in the file");
+            }
             Op::Rest => session.rest(drawn).await?,
             Op::Quit(ms) => {
                 drawn.quit_over_the_limit += usize::from(session.over_the_limit());
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 session.quit().await;
-                session = Session::start(&path).await;
+                session = Session::start(&path, log).await;
                 drawn.start_over_the_limit += usize::from(session.over_the_limit());
             }
         }
@@ -512,23 +696,46 @@ fn fixed_cases() -> Vec<(&'static str, Vec<Op>)> {
             "opened again",
             vec![Visit(1, 22), Rest, Open(1), Open(22), Close(0), Rest],
         ),
+        (
+            "the oldest view cannot be dropped",
+            vec![Visit(1, 25), QuitWithRefused, Rest, Visit(1, 25)],
+        ),
+        (
+            "typing beside the clean-up",
+            vec![Open(1), Visit(2, 24), Type(8), Rest],
+        ),
+        (
+            "a view from outside reads the base view",
+            vec![ReadFromOutside, Visit(1, 25), Rest, Quit(0), Visit(1, 25)],
+        ),
     ]
 }
 
 #[test]
 fn at_rest_only_views_in_use_the_last_closed_and_the_preload_stay() {
+    let log = Log::default();
+    let writer = log.clone();
+    let _scope = crate::scoped_tracing::Scope::new(
+        "error",
+        tracing_subscriber::fmt::layer()
+            .with_writer(move || writer.clone())
+            .with_ansi(false),
+    );
     let mut fixed = Drawn::default();
     let mut failed: Vec<String> = fixed_cases()
         .into_iter()
         .filter_map(|(name, ops)| {
             let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                runtime().block_on(run(ops, &mut fixed))
+                runtime().block_on(run(ops, &log, &mut fixed))
             }));
-            match end {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(format!("fixed case \"{name}\": {e}")),
-                Err(_) => Some(format!("fixed case \"{name}\": panicked, see above")),
-            }
+            let failed = match end {
+                Ok(Ok(())) => return None,
+                Ok(Err(e)) => format!("fixed case \"{name}\": {e}"),
+                Err(_) => format!("fixed case \"{name}\": panicked, see above"),
+            };
+            // Told at once: a later case can run into the time limit.
+            eprintln!("{failed}");
+            Some(failed)
         })
         .collect();
 
@@ -540,11 +747,15 @@ fn at_rest_only_views_in_use_the_last_closed_and_the_preload_stay() {
         ..ProptestConfig::default()
     };
     if let Err(e) = TestRunner::new(config).run(&proptest::collection::vec(op(), 1..20), |ops| {
-        runtime().block_on(run(ops, &mut drawn.borrow_mut()))
+        runtime().block_on(run(ops, &log, &mut drawn.borrow_mut()))
     }) {
         failed.push(format!("drawn case: {e}"));
     }
     eprintln!("drawn in the fixed cases: {fixed:?}");
     eprintln!("drawn in the random cases: {:?}", drawn.borrow());
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(
+        fixed.looks_beside_typing > 0,
+        "no look at the file ended inside the quiet time after a write"
+    );
 }

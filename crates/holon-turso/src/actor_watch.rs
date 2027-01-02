@@ -69,7 +69,7 @@ impl ActorSender {
         (Self(tx), rx)
     }
 
-    fn envelope(cmd: DbCommand) -> Envelope {
+    pub(crate) fn envelope(cmd: DbCommand) -> Envelope {
         Envelope {
             cmd,
             caller: tracing::Span::current(),
@@ -309,7 +309,6 @@ impl ActorWatch {
         Watching(self)
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn clock(&self) -> &dyn Clock {
         &*self.clock
     }

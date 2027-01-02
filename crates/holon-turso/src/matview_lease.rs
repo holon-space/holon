@@ -2,13 +2,14 @@
 //!
 //! A matview is only useful while something consumes its CDC stream, but its
 //! DBSP circuit is walked on every commit whether or not anyone listens. So a
-//! watch view is held open by *leases*: a subscriber acquires one and the view
-//! is dropped once the last one is released.
+//! watch view is held open by *leases*. A view without a lease and without a
+//! pin is idle: it stays for a page that opens again, until more than
+//! [`KEPT_IDLE_VIEWS`] are idle.
 //!
 //! Every field here is owned by the single-threaded database actor and mutated
 //! only between command executions. "Count a lease" and "drop the view" are
 //! therefore separate, uninterruptible steps on one queue — no lock, and no
-//! window in which a view is both leased and being reaped.
+//! window in which a view is both leased and being dropped.
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
@@ -17,6 +18,9 @@ use std::sync::atomic::Ordering;
 use holon_core::storage::Result;
 use holon_core::storage::StorageError;
 use tokio::sync::oneshot;
+
+/// The idle views that stay in the file.
+pub(crate) const KEPT_IDLE_VIEWS: usize = 20;
 
 /// Proof that its holder keeps one materialized view alive.
 ///
@@ -52,7 +56,7 @@ pub struct MatviewStats {
 /// actor works can mix two states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatviewStatsSnapshot {
-    /// Views the actor owns, whether `Creating` or `Live`.
+    /// Views in use: in creation, leased or pinned.
     pub leased_views: u64,
     /// Sum of the live lease counts over all owned views.
     pub active_leases: u64,
@@ -108,17 +112,20 @@ impl MatviewStats {
         let mut active_leases = 0u64;
         let mut pinned = 0u64;
         for state in views.values() {
-            leased_views += 1;
             if let ViewState::Live {
                 leases,
                 pinned: is_pinned,
             } = state
             {
+                if *leases == 0 && !*is_pinned {
+                    continue;
+                }
                 active_leases += u64::from(*leases);
                 if *is_pinned {
                     pinned += 1;
                 }
             }
+            leased_views += 1;
         }
         self.leased_views.store(leased_views, Ordering::Relaxed);
         self.active_leases.store(active_leases, Ordering::Relaxed);
@@ -152,8 +159,6 @@ pub(crate) enum ViewState {
     /// deferred-DDL queue waiting for a base table. Every waiter is answered
     /// when it completes.
     Creating { waiters: Vec<ViewWaiter> },
-    /// The view exists. It is reaped when `leases` reaches zero, unless
-    /// `pinned` — a pin outlives any number of later lease cycles — or an
-    /// owned view reads it.
+    /// The view exists. Without a lease and without a pin it is idle.
     Live { leases: u32, pinned: bool },
 }

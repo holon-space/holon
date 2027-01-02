@@ -3,11 +3,11 @@
 //! Every assertion here relies on the actor's FIFO command queue rather than on
 //! sleeping: `release_view_lease` is fire-and-forget, but the very next
 //! `db.query(..)` is queued behind it, so by the time that query answers the
-//! release (and any reap it triggered) has already run to completion. A test
-//! that needed a sleep would be evidence that the lifecycle is NOT confined to
-//! command processing.
+//! release has already run to completion. Only the drop of an idle view waits
+//! for time, and `idle_views::clean_up` lets that time pass.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -18,41 +18,34 @@ use std::task::Waker;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use holon_api::TestClock;
 use holon_api::Value;
 use holon_core::storage::Result;
 use holon_turso::matview_lease::LeaseGrant;
 use holon_turso::matview_lease::MatviewStatsSnapshot;
 use holon_turso::turso::DbHandle;
-use holon_turso::turso::TursoBackend;
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
+
+use crate::idle_views;
+use crate::idle_views::exists as view_exists;
 
 const PROBE_SELECT: &str = "SELECT id, content FROM lease_probe";
 const PROBE_VIEW: &str = "watch_view_probe";
 
-async fn booted() -> DbHandle {
-    let (_backend, db) = TursoBackend::new_in_memory()
-        .await
-        .expect("in-memory turso backend");
+async fn booted() -> (DbHandle, TestClock) {
+    let (db, clock) = idle_views::in_memory();
     db.execute_ddl("CREATE TABLE lease_probe (id TEXT PRIMARY KEY, content TEXT)")
         .await
         .expect("create probe table");
-    // Leaked on purpose: the backend owns the connection the actor runs on, and
-    // dropping it here would tear the actor down mid-test.
-    std::mem::forget(_backend);
-    db
+    (db, clock)
 }
 
-async fn view_exists(db: &DbHandle, view_name: &str) -> bool {
-    !db.query(
-        &format!("SELECT name FROM sqlite_master WHERE type='view' AND name='{view_name}'"),
-        HashMap::new(),
-    )
-    .await
-    .expect("probe sqlite_master")
-    .is_empty()
+async fn clean_up(db: &DbHandle, clock: &TestClock) {
+    idle_views::clean_up(db, clock, "lease_probe").await;
 }
 
+/// The watch views in the file, without those that `clean_up` made.
 async fn watch_view_names(db: &DbHandle) -> Vec<String> {
     db.query(
         "SELECT name FROM sqlite_master WHERE type='view' AND name LIKE 'watch_view_%' ORDER BY \
@@ -66,12 +59,13 @@ async fn watch_view_names(db: &DbHandle) -> Vec<String> {
         Some(Value::String(name)) => Some(name.clone()),
         _ => None,
     })
+    .filter(|name| !idle_views::is_newer(name))
     .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lease_materializes_the_view_and_its_release_reaps_it() {
-    let db = booted().await;
+async fn a_lease_materializes_the_view_and_its_release_makes_it_idle() {
+    let (db, clock) = booted().await;
     assert_eq!(db.matview_stats().leased_views, 0);
 
     let grant = db
@@ -89,19 +83,25 @@ async fn a_lease_materializes_the_view_and_its_release_reaps_it() {
     db.release_view_lease(PROBE_VIEW, grant);
 
     assert!(
-        !view_exists(&db, PROBE_VIEW).await,
-        "the release and the reap are one command, so the next query already sees the view gone"
+        view_exists(&db, PROBE_VIEW).await,
+        "one idle view stays for a page that opens again"
     );
     let stats = db.matview_stats();
     assert_eq!(
         (stats.leased_views, stats.active_leases, stats.pinned),
         (0, 0, 0)
     );
+
+    clean_up(&db, &clock).await;
+    assert!(
+        !view_exists(&db, PROBE_VIEW).await,
+        "the oldest of more idle views than may stay goes after the quiet time"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn only_the_last_release_reaps() {
-    let db = booted().await;
+async fn only_the_last_release_makes_the_view_idle() {
+    let (db, clock) = booted().await;
 
     let first = db
         .acquire_view_lease(PROBE_VIEW, PROBE_SELECT)
@@ -120,19 +120,21 @@ async fn only_the_last_release_reaps() {
     assert_eq!((stats.leased_views, stats.active_leases), (1, 2));
 
     db.release_view_lease(PROBE_VIEW, first);
+    clean_up(&db, &clock).await;
     assert!(
         view_exists(&db, PROBE_VIEW).await,
-        "a view with a live lease left must not be reaped"
+        "a view with a live lease left must not be dropped"
     );
     assert_eq!(db.matview_stats().active_leases, 1);
 
     db.release_view_lease(PROBE_VIEW, second);
+    clean_up(&db, &clock).await;
     assert!(!view_exists(&db, PROBE_VIEW).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pin_outlives_a_whole_lease_cycle() {
-    let db = booted().await;
+    let (db, clock) = booted().await;
 
     db.ensure_pinned_view(PROBE_VIEW, PROBE_SELECT)
         .await
@@ -144,10 +146,11 @@ async fn a_pin_outlives_a_whole_lease_cycle() {
         .await
         .expect("lease a pinned view");
     db.release_view_lease(PROBE_VIEW, grant);
+    clean_up(&db, &clock).await;
 
     assert!(
         view_exists(&db, PROBE_VIEW).await,
-        "a pin is never released, so the lease cycle above cannot reap the view"
+        "a pin is never released, so the view is not idle after the lease cycle above"
     );
     let stats = db.matview_stats();
     assert_eq!(
@@ -160,10 +163,7 @@ async fn a_pin_outlives_a_whole_lease_cycle() {
 /// deferred-DDL queue must all be granted once the base table shows up.
 #[tokio::test(flavor = "multi_thread")]
 async fn leases_taken_while_the_create_is_parked_are_all_granted() {
-    let (_backend, db) = TursoBackend::new_in_memory()
-        .await
-        .expect("in-memory turso backend");
-    std::mem::forget(_backend);
+    let (db, clock) = idle_views::in_memory();
 
     let deferred_view = "watch_view_deferred";
     let deferred_select = "SELECT id FROM arrives_later";
@@ -197,12 +197,13 @@ async fn leases_taken_while_the_create_is_parked_are_all_granted() {
 
     db.release_view_lease(deferred_view, first);
     db.release_view_lease(deferred_view, second);
+    idle_views::clean_up(&db, &clock, "arrives_later").await;
     assert!(!view_exists(&db, deferred_view).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reset_drops_every_watch_view_and_makes_older_grants_inert() {
-    let db = booted().await;
+    let (db, clock) = booted().await;
 
     let stale = db
         .acquire_view_lease(PROBE_VIEW, PROBE_SELECT)
@@ -222,16 +223,18 @@ async fn reset_drops_every_watch_view_and_makes_older_grants_inert() {
         .acquire_view_lease(PROBE_VIEW, PROBE_SELECT)
         .await
         .expect("re-acquire after reset");
+    clean_up(&db, &clock).await;
     assert!(view_exists(&db, PROBE_VIEW).await);
     assert_eq!(db.matview_stats().active_leases, 1);
 
     db.release_view_lease(PROBE_VIEW, fresh);
+    clean_up(&db, &clock).await;
     assert!(!view_exists(&db, PROBE_VIEW).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unparseable_select_fails_before_it_reaches_the_actor() {
-    let db = booted().await;
+    let (db, _) = booted().await;
 
     let err = db
         .acquire_view_lease(PROBE_VIEW, "SELECT FROM WHERE ((")
@@ -248,22 +251,32 @@ async fn an_unparseable_select_fails_before_it_reaches_the_actor() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum View {
     Probe,
-    /// Reads `Probe`: its CREATE waits for it, and while it is owned it keeps
-    /// `Probe`.
+    /// Reads `Probe`: its CREATE waits for it, and while it is in the file it
+    /// keeps `Probe`.
     Over,
+    /// Reads `Probe`, and its CREATE also waits for `Op::CreateBase`: a waiting
+    /// view that keeps a live one.
+    Both,
     /// Its CREATE waits for `Op::CreateBase`.
     Deferred,
     /// Its CREATE fails.
     Broken,
 }
 
-const VIEWS: [View; 4] = [View::Probe, View::Over, View::Deferred, View::Broken];
+const VIEWS: [View; 5] = [
+    View::Probe,
+    View::Over,
+    View::Both,
+    View::Deferred,
+    View::Broken,
+];
 
 impl View {
     fn name(self) -> &'static str {
         match self {
             Self::Probe => PROBE_VIEW,
             Self::Over => "watch_view_over",
+            Self::Both => "watch_view_both",
             Self::Deferred => "watch_view_deferred",
             Self::Broken => "watch_view_broken",
         }
@@ -273,6 +286,7 @@ impl View {
         match self {
             Self::Probe => PROBE_SELECT,
             Self::Over => "SELECT id FROM watch_view_probe",
+            Self::Both => "SELECT p.id FROM watch_view_probe p JOIN arrives_later a ON a.id = p.id",
             Self::Deferred => "SELECT id FROM arrives_later",
             Self::Broken => "SELECT no_such_column FROM lease_probe",
         }
@@ -314,6 +328,9 @@ enum Op {
     FillQueue,
     CreateBase,
     Reset,
+    /// After its round, let more newer views be idle than may stay, and the
+    /// quiet time pass.
+    CleanUp,
 }
 
 fn until() -> impl Strategy<Value = Until> {
@@ -330,15 +347,19 @@ fn op() -> impl Strategy<Value = Op> {
         2 => Just(Op::FillQueue),
         1 => Just(Op::CreateBase),
         1 => Just(Op::Reset),
+        2 => Just(Op::CleanUp),
     ]
 }
 
-/// `Over` is asked for, then `Probe` by a caller that is gone. Where `Probe`
-/// is not live yet, only the waiting `Over` keeps it.
+/// A reader of `Probe` is asked for, then `Probe` by a caller that is gone, so
+/// only the reader keeps it.
 fn hand_over() -> impl Strategy<Value = Vec<Op>> {
-    (until(), any::<bool>()).prop_map(|(until, pin)| {
-        let over = if pin { Op::Pin } else { Op::Lease };
-        vec![over(View::Over, until), Op::Lease(View::Probe, Until::Sent)]
+    let reader = prop::sample::select(vec![View::Over, View::Both]);
+    (reader, until(), any::<bool>(), any::<bool>()).prop_map(|(reader, until, pin, clean_up)| {
+        let ask = if pin { Op::Pin } else { Op::Lease };
+        let mut ops = vec![ask(reader, until), Op::Lease(View::Probe, Until::Sent)];
+        ops.extend(clean_up.then_some(Op::CleanUp));
+        ops
     })
 }
 
@@ -363,8 +384,17 @@ enum Owned {
 /// How often the property met each case that a caller alone cannot show.
 #[derive(Debug, Default, Clone, Copy)]
 struct Drawn {
-    /// `Probe` without a lease stayed because a waiting `Over` reads it.
+    /// A clean-up left `Probe` without a lease because only a waiting `Both`
+    /// reads it.
     kept_by_a_waiting_view: usize,
+    /// A clean-up left `Probe` without a lease because a view in the file reads
+    /// it.
+    kept_by_a_view_in_the_file: usize,
+    /// A clean-up dropped a view.
+    dropped_by_the_clean_up: usize,
+    /// A clean-up left a view that a grant of an older reset epoch, given back
+    /// before, names.
+    kept_from_an_older_release: usize,
     /// A caller was gone before the actor took its request.
     gone_before_the_actor: usize,
     /// Callers with an unread grant were dropped.
@@ -380,6 +410,9 @@ impl Drawn {
     /// Count, for each field, the cases that met it.
     fn add_case(&mut self, case: Drawn) {
         self.kept_by_a_waiting_view += case.kept_by_a_waiting_view.min(1);
+        self.kept_by_a_view_in_the_file += case.kept_by_a_view_in_the_file.min(1);
+        self.dropped_by_the_clean_up += case.dropped_by_the_clean_up.min(1);
+        self.kept_from_an_older_release += case.kept_from_an_older_release.min(1);
         self.gone_before_the_actor += case.gone_before_the_actor.min(1);
         self.unread_dropped += case.unread_dropped.min(1);
         self.given_back_into_a_full_queue += case.given_back_into_a_full_queue.min(1);
@@ -398,7 +431,8 @@ struct Model {
     answers: BTreeMap<usize, (bool, MatviewStatsSnapshot)>,
     /// By caller: the lease generation in which it was answered.
     generation_of: BTreeMap<usize, u64>,
-    kept_by_a_waiting_view: usize,
+    /// Views in use that a release of an older generation named.
+    named_by_an_older_release: BTreeSet<View>,
 }
 
 impl Model {
@@ -408,7 +442,11 @@ impl Model {
             Owned::Live { leases, pinned } => Some((*leases, u64::from(*pinned))),
         });
         MatviewStatsSnapshot {
-            leased_views: self.views.len() as u64,
+            leased_views: self
+                .views
+                .keys()
+                .filter(|view| !self.is_idle(**view))
+                .count() as u64,
             active_leases: live.clone().map(|(leases, _)| leases).sum(),
             pinned: live.map(|(_, pinned)| pinned).sum(),
         }
@@ -416,6 +454,16 @@ impl Model {
 
     fn is_live(&self, view: View) -> bool {
         matches!(self.views.get(&view), Some(Owned::Live { .. }))
+    }
+
+    fn is_idle(&self, view: View) -> bool {
+        matches!(
+            self.views.get(&view),
+            Some(Owned::Live {
+                leases: 0,
+                pinned: false
+            })
+        )
     }
 
     fn live_names(&self) -> Vec<String> {
@@ -462,38 +510,46 @@ impl Model {
                 self.answer(caller, true);
             }
         }
-        self.reap_unheld(view);
     }
 
-    /// A view without a lease or a pin goes, unless an owned view reads it.
-    /// The last reader that goes takes it along.
-    fn reap_unheld(&mut self, view: View) {
-        let unheld = {
-            let (leases, pinned) = self.live(view);
-            *leases == 0 && !*pinned
-        };
-        if !unheld {
-            return;
-        }
-        if view == View::Probe && self.views.contains_key(&View::Over) {
-            self.kept_by_a_waiting_view += usize::from(!self.is_live(View::Over));
-            return;
-        }
-        self.views.remove(&view);
-        if view == View::Over && self.is_live(View::Probe) {
-            self.reap_unheld(View::Probe);
+    /// Each idle view goes, unless another view reads it. The last reader that
+    /// goes takes it along.
+    fn clean_up(&mut self, drawn: &mut Drawn) {
+        for view in [View::Over, View::Both, View::Deferred, View::Probe] {
+            if !self.is_idle(view) {
+                let kept = self.named_by_an_older_release.contains(&view) && self.is_live(view);
+                drawn.kept_from_an_older_release += usize::from(kept);
+                continue;
+            }
+            let readers = [View::Over, View::Both];
+            if view == View::Probe && readers.iter().any(|r| self.views.contains_key(r)) {
+                let in_the_file = readers.iter().any(|r| self.is_live(*r));
+                drawn.kept_by_a_view_in_the_file += usize::from(in_the_file);
+                drawn.kept_by_a_waiting_view += usize::from(!in_the_file);
+                continue;
+            }
+            self.views.remove(&view);
+            drawn.dropped_by_the_clean_up += 1;
         }
     }
 
     fn run_ready_creates(&mut self) {
-        while let Some(view) = VIEWS.into_iter().find(|view| {
-            matches!(self.views.get(view), Some(Owned::Creating(_)))
-                && match view {
-                    View::Probe | View::Broken => true,
-                    View::Over => self.is_live(View::Probe),
-                    View::Deferred => self.base_exists,
-                }
-        }) {
+        loop {
+            // The CREATEs that wait run in the order in which they were asked
+            // for.
+            let ready = self.views.iter().filter_map(|(view, owned)| match owned {
+                Owned::Creating(waiters) => Some((waiters[0].caller, *view)),
+                Owned::Live { .. } => None,
+            });
+            let ready = ready.filter(|(_, view)| match view {
+                View::Probe | View::Broken => true,
+                View::Over => self.is_live(View::Probe),
+                View::Both => self.is_live(View::Probe) && self.base_exists,
+                View::Deferred => self.base_exists,
+            });
+            let Some((_, view)) = ready.min_by_key(|(caller, _)| *caller) else {
+                return;
+            };
             let Some(Owned::Creating(waiters)) = self.views.remove(&view) else {
                 unreachable!("found as Creating");
             };
@@ -521,12 +577,14 @@ impl Model {
     fn release(&mut self, view: View, generation: u64) {
         if generation == self.generation {
             *self.live(view).0 -= 1;
-            self.reap_unheld(view);
+        } else {
+            self.named_by_an_older_release.insert(view);
         }
     }
 
     fn reset(&mut self, caller: usize) {
         self.generation += 1;
+        self.named_by_an_older_release.clear();
         for owned in std::mem::take(&mut self.views).into_values() {
             if let Owned::Creating(waiters) = owned {
                 self.fail(waiters);
@@ -568,7 +626,7 @@ fn request(db: &DbHandle, op: Op) -> BoxFuture<'static, Answer> {
                 .await
                 .map(|()| None),
             Op::Reset => db.reset_watch_views().await.map(|_| None),
-            Op::Release(_) | Op::DropUnread(_) | Op::FillQueue => {
+            Op::Release(_) | Op::DropUnread(_) | Op::FillQueue | Op::CleanUp => {
                 unreachable!("{op:?} has no answer")
             }
         }
@@ -665,7 +723,7 @@ fn counters_follow_every_answer(rounds: &[Vec<Op>], drawn: &mut Drawn) {
         .build()
         .expect("runtime");
     runtime.block_on(async {
-        let db = booted().await;
+        let (db, clock) = booted().await;
         let mut model = Model::default();
         let mut waiting: BTreeMap<usize, (Op, Caller)> = BTreeMap::new();
         let mut held: Vec<(View, LeaseGrant)> = Vec::new();
@@ -673,8 +731,9 @@ fn counters_follow_every_answer(rounds: &[Vec<Op>], drawn: &mut Drawn) {
         let mut callers = 0usize..;
 
         // The last round shows what the last unread answers gave back.
-        let last = vec![Op::DropUnread(Where::Runtime)];
+        let last = vec![Op::DropUnread(Where::Runtime), Op::CleanUp];
         for (round, ops) in rounds.iter().chain([&last]).enumerate() {
+            let cleans_up = ops.iter().any(|op| matches!(op, Op::CleanUp));
             let fill = ops.iter().position(|op| matches!(op, Op::FillQueue));
             let (ops, after_fill) =
                 fill.map_or((&ops[..], &[][..]), |at| (&ops[..at], &ops[at + 1..]));
@@ -716,8 +775,7 @@ fn counters_follow_every_answer(rounds: &[Vec<Op>], drawn: &mut Drawn) {
                         drop_unread(give_back(&mut model, &mut unread, drawn), at);
                         continue;
                     }
-                    // A reset fails while a view it drops has a live reader.
-                    Op::Reset if model.is_live(View::Over) => continue,
+                    Op::CleanUp => continue,
                     _ => {}
                 }
                 let id = callers.next().expect("endless");
@@ -737,7 +795,7 @@ fn counters_follow_every_answer(rounds: &[Vec<Op>], drawn: &mut Drawn) {
                         model.answer(id, true);
                     }
                     Op::Reset => model.reset(id),
-                    Op::Release(_) | Op::DropUnread(_) | Op::FillQueue => {
+                    Op::Release(_) | Op::DropUnread(_) | Op::FillQueue | Op::CleanUp => {
                         unreachable!("sent above")
                     }
                 }
@@ -798,8 +856,27 @@ fn counters_follow_every_answer(rounds: &[Vec<Op>], drawn: &mut Drawn) {
             );
             assert_eq!(settled, model.stats(), "the counters after {at}");
             assert_eq!(live, model.live_names(), "the views after {at}");
+
+            if cleans_up {
+                clean_up(&db, &clock).await;
+                model.clean_up(drawn);
+                // The jump of the clock wakes the timer of each waiting caller.
+                for (_, caller) in waiting.values_mut() {
+                    *caller.read.lock().expect("read") = None;
+                    assert!(caller.poll().is_none(), "answered by the clean-up, {at}");
+                }
+                assert_eq!(
+                    watch_view_names(&db).await,
+                    model.live_names(),
+                    "the views after the clean-up of {at}"
+                );
+                assert_eq!(
+                    db.matview_stats(),
+                    model.stats(),
+                    "the counters after the clean-up of {at}"
+                );
+            }
         }
-        drawn.kept_by_a_waiting_view += model.kept_by_a_waiting_view;
     });
 }
 
@@ -823,9 +900,14 @@ fn fixed_rounds() -> Vec<Vec<Vec<Op>>> {
         vec![vec![Lease(Broken, Read)], vec![Pin(Broken, Read), Lease(Broken, Read)]],
         // A reset ends live views and waiting callers, and a grant from before it is inert.
         vec![vec![Lease(Probe, Read), Lease(Deferred, Read), Pin(Deferred, Read)], vec![Reset, Lease(Probe, Read)], vec![Release(0)], vec![Release(0)]],
-        // A view without a lease stays while a view that reads it is held, and goes with it.
-        vec![vec![Lease(Probe, Read), Lease(Over, Read)], vec![Release(0)], vec![Release(0)]],
+        // A late release from before the reset takes no lease from the view of after it.
+        vec![vec![Lease(Probe, Read)], vec![Reset, Lease(Probe, Read)], vec![Release(0), CleanUp], vec![Release(0), CleanUp]],
+        // A reset drops a view together with its live reader.
+        vec![vec![Lease(Probe, Read), Lease(Over, Read)], vec![Reset, Lease(Over, Sent), Lease(Probe, Read)]],
+        // A view without a lease stays while a view that reads it is held, and goes after it.
+        vec![vec![Lease(Probe, Read), Lease(Over, Read)], vec![Release(0), CleanUp], vec![Release(0), CleanUp]],
         // A waiting view keeps the view that it reads, also when nobody else holds it.
+        vec![vec![Lease(Both, Read), Lease(Probe, Sent)], vec![CleanUp], vec![CreateBase, CleanUp], vec![Release(0)]],
         vec![vec![Lease(Over, Read), Lease(Probe, Sent)], vec![Release(0)]],
         vec![vec![Lease(Over, Read)], vec![Lease(Probe, Answered)], vec![DropUnread(Runtime)], vec![Release(0)]],
         vec![vec![Lease(Over, Sent), Lease(Probe, Sent)]],
@@ -892,7 +974,8 @@ fn the_counters_show_a_command_as_soon_as_it_is_answered() {
 
 /// Callers go away at any moment on many threads, beside the running actor: a
 /// property on one thread cannot see the time between the actor's answer and
-/// the drop of its caller. No held view is dropped, and no lease is left.
+/// the drop of its caller. No held view is dropped, also beside the clean-up of
+/// the round before, and no lease is left.
 #[test]
 fn callers_that_go_away_beside_the_actor_leave_no_lease() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -901,7 +984,7 @@ fn callers_that_go_away_beside_the_actor_leave_no_lease() {
         .build()
         .expect("runtime");
     runtime.block_on(async {
-        let db = booted().await;
+        let (db, clock) = booted().await;
         let (mut gone, mut granted) = (0u32, 0u32);
         for round in 0..400u64 {
             let callers: Vec<_> = (0..10u64)
@@ -939,15 +1022,23 @@ fn callers_that_go_away_beside_the_actor_leave_no_lease() {
             // the callers that went away are counted before the sample.
             let exists = view_exists(&db, PROBE_VIEW).await;
             assert_eq!(
-                (db.matview_stats().active_leases, exists),
-                (held.len() as u64, !held.is_empty()),
-                "the leases and the view after round {round}"
+                db.matview_stats().active_leases,
+                held.len() as u64,
+                "the leases after round {round}"
             );
+            assert!(exists || held.is_empty(), "a held view is gone");
             for grant in held {
                 db.release_view_lease(PROBE_VIEW, grant);
             }
-            assert!(!view_exists(&db, PROBE_VIEW).await);
+            view_exists(&db, PROBE_VIEW).await;
             assert_eq!(db.matview_stats().leased_views, 0);
+            if round % 8 == 0 {
+                clean_up(&db, &clock).await;
+                assert!(!view_exists(&db, PROBE_VIEW).await, "round {round}");
+            } else if round % 2 == 0 {
+                // The drop of the idle view runs beside the next callers.
+                idle_views::start_clean_up(&db, &clock, "lease_probe").await;
+            }
         }
         eprintln!("callers: {granted} read their grant, {gone} were gone before it");
         assert!(granted > 0 && gone > 0, "both ends of the race are drawn");

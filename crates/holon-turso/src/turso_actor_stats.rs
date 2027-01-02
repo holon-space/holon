@@ -163,6 +163,7 @@ pub fn cmd_fingerprint(cmd: &DbCommand) -> (&'static str, Option<&str>) {
         DbCommand::EnsurePinnedView { select_sql, .. } => {
             ("EnsurePinnedView", Some(select_sql.as_str()))
         }
+        DbCommand::DropIdleView => ("DropIdleView", None),
         DbCommand::ResetWatchViews { .. } => ("ResetWatchViews", None),
         DbCommand::RebuildWatchView { .. } => ("RebuildWatchView", None),
         #[cfg(any(test, feature = "unguarded-writes"))]

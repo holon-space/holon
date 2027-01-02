@@ -491,9 +491,6 @@ async fn cleanup_orphaned_dbsp_state(db_handle: &DbHandle, view_name: &str) -> R
 /// Names of every view/matview whose definition references `view_name`,
 /// deepest dependent first, so dropping the list in order never leaves a view
 /// standing on a dropped base.
-///
-/// The actor collects rather than drops so the reap policy (refuse to reap a
-/// dependent that still holds live leases) stays where the lease state lives.
 pub(crate) async fn dependent_views_on_conn(
     conn: &turso::Connection,
     view_name: &str,
@@ -519,6 +516,55 @@ pub(crate) async fn dependent_views_on_conn(
         ordered.push(name.clone());
     }
     Ok(ordered)
+}
+
+/// The names of the watch views in the file, in the order of names.
+pub(crate) async fn watch_views_on_conn(conn: &turso::Connection) -> Result<Vec<String>> {
+    let rows = crate::turso::TursoBackend::query_rows(
+        conn,
+        &format!(
+            "SELECT name FROM sqlite_master WHERE type='view' AND name LIKE '{WATCH_VIEW_PREFIX}%' \
+             ORDER BY name"
+        ),
+        HashMap::new(),
+    )
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| match row.get("name") {
+            Some(Value::String(name)) => name.clone(),
+            other => unreachable!("sqlite_master names a view with {other:?}"),
+        })
+        .collect())
+}
+
+/// Each name that the definition of some other view mentions, in lower case.
+/// A superset of the views that other views read.
+pub(crate) async fn views_read_by_views_on_conn(
+    conn: &turso::Connection,
+) -> Result<HashSet<String>> {
+    let rows = crate::turso::TursoBackend::query_rows(
+        conn,
+        "SELECT name, sql FROM sqlite_master WHERE type='view'",
+        HashMap::new(),
+    )
+    .await?;
+    let mut read = HashSet::new();
+    for row in &rows {
+        let (Some(Value::String(name)), Some(Value::String(sql))) =
+            (row.get("name"), row.get("sql"))
+        else {
+            unreachable!("sqlite_master holds a view without a name or a definition: {row:?}");
+        };
+        read.extend(
+            sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .map(str::to_ascii_lowercase)
+                .filter(|token| {
+                    token.starts_with(WATCH_VIEW_PREFIX) && !token.eq_ignore_ascii_case(name)
+                }),
+        );
+    }
+    Ok(read)
 }
 
 /// Connection-scoped [`cleanup_orphaned_dbsp_state`] — disclose, never DROP.

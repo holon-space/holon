@@ -107,37 +107,32 @@ async fn each_database_materialises_its_own_view() {
     );
 }
 
-/// A reaped view must be rebuilt by the next manager that needs it.
+/// A view that the actor dropped must be rebuilt by the next manager that needs
+/// it.
 ///
-/// `reap_view` (`turso.rs`) drops a `watch_view_*` when its last lease goes,
-/// and it is the actor — not any `MatviewManager` — that decides to. A manager
-/// whose cache still lists the reaped name hands back a view that is no longer
-/// in the schema, and every query against it reads a view that does not exist.
-/// The cache must therefore stop being trusted once the actor reaps anything.
+/// The actor drops an idle `watch_view_*`, and it is the actor — not any
+/// `MatviewManager` — that decides to. A manager whose cache still lists the
+/// name hands back a view that is no longer in the schema, and every query
+/// against it reads a view that does not exist.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reaped_view_is_rebuilt_by_the_next_manager() {
-    let handle = live_database().await;
+    let (handle, clock) = crate::idle_views::in_memory();
+    handle.execute_ddl(ITEMS_DDL).await.expect("create items");
     let view = manager(&handle)
         .ensure_view(WATCHED_SELECT)
         .await
         .expect("first ensure");
 
-    // Take and release the only lease, which is what makes the actor reap.
+    // Take and release the only lease, so the view is idle.
     let grant = handle
         .acquire_view_lease(&view, WATCHED_SELECT)
         .await
         .expect("lease");
     handle.release_view_lease(&view, grant);
-    // The release is fire-and-forget; wait for the drop to land in the schema.
-    for _ in 0..200 {
-        if !view_exists_in_schema(&handle, &view).await {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    crate::idle_views::clean_up(&handle, &clock, "items").await;
     assert!(
         !view_exists_in_schema(&handle, &view).await,
-        "{view} was not reaped, so this test never reaches what it exists to check"
+        "{view} was not dropped, so this test never reaches what it exists to check"
     );
 
     let rebuilt = manager(&handle)

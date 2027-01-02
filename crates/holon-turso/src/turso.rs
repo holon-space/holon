@@ -64,6 +64,7 @@ use holon_api::ChangeOrigin;
 use holon_api::ClockExt as _;
 use holon_api::FieldFormat;
 use holon_api::FormatError;
+use holon_api::Mono;
 use holon_api::NotJson;
 use holon_api::QuantityCell;
 use holon_api::Value;
@@ -78,6 +79,7 @@ use crate::actor_watch::ActorSender;
 use crate::actor_watch::ActorWatch;
 use crate::actor_watch::Envelope;
 use crate::commit_event::CommitEvent;
+use crate::matview_lease::KEPT_IDLE_VIEWS;
 use crate::matview_lease::LeaseGrant;
 use crate::matview_lease::MatviewStats;
 use crate::matview_lease::ViewState;
@@ -316,8 +318,8 @@ pub enum DbCommand {
         response: oneshot::Sender<Result<LeaseGrant>>,
     },
 
-    /// Give back a lease. One-way: the reap it may trigger runs inline in this
-    /// command, so there is nothing for the releaser to wait on.
+    /// Give back a lease. One-way: there is nothing for the releaser to wait
+    /// on.
     ReleaseViewLease {
         view_name: String,
         lease_id: u64,
@@ -348,6 +350,10 @@ pub enum DbCommand {
         response: oneshot::Sender<Result<ViewRebuild>>,
     },
 
+    /// Drop the oldest idle watch view. The actor gives this to itself when its
+    /// queue is empty and no write came for a while.
+    DropIdleView,
+
     /// See [`DbHandle::fail_next_ends`].
     #[cfg(any(test, feature = "unguarded-writes"))]
     FailNextEnds {
@@ -361,6 +367,39 @@ pub enum DbCommand {
 }
 
 impl DbCommand {
+    /// True for a command that can write to the file. The clean-up of idle
+    /// views gives way to these.
+    fn writes(&self) -> bool {
+        match self {
+            Self::Execute { .. }
+            | Self::ExecuteUnscreened { .. }
+            | Self::ExecuteDdlUnscreened { .. }
+            | Self::ExecuteDdl { .. }
+            | Self::ExecuteDdlWithDeps { .. }
+            | Self::MarkAvailable { .. }
+            | Self::Transaction { .. }
+            | Self::TransactionDecided { .. }
+            | Self::TransitionToReady { .. }
+            | Self::RegisterForeignTable { .. }
+            | Self::AcquireViewLease { .. }
+            | Self::EnsurePinnedView { .. }
+            | Self::ResetWatchViews { .. }
+            | Self::RebuildWatchView { .. } => true,
+            Self::Query { .. }
+            | Self::QueryPositional { .. }
+            | Self::ResourceExists { .. }
+            | Self::SubscribeCdc { .. }
+            | Self::ListenFromSnapshot { .. }
+            | Self::StopListening { .. }
+            | Self::GetPhase { .. }
+            | Self::ReleaseViewLease { .. }
+            | Self::DropIdleView
+            | Self::Shutdown { .. } => false,
+            #[cfg(any(test, feature = "unguarded-writes"))]
+            Self::FailNextEnds { .. } => false,
+        }
+    }
+
     /// Answers with `cause` in place of running. Gives the command back when
     /// its answer cannot carry an error.
     fn refuse(self, cause: &str) -> Option<Self> {
@@ -387,6 +426,7 @@ impl DbCommand {
             Self::AcquireViewLease { response, .. } => no(response, cause),
             Self::ResetWatchViews { response } => no(response, cause),
             Self::RebuildWatchView { response, .. } => no(response, cause),
+            Self::DropIdleView => {}
             Self::MarkAvailable { .. }
             | Self::ReleaseViewLease { .. }
             | Self::ResourceExists { .. }
@@ -416,9 +456,15 @@ struct ActorState {
     next_op_id: OperationId,
     /// Lifetime of every `watch_view_*` the actor owns.
     views: HashMap<String, ViewState>,
-    /// The relations each owned view reads. A view that one of them reads is
-    /// held while it is owned, also while its `CREATE` waits.
-    reads: HashMap<String, Vec<String>>,
+    /// The `Live` views without a lease and without a pin, oldest first.
+    idle: Vec<String>,
+    /// Views the engine refused to drop: told once, never idle again in this
+    /// session.
+    refused: HashSet<String>,
+    /// False once a look found nothing to drop, until the views change.
+    look_for_idle: bool,
+    /// The end of the last command that could write.
+    last_write: Mono,
     /// Bumped by `ResetWatchViews`; grants from earlier generations are inert.
     generation: u64,
     next_lease_id: u64,
@@ -441,6 +487,7 @@ impl ActorState {
         matview_stats: Arc<MatviewStats>,
         schema_catalog: Arc<SchemaCatalog>,
         watch: Arc<ActorWatch>,
+        last_write: Mono,
     ) -> Self {
         Self {
             phase: DatabasePhase::SchemaInit,
@@ -448,7 +495,10 @@ impl ActorState {
             available_resources: HashSet::new(),
             next_op_id: 1,
             views: HashMap::new(),
-            reads: HashMap::new(),
+            idle: Vec::new(),
+            refused: HashSet::new(),
+            look_for_idle: false,
+            last_write,
             generation: 0,
             next_lease_id: 1,
             matview_stats,
@@ -479,27 +529,57 @@ impl ActorState {
         self.matview_stats.publish(&self.views);
     }
 
-    /// True while `view_name` is owned AND still has a reason to stay alive.
-    fn is_held(&self, view_name: &str) -> bool {
-        let own = match self.views.get(view_name) {
-            Some(ViewState::Creating { .. }) => true,
-            Some(ViewState::Live { leases, pinned }) => *leases > 0 || *pinned,
-            None => return false,
+    /// Put `view_name` where its leases and its pin say it belongs. An idle
+    /// view keeps its place in the order.
+    fn sort_idle(&mut self, view_name: &str) {
+        let Some(ViewState::Live { leases, pinned }) = self.views.get(view_name) else {
+            unreachable!("only a live view is in use or idle, not '{view_name}'");
         };
-        own || planted_faults::fault!(
-            "holon-turso::a-waiting-view-does-not-hold-the-view-it-reads",
-            self.is_read_by_an_owned_view(view_name),
+        let at = self.idle.iter().position(|name| name == view_name);
+        let leased = planted_faults::fault!(
+            "holon-turso::the-clean-up-ignores-leases",
+            *leases > 0,
             false
-        )
+        );
+        match (leased || *pinned, at) {
+            (true, Some(at)) => {
+                self.idle.remove(at);
+            }
+            (false, None) if !self.refused.contains(view_name) => {
+                self.idle.push(view_name.to_string());
+                self.look_for_idle = true;
+            }
+            _ => {}
+        }
     }
 
-    fn is_read_by_an_owned_view(&self, view_name: &str) -> bool {
-        self.views.keys().any(|reader| {
-            reader != view_name
-                && self
-                    .reads
-                    .get(reader)
-                    .is_some_and(|read| read.iter().any(|name| name == view_name))
+    /// The engine dropped `view_name`. A view in use keeps its leases: whoever
+    /// dropped it recreates it.
+    fn forget_dropped(&mut self, view_name: &str) {
+        if matches!(
+            self.views.get(view_name),
+            Some(ViewState::Live {
+                leases: 0,
+                pinned: false
+            })
+        ) {
+            self.views.remove(view_name);
+            self.idle.retain(|name| name != view_name);
+            self.available_resources
+                .remove(&Resource::schema(view_name.to_string()));
+        }
+    }
+
+    /// When the next idle view may go, if one may.
+    fn drop_due(&self, idle_view_quiet: std::time::Duration) -> Option<Mono> {
+        let may_drop =
+            self.look_for_idle && self.idle.len() > KEPT_IDLE_VIEWS && !self.transaction_left_open;
+        may_drop.then(|| {
+            planted_faults::fault!(
+                "holon-turso::a-drop-does-not-wait-for-quiet",
+                self.last_write + idle_view_quiet,
+                self.last_write
+            )
         })
     }
 }
@@ -1094,7 +1174,13 @@ impl Drop for LeaseReply<'_> {
         if !planted {
             self.response_rx.close();
         }
-        if let Ok(Ok(grant)) = self.response_rx.try_recv() {
+        if let Ok(Ok(grant)) = self.response_rx.try_recv()
+            && !planted_faults::fault!(
+                "holon-turso::an-untaken-answer-keeps-its-lease",
+                false,
+                true
+            )
+        {
             self.db.release_view_lease(self.view_name, grant);
         }
         if planted {
@@ -1692,8 +1778,8 @@ impl DbHandle {
     // --- Matview leases ---
 
     /// Take a lease on the `watch_view_*` matview built from `select_sql`,
-    /// creating it if the actor does not already own it. The view lives until
-    /// the returned grant (and every other outstanding one) is released.
+    /// creating it if the actor does not already own it. The view is in use
+    /// until the returned grant (and every other outstanding one) is released.
     pub async fn acquire_view_lease(
         &self,
         view_name: &str,
@@ -1725,7 +1811,7 @@ impl DbHandle {
     }
 
     /// Create the view if absent and hold it open for the life of the process.
-    /// A pin is never released, so later lease cycles cannot reap the view.
+    /// A pin is never released, so the view is never idle.
     pub async fn ensure_pinned_view(&self, view_name: &str, select_sql: &str) -> Result<()> {
         let requires = Self::view_dependencies(view_name, select_sql)?;
         let needed = requires.clone();
@@ -1747,9 +1833,8 @@ impl DbHandle {
         .await
     }
 
-    /// Give back a lease. Fire-and-forget by design: the reap it may trigger
-    /// happens inside the actor, so a releasing `Drop` never blocks and never
-    /// needs a runtime, also when the actor's queue is full.
+    /// Give back a lease. Fire-and-forget by design: a releasing `Drop` never
+    /// blocks and never needs a runtime, also when the actor's queue is full.
     pub fn release_view_lease(&self, view_name: &str, grant: LeaseGrant) {
         let cmd = DbCommand::ReleaseViewLease {
             view_name: view_name.to_string(),
@@ -2770,6 +2855,7 @@ impl TursoBackend {
             matview_stats_for_actor,
             schema_catalog_for_actor,
             watch.clone(),
+            timings.idle_view_quiet,
         ));
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         wasm_bindgen_futures::spawn_local(Self::run_actor(
@@ -2780,6 +2866,7 @@ impl TursoBackend {
             matview_stats_for_actor,
             schema_catalog_for_actor,
             watch.clone(),
+            timings.idle_view_quiet,
         ));
 
         tracing::info!(
@@ -3290,19 +3377,25 @@ impl TursoBackend {
         matview_stats: Arc<MatviewStats>,
         schema_catalog: Arc<SchemaCatalog>,
         watch: Arc<ActorWatch>,
+        idle_view_quiet: std::time::Duration,
     ) {
         tracing::info!("[TursoBackend::Actor] Starting actor loop");
 
-        let mut state = ActorState::new(matview_stats, schema_catalog, watch.clone());
+        let started = watch.clock().now();
+        let mut state = ActorState::new(matview_stats, schema_catalog, watch.clone(), started);
 
         // A database that already holds its schema runs no CREATE on this boot
         // — `CREATE TABLE IF NOT EXISTS` is a no-op and the view reconciler
         // skips an unchanged matview outright — so the catalog starts from what
         // the engine already reports. Every later DDL keeps it current.
         Self::resync_whole_catalog(&conn, &state.schema_catalog).await;
+        Self::take_over_views(&conn, &mut state).await;
 
         let mut shutdown = None;
-        while let Some(envelope) = rx.recv().await {
+        while let Some(envelope) =
+            Self::next_command(&mut rx, &watch, state.drop_due(idle_view_quiet)).await
+        {
+            let writes = envelope.cmd.writes();
             let stats_meta = actor_stats.as_ref().map(|_| {
                 let (variant, sql) = crate::turso_actor_stats::cmd_fingerprint(&envelope.cmd);
                 (
@@ -3346,6 +3439,10 @@ impl TursoBackend {
                 .catch_unwind()
                 .await;
 
+            if writes {
+                state.last_write = watch.clock().now();
+            }
+
             if let (Some(stats), Some((variant, sql_key, t0))) = (&actor_stats, stats_meta) {
                 stats.record_command(variant, sql_key, t0.elapsed());
             }
@@ -3378,6 +3475,64 @@ impl TursoBackend {
         drop((conn, core_conn));
         if let Some(response) = shutdown {
             let _ = response.send(());
+        }
+    }
+
+    /// The next command of the queue, or the drop of an idle view when one is
+    /// due and the queue is empty.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    async fn next_command(
+        rx: &mut mpsc::Receiver<Envelope>,
+        watch: &ActorWatch,
+        drop_due: Option<Mono>,
+    ) -> Option<Envelope> {
+        let Some(due) = drop_due else {
+            return rx.recv().await;
+        };
+        tokio::select! {
+            biased;
+            envelope = rx.recv() => envelope,
+            () = watch.clock().sleep_until(due) => {
+                Some(ActorSender::envelope(DbCommand::DropIdleView))
+            }
+        }
+    }
+
+    /// shortcut: a browser has no timer, so its idle views stay until the page
+    /// is closed; drop them when it gets a `Clock` of its own.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    async fn next_command(
+        rx: &mut mpsc::Receiver<Envelope>,
+        _watch: &ActorWatch,
+        _drop_due: Option<Mono>,
+    ) -> Option<Envelope> {
+        rx.recv().await
+    }
+
+    /// The watch views of earlier sessions have no lease yet, so they are idle.
+    async fn take_over_views(conn: &turso::Connection, state: &mut ActorState) {
+        let names = match crate::matview_manager::watch_views_on_conn(conn).await {
+            Ok(names) => names,
+            Err(e) => {
+                tracing::error!(
+                    "[TursoBackend::Actor] cannot list the watch views of earlier sessions, so \
+                     they stay and keep costing every commit: {e}"
+                );
+                return;
+            }
+        };
+        for name in names {
+            state.views.insert(
+                name.clone(),
+                ViewState::Live {
+                    leases: 0,
+                    pinned: false,
+                },
+            );
+            state
+                .available_resources
+                .insert(Resource::schema(name.clone()));
+            state.sort_idle(&name);
         }
     }
 
@@ -3483,7 +3638,7 @@ impl TursoBackend {
             DbCommand::ExecuteDdl { sql, response } => {
                 // Every drop issued from OUTSIDE the actor arrives here — the
                 // base-view rebuild cascade, advice synthesis, the MCP sidecar.
-                // The actor's own reaps note theirs where they drop.
+                // The actor's own drops are noted where they run.
                 let result = match Self::screen_conflict_replace_ddl(&sql) {
                     Ok(()) => match Self::note_view_drop(conn, &state.matview_stats, &sql).await {
                         Ok(()) => Self::handle_ddl(conn, state, &sql).await,
@@ -3619,7 +3774,7 @@ impl TursoBackend {
                 // Ready first: parking is legitimate while SchemaInit is open,
                 // so the sweep is a no-op until the phase has flipped.
                 state.phase = DatabasePhase::Ready;
-                Self::sweep_unpromised_pending_ddl(conn, state).await;
+                Self::sweep_unpromised_pending_ddl(state);
                 tracing::info!("[TursoBackend::Actor] Transitioned to Ready phase");
                 let _ = response.send(Ok(()));
             }
@@ -3691,9 +3846,10 @@ impl TursoBackend {
                 lease_id,
                 generation,
             } => {
-                Self::handle_release_view_lease(conn, state, &view_name, lease_id, generation)
-                    .await;
+                Self::handle_release_view_lease(state, &view_name, lease_id, generation);
             }
+
+            DbCommand::DropIdleView => Self::reap_view(conn, state).await,
 
             DbCommand::ResetWatchViews { response } => {
                 let result = Self::handle_reset_watch_views(conn, state).await;
@@ -4120,6 +4276,10 @@ impl TursoBackend {
         );
         tracing::debug!("[TursoBackend::Actor] DDL completed successfully");
         Self::note_statement(conn, &state.schema_catalog, sql).await;
+        state.look_for_idle = true;
+        if let Some(name) = dropped_view_name(sql) {
+            state.forget_dropped(name);
+        }
 
         // A clock grain ticks while `clock_reader` names a view that reads it;
         // a dropped view must stop that, whoever dropped it.
@@ -4384,12 +4544,7 @@ impl TursoBackend {
 
     /// Answer `op`'s waiter with `MissingDependencies` instead of letting it
     /// wait out the dependency timeout.
-    async fn fail_unpromised_ddl(
-        conn: &turso::Connection,
-        state: &mut ActorState,
-        op: PendingDdl,
-        unpromised: Vec<String>,
-    ) {
+    fn fail_unpromised_ddl(state: &mut ActorState, op: PendingDdl, unpromised: Vec<String>) {
         let sql_preview: String = redact_sql_for_logs(&op.sql);
         tracing::warn!(
             missing = ?unpromised,
@@ -4406,7 +4561,7 @@ impl TursoBackend {
                 let _ = response.send(Err(err));
             }
             DdlCompletion::ViewCreate { view_name } => {
-                Self::fail_view_creation(conn, state, &view_name, err).await;
+                Self::fail_view_creation(state, &view_name, err);
             }
         }
     }
@@ -4415,7 +4570,7 @@ impl TursoBackend {
     ///
     /// Called once registration has closed. Failing one op can strip the last
     /// promise from another, so this runs to a fixpoint.
-    async fn sweep_unpromised_pending_ddl(conn: &turso::Connection, state: &mut ActorState) {
+    fn sweep_unpromised_pending_ddl(state: &mut ActorState) {
         while let Some(index) = state
             .pending_ddl
             .iter()
@@ -4424,7 +4579,7 @@ impl TursoBackend {
             let op = state.pending_ddl.remove(index).expect("index just found");
             let unpromised =
                 Self::unpromised_requirements(state, &op).expect("op selected as unpromised");
-            Self::fail_unpromised_ddl(conn, state, op, unpromised).await;
+            Self::fail_unpromised_ddl(state, op, unpromised);
         }
     }
 
@@ -4458,7 +4613,7 @@ impl TursoBackend {
                 Self::process_pending_ddl(conn, state).await;
             }
         } else if let Some(unpromised) = Self::unpromised_requirements(state, &op) {
-            Self::fail_unpromised_ddl(conn, state, op, unpromised).await;
+            Self::fail_unpromised_ddl(state, op, unpromised);
         } else {
             tracing::debug!(
                 "[TursoBackend::Actor] DDL op {} queued, waiting for: {:?}",
@@ -4495,8 +4650,8 @@ impl TursoBackend {
                 let _ = response.send(result);
             }
             DdlCompletion::ViewCreate { view_name } => match result {
-                Ok(()) => Self::finish_view_creation(conn, state, &view_name).await,
-                Err(e) => Self::fail_view_creation(conn, state, &view_name, e).await,
+                Ok(()) => Self::finish_view_creation(state, &view_name),
+                Err(e) => Self::fail_view_creation(state, &view_name, e),
             },
         }
     }
@@ -4557,7 +4712,7 @@ impl TursoBackend {
                 return;
             }
             Some(ViewState::Live { .. }) => {
-                Self::serve_waiters(conn, state, &view_name, vec![waiter]).await;
+                Self::serve_waiters(state, &view_name, vec![waiter]);
                 return;
             }
             None => {}
@@ -4569,25 +4724,19 @@ impl TursoBackend {
                 waiters: vec![waiter],
             },
         );
-        state.reads.insert(
-            view_name.clone(),
-            requires.iter().map(|r| r.name().to_string()).collect(),
-        );
         state.publish_matview_stats();
 
         if let Err(e) =
             crate::matview_manager::cleanup_orphaned_dbsp_state_on_conn(conn, &view_name).await
         {
             Self::fail_view_creation(
-                conn,
                 state,
                 &view_name,
                 StorageError::DatabaseError(format!(
                     "matview '{view_name}': could not inspect residual DBSP state before its \
                      CREATE: {e}"
                 )),
-            )
-            .await;
+            );
             return;
         }
 
@@ -4620,11 +4769,7 @@ impl TursoBackend {
     }
 
     /// Answer everyone parked on a view whose `CREATE` succeeded.
-    async fn finish_view_creation(
-        conn: &turso::Connection,
-        state: &mut ActorState,
-        view_name: &str,
-    ) {
+    fn finish_view_creation(state: &mut ActorState, view_name: &str) {
         let Some(waiters) = Self::take_creating(state, view_name) else {
             return;
         };
@@ -4635,26 +4780,18 @@ impl TursoBackend {
                 pinned: false,
             },
         );
-        Self::serve_waiters(conn, state, view_name, waiters).await;
+        Self::serve_waiters(state, view_name, waiters);
     }
 
     /// Answer everyone parked on a view whose `CREATE` failed or never ran.
-    async fn fail_view_creation(
-        conn: &turso::Connection,
-        state: &mut ActorState,
-        view_name: &str,
-        error: StorageError,
-    ) {
+    fn fail_view_creation(state: &mut ActorState, view_name: &str, error: StorageError) {
         let Some(waiters) = Self::take_creating(state, view_name) else {
             return;
         };
         let message = format!("matview '{view_name}' could not be created: {error}");
         tracing::error!("[TursoBackend::Actor] {message}");
-        let read = state
-            .reads
-            .remove(view_name)
-            .expect("a view in creation has its reads");
-        Self::reap_unheld(conn, state, read).await;
+        // The view that it reads may be idle now.
+        state.look_for_idle = true;
         state.publish_matview_stats();
         for waiter in waiters {
             waiter.fail(message.clone());
@@ -4663,12 +4800,7 @@ impl TursoBackend {
 
     /// Count each waiter on a `Live` view, then answer it. The lease of a
     /// caller that is gone has no other holder, so it ends here.
-    async fn serve_waiters(
-        conn: &turso::Connection,
-        state: &mut ActorState,
-        view_name: &str,
-        waiters: Vec<ViewWaiter>,
-    ) {
+    fn serve_waiters(state: &mut ActorState, view_name: &str, waiters: Vec<ViewWaiter>) {
         for waiter in waiters {
             let grant = LeaseGrant {
                 lease_id: state.next_lease_id(),
@@ -4694,22 +4826,22 @@ impl TursoBackend {
                 }
             }
         }
-        if !state.is_held(view_name) {
-            Self::reap_view(conn, state, view_name).await;
-        }
+        state.sort_idle(view_name);
         state.publish_matview_stats();
     }
 
-    /// Give back one lease and, if it was the last reason to keep the view,
-    /// reap it here and now — the release and the drop are one command.
-    async fn handle_release_view_lease(
-        conn: &turso::Connection,
+    /// Give back one lease. The view without a lease and without a pin is idle.
+    fn handle_release_view_lease(
         state: &mut ActorState,
         view_name: &str,
         lease_id: u64,
         generation: u64,
     ) {
-        if generation != state.generation {
+        if planted_faults::fault!(
+            "holon-turso::a-release-of-an-older-epoch-counts",
+            generation != state.generation,
+            false
+        ) {
             tracing::debug!(
                 view = %view_name,
                 lease_id,
@@ -4754,9 +4886,7 @@ impl TursoBackend {
             }
         }
 
-        if !state.is_held(view_name) {
-            Self::reap_view(conn, state, view_name).await;
-        }
+        state.sort_idle(view_name);
         state.publish_matview_stats();
     }
 
@@ -4782,78 +4912,70 @@ impl TursoBackend {
         Ok(())
     }
 
-    /// Drop an unleased, unpinned view together with its dependents.
-    async fn reap_view(conn: &turso::Connection, state: &mut ActorState, view_name: &str) {
-        let dependents =
-            match crate::matview_manager::dependent_views_on_conn(conn, view_name).await {
-                Ok(dependents) => dependents,
-                Err(e) => {
-                    tracing::error!(
-                        view = %view_name,
-                        "[TursoBackend::Actor] cannot enumerate dependents of an unleased \
-                         matview, so it stays materialized (its DBSP circuit keeps costing every \
-                         commit): {e}"
-                    );
-                    return;
-                }
-            };
-
-        let blocked: Vec<&String> = dependents.iter().filter(|d| state.is_held(d)).collect();
-        if !blocked.is_empty() {
-            tracing::error!(
-                view = %view_name,
-                ?blocked,
-                "[TursoBackend::Actor] refusing to reap an unleased matview: dependent matviews \
-                 still hold live leases and dropping their base would leave them reading a view \
-                 that no longer exists"
-            );
-            return;
-        }
-
-        let mut doomed = dependents;
-        doomed.push(view_name.to_string());
-        state.matview_stats.note_dropped(doomed.iter().cloned());
-        let mut read = Vec::new();
-        for name in &doomed {
-            if let Err(e) =
-                Self::handle_ddl(conn, state, &format!("DROP VIEW IF EXISTS {name}")).await
-            {
+    /// Drop the oldest idle view when more than [`KEPT_IDLE_VIEWS`] are idle. A
+    /// view that another one reads is in use, whoever made the reader.
+    async fn reap_view(conn: &turso::Connection, state: &mut ActorState) {
+        state.look_for_idle = false;
+        let mut read = match crate::matview_manager::views_read_by_views_on_conn(conn).await {
+            Ok(read) => read,
+            Err(e) => {
                 tracing::error!(
-                    view = %name,
-                    "[TursoBackend::Actor] failed to drop an unleased matview; it stays \
-                     materialized: {e}"
+                    "[TursoBackend::Actor] cannot tell which views others read, so no idle view \
+                     is dropped now: {e}"
                 );
                 return;
             }
-            if let Err(e) =
-                crate::matview_manager::cleanup_orphaned_dbsp_state_on_conn(conn, name).await
-            {
-                tracing::warn!(
-                    view = %name,
-                    "[TursoBackend::Actor] could not inspect DBSP residue after dropping a \
-                     matview: {e}"
-                );
-            }
-            state.views.remove(name);
-            read.extend(state.reads.remove(name).into_iter().flatten());
-            state
-                .available_resources
-                .remove(&Resource::schema(name.clone()));
+        };
+        let parked = state.pending_ddl.iter().flat_map(|op| &op.requires);
+        read.extend(planted_faults::fault!(
+            "holon-turso::a-waiting-view-does-not-hold-the-view-it-reads",
+            parked
+                .map(|r| r.name().to_ascii_lowercase())
+                .collect::<Vec<_>>(),
+            Vec::new()
+        ));
+        if planted_faults::fault!(
+            "holon-turso::the-clean-up-drops-a-view-others-read",
+            false,
+            true
+        ) {
+            read.clear();
         }
-        tracing::debug!(view = %view_name, "[TursoBackend::Actor] reaped unleased matview");
-        Box::pin(Self::reap_unheld(conn, state, read)).await;
-    }
+        let idle: Vec<&String> = state
+            .idle
+            .iter()
+            .filter(|name| !read.contains(&name.to_ascii_lowercase()))
+            .collect();
+        if idle.len() <= KEPT_IDLE_VIEWS {
+            return;
+        }
+        let name = planted_faults::fault!(
+            "holon-turso::the-clean-up-drops-the-newest-view",
+            idle[0],
+            idle[idle.len() - 1]
+        )
+        .clone();
 
-    /// Reap each of `names` that is a live view nobody holds any more: the
-    /// view that read it last has just gone.
-    async fn reap_unheld(conn: &turso::Connection, state: &mut ActorState, names: Vec<String>) {
-        for name in names {
-            if matches!(state.views.get(&name), Some(ViewState::Live { .. }))
-                && !state.is_held(&name)
-            {
-                Self::reap_view(conn, state, &name).await;
+        state.matview_stats.note_dropped([name.clone()]);
+        if let Err(e) = Self::handle_ddl(conn, state, &format!("DROP VIEW IF EXISTS {name}")).await
+        {
+            tracing::error!(
+                view = %name,
+                "[TursoBackend::Actor] the database refused to drop an idle view; it stays until \
+                 the next start and keeps costing every commit: {e}"
+            );
+            if !planted_faults::fault!("holon-turso::a-refused-drop-is-tried-again", false, true) {
+                state.idle.retain(|idle| *idle != name);
+                state.refused.insert(name);
             }
+            state.look_for_idle = !planted_faults::fault!(
+                "holon-turso::a-refused-drop-ends-the-clean-up",
+                false,
+                true
+            );
+            return;
         }
+        tracing::debug!(view = %name, "[TursoBackend::Actor] dropped an idle view");
     }
 
     async fn handle_rebuild_watch_view(
@@ -4985,7 +5107,8 @@ impl TursoBackend {
             conn,
             &state.schema_catalog,
             &format!(
-                "SELECT name FROM sqlite_master WHERE type='view' AND name LIKE '{}%'",
+                "SELECT name FROM sqlite_master WHERE type='view' AND name LIKE '{}%' ORDER BY \
+                 rowid DESC",
                 crate::matview_manager::WATCH_VIEW_PREFIX
             ),
             HashMap::new(),
@@ -5022,7 +5145,7 @@ impl TursoBackend {
         // Everything parked belongs to the epoch we are ending; a waiter left
         // hanging would block its caller for the full dependency timeout.
         let ended = std::mem::take(&mut state.views);
-        state.reads.clear();
+        state.idle.clear();
         state.generation += 1;
         state.publish_matview_stats();
         for (name, view_state) in ended {
