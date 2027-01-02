@@ -46,6 +46,7 @@ pub mod share_ui;
 pub mod soft_keyboard;
 pub mod start_view;
 pub mod tab_strip;
+pub mod text_field;
 
 pub mod user_driver;
 pub mod views;
