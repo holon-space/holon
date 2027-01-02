@@ -10,7 +10,6 @@ use gpui_component::input::Backspace;
 use gpui_component::input::Enter;
 use gpui_component::input::Escape;
 use gpui_component::input::IndentInline;
-use gpui_component::input::Input;
 use gpui_component::input::InputEvent;
 use gpui_component::input::InputState;
 use gpui_component::input::MoveDown;
@@ -41,6 +40,8 @@ use crate::geometry::BoundsRegistry;
 use crate::navigation_state::NavigationState;
 use crate::render::builders::style::LayoutStyle;
 use crate::share_ui::ShareTrigger;
+use crate::text_field::TextField;
+use crate::text_field::TextFieldKind;
 
 /// A persistent GPUI view for an editable text field.
 ///
@@ -62,7 +63,7 @@ use crate::share_ui::ShareTrigger;
 /// The render path never mutates the buffer: it reads VM decisions and applies
 /// them to `InputState`, keeping the VM the single source of truth for text.
 pub struct EditorView {
-    input: Entity<InputState>,
+    input: TextField,
     controller: Arc<Mutex<EditorViewModel>>,
     row_id: String,
     services: Arc<dyn BuilderServices>,
@@ -109,12 +110,6 @@ pub struct EditorView {
     /// authority comes back, because an editor that is not painted meanwhile
     /// sees no frame without focus.
     prev_focused: std::cell::Cell<bool>,
-    /// The soft-keyboard focus generation this editor claimed on its last
-    /// focus-gain (see `crate::soft_keyboard::editor_focus_gained`). Passed
-    /// back on blur so a stale editor's late-arriving blur cannot hide the
-    /// keyboard after a successor already claimed focus. Zero = never gained
-    /// focus.
-    focus_gen: std::cell::Cell<u64>,
 }
 
 /// A context-menu label registered in the bounds registry, so a test can find
@@ -149,7 +144,7 @@ impl EditorView {
     // is a view refactor, not a lint fix.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        _: String,
+        el_id: String,
         content: String,
         field: String,
         row_id: String,
@@ -220,13 +215,13 @@ impl EditorView {
         };
         let controller = Arc::new(Mutex::new(controller));
 
-        let input = cx.new(|cx| {
+        let field = TextField::new(TextFieldKind::Line, el_id, window, cx, |state, _, _| {
             let row_id_for_menu = row_id.clone();
             let registry_for_menu = bounds_registry.clone();
             // Bare block UUID (no `block:` scheme) — the form org files store
             // and the form the user pastes into org refs / hands to agents.
             let bare_block_id = row_uri.id().to_string();
-            InputState::new(window, cx)
+            state
                 .auto_grow(1, usize::MAX)
                 .default_value(&seed_value)
                 .context_menu_extender(move |menu, _window, _cx| {
@@ -265,6 +260,7 @@ impl EditorView {
                         )
                 })
         });
+        let input = (*field).clone();
 
         // Resolve the owning document's `#+TODO:` vocabulary ONCE for this
         // editing session and converge the surface when it lands. Until it
@@ -377,8 +373,6 @@ impl EditorView {
                         let _ = entity;
                     }
                     InputEvent::Blur => {
-                        this.note_blur_event(entity, window, cx);
-
                         let value = entity.read(cx).value().to_string();
                         let action = ctrl.lock().unwrap().on_blur(&value);
                         execute_action(action, &services_clone, this.input.entity_id(), cx);
@@ -639,7 +633,7 @@ impl EditorView {
         }
 
         let mut view = Self {
-            input,
+            input: field,
             controller,
             row_id,
             services,
@@ -653,7 +647,6 @@ impl EditorView {
             _focus_subscription,
             _remote_delta_subscription,
             prev_focused: std::cell::Cell::new(false),
-            focus_gen: std::cell::Cell::new(0),
         };
         if let Some(data) = data {
             view.bind_row(data, cx);
@@ -703,42 +696,14 @@ impl EditorView {
         }));
     }
 
-    /// Soft-keyboard focus hooks, keeping `focus_gen` in lockstep with the
-    /// generation claimed on gain so blur can prove it is not stale.
-    pub fn note_focus_gained(&self) {
-        self.focus_gen
-            .set(crate::soft_keyboard::editor_focus_gained());
-    }
-
-    /// A gpui focus-out event reached this editor's input. Routed through
-    /// `editor_blur_event`, which re-reads the authoritative window focus:
-    /// gpui also emits this when the focused element merely dropped out of
-    /// the rendered frame or the window went inactive.
-    pub fn note_blur_event(&self, input: &gpui::Entity<InputState>, window: &Window, cx: &mut App) {
-        let focus = input.read(cx).focus_handle(cx);
-        crate::soft_keyboard::editor_blur_event(window, &focus, cx, self.focus_gen.get());
-    }
-
-    /// The soft-keyboard focus generation this editor last claimed (0 if never
-    /// focused). Callers that hold a live `entity.read(cx)` borrow — which
-    /// blocks the `&mut cx` that `editor_focus_lost` needs — read this and pass
-    /// it to `crate::soft_keyboard::editor_focus_lost` directly.
-    pub fn focus_gen(&self) -> u64 {
-        self.focus_gen.get()
-    }
-
-    /// Render-path focus-edge detector. Returns `(just_focused, just_blurred)`
-    /// — the false→true and true→false window-focus transitions since the last
-    /// call. On iOS/Android the gpui focus-change events never reach the
-    /// editor's `InputEvent::Focus`/`Blur` subscription, so this render-path
-    /// edge is the *only* reliable focus signal on mobile; the soft-keyboard
-    /// raise/hide is driven from it (see `editable_text` builder).
-    pub fn focus_transition(&self, is_focused: bool) -> (bool, bool) {
-        let prev = self.prev_focused.get();
-        let just_focused = is_focused && !prev;
-        let just_blurred = !is_focused && prev;
+    /// Render-path focus-edge detector: whether the window focus arrived
+    /// (false→true) since the last call. On iOS/Android the gpui focus-change
+    /// events never reach the editor's `InputEvent::Focus` subscription, so
+    /// this edge is the reliable focus signal on mobile.
+    pub fn focus_transition(&self, is_focused: bool) -> bool {
+        let just_focused = is_focused && !self.prev_focused.get();
         self.prev_focused.set(is_focused);
-        (just_focused, just_blurred)
+        just_focused
     }
 
     /// Apply a convergence `ConvergeDirective` now, or defer it on the view
@@ -1989,16 +1954,11 @@ impl Render for EditorView {
                     );
                 }
             })
-            .child(
-                div()
-                    .w_full()
-                    .capture_any_mouse_down(crate::soft_keyboard::input_tapped)
-                    .child(
-                        Input::new(&self.input)
-                            .appearance(false)
-                            .py(px(LayoutStyle::for_window(&*self.services).block_text_py)),
-                    ),
-            )
+            .child(self.input.element_with(|input| {
+                input
+                    .appearance(false)
+                    .py(px(LayoutStyle::for_window(&*self.services).block_text_py))
+            }))
             .when_some(popup_overlay, |d, overlay| d.child(overlay))
     }
 }

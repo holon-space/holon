@@ -1,11 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gpui_component::input::Input;
-use gpui_component::input::InputState;
+use gpui::Focusable;
 use gpui_component::tooltip::Tooltip;
 use holon_api::Value;
-use holon_transition_contract::Offer;
 use holon_frontend::answer::Answering;
 use holon_frontend::command_provider::OfferPresentation;
 use holon_frontend::command_provider::present_offer;
@@ -13,10 +11,13 @@ use holon_frontend::param_collection::CollectStep;
 use holon_frontend::param_collection::ParamChoice;
 use holon_frontend::param_collection::ParamCollector;
 use holon_frontend::reactive::BuilderServices;
+use holon_transition_contract::Offer;
 
 use super::prelude::*;
 use crate::entity_view_registry::CacheKey;
 use crate::geometry::TransparentTracker;
+use crate::text_field::TextField;
+use crate::text_field::TextFieldKind;
 
 /// Transient, per-button param-collection state. `None` = closed; `Some` = the
 /// popup is open on the collector's current step. Held in the ephemeral entity
@@ -28,16 +29,31 @@ struct OpParamPopup {
     /// events — Escape closes it. `None` while closed.
     focus: Option<gpui::FocusHandle>,
     /// The text box of a `CollectStep::Enter` step, and its last refusal.
-    input: Option<gpui::Entity<InputState>>,
+    input: Option<TextField>,
     error: Option<String>,
 }
 
 impl OpParamPopup {
-    fn close(&mut self) {
+    fn close(&mut self, window: &mut gpui::Window, cx: &mut gpui::App) {
         self.collector = None;
         self.focus = None;
-        self.input = None;
+        self.drop_input(window, cx);
         self.error = None;
+    }
+
+    /// The window's `Root` keeps the field with the focus alive, so a field
+    /// that goes must give the focus away: to the popup while it is open.
+    fn drop_input(&mut self, window: &mut gpui::Window, cx: &mut gpui::App) {
+        let Some(input) = self.input.take() else {
+            return;
+        };
+        if !input.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        match &self.focus {
+            Some(popup) => window.focus(popup, cx),
+            None => window.blur(cx),
+        }
     }
 }
 
@@ -228,13 +244,13 @@ pub fn render(node: &holon_frontend::ReactiveViewModel, ctx: &GpuiRenderContext)
     wrapper
         .on_key_down(move |ev, window, cx| {
             if ev.keystroke.key.as_str() == "escape" {
-                escape_popup.update(cx, |p, _cx| p.close());
+                escape_popup.update(cx, |p, cx| p.close(window, cx));
                 window.refresh();
                 cx.stop_propagation();
             }
         })
         .on_mouse_down_out(move |_, window, cx| {
-            outside_popup.update(cx, |p, _cx| p.close());
+            outside_popup.update(cx, |p, cx| p.close(window, cx));
             window.refresh();
         })
         .child(trigger)
@@ -412,7 +428,7 @@ fn choice_row(
         .hover(|s| s.bg(accent).text_color(super::theme::text_on(accent)))
         .child(choice.label)
         .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
-            let intent = popup_click.update(cx, |p, _cx| {
+            let intent = popup_click.update(cx, |p, cx| {
                 let step = {
                     let collector = p
                         .collector
@@ -421,7 +437,7 @@ fn choice_row(
                     collector.pick(&param_owned, value.clone());
                     collector.current()
                 };
-                ready_or_advance(p, step)
+                ready_or_advance(p, step, window, cx)
             });
             if let Some(intent) = intent {
                 services.dispatch_intent(intent);
@@ -441,16 +457,18 @@ fn choice_row(
 fn ready_or_advance(
     p: &mut OpParamPopup,
     step: CollectStep,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
 ) -> Option<holon_frontend::operations::OperationIntent> {
     match step {
         CollectStep::Ready(intent) => {
-            p.close();
+            p.close(window, cx);
             Some(intent)
         }
         CollectStep::Collect { .. }
         | CollectStep::Enter { .. }
         | CollectStep::Unsupported { .. } => {
-            p.input = None;
+            p.drop_input(window, cx);
             None
         }
     }
@@ -464,21 +482,20 @@ fn text_entry(
     param_name: &str,
     ctx: &GpuiRenderContext,
 ) -> Vec<AnyElement> {
-    let (input, error) = ctx.with_gpui(|window, cx| {
-        let input = match popup.read(cx).input.clone() {
-            Some(input) => input,
-            None => {
-                let input = cx.new(|cx| InputState::new(window, cx));
-                popup.update(cx, |p, _cx| p.input = Some(input.clone()));
-                input
-            }
-        };
-        (input, popup.read(cx).error.clone())
+    let (field, submit_input, error) = ctx.with_gpui(|window, cx| {
+        if popup.read(cx).input.is_none() {
+            let key = format!("op-param-{param_name}-{}", popup.entity_id());
+            let input =
+                TextField::new(TextFieldKind::OpParam, key, window, cx, |state, _, _| state);
+            popup.update(cx, |p, _cx| p.input = Some(input));
+        }
+        let p = popup.read(cx);
+        let input = p.input.as_ref().expect("the popup holds its text field");
+        (input.element(), input.state().clone(), p.error.clone())
     });
     let services = ctx.services.clone();
     let popup_click = popup.clone();
     let param_owned = param_name.to_string();
-    let submit_input = input.clone();
     let submit_id = format!("op-param-submit-{param_name}");
     let submit = div()
         .id(hashed_id(&submit_id))
@@ -492,7 +509,7 @@ fn text_entry(
                 .try_global::<super::answer_form::AnswerPort>()
                 .map(|port| port.0.input.clone())
                 .unwrap_or_else(|| Answering::unwired().input);
-            let intent = popup_click.update(cx, |p, _cx| {
+            let intent = popup_click.update(cx, |p, cx| {
                 let collector = p
                     .collector
                     .as_mut()
@@ -501,7 +518,7 @@ fn text_entry(
                     Ok(()) => {
                         let step = collector.current();
                         p.error = None;
-                        ready_or_advance(p, step)
+                        ready_or_advance(p, step, window, cx)
                     }
                     Err(e) => {
                         p.error = Some(e.to_string());
@@ -515,10 +532,7 @@ fn text_entry(
             window.refresh();
         });
     let mut out = vec![
-        div()
-            .px(px(4.0))
-            .child(Input::new(&input))
-            .into_any_element(),
+        field.px(px(4.0)).into_any_element(),
         TransparentTracker::new(
             submit_id,
             "op_param_submit",

@@ -1,17 +1,25 @@
-//! The one way to build a field that takes text.
+//! The one way to build a field that takes text. Its soft keyboard comes with
+//! it: see [`crate::soft_keyboard`].
+
+use std::ops::Deref;
 
 use gpui::App;
 use gpui::AppContext;
 use gpui::Context;
 use gpui::Div;
 use gpui::Entity;
+use gpui::Focusable;
+use gpui::InteractiveElement;
 use gpui::ParentElement;
 use gpui::SharedString;
 use gpui::Styled;
 use gpui::Window;
+use gpui::canvas;
 use gpui::div;
 use gpui_component::input::Input;
 use gpui_component::input::InputState;
+
+use crate::soft_keyboard;
 
 /// Declares [`TextFieldKind`] and its `ALL` from one list, so no kind can be
 /// left out of `ALL`.
@@ -44,21 +52,39 @@ text_field_kinds! {
     Invite,
 }
 
-/// A field that takes text. It asks for no soft keyboard.
+/// A field that takes text: its `InputState`, and the soft keyboard while it
+/// has the focus.
 pub struct TextField {
     state: Entity<InputState>,
+    kind: TextFieldKind,
+    key: SharedString,
 }
 
 impl TextField {
+    /// `key` names the field: a field made again in its place takes the same
+    /// key, so it does not show the keyboard again.
+    #[allow(clippy::disallowed_methods)]
     pub fn new(
-        _: TextFieldKind,
-        _: impl Into<SharedString>,
+        kind: TextFieldKind,
+        key: impl Into<SharedString>,
         window: &mut Window,
         cx: &mut App,
         configure: impl FnOnce(InputState, &mut Window, &mut Context<InputState>) -> InputState,
     ) -> Self {
-        let state = cx.new(|cx| configure(InputState::new(window, cx), window, cx));
-        Self { state }
+        let handle = window.window_handle();
+        let state = cx.new(|cx| {
+            let state = configure(InputState::new(window, cx), window, cx);
+            cx.on_blur(&state.focus_handle(cx), window, move |_, _, cx| {
+                soft_keyboard::check_soon(handle, cx)
+            })
+            .detach();
+            state
+        });
+        Self {
+            state,
+            kind,
+            key: key.into(),
+        }
     }
 
     pub fn state(&self) -> &Entity<InputState> {
@@ -66,6 +92,35 @@ impl TextField {
     }
 
     pub fn element(&self) -> Div {
-        div().w_full().child(Input::new(&self.state))
+        self.element_with(|input| input)
+    }
+
+    /// The field as drawn in this frame: a tap into it asks for the keyboard,
+    /// and its focus decides whether the keyboard stays.
+    #[allow(clippy::disallowed_methods)]
+    pub fn element_with(&self, style: impl FnOnce(Input) -> Input) -> Div {
+        let (state, kind, key) = (self.state.clone(), self.kind, self.key.clone());
+        div()
+            .w_full()
+            .capture_any_mouse_down(soft_keyboard::input_tapped)
+            .child(style(Input::new(&self.state)))
+            .child(
+                canvas(
+                    move |_, window, cx| {
+                        let focus = state.read(cx).focus_handle(cx);
+                        soft_keyboard::field_drawn(kind, &key, &focus, window, cx);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute(),
+            )
+    }
+}
+
+impl Deref for TextField {
+    type Target = Entity<InputState>;
+
+    fn deref(&self) -> &Entity<InputState> {
+        &self.state
     }
 }

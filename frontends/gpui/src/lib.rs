@@ -805,15 +805,25 @@ pub const TITLE_OVERFLOW_ID: &str = "title-overflow";
 // ── Layers over the page ───────────────────────────────────────────────────
 
 /// Puts a layer, such as Settings or search, over the whole page. No touch,
-/// click or wheel of its area reaches what is behind it.
-fn over_page(layer: AnyElement) -> Div {
+/// click or wheel of its area reaches what is behind it. `bottom` keeps its
+/// fields above an open keyboard.
+fn over_page(layer: AnyElement, bottom: f32) -> Div {
     div()
         .absolute()
         .top_0()
         .left_0()
         .size_full()
         .occlude()
-        .child(layer)
+        // A layer is placed absolutely, so it does not see a padding here.
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w_full()
+                .bottom(px(bottom))
+                .child(layer),
+        )
 }
 
 /// What can lie over the page.
@@ -932,10 +942,10 @@ fn follow_layers(open: Vec<(Layer, Option<FocusHandle>)>, window: &mut Window, c
         let Some(at) = covers.iter().position(gone) else {
             break;
         };
-        let below = covers.remove(at).below;
+        let gone = covers.remove(at);
         match covers.get_mut(at) {
-            Some(above) => above.below = below,
-            None => give_focus_back(below, window, cx),
+            Some(above) => above.below = gone.below,
+            None => give_focus_back(gone, window, cx),
         }
     }
     for (layer, inside) in open {
@@ -966,8 +976,16 @@ fn follow_layers(open: Vec<(Layer, Option<FocusHandle>)>, window: &mut Window, c
     }
 }
 
-fn give_focus_back(below: Option<WeakFocusHandle>, window: &mut Window, cx: &mut App) {
-    let Some(below) = below else {
+fn give_focus_back(gone: Cover, window: &mut Window, cx: &mut App) {
+    let Some(below) = gone.below else {
+        // A hidden field keeps the focus, and with it the keyboard.
+        if gone
+            .inside
+            .and_then(|inside| inside.upgrade())
+            .is_some_and(|inside| inside.contains_focused(window, cx))
+        {
+            window.blur(cx);
+        }
         return;
     };
     match below.upgrade() {
@@ -2491,8 +2509,13 @@ impl Render for HolonApp {
                     .map(|(layer, _)| (layer, None)),
             );
             follow_layers(open, window, cx);
+            let bottom = if self.keyboard_height > 0.0 {
+                self.safe_area_bottom
+            } else {
+                0.0
+            };
             page = page
-                .children(layers.into_iter().map(over_page))
+                .children(layers.into_iter().map(|layer| over_page(layer, bottom)))
                 .children(notices);
         }
 
